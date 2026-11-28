@@ -49,6 +49,7 @@
 #include <linux/hwmon.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/ioport.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -439,6 +440,93 @@ static int ms_ec_dump_dd_show(struct seq_file *s, void *unused)
 DEFINE_SHOW_ATTRIBUTE(ms_ec_dump_dd);
 
 /* ------------------------------------------------------------------ */
+/*  debugfs: read-only EC XRAM window via ITE I2EC (MS-02 Ultra only)  */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The MS-02 Ultra's EC is an ITE IT557x.  Its whole XRAM (PWM/tach block at
+ * 0x1800, ADC block at 0x1900, firmware RAM) is reachable through the EC's
+ * Super I/O config port at 0x4E/0x4F: enter config (0x87 0x87), select
+ * depth-2 via index 0x2E/data 0x2F, put the address in depth-2 regs
+ * 0x10/0x11 and read the byte from 0x12, then exit config (0xAA).  Method
+ * from crypt0nX/MS02UltraFanControl (userspace, blocked by kernel lockdown
+ * under Secure Boot; done here from kernel space instead).
+ *
+ * Read-only: this code writes only the SIO config index/address registers,
+ * never an XRAM data byte.  The SIO chip ID (regs 0x20/0x21) must read
+ * 0x55xx (IT55xx) or the dump is refused.  The port pair is claimed with
+ * request_muxed_region() like every other Super I/O user in the kernel.
+ * Only boards whose DMI entry sets MS_EC_HAS_I2EC expose debugfs xram; the
+ * window base is the xram_base module parameter (a sysfs parameter, since
+ * kernel lockdown refuses debugfs writes).
+ */
+#define MS_EC_SIO_IDX   0x4E
+#define MS_EC_SIO_DAT   0x4F
+#define MS_EC_HAS_I2EC  ((void *)1)
+
+static bool ms_ec_has_i2ec;
+static ushort xram_base = 0x1900;
+module_param(xram_base, ushort, 0644);
+MODULE_PARM_DESC(xram_base,
+	"MS-02 Ultra: first XRAM address of the 256-byte window shown in debugfs xram (default 0x1900, the ADC block)");
+
+static void ms_ec_sio_w(u8 reg, u8 val)
+{
+	outb(reg, MS_EC_SIO_IDX);
+	outb(val, MS_EC_SIO_DAT);
+}
+
+static u8 ms_ec_sio_r(u8 reg)
+{
+	outb(reg, MS_EC_SIO_IDX);
+	return inb(MS_EC_SIO_DAT);
+}
+
+static u8 ms_ec_i2ec_r(u16 addr)
+{
+	ms_ec_sio_w(0x2E, 0x10);
+	ms_ec_sio_w(0x2F, addr & 0xFF);
+	ms_ec_sio_w(0x2E, 0x11);
+	ms_ec_sio_w(0x2F, addr >> 8);
+	ms_ec_sio_w(0x2E, 0x12);
+	return ms_ec_sio_r(0x2F);
+}
+
+static int ms_ec_xram_show(struct seq_file *s, void *unused)
+{
+	struct ms_ec *ec = s->private;
+	u16 base = READ_ONCE(xram_base) & 0xFFF0;
+	u8 id_hi, id_lo, buf[256];
+	int i;
+
+	if (!request_muxed_region(MS_EC_SIO_IDX, 2, KBUILD_MODNAME))
+		return -EBUSY;
+	mutex_lock(&ec->io_lock);
+	outb(0x87, MS_EC_SIO_IDX);
+	outb(0x87, MS_EC_SIO_IDX);
+	id_hi = ms_ec_sio_r(0x20);
+	id_lo = ms_ec_sio_r(0x21);
+	if (id_hi == 0x55)
+		for (i = 0; i < 256; i++)
+			buf[i] = ms_ec_i2ec_r(base + i);
+	outb(0xAA, MS_EC_SIO_IDX);
+	mutex_unlock(&ec->io_lock);
+	release_region(MS_EC_SIO_IDX, 2);
+
+	seq_printf(s, "SIO chip ID 0x%02X%02X\n", id_hi, id_lo);
+	if (id_hi != 0x55) {
+		seq_puts(s, "not an ITE IT55xx EC -- refusing to read XRAM\n");
+		return 0;
+	}
+	seq_printf(s, "XRAM 0x%04X-0x%04X\n", base, base + 0xFF);
+	seq_puts(s, "        00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F\n");
+	for (i = 0; i < 256; i += 16)
+		seq_printf(s, "%04X:   %*ph\n", base + i, 16, &buf[i]);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(ms_ec_xram);
+
+/* ------------------------------------------------------------------ */
 /*  debugfs: command-byte sweep                                       */
 /* ------------------------------------------------------------------ */
 
@@ -545,6 +633,9 @@ static void ms_ec_debugfs_setup(struct ms_ec *ec)
 	}
 	debugfs_create_file("dump_d5", 0400, ec->debugfs, ec, &ms_ec_dump_d5_fops);
 	debugfs_create_file("dump_dd", 0400, ec->debugfs, ec, &ms_ec_dump_dd_fops);
+	if (ms_ec_has_i2ec) {
+		debugfs_create_file("xram", 0400, ec->debugfs, ec, &ms_ec_xram_fops);
+	}
 	if (allow_scan) {
 		debugfs_create_file("scan_cmds", 0400, ec->debugfs, ec,
 				    &ms_ec_scan_cmds_fops);
@@ -637,6 +728,7 @@ static const struct dmi_system_id ms_ec_dmi_table[] = {
 				  "Micro Computer (HK) Tech Limited"),
 			DMI_MATCH(DMI_PRODUCT_NAME, "MS-02-Ultra"),
 		},
+		.driver_data = MS_EC_HAS_I2EC,
 	},
 	{ }
 };
@@ -646,7 +738,10 @@ static int __init ms_ec_init(void)
 {
 	int ret;
 
-	if (!dmi_first_match(ms_ec_dmi_table)) {
+	const struct dmi_system_id *id = dmi_first_match(ms_ec_dmi_table);
+
+	ms_ec_has_i2ec = id && id->driver_data == MS_EC_HAS_I2EC;
+	if (!id) {
 		if (!force) {
 			pr_info("not running on a supported Minisforum board; not loading\n");
 			return -ENODEV;
@@ -678,4 +773,4 @@ module_exit(ms_ec_exit);
 MODULE_AUTHOR("germinii");
 MODULE_DESCRIPTION("Minisforum MS-A1 / MS-02 Ultra embedded controller hwmon driver");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.2.0");
+MODULE_VERSION("0.3.0");

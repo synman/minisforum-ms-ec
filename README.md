@@ -5,6 +5,9 @@ Fork of [Gitii/ms-a1-fan-controller](https://github.com/Gitii/ms-a1-fan-controll
 hwmon name `ms_ec`) because it now serves more than one board. Everything below the MS-02 Ultra section is
 the upstream MS-A1 documentation with the new names; `docs/FINDINGS.md` is upstream's MS-A1 research, kept as is.
 
+Maintainer of this fork: [synman](https://github.com/synman). Original MS-A1 driver: germinii
+([Gitii/ms-a1-fan-controller](https://github.com/Gitii/ms-a1-fan-controller)), GPL-2.0.
+
 ## MS-02 Ultra
 
 Tested 2026-11-28 on an MS-02 Ultra 285HX (BIOS 1.04, EC 0.19, Debian 13, kernel 7.2.11, Secure Boot on,
@@ -26,6 +29,35 @@ unknown). Which physical fan (CPU, SYS1, SYS2 or PCIE header in BIOS) each tach 
 yet. As on the MS-A1 this driver only reads; fan curves are set in BIOS (Advanced > Hardware Monitor:
 FAN Mode, then per fan User Mode Auto / Manual Curve with 4 temperature and 4 PWM points, PWM 0-200 /
 Fixed PWM 0-200).
+
+Fan map on the MS-02 Ultra (matched against the BIOS Hardware Monitor): `fan1` = CPU fan, `fan2` = SYS Fan 1,
+`fan3` = SYS Fan 2. The PCIE fan header has no tach.
+
+### XRAM window (MS-02 Ultra only, read-only)
+
+The MS-02 Ultra's EC is an ITE **IT5571** (Super I/O chip ID 0x5571 at port 0x4E). Since 0.3.0 the driver
+reads any 256-byte window of the EC's XRAM through the ITE I2EC path (SIO 0x4E/0x4F, depth-2 registers
+0x10-0x12), the method from [crypt0nX/MS02UltraFanControl](https://github.com/crypt0nX/MS02UltraFanControl),
+done in kernel space because kernel lockdown blocks userspace `ioperm` under Secure Boot. It writes only the
+Super I/O index/address registers, never an XRAM byte, and refuses unless the chip ID reads 0x55xx.
+
+```bash
+echo 0x1800 | sudo tee /sys/module/ms_ec/parameters/xram_base   # window start (default 0x1900)
+sudo cat /sys/kernel/debug/ms_ec/xram
+```
+
+What we have seen on BIOS 1.04 / EC 0.19:
+
+| XRAM | Contents |
+|---|---|
+| `0x1803`-`0x1806` | PWM duty per fan channel, 0-200 scale (matches the BIOS PWM 0-200); cycle `0x1841` = 200 |
+| `0x181E`, `0x1820`, `0x1845` | tach counts (rpm = 9.2 MHz / 128 / count x 30) |
+| `0x1918`/`0x1919` ... `0x1938`-`0x1943` | ADC channel data (10-bit); ch0 and ch4-ch7 live, ch1 reads 1021 (open) |
+| `0x0428`-`0x042B` | firmware temperatures: CPU, board, CPU again, and one more (~42 C) |
+| `0x0590`-`0x05BF` | firmware fan-curve tables (temperature points and duty steps) |
+
+Which ADC channel feeds which temperature, and the physical place of ACPI EC RAM byte 0x13 (a slow board
+thermistor), are not known yet.
 
 ---
 
