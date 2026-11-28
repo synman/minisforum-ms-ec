@@ -16,14 +16,14 @@ KVER     ?= $(shell uname -r)
 KDIR     ?= /lib/modules/$(KVER)/build
 SRC_DIR  := src
 USER_DIR := userspace
-MODULE   := $(SRC_DIR)/msa1_ec.ko
-USER_BIN := ms_a1_ec_read
-PKG_NAME := msa1-ec
-PKG_VER  := 0.1.0
+MODULE   := $(SRC_DIR)/ms_ec.ko
+USER_BIN := ms_ec_read
+PKG_NAME := ms-ec
+PKG_VER  := 0.2.0
 
 MOK_DIR  ?= /var/lib/shim-signed/mok
-MOK_PRIV := $(MOK_DIR)/msa1.priv
-MOK_DER  := $(MOK_DIR)/msa1.der
+MOK_PRIV := $(MOK_DIR)/ms-ec.priv
+MOK_DER  := $(MOK_DIR)/ms-ec.der
 
 .PHONY: all build sign install load unload reload user \
         setup-mok dkms-install dkms-uninstall clean status
@@ -46,22 +46,22 @@ install: sign
 	sudo install -d /lib/modules/$(KVER)/extra/
 	sudo install -m 0644 $(MODULE) /lib/modules/$(KVER)/extra/
 	sudo depmod -a
-	@echo "Installed to /lib/modules/$(KVER)/extra/msa1_ec.ko"
+	@echo "Installed to /lib/modules/$(KVER)/extra/ms_ec.ko"
 
 load:
-	-sudo modprobe -r msa1_ec 2>/dev/null
-	sudo modprobe msa1_ec
+	-sudo modprobe -r ms_ec 2>/dev/null
+	sudo modprobe ms_ec
 	@sleep 1
-	@dmesg | tail -5 | grep -i msa1_ec || echo "(no msa1_ec dmesg lines yet)"
+	@dmesg | tail -5 | grep -i ms_ec || echo "(no ms_ec dmesg lines yet)"
 
 unload:
-	sudo modprobe -r msa1_ec
+	sudo modprobe -r ms_ec
 
 reload: install load
 
 user: $(USER_BIN)
 
-$(USER_BIN): $(USER_DIR)/ms_a1_ec_read.c
+$(USER_BIN): $(USER_DIR)/ms_ec_read.c
 	gcc -Wall -O2 -std=c11 -o $@ $<
 
 setup-mok:
@@ -73,7 +73,7 @@ dkms-install:
 dkms-uninstall:
 	-sudo dkms remove -m $(PKG_NAME) -v $(PKG_VER) --all
 	-sudo rm -rf /usr/src/$(PKG_NAME)-$(PKG_VER)
-	-sudo rm -f /etc/dkms/framework.conf.d/msa1.conf
+	-sudo rm -f /etc/dkms/framework.conf.d/ms-ec.conf
 
 status:
 	@echo "=== Kernel ==="
@@ -83,26 +83,26 @@ status:
 	@mokutil --sb-state 2>/dev/null || true
 	@echo
 	@echo "=== MOK key enrolled? ==="
-	@if mokutil --list-enrolled 2>/dev/null | grep -q "msa1-ec module signing key"; then \
-		echo "  YES - 'msa1-ec module signing key' enrolled"; \
+	@if mokutil --list-enrolled 2>/dev/null | grep -q "ms-ec module signing key"; then \
+		echo "  YES - 'ms-ec module signing key' enrolled"; \
 	else \
 		echo "  NO  - run 'sudo make setup-mok' then reboot"; \
 	fi
 	@echo
 	@echo "=== Module loaded? ==="
-	@lsmod | grep -E '^msa1_ec' || echo "  not loaded"
+	@lsmod | grep -E '^ms_ec' || echo "  not loaded"
 	@echo
 	@echo "=== hwmon device? ==="
 	@found=0; for h in /sys/class/hwmon/hwmon*; do \
-		if [ -e $$h/name ] && [ "$$(cat $$h/name)" = "msa1_ec" ]; then \
-			echo "  $$h -> msa1_ec"; found=1; \
+		if [ -e $$h/name ] && [ "$$(cat $$h/name)" = "ms_ec" ]; then \
+			echo "  $$h -> ms_ec"; found=1; \
 		fi; \
 	done; [ $$found = 1 ] || echo "  not present"
 	@echo
 	@echo "=== DKMS status ==="
 	@dkms status -m $(PKG_NAME) 2>/dev/null || echo "  (no DKMS package registered)"
 
-DSDT_DIR ?= /tmp/msa1-dsdt
+DSDT_DIR ?= /tmp/ms-ec-dsdt
 
 # Use devbox-provided iasl if present, otherwise fall back to system PATH.
 IASL := $(shell test -x .devbox/nix/profile/default/bin/iasl && echo .devbox/nix/profile/default/bin/iasl || command -v iasl)

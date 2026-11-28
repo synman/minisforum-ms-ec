@@ -2,16 +2,16 @@
 # SPDX-License-Identifier: GPL-2.0
 #
 # Generate and enroll a project-specific MOK (Machine Owner Key) for the
-# msa1-ec module.  Run ONCE; reboot to complete enrollment via MOK Manager.
+# ms-ec module.  Run ONCE; reboot to complete enrollment via MOK Manager.
 #
 # Does NOT touch the existing Ubuntu/DKMS MOK (if any).
 
 set -euo pipefail
 
 MOK_DIR=/var/lib/shim-signed/mok
-KEY_PRIV="$MOK_DIR/msa1.priv"
-KEY_DER="$MOK_DIR/msa1.der"
-KEY_CN="msa1-ec module signing key"
+KEY_PRIV="$MOK_DIR/ms-ec.priv"
+KEY_DER="$MOK_DIR/ms-ec.der"
+KEY_CN="ms-ec module signing key"
 
 if [[ $EUID -ne 0 ]]; then
     echo "Run as root: sudo $0" >&2
@@ -74,7 +74,7 @@ cat <<EOF
      - 'Reboot'
 
 3. After reboot, verify enrollment:
-     mokutil --list-enrolled | grep -A1 'msa1-ec'
+     mokutil --list-enrolled | grep -A1 'ms-ec'
 
 4. Then install the module:
      sudo make dkms-install

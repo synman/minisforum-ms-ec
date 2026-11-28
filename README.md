@@ -1,6 +1,37 @@
+# minisforum-ms-ec: Minisforum MS-A1 and MS-02 Ultra EC hwmon driver
+
+Fork of [Gitii/ms-a1-fan-controller](https://github.com/Gitii/ms-a1-fan-controller), extended to the
+**Minisforum MS-02 Ultra** (Intel Core Ultra 9 285HX). The module is renamed `ms_ec` (DKMS package `ms-ec`,
+hwmon name `ms_ec`) because it now serves more than one board. Everything below the MS-02 Ultra section is
+the upstream MS-A1 documentation with the new names; `docs/FINDINGS.md` is upstream's MS-A1 research, kept as is.
+
+## MS-02 Ultra
+
+Tested 2026-11-28 on an MS-02 Ultra 285HX (BIOS 1.04, EC 0.19, Debian 13, kernel 7.2.11, Secure Boot on,
+module signed with the DKMS MOK). The EC answers on the same second channel as the MS-A1: command port
+`0x6C`, data port `0x68`. The board's own DSDT declares it (`\_SB.PC00.LPCB.H_EC`, SystemIO region at
+0x60: `DT2R` 0x68 / `CM2R` 0x6C) but never uses it, and Linux has no other path to the fans: no Super I/O
+chip, and the ACPI EC RAM window holds no tach bytes.
+
+| hwmon | EC read | MS-02 Ultra meaning |
+|---|---|---|
+| `temp1` CPU | `0xDD` @ `0x20` | CPU temperature the EC's fan loop uses |
+| `temp2` Board | `0xDD` @ `0x21` | equals BIOS "System Temperature" (also ACPI EC RAM byte `0x12`) |
+| `fan1` | `0xD5` @ `0x18/0x19` | fan tach, rpm |
+| `fan2` | `0xD5` @ `0x16/0x17` | fan tach, rpm |
+| `fan3` | `0xD5` @ `0x14/0x15` | fan tach, rpm |
+
+`0xD5` answers only offsets `0x14`-`0x19`; `0xDD` answers `0x20`-`0x22` (`0x22` reads 100, meaning
+unknown). Which physical fan (CPU, SYS1, SYS2 or PCIE header in BIOS) each tach belongs to is not mapped
+yet. As on the MS-A1 this driver only reads; fan curves are set in BIOS (Advanced > Hardware Monitor:
+FAN Mode, then per fan User Mode Auto / Manual Curve with 4 temperature and 4 PWM points, PWM 0-200 /
+Fixed PWM 0-200).
+
+---
+
 # Minisforum MS-A1 EC fan / temperature driver
 
-Signed Linux kernel module (`msa1_ec`) exposing the proprietary Minisforum MS-A1
+Signed Linux kernel module (`ms_ec`) exposing the proprietary Minisforum MS-A1
 embedded controller via the standard `hwmon` sysfs ABI. Runs under UEFI Secure
 Boot with kernel lockdown, no `iopl()`, no `/dev/port`, no userspace I/O hacks.
 
@@ -33,8 +64,8 @@ enrolling that key once.
 ## What you get
 
 ```
-/sys/class/hwmon/hwmonN/   (where the msa1_ec device lands)
-    name           = msa1_ec
+/sys/class/hwmon/hwmonN/   (where the ms_ec device lands)
+    name           = ms_ec
     temp1_input    CPU DTS temperature   (millidegrees C)
     temp1_label    "CPU"
     temp2_input    Motherboard temperature
@@ -46,7 +77,7 @@ enrolling that key once.
     fan3_input     Fan 3 RPM
     fan3_label     "Fan 3"
 
-/sys/kernel/debug/msa1_ec/
+/sys/kernel/debug/ms_ec/
     dump_d5        Full 256-byte EC dump via cmd 0xD5 (discovery aid)
     dump_dd        Full 256-byte EC dump via cmd 0xDD
 ```
@@ -67,22 +98,22 @@ sudo make setup-mok
 sudo reboot                 # complete enrollment in the blue MOK Manager screen
 
 # 2. after the reboot, verify enrollment
-mokutil --list-enrolled | grep -A1 'msa1-ec'
+mokutil --list-enrolled | grep -A1 'ms-ec'
 
 # 3. build, sign, install via DKMS, and load
 sudo make dkms-install
 
 # 4. confirm
-sensors | sed -n '/msa1_ec/,/^$/p'
+sensors | sed -n '/ms_ec/,/^$/p'
 make status
 ```
 
 To uninstall:
 
 ```bash
-sudo modprobe -r msa1_ec
+sudo modprobe -r ms_ec
 sudo make dkms-uninstall
-sudo mokutil --delete /var/lib/shim-signed/mok/msa1.der   # optional
+sudo mokutil --delete /var/lib/shim-signed/mok/ms-ec.der   # optional
 ```
 
 ## Build & sign matrix
@@ -90,7 +121,7 @@ sudo mokutil --delete /var/lib/shim-signed/mok/msa1.der   # optional
 | Command              | What it does                                                      |
 |----------------------|-------------------------------------------------------------------|
 | `make`               | kbuild against the running kernel (no install, no sign)           |
-| `sudo make sign`     | sign the built `.ko` with `/var/lib/shim-signed/mok/msa1.{priv,der}` |
+| `sudo make sign`     | sign the built `.ko` with `/var/lib/shim-signed/mok/ms-ec.{priv,der}` |
 | `sudo make install`  | place signed `.ko` in `/lib/modules/$(uname -r)/extra/` + depmod  |
 | `sudo make load`     | reload module, tail dmesg                                         |
 | `sudo make reload`   | install + load                                                    |
@@ -98,7 +129,7 @@ sudo mokutil --delete /var/lib/shim-signed/mok/msa1.der   # optional
 | `sudo make dkms-install`   | full DKMS workflow (kernel-update-resilient)                 |
 | `sudo make dkms-uninstall` | remove DKMS package + framework config                       |
 | `make status`        | one-page health summary                                           |
-| `make user`          | build the userspace CLI reader (`ms_a1_ec_read`)                  |
+| `make user`          | build the userspace CLI reader (`ms_ec_read`)                  |
 | `make dsdt`          | extract + decompile DSDT/SSDTs and grep for fan/WMI/SMI symbols   |
 | `make clean`         | kbuild clean                                                      |
 
@@ -107,11 +138,11 @@ sudo mokutil --delete /var/lib/shim-signed/mok/msa1.der   # optional
 ```
 .
 ├── src/
-│   ├── msa1_ec.c           kernel module (~470 LoC, single file)
-│   ├── Kbuild              obj-m := msa1_ec.o
+│   ├── ms_ec.c           kernel module (~470 LoC, single file)
+│   ├── Kbuild              obj-m := ms_ec.o
 │   └── Makefile            kbuild wrapper for out-of-tree builds
 ├── userspace/
-│   └── ms_a1_ec_read.c     dependency-free CLI reader (reads /sys/class/hwmon)
+│   └── ms_ec_read.c     dependency-free CLI reader (reads /sys/class/hwmon)
 ├── packaging/
 │   ├── setup-mok.sh        one-time MOK keypair generation + enrollment
 │   └── install.sh          one-shot DKMS install with sign config
@@ -126,10 +157,10 @@ sudo mokutil --delete /var/lib/shim-signed/mok/msa1.der   # optional
 ## Module parameters
 
 ```bash
-sudo modprobe msa1_ec big_endian=1    # try if fan RPMs look wrong (~16k bogus)
-sudo modprobe msa1_ec debug=1         # log every EC transaction (very noisy)
-sudo modprobe msa1_ec force=1         # skip DMI check - DANGEROUS, see below
-sudo modprobe msa1_ec allow_scan=1    # expose the scan_cmds discovery debugfs file
+sudo modprobe ms_ec big_endian=1    # try if fan RPMs look wrong (~16k bogus)
+sudo modprobe ms_ec debug=1         # log every EC transaction (very noisy)
+sudo modprobe ms_ec force=1         # skip DMI check - DANGEROUS, see below
+sudo modprobe ms_ec allow_scan=1    # expose the scan_cmds discovery debugfs file
 ```
 
 | Param         | Default | Effect                                                                                 |
@@ -137,7 +168,7 @@ sudo modprobe msa1_ec allow_scan=1    # expose the scan_cmds discovery debugfs f
 | `big_endian`  | 0 (LE)  | RPM byte order (LSB-at-low-offset vs MSB-at-low-offset). Toggle if RPM looks wrong.    |
 | `debug`       | 0       | Verbose per-transaction `dev_info` logging.                                            |
 | `force`       | 0       | Bypass DMI gate. **Will write to 0x6C/0x68 on any system** - keep off on non-MS-A1.   |
-| `allow_scan`  | 0       | Expose `/sys/kernel/debug/msa1_ec/scan_cmds`. See *Discovery aids* below.              |
+| `allow_scan`  | 0       | Expose `/sys/kernel/debug/ms_ec/scan_cmds`. See *Discovery aids* below.              |
 
 ## Discovery aids
 
@@ -152,13 +183,13 @@ set (mainly useful while building out fan-control / Phase 6):
 
 ```bash
 # Always-on dumps:
-sudo cat /sys/kernel/debug/msa1_ec/dump_d5
-sudo cat /sys/kernel/debug/msa1_ec/dump_dd
+sudo cat /sys/kernel/debug/ms_ec/dump_d5
+sudo cat /sys/kernel/debug/ms_ec/dump_dd
 
 # Command-byte sweep (requires opt-in, see safety notes below):
-sudo modprobe -r msa1_ec
-sudo modprobe msa1_ec allow_scan=1
-sudo cat /sys/kernel/debug/msa1_ec/scan_cmds
+sudo modprobe -r ms_ec
+sudo modprobe ms_ec allow_scan=1
+sudo cat /sys/kernel/debug/ms_ec/scan_cmds
 ```
 
 ### `scan_cmds` safety
@@ -180,30 +211,30 @@ and reload without `allow_scan=1` for normal operation.
 
 ## Verification
 
-After `modprobe msa1_ec`:
+After `modprobe ms_ec`:
 
 ```bash
 # 1. module loaded, signature accepted (kernel must NOT be tainted)
 cat /proc/sys/kernel/tainted        # -> 0
-lsmod | grep msa1_ec
-dmesg | grep msa1_ec                # -> "EC probe OK, CPU = X.YYY °C", "loaded"
+lsmod | grep ms_ec
+dmesg | grep ms_ec                # -> "EC probe OK, CPU = X.YYY °C", "loaded"
 
 # 2. hwmon device present
 ls /sys/class/hwmon/ | while read h; do
-    [ "$(cat /sys/class/hwmon/$h/name 2>/dev/null)" = "msa1_ec" ] && echo $h
+    [ "$(cat /sys/class/hwmon/$h/name 2>/dev/null)" = "ms_ec" ] && echo $h
 done
 
 # 3. live readings
-sensors | sed -n '/msa1_ec/,/^$/p'
+sensors | sed -n '/ms_ec/,/^$/p'
 
 # 4. RPM tracks load (run in a second terminal):
 sudo apt install -y stress
 stress --cpu 8 --timeout 60 &
-watch -n1 'sensors | grep -A6 msa1_ec'
+watch -n1 'sensors | grep -A6 ms_ec'
 
 # 5. raw EC dump - useful for discovering the write registers
-sudo cat /sys/kernel/debug/msa1_ec/dump_d5
-sudo cat /sys/kernel/debug/msa1_ec/dump_dd
+sudo cat /sys/kernel/debug/ms_ec/dump_d5
+sudo cat /sys/kernel/debug/ms_ec/dump_dd
 ```
 
 If `tainted` is non-zero or you see `Loading of unsigned module is rejected`
@@ -260,13 +291,13 @@ blocked by the kernel's **integrity lockdown** mode that ships with Secure Boot:
 Enrolling a MOK key does **not** lift lockdown - that's a common
 misconception. MOK only lets the kernel trust modules you sign.
 The only viable path is to do the port I/O from kernel space, which
-is exactly what `msa1_ec` does.
+is exactly what `ms_ec` does.
 
 ## Troubleshooting
 
-### `modprobe: ERROR: could not insert 'msa1_ec': Required key not available`
+### `modprobe: ERROR: could not insert 'ms_ec': Required key not available`
 The kernel refused the module signature.
-- Check the MOK is actually enrolled: `mokutil --list-enrolled | grep -A1 msa1-ec`
+- Check the MOK is actually enrolled: `mokutil --list-enrolled | grep -A1 ms-ec`
 - Re-sign: `sudo make sign && sudo make install && sudo make load`
 
 ### `not running on a Minisforum MS-A1; not loading`
@@ -276,13 +307,13 @@ cat /sys/class/dmi/id/sys_vendor    # expect: Micro Computer (HK) Tech Limited
 cat /sys/class/dmi/id/product_name  # expect: MS-A1
 ```
 If you're sure this is an MS-A1 with a different DMI string, add a match
-in `src/msa1_ec.c` -> `msa1_dmi_table` and rebuild.
+in `src/ms_ec.c` -> `ms_ec_dmi_table` and rebuild.
 
 ### Fans report ~16000 RPM or nonsense values
 The endianness might be wrong. Toggle the byte order:
 ```bash
-sudo modprobe -r msa1_ec
-sudo modprobe msa1_ec big_endian=1
+sudo modprobe -r ms_ec
+sudo modprobe ms_ec big_endian=1
 ```
 
 ### `implausible CPU temp -128 m°C — refusing to register`

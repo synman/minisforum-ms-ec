@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
 #
-# Out-of-tree build wrapper for the msa1_ec module.
+# Out-of-tree build wrapper for the ms_ec module.
 # Drives kbuild against the running kernel by default; override KDIR for
 # cross builds or testing against a different kernel tree.
 

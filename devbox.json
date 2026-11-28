@@ -30,11 +30,11 @@
             "setup-mok":       ["make setup-mok"],
             "dkms-install":    ["make dkms-install"],
             "dkms-uninstall":  ["make dkms-uninstall"],
-            "read":            ["./ms_a1_ec_read"],
-            "sensors":         ["sensors | sed -n '/msa1_ec/,/^$/p'"],
-            "dump-d5":         ["sudo cat /sys/kernel/debug/msa1_ec/dump_d5"],
-            "dump-dd":         ["sudo cat /sys/kernel/debug/msa1_ec/dump_dd"],
-            "dmesg":           ["sudo dmesg | grep -i msa1"],
+            "read":            ["./ms_ec_read"],
+            "sensors":         ["sensors | sed -n '/ms_ec/,/^$/p'"],
+            "dump-d5":         ["sudo cat /sys/kernel/debug/ms_ec/dump_d5"],
+            "dump-dd":         ["sudo cat /sys/kernel/debug/ms_ec/dump_dd"],
+            "dmesg":           ["sudo dmesg | grep -i ms_ec"],
             "clean":           ["make clean"]
         }
     }

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * ms_a1_ec_read.c -- userspace reader for the msa1_ec kernel module.
+ * ms_ec_read.c -- userspace reader for the ms_ec kernel module.
  *
  * Reads fan RPM and temperatures from /sys/class/hwmon/hwmonN/ where the
- * msa1_ec driver registered itself.  Works without root; no /dev/port, no
+ * ms_ec driver registered itself.  Works without root; no /dev/port, no
  * iopl(), no Secure Boot conflicts.
  */
 
@@ -29,7 +29,7 @@ static int read_file_line(const char *path, char *out, size_t outlen)
 	return 0;
 }
 
-static int find_msa1_hwmon(void)
+static int find_ms_ec_hwmon(void)
 {
 	DIR *d = opendir(HWMON_BASE);
 	struct dirent *de;
@@ -41,7 +41,7 @@ static int find_msa1_hwmon(void)
 		snprintf(name_path, sizeof(name_path), "%s/%s/name",
 			 HWMON_BASE, de->d_name);
 		if (read_file_line(name_path, name, sizeof(name)) == 0 &&
-		    strcmp(name, "msa1_ec") == 0) {
+		    strcmp(name, "ms_ec") == 0) {
 			snprintf(hwmon_path, sizeof(hwmon_path), "%s/%s",
 				 HWMON_BASE, de->d_name);
 			closedir(d);
@@ -74,14 +74,14 @@ int main(int argc, char **argv)
 
 	(void)argc; (void)argv;
 
-	if (find_msa1_hwmon() < 0) {
+	if (find_ms_ec_hwmon() < 0) {
 		fprintf(stderr,
-			"msa1_ec hwmon device not found.\n"
+			"ms_ec hwmon device not found.\n"
 			"Is the kernel module loaded?\n"
-			"  sudo modprobe msa1_ec\n");
+			"  sudo modprobe ms_ec\n");
 		return 1;
 	}
-	printf("Found msa1_ec at %s\n\n", hwmon_path);
+	printf("Found ms_ec at %s\n\n", hwmon_path);
 
 	printf("Temperatures:\n");
 	for (i = 1; i <= 2; i++) {

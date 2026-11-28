@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * msa1_ec.c -- Minisforum MS-A1 Embedded Controller hwmon driver
+ * ms_ec.c -- Minisforum MS-series Embedded Controller hwmon driver
+ *
+ * Supported (DMI-gated): Minisforum MS-A1 and Minisforum MS-02 Ultra.
+ * Forked from Gitii/ms-a1-fan-controller (msa1_ec); MS-02 Ultra support added
+ * 2026-11-28 after confirming the same 0x6C/0x68 channel and 0xD5/0xDD commands
+ * on that board (EC 0.19, BIOS 1.04; its DSDT names the channel DT2R/CM2R).
  *
  * The MS-A1 mini-PC does NOT expose its fan/temperature embedded controller
  * via ACPI (no ECDT, no PNP0C09 device).  The EC is reachable only through
@@ -27,7 +32,7 @@
  *     0x16 / 0x17 -> fan2 low / high byte
  *     0x18 / 0x19 -> fan1 low / high byte
  *
- * The module is hard-gated by DMI to Minisforum MS-A1 systems; loading on
+ * The module is hard-gated by DMI to the boards listed below; loading on
  * any other hardware would poke unknown registers in the i8042 / SuperIO
  * address space and is refused unless `force=1` is passed.
  *
@@ -52,28 +57,28 @@
 #include <linux/types.h>
 
 #if !defined(CONFIG_X86)
-#error "msa1_ec requires x86 (uses port I/O at 0x6C / 0x68)"
+#error "ms_ec requires x86 (uses port I/O at 0x6C / 0x68)"
 #endif
 
 /* ------------------------------------------------------------------ */
 /*  EC transport constants                                            */
 /* ------------------------------------------------------------------ */
 
-#define MSA1_CMD_PORT          0x6C
-#define MSA1_DATA_PORT         0x68
+#define MS_EC_CMD_PORT          0x6C
+#define MS_EC_DATA_PORT         0x68
 
-#define MSA1_STATUS_OBF        BIT(0)  /* data available */
-#define MSA1_STATUS_IBF        BIT(1)  /* EC busy */
+#define MS_EC_STATUS_OBF        BIT(0)  /* data available */
+#define MS_EC_STATUS_IBF        BIT(1)  /* EC busy */
 
-#define MSA1_CMD_READ_TEMP     0xDD
-#define MSA1_CMD_READ_FAN      0xD5
+#define MS_EC_CMD_READ_TEMP     0xDD
+#define MS_EC_CMD_READ_FAN      0xD5
 
-#define MSA1_REG_TEMP_CPU      0x20
-#define MSA1_REG_TEMP_BOARD    0x21
+#define MS_EC_REG_TEMP_CPU      0x20
+#define MS_EC_REG_TEMP_BOARD    0x21
 
 /* Fan low byte offsets (high byte is +1).  Order matches hwmon channel index. */
-#define MSA1_FAN_COUNT         3
-static const u8 msa1_fan_lo_offset[MSA1_FAN_COUNT] = {
+#define MS_EC_FAN_COUNT         3
+static const u8 ms_ec_fan_lo_offset[MS_EC_FAN_COUNT] = {
 	0x18,  /* fan1 */
 	0x16,  /* fan2 */
 	0x14,  /* fan3 */
@@ -82,21 +87,21 @@ static const u8 msa1_fan_lo_offset[MSA1_FAN_COUNT] = {
 /* Total poll budget for one IBF/OBF wait.  100 ms is far more than any real EC
  * needs (typical EC transactions resolve in < 1 ms), but generous timeouts
  * keep us robust against transient firmware activity. */
-#define MSA1_POLL_TIMEOUT_US   100000
-#define MSA1_POLL_INTERVAL_US  10
+#define MS_EC_POLL_TIMEOUT_US   100000
+#define MS_EC_POLL_INTERVAL_US  10
 
 /* Short timeout used by the discovery-mode debugfs dumps.  Many (cmd, offset)
  * pairs are not supported by this EC -- e.g. cmd 0xD5 only responds for the
  * fan RPM offsets 0x14..0x19 and times out everywhere else.  With the normal
  * 100 ms budget a full 256-byte dump would block for ~77 seconds.  2 ms is
  * still well above the typical response time for valid pairs. */
-#define MSA1_PROBE_TIMEOUT_US  2000
+#define MS_EC_PROBE_TIMEOUT_US  2000
 
 /* Plausibility bounds for the initial probe so we refuse to register a hwmon
  * device with nonsense readings (which would indicate the EC didn't actually
- * respond, e.g. on a non-MS-A1 board loaded with force=1). */
-#define MSA1_PROBE_TEMP_MIN_MC  (-20 * 1000)
-#define MSA1_PROBE_TEMP_MAX_MC  (125 * 1000)
+ * respond, e.g. on an unlisted board loaded with force=1). */
+#define MS_EC_PROBE_TEMP_MIN_MC  (-20 * 1000)
+#define MS_EC_PROBE_TEMP_MAX_MC  (125 * 1000)
 
 /* ------------------------------------------------------------------ */
 /*  Module parameters                                                 */
@@ -110,7 +115,7 @@ MODULE_PARM_DESC(big_endian,
 static bool force;
 module_param(force, bool, 0444);
 MODULE_PARM_DESC(force,
-	"Skip DMI match and load on any system.  Dangerous: writes to 0x6C/0x68 may glitch the i8042 keyboard controller on non-MS-A1 hardware.");
+	"Skip DMI match and load on any system.  Dangerous: writes to 0x6C/0x68 may glitch the i8042 keyboard controller on unlisted hardware.");
 
 static bool debug;
 module_param(debug, bool, 0644);
@@ -119,13 +124,13 @@ MODULE_PARM_DESC(debug, "Log every EC transaction (very verbose)");
 static bool allow_scan;
 module_param(allow_scan, bool, 0444);
 MODULE_PARM_DESC(allow_scan,
-	"Expose /sys/kernel/debug/msa1_ec/scan_cmds.  Probes unknown EC command bytes; some may have side effects.  Off by default; set at load time with allow_scan=1.");
+	"Expose /sys/kernel/debug/ms_ec/scan_cmds.  Probes unknown EC command bytes; some may have side effects.  Off by default; set at load time with allow_scan=1.");
 
 /* ------------------------------------------------------------------ */
 /*  Driver state                                                      */
 /* ------------------------------------------------------------------ */
 
-struct msa1_ec {
+struct ms_ec {
 	struct device  *dev;
 	struct device  *hwmon;
 	struct mutex    io_lock;     /* serialize EC transactions */
@@ -133,29 +138,29 @@ struct msa1_ec {
 };
 
 /* Single global platform device -- one EC per machine. */
-static struct platform_device *msa1_pdev;
+static struct platform_device *ms_ec_pdev;
 
 /* ------------------------------------------------------------------ */
 /*  Low-level EC I/O                                                  */
 /* ------------------------------------------------------------------ */
 
-static int msa1_wait_status(u8 mask, u8 expected, unsigned int timeout_us)
+static int ms_ec_wait_status(u8 mask, u8 expected, unsigned int timeout_us)
 {
-	unsigned int i, iters = timeout_us / MSA1_POLL_INTERVAL_US;
+	unsigned int i, iters = timeout_us / MS_EC_POLL_INTERVAL_US;
 
 	for (i = 0; i < iters; i++) {
-		u8 s = inb(MSA1_CMD_PORT);
+		u8 s = inb(MS_EC_CMD_PORT);
 
 		if ((s & mask) == expected)
 			return 0;
-		udelay(MSA1_POLL_INTERVAL_US);
+		udelay(MS_EC_POLL_INTERVAL_US);
 	}
 	return -ETIMEDOUT;
 }
 
 /* Read one byte from the EC.  Caller must hold ec->io_lock.
  * timeout_us controls how long we wait at each IBF/OBF poll. */
-static int __msa1_ec_read(struct msa1_ec *ec, u8 cmd, u8 offset, u8 *val,
+static int __ms_ec_read(struct ms_ec *ec, u8 cmd, u8 offset, u8 *val,
 			  unsigned int timeout_us)
 {
 	int ret;
@@ -165,35 +170,35 @@ static int __msa1_ec_read(struct msa1_ec *ec, u8 cmd, u8 offset, u8 *val,
 	/* Drain any stale data byte left in the EC's output buffer by a
 	 * previous timed-out transaction; otherwise our first OBF wait would
 	 * succeed immediately and we'd read garbage from a prior request. */
-	if (inb(MSA1_CMD_PORT) & MSA1_STATUS_OBF)
-		(void)inb(MSA1_DATA_PORT);
+	if (inb(MS_EC_CMD_PORT) & MS_EC_STATUS_OBF)
+		(void)inb(MS_EC_DATA_PORT);
 
-	ret = msa1_wait_status(MSA1_STATUS_IBF, 0, timeout_us);
+	ret = ms_ec_wait_status(MS_EC_STATUS_IBF, 0, timeout_us);
 	if (ret) {
 		dev_dbg(ec->dev, "EC busy before cmd (cmd=%02x off=%02x)\n",
 			cmd, offset);
 		return ret;
 	}
 
-	outb(cmd, MSA1_CMD_PORT);
+	outb(cmd, MS_EC_CMD_PORT);
 
-	ret = msa1_wait_status(MSA1_STATUS_IBF, 0, timeout_us);
+	ret = ms_ec_wait_status(MS_EC_STATUS_IBF, 0, timeout_us);
 	if (ret) {
 		dev_dbg(ec->dev, "EC busy after cmd (cmd=%02x off=%02x)\n",
 			cmd, offset);
 		return ret;
 	}
 
-	outb(offset, MSA1_DATA_PORT);
+	outb(offset, MS_EC_DATA_PORT);
 
-	ret = msa1_wait_status(MSA1_STATUS_OBF, MSA1_STATUS_OBF, timeout_us);
+	ret = ms_ec_wait_status(MS_EC_STATUS_OBF, MS_EC_STATUS_OBF, timeout_us);
 	if (ret) {
 		dev_dbg(ec->dev, "EC timeout waiting for data (cmd=%02x off=%02x)\n",
 			cmd, offset);
 		return ret;
 	}
 
-	*val = inb(MSA1_DATA_PORT);
+	*val = inb(MS_EC_DATA_PORT);
 
 	if (debug)
 		dev_info(ec->dev, "EC read cmd=%02x off=%02x -> %02x\n",
@@ -201,24 +206,24 @@ static int __msa1_ec_read(struct msa1_ec *ec, u8 cmd, u8 offset, u8 *val,
 	return 0;
 }
 
-static int msa1_ec_read_one(struct msa1_ec *ec, u8 cmd, u8 offset, u8 *val)
+static int ms_ec_read_one(struct ms_ec *ec, u8 cmd, u8 offset, u8 *val)
 {
 	int ret;
 
 	mutex_lock(&ec->io_lock);
-	ret = __msa1_ec_read(ec, cmd, offset, val, MSA1_POLL_TIMEOUT_US);
+	ret = __ms_ec_read(ec, cmd, offset, val, MS_EC_POLL_TIMEOUT_US);
 	mutex_unlock(&ec->io_lock);
 	return ret;
 }
 
-/* Same as msa1_ec_read_one but with a short timeout, for discovery dumps
+/* Same as ms_ec_read_one but with a short timeout, for discovery dumps
  * where most (cmd, offset) pairs are expected to fail. */
-static int msa1_ec_probe_one(struct msa1_ec *ec, u8 cmd, u8 offset, u8 *val)
+static int ms_ec_probe_one(struct ms_ec *ec, u8 cmd, u8 offset, u8 *val)
 {
 	int ret;
 
 	mutex_lock(&ec->io_lock);
-	ret = __msa1_ec_read(ec, cmd, offset, val, MSA1_PROBE_TIMEOUT_US);
+	ret = __ms_ec_read(ec, cmd, offset, val, MS_EC_PROBE_TIMEOUT_US);
 	mutex_unlock(&ec->io_lock);
 	return ret;
 }
@@ -227,23 +232,23 @@ static int msa1_ec_probe_one(struct msa1_ec *ec, u8 cmd, u8 offset, u8 *val)
  * the EC doesn't change the value between low- and high-byte reads, and
  * snapshot the user-settable byte-order knob once so a mid-read toggle
  * can't produce a half-flipped result. */
-static int msa1_read_fan_rpm(struct msa1_ec *ec, int idx, u16 *rpm)
+static int ms_ec_read_fan_rpm(struct ms_ec *ec, int idx, u16 *rpm)
 {
 	bool be = READ_ONCE(big_endian);
 	u8 lo_off, b0, b1;
 	int ret;
 
-	if (idx < 0 || idx >= MSA1_FAN_COUNT)
+	if (idx < 0 || idx >= MS_EC_FAN_COUNT)
 		return -EINVAL;
 
-	lo_off = msa1_fan_lo_offset[idx];
+	lo_off = ms_ec_fan_lo_offset[idx];
 
 	mutex_lock(&ec->io_lock);
-	ret = __msa1_ec_read(ec, MSA1_CMD_READ_FAN, lo_off, &b0,
-			     MSA1_POLL_TIMEOUT_US);
+	ret = __ms_ec_read(ec, MS_EC_CMD_READ_FAN, lo_off, &b0,
+			     MS_EC_POLL_TIMEOUT_US);
 	if (!ret)
-		ret = __msa1_ec_read(ec, MSA1_CMD_READ_FAN, lo_off + 1, &b1,
-				     MSA1_POLL_TIMEOUT_US);
+		ret = __ms_ec_read(ec, MS_EC_CMD_READ_FAN, lo_off + 1, &b1,
+				     MS_EC_POLL_TIMEOUT_US);
 	mutex_unlock(&ec->io_lock);
 
 	if (ret)
@@ -254,12 +259,12 @@ static int msa1_read_fan_rpm(struct msa1_ec *ec, int idx, u16 *rpm)
 	return 0;
 }
 
-static int msa1_read_temp_mc(struct msa1_ec *ec, u8 offset, long *millideg)
+static int ms_ec_read_temp_mc(struct ms_ec *ec, u8 offset, long *millideg)
 {
 	u8 val;
 	int ret;
 
-	ret = msa1_ec_read_one(ec, MSA1_CMD_READ_TEMP, offset, &val);
+	ret = ms_ec_read_one(ec, MS_EC_CMD_READ_TEMP, offset, &val);
 	if (ret)
 		return ret;
 
@@ -272,22 +277,22 @@ static int msa1_read_temp_mc(struct msa1_ec *ec, u8 offset, long *millideg)
 /*  hwmon ABI                                                         */
 /* ------------------------------------------------------------------ */
 
-static const char * const msa1_temp_labels[] = { "CPU", "Board" };
-static const char * const msa1_fan_labels[]  = { "Fan 1", "Fan 2", "Fan 3" };
+static const char * const ms_ec_temp_labels[] = { "CPU", "Board" };
+static const char * const ms_ec_fan_labels[]  = { "Fan 1", "Fan 2", "Fan 3" };
 
-static umode_t msa1_is_visible(const void *drvdata,
+static umode_t ms_ec_is_visible(const void *drvdata,
 			       enum hwmon_sensor_types type,
 			       u32 attr, int channel)
 {
 	switch (type) {
 	case hwmon_temp:
-		if (channel >= (int)ARRAY_SIZE(msa1_temp_labels))
+		if (channel >= (int)ARRAY_SIZE(ms_ec_temp_labels))
 			return 0;
 		if (attr == hwmon_temp_input || attr == hwmon_temp_label)
 			return 0444;
 		break;
 	case hwmon_fan:
-		if (channel >= MSA1_FAN_COUNT)
+		if (channel >= MS_EC_FAN_COUNT)
 			return 0;
 		if (attr == hwmon_fan_input || attr == hwmon_fan_label)
 			return 0444;
@@ -298,11 +303,11 @@ static umode_t msa1_is_visible(const void *drvdata,
 	return 0;
 }
 
-static int msa1_hwmon_read(struct device *dev,
+static int ms_ec_hwmon_read(struct device *dev,
 			   enum hwmon_sensor_types type,
 			   u32 attr, int channel, long *val)
 {
-	struct msa1_ec *ec = dev_get_drvdata(dev);
+	struct ms_ec *ec = dev_get_drvdata(dev);
 	u16 rpm;
 	int ret;
 
@@ -311,15 +316,15 @@ static int msa1_hwmon_read(struct device *dev,
 		if (attr != hwmon_temp_input)
 			return -EOPNOTSUPP;
 		if (channel == 0)
-			return msa1_read_temp_mc(ec, MSA1_REG_TEMP_CPU, val);
+			return ms_ec_read_temp_mc(ec, MS_EC_REG_TEMP_CPU, val);
 		if (channel == 1)
-			return msa1_read_temp_mc(ec, MSA1_REG_TEMP_BOARD, val);
+			return ms_ec_read_temp_mc(ec, MS_EC_REG_TEMP_BOARD, val);
 		return -EINVAL;
 
 	case hwmon_fan:
 		if (attr != hwmon_fan_input)
 			return -EOPNOTSUPP;
-		ret = msa1_read_fan_rpm(ec, channel, &rpm);
+		ret = ms_ec_read_fan_rpm(ec, channel, &rpm);
 		if (ret)
 			return ret;
 		*val = rpm;
@@ -330,21 +335,21 @@ static int msa1_hwmon_read(struct device *dev,
 	}
 }
 
-static int msa1_hwmon_read_string(struct device *dev,
+static int ms_ec_hwmon_read_string(struct device *dev,
 				  enum hwmon_sensor_types type,
 				  u32 attr, int channel, const char **str)
 {
 	switch (type) {
 	case hwmon_temp:
 		if (attr == hwmon_temp_label &&
-		    channel < (int)ARRAY_SIZE(msa1_temp_labels)) {
-			*str = msa1_temp_labels[channel];
+		    channel < (int)ARRAY_SIZE(ms_ec_temp_labels)) {
+			*str = ms_ec_temp_labels[channel];
 			return 0;
 		}
 		break;
 	case hwmon_fan:
-		if (attr == hwmon_fan_label && channel < MSA1_FAN_COUNT) {
-			*str = msa1_fan_labels[channel];
+		if (attr == hwmon_fan_label && channel < MS_EC_FAN_COUNT) {
+			*str = ms_ec_fan_labels[channel];
 			return 0;
 		}
 		break;
@@ -354,13 +359,13 @@ static int msa1_hwmon_read_string(struct device *dev,
 	return -EOPNOTSUPP;
 }
 
-static const struct hwmon_ops msa1_hwmon_ops = {
-	.is_visible  = msa1_is_visible,
-	.read        = msa1_hwmon_read,
-	.read_string = msa1_hwmon_read_string,
+static const struct hwmon_ops ms_ec_hwmon_ops = {
+	.is_visible  = ms_ec_is_visible,
+	.read        = ms_ec_hwmon_read,
+	.read_string = ms_ec_hwmon_read_string,
 };
 
-static const struct hwmon_channel_info * const msa1_hwmon_info[] = {
+static const struct hwmon_channel_info * const ms_ec_hwmon_info[] = {
 	HWMON_CHANNEL_INFO(temp,
 		HWMON_T_INPUT | HWMON_T_LABEL,
 		HWMON_T_INPUT | HWMON_T_LABEL),
@@ -371,18 +376,18 @@ static const struct hwmon_channel_info * const msa1_hwmon_info[] = {
 	NULL,
 };
 
-static const struct hwmon_chip_info msa1_chip_info = {
-	.ops  = &msa1_hwmon_ops,
-	.info = msa1_hwmon_info,
+static const struct hwmon_chip_info ms_ec_chip_info = {
+	.ops  = &ms_ec_hwmon_ops,
+	.info = ms_ec_hwmon_info,
 };
 
 /* ------------------------------------------------------------------ */
 /*  debugfs: raw EC register dumps (discovery aid)                    */
 /* ------------------------------------------------------------------ */
 
-static int msa1_dump_show(struct seq_file *s, u8 cmd)
+static int ms_ec_dump_show(struct seq_file *s, u8 cmd)
 {
-	struct msa1_ec *ec = s->private;
+	struct ms_ec *ec = s->private;
 	u8 row[16];
 	bool valid[16];
 	int i, r, ret;
@@ -390,7 +395,7 @@ static int msa1_dump_show(struct seq_file *s, u8 cmd)
 
 	seq_printf(s,
 		"EC dump via cmd 0x%02X  (-- = no response within %u us)\n",
-		cmd, MSA1_PROBE_TIMEOUT_US);
+		cmd, MS_EC_PROBE_TIMEOUT_US);
 	seq_puts(s, "      00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F\n");
 	seq_puts(s, "      -----------------------------------------------\n");
 
@@ -399,7 +404,7 @@ static int msa1_dump_show(struct seq_file *s, u8 cmd)
 			return -EINTR;
 
 		for (i = 0; i < 16; i++) {
-			ret = msa1_ec_probe_one(ec, cmd, r + i, &row[i]);
+			ret = ms_ec_probe_one(ec, cmd, r + i, &row[i]);
 			valid[i] = (ret == 0);
 			if (valid[i])
 				responded++;
@@ -421,17 +426,17 @@ static int msa1_dump_show(struct seq_file *s, u8 cmd)
 	return 0;
 }
 
-static int msa1_dump_d5_show(struct seq_file *s, void *unused)
+static int ms_ec_dump_d5_show(struct seq_file *s, void *unused)
 {
-	return msa1_dump_show(s, MSA1_CMD_READ_FAN);
+	return ms_ec_dump_show(s, MS_EC_CMD_READ_FAN);
 }
-DEFINE_SHOW_ATTRIBUTE(msa1_dump_d5);
+DEFINE_SHOW_ATTRIBUTE(ms_ec_dump_d5);
 
-static int msa1_dump_dd_show(struct seq_file *s, void *unused)
+static int ms_ec_dump_dd_show(struct seq_file *s, void *unused)
 {
-	return msa1_dump_show(s, MSA1_CMD_READ_TEMP);
+	return ms_ec_dump_show(s, MS_EC_CMD_READ_TEMP);
 }
-DEFINE_SHOW_ATTRIBUTE(msa1_dump_dd);
+DEFINE_SHOW_ATTRIBUTE(ms_ec_dump_dd);
 
 /* ------------------------------------------------------------------ */
 /*  debugfs: command-byte sweep                                       */
@@ -443,7 +448,7 @@ DEFINE_SHOW_ATTRIBUTE(msa1_dump_dd);
  *   - ITE IT85xx / IT8528 / IT8987 reverse engineering (0x85..0x9F, 0x88)
  *   - The known MS-A1 read commands (0xD5, 0xDD) plus adjacent bytes that
  *     might be sibling read/write opcodes on the same firmware. */
-static const u8 msa1_scan_cmds_list[] = {
+static const u8 ms_ec_scan_cmds_list[] = {
 	0x80, 0x81, 0x82, 0x83, 0x84,
 	0x85, 0x86, 0x87, 0x88, 0x8F,
 	0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
@@ -459,14 +464,14 @@ static const u8 msa1_scan_cmds_list[] = {
 /* Offsets probed per command.  Mix of known-responsive (validates the test
  * harness and identifies sibling read commands by matching values) and a
  * few exploratory points. */
-static const u8 msa1_scan_offsets_list[] = {
+static const u8 ms_ec_scan_offsets_list[] = {
 	0x00, 0x14, 0x18, 0x20, 0x21, 0x30, 0x40,
 };
 
 /* Some ACPI EC commands have known write or state-changing semantics; if
  * we sent them with an arbitrary offset byte as the "value", we'd actually
  * be modifying EC state.  Hard-skip those bytes in the scan. */
-static bool msa1_scan_cmd_unsafe(u8 cmd)
+static bool ms_ec_scan_cmd_unsafe(u8 cmd)
 {
 	switch (cmd) {
 	case 0x81: /* ACPI WR_EC -- writes value byte */
@@ -478,47 +483,47 @@ static bool msa1_scan_cmd_unsafe(u8 cmd)
 	}
 }
 
-static int msa1_scan_cmds_show(struct seq_file *s, void *unused)
+static int ms_ec_scan_cmds_show(struct seq_file *s, void *unused)
 {
-	struct msa1_ec *ec = s->private;
+	struct ms_ec *ec = s->private;
 	int ci, oi;
 
 	seq_printf(s,
 		"EC command-byte scan -- probe timeout %u us per (cmd, offset)\n",
-		MSA1_PROBE_TIMEOUT_US);
+		MS_EC_PROBE_TIMEOUT_US);
 	seq_puts(s,
 		"Legend: hex = EC responded with that value; -- = no response; SKIP = unsafe cmd\n");
 	seq_puts(s,
 		"WARNING: probing unknown commands may have side effects on the EC.\n\n");
 
 	seq_puts(s, "        ");
-	for (oi = 0; oi < (int)ARRAY_SIZE(msa1_scan_offsets_list); oi++)
-		seq_printf(s, " 0x%02X", msa1_scan_offsets_list[oi]);
+	for (oi = 0; oi < (int)ARRAY_SIZE(ms_ec_scan_offsets_list); oi++)
+		seq_printf(s, " 0x%02X", ms_ec_scan_offsets_list[oi]);
 	seq_putc(s, '\n');
 	seq_puts(s, "        ");
-	for (oi = 0; oi < (int)ARRAY_SIZE(msa1_scan_offsets_list); oi++)
+	for (oi = 0; oi < (int)ARRAY_SIZE(ms_ec_scan_offsets_list); oi++)
 		seq_puts(s, " ----");
 	seq_putc(s, '\n');
 
-	for (ci = 0; ci < (int)ARRAY_SIZE(msa1_scan_cmds_list); ci++) {
-		u8 cmd = msa1_scan_cmds_list[ci];
+	for (ci = 0; ci < (int)ARRAY_SIZE(ms_ec_scan_cmds_list); ci++) {
+		u8 cmd = ms_ec_scan_cmds_list[ci];
 
 		if (signal_pending(current))
 			return -EINTR;
 
 		seq_printf(s, "  0x%02X:", cmd);
 
-		if (msa1_scan_cmd_unsafe(cmd)) {
-			for (oi = 0; oi < (int)ARRAY_SIZE(msa1_scan_offsets_list); oi++)
+		if (ms_ec_scan_cmd_unsafe(cmd)) {
+			for (oi = 0; oi < (int)ARRAY_SIZE(ms_ec_scan_offsets_list); oi++)
 				seq_puts(s, " SKIP");
 			seq_putc(s, '\n');
 			continue;
 		}
 
-		for (oi = 0; oi < (int)ARRAY_SIZE(msa1_scan_offsets_list); oi++) {
+		for (oi = 0; oi < (int)ARRAY_SIZE(ms_ec_scan_offsets_list); oi++) {
 			u8 val;
-			int ret = msa1_ec_probe_one(ec, cmd,
-				msa1_scan_offsets_list[oi], &val);
+			int ret = ms_ec_probe_one(ec, cmd,
+				ms_ec_scan_offsets_list[oi], &val);
 			if (ret == 0)
 				seq_printf(s, "   %02X", val);
 			else
@@ -529,20 +534,20 @@ static int msa1_scan_cmds_show(struct seq_file *s, void *unused)
 	}
 	return 0;
 }
-DEFINE_SHOW_ATTRIBUTE(msa1_scan_cmds);
+DEFINE_SHOW_ATTRIBUTE(ms_ec_scan_cmds);
 
-static void msa1_debugfs_setup(struct msa1_ec *ec)
+static void ms_ec_debugfs_setup(struct ms_ec *ec)
 {
 	ec->debugfs = debugfs_create_dir(KBUILD_MODNAME, NULL);
 	if (IS_ERR(ec->debugfs)) {
 		ec->debugfs = NULL;
 		return;
 	}
-	debugfs_create_file("dump_d5", 0400, ec->debugfs, ec, &msa1_dump_d5_fops);
-	debugfs_create_file("dump_dd", 0400, ec->debugfs, ec, &msa1_dump_dd_fops);
+	debugfs_create_file("dump_d5", 0400, ec->debugfs, ec, &ms_ec_dump_d5_fops);
+	debugfs_create_file("dump_dd", 0400, ec->debugfs, ec, &ms_ec_dump_dd_fops);
 	if (allow_scan) {
 		debugfs_create_file("scan_cmds", 0400, ec->debugfs, ec,
-				    &msa1_scan_cmds_fops);
+				    &ms_ec_scan_cmds_fops);
 		dev_info(ec->dev,
 			"scan_cmds debugfs exposed (allow_scan=1) -- probes unknown EC commands\n");
 	}
@@ -552,10 +557,10 @@ static void msa1_debugfs_setup(struct msa1_ec *ec)
 /*  Platform driver                                                   */
 /* ------------------------------------------------------------------ */
 
-static int msa1_probe(struct platform_device *pdev)
+static int ms_ec_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct msa1_ec *ec;
+	struct ms_ec *ec;
 	long t = 0;
 	int ret;
 
@@ -570,43 +575,43 @@ static int msa1_probe(struct platform_device *pdev)
 	/* Sanity probe: read CPU temperature.  If the EC doesn't respond
 	 * (e.g. force=1 on the wrong hardware) bail out before exposing a
 	 * broken hwmon node. */
-	ret = msa1_read_temp_mc(ec, MSA1_REG_TEMP_CPU, &t);
+	ret = ms_ec_read_temp_mc(ec, MS_EC_REG_TEMP_CPU, &t);
 	if (ret) {
 		dev_err(dev, "EC probe failed (%d) -- refusing to register\n", ret);
 		return ret;
 	}
-	if (t < MSA1_PROBE_TEMP_MIN_MC || t > MSA1_PROBE_TEMP_MAX_MC) {
+	if (t < MS_EC_PROBE_TEMP_MIN_MC || t > MS_EC_PROBE_TEMP_MAX_MC) {
 		dev_err(dev, "implausible CPU temp %ld m°C -- refusing to register\n", t);
 		return -EIO;
 	}
 	dev_info(dev, "EC probe OK, CPU = %ld.%03ld °C\n",
 		 t / 1000, (t < 0 ? -t : t) % 1000);
 
-	ec->hwmon = devm_hwmon_device_register_with_info(dev, "msa1_ec", ec,
-							 &msa1_chip_info, NULL);
+	ec->hwmon = devm_hwmon_device_register_with_info(dev, "ms_ec", ec,
+							 &ms_ec_chip_info, NULL);
 	if (IS_ERR(ec->hwmon)) {
 		ret = PTR_ERR(ec->hwmon);
 		dev_err(dev, "hwmon registration failed: %d\n", ret);
 		return ret;
 	}
 
-	msa1_debugfs_setup(ec);
+	ms_ec_debugfs_setup(ec);
 
 	dev_info(dev, "loaded (RPM byte order=%s)\n", big_endian ? "BE" : "LE");
 	return 0;
 }
 
-static void msa1_remove(struct platform_device *pdev)
+static void ms_ec_remove(struct platform_device *pdev)
 {
-	struct msa1_ec *ec = dev_get_drvdata(&pdev->dev);
+	struct ms_ec *ec = dev_get_drvdata(&pdev->dev);
 
 	debugfs_remove_recursive(ec->debugfs);
 	/* hwmon device + ec struct are devm-managed */
 }
 
-static struct platform_driver msa1_driver = {
-	.probe  = msa1_probe,
-	.remove = msa1_remove,
+static struct platform_driver ms_ec_driver = {
+	.probe  = ms_ec_probe,
+	.remove = ms_ec_remove,
 	.driver = {
 		.name = KBUILD_MODNAME,
 	},
@@ -616,7 +621,7 @@ static struct platform_driver msa1_driver = {
 /*  DMI gate + module init                                            */
 /* ------------------------------------------------------------------ */
 
-static const struct dmi_system_id msa1_dmi_table[] = {
+static const struct dmi_system_id ms_ec_dmi_table[] = {
 	{
 		.ident = "Minisforum MS-A1",
 		.matches = {
@@ -625,44 +630,52 @@ static const struct dmi_system_id msa1_dmi_table[] = {
 			DMI_MATCH(DMI_PRODUCT_NAME, "MS-A1"),
 		},
 	},
+	{
+		.ident = "Minisforum MS-02 Ultra",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR,
+				  "Micro Computer (HK) Tech Limited"),
+			DMI_MATCH(DMI_PRODUCT_NAME, "MS-02-Ultra"),
+		},
+	},
 	{ }
 };
-MODULE_DEVICE_TABLE(dmi, msa1_dmi_table);
+MODULE_DEVICE_TABLE(dmi, ms_ec_dmi_table);
 
-static int __init msa1_init(void)
+static int __init ms_ec_init(void)
 {
 	int ret;
 
-	if (!dmi_first_match(msa1_dmi_table)) {
+	if (!dmi_first_match(ms_ec_dmi_table)) {
 		if (!force) {
-			pr_info("not running on a Minisforum MS-A1; not loading\n");
+			pr_info("not running on a supported Minisforum board; not loading\n");
 			return -ENODEV;
 		}
-		pr_warn("force=1: loading on non-MS-A1 hardware -- THIS MAY GLITCH KEYBOARD/EC\n");
+		pr_warn("force=1: loading on unlisted hardware -- THIS MAY GLITCH KEYBOARD/EC\n");
 	}
 
-	ret = platform_driver_register(&msa1_driver);
+	ret = platform_driver_register(&ms_ec_driver);
 	if (ret)
 		return ret;
 
-	msa1_pdev = platform_device_register_simple(KBUILD_MODNAME, -1, NULL, 0);
-	if (IS_ERR(msa1_pdev)) {
-		platform_driver_unregister(&msa1_driver);
-		return PTR_ERR(msa1_pdev);
+	ms_ec_pdev = platform_device_register_simple(KBUILD_MODNAME, -1, NULL, 0);
+	if (IS_ERR(ms_ec_pdev)) {
+		platform_driver_unregister(&ms_ec_driver);
+		return PTR_ERR(ms_ec_pdev);
 	}
 	return 0;
 }
 
-static void __exit msa1_exit(void)
+static void __exit ms_ec_exit(void)
 {
-	platform_device_unregister(msa1_pdev);
-	platform_driver_unregister(&msa1_driver);
+	platform_device_unregister(ms_ec_pdev);
+	platform_driver_unregister(&ms_ec_driver);
 }
 
-module_init(msa1_init);
-module_exit(msa1_exit);
+module_init(ms_ec_init);
+module_exit(ms_ec_exit);
 
 MODULE_AUTHOR("germinii");
-MODULE_DESCRIPTION("Minisforum MS-A1 embedded controller hwmon driver");
+MODULE_DESCRIPTION("Minisforum MS-A1 / MS-02 Ultra embedded controller hwmon driver");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.1.0");
+MODULE_VERSION("0.2.0");
