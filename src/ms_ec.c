@@ -1,47 +1,44 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * ms_ec.c -- Minisforum MS-series Embedded Controller hwmon driver
+ * ms_ec -- hwmon driver for the embedded controller of Minisforum MS-series
+ * mini PCs (MS-02 Ultra, MS-A1).
  *
- * Supported (DMI-gated): Minisforum MS-A1 and Minisforum MS-02 Ultra.
- * Forked from Gitii/ms-a1-fan-controller (msa1_ec); MS-02 Ultra support added
- * 2026-11-28 after confirming the same 0x6C/0x68 channel and 0xD5/0xDD commands
- * on that board (EC 0.19, BIOS 1.04; its DSDT names the channel DT2R/CM2R).
+ * Copyright (C) 2026 Shell M. Shrader (synman, Shellware)
  *
- * The MS-A1 mini-PC does NOT expose its fan/temperature embedded controller
- * via ACPI (no ECDT, no PNP0C09 device).  The EC is reachable only through
- * direct I/O port access at non-standard ports 0x6C (command) / 0x68 (data),
- * using vendor-specific commands 0xDD (temperature) and 0xD5 (fan RPM).
+ * Credits:
+ *   - Inspired by msa1_ec, the MS-A1 driver by germinii
+ *     (github.com/Gitii/ms-a1-fan-controller), GPL-2.0, which this began as
+ *     a fork of.
+ *   - The 0x6C/0x68 command channel and its 0xDD/0xD5 map were reverse
+ *     engineered by JaxJiang (AIDA64 forum thread 16404, 2025-10-15).
+ *   - The ITE I2EC XRAM read method comes from crypt0nX's
+ *     MS02UltraFanControl (github.com/crypt0nX/MS02UltraFanControl).
  *
- * Register map (from public reverse engineering on AIDA64 forum
- * thread #16404, post by JaxJiang 2025-10-15):
+ * Both boards answer a vendor command channel beside the ACPI EC:
  *
- *     transport
- *     ---------
- *     CMD  = 0x6C   (write command byte)
- *     DATA = 0x68   (write offset / read result)
- *     status @ 0x6C: bit0 OBF (data ready), bit1 IBF (EC busy)
+ *   command/status port 0x6C, data port 0x68
+ *   status bit0 OBF (data ready), bit1 IBF (EC busy)
+ *   cmd 0xDD + offset -> signed degC   (0x20 CPU, 0x21 board)
+ *   cmd 0xD5 + offset -> fan tach byte (0x18/19 fan1, 0x16/17 fan2, 0x14/15 fan3, LE rpm)
  *
- *     temperatures via cmd 0xDD
- *     -------------------------
- *     0x20 -> CPU DTS temperature   (signed degC)
- *     0x21 -> motherboard temperature (signed degC)
+ * The MS-02 Ultra also exposes:
  *
- *     fan RPM via cmd 0xD5 (2 bytes per fan)
- *     -------------------------------------
- *     0x14 / 0x15 -> fan3 low / high byte
- *     0x16 / 0x17 -> fan2 low / high byte
- *     0x18 / 0x19 -> fan1 low / high byte
+ *   - ACPI EC RAM byte 0x13, read through the kernel's ACPI EC (ec_read).
+ *     It is a slow board thermistor that neither the BIOS nor the DSDT names.
+ *   - its ITE IT5571 XRAM, read through the Super I/O "I2EC" window at
+ *     0x4E/0x4F.  Kernel lockdown blocks userspace ioperm under Secure Boot,
+ *     so the read lives here.  Only the SIO index/address registers are
+ *     written, never an XRAM byte.  The port pair is claimed with
+ *     request_muxed_region, and the read is refused unless the SIO chip ID
+ *     reads 0x55xx.
  *
- * The module is hard-gated by DMI to the boards listed below; loading on
- * any other hardware would poke unknown registers in the i8042 / SuperIO
- * address space and is refused unless `force=1` is passed.
- *
- * Author:   germinii
- * License:  GPL-2.0
+ * Every board is DMI-gated through ms_ec_dmi[].  force=1 skips the gate and
+ * uses the MS-A1 layout.  On other hardware that pokes unknown ports.
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/acpi.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dmi.h>
@@ -58,417 +55,185 @@
 #include <linux/types.h>
 
 #if !defined(CONFIG_X86)
-#error "ms_ec requires x86 (uses port I/O at 0x6C / 0x68)"
+#error "ms_ec requires x86 port I/O"
 #endif
 
-/* ------------------------------------------------------------------ */
-/*  EC transport constants                                            */
-/* ------------------------------------------------------------------ */
+/* ---- vendor command channel ---------------------------------------- */
 
-#define MS_EC_CMD_PORT          0x6C
-#define MS_EC_DATA_PORT         0x68
+#define MS_EC_CMD_PORT		0x6C
+#define MS_EC_DATA_PORT		0x68
+#define MS_EC_OBF		BIT(0)
+#define MS_EC_IBF		BIT(1)
+#define MS_EC_CMD_TEMP		0xDD
+#define MS_EC_CMD_FAN		0xD5
+#define MS_EC_TEMP_CPU		0x20
+#define MS_EC_TEMP_BOARD	0x21
+#define MS_EC_TIMEOUT_US	100000	/* per IBF/OBF wait in normal reads */
+#define MS_EC_PROBE_US		2000	/* per wait in debugfs sweeps */
+#define MS_EC_POLL_US		10
+#define MS_EC_FANS		3
 
-#define MS_EC_STATUS_OBF        BIT(0)  /* data available */
-#define MS_EC_STATUS_IBF        BIT(1)  /* EC busy */
+static const u8 ms_ec_fan_lo[MS_EC_FANS] = { 0x18, 0x16, 0x14 };
 
-#define MS_EC_CMD_READ_TEMP     0xDD
-#define MS_EC_CMD_READ_FAN      0xD5
+/* ---- MS-02 Ultra extras --------------------------------------------- */
 
-#define MS_EC_REG_TEMP_CPU      0x20
-#define MS_EC_REG_TEMP_BOARD    0x21
+#define MS_EC_SIO_IDX		0x4E
+#define MS_EC_SIO_DAT		0x4F
+#define MS_EC_ECRAM_BOARD2	0x13	/* ACPI EC RAM byte, read with ec_read() */
 
-/* Fan low byte offsets (high byte is +1).  Order matches hwmon channel index. */
-#define MS_EC_FAN_COUNT         3
-static const u8 ms_ec_fan_lo_offset[MS_EC_FAN_COUNT] = {
-	0x18,  /* fan1 */
-	0x16,  /* fan2 */
-	0x14,  /* fan3 */
+/* ---- boards --------------------------------------------------------- */
+
+struct ms_ec_board {
+	const char *name;
+	const char *fan_label[MS_EC_FANS];
+	bool ultra;		/* EC RAM 0x13 temperature and the XRAM window */
 };
 
-/* Total poll budget for one IBF/OBF wait.  100 ms is far more than any real EC
- * needs (typical EC transactions resolve in < 1 ms), but generous timeouts
- * keep us robust against transient firmware activity. */
-#define MS_EC_POLL_TIMEOUT_US   100000
-#define MS_EC_POLL_INTERVAL_US  10
+static const struct ms_ec_board ms_ec_ms_a1 = {
+	.name = "MS-A1",
+	.fan_label = { "Fan 1", "Fan 2", "Fan 3" },
+};
 
-/* Short timeout used by the discovery-mode debugfs dumps.  Many (cmd, offset)
- * pairs are not supported by this EC -- e.g. cmd 0xD5 only responds for the
- * fan RPM offsets 0x14..0x19 and times out everywhere else.  With the normal
- * 100 ms budget a full 256-byte dump would block for ~77 seconds.  2 ms is
- * still well above the typical response time for valid pairs. */
-#define MS_EC_PROBE_TIMEOUT_US  2000
+/* Fan map checked against the BIOS Hardware Monitor (BIOS 1.04, EC 0.19). */
+static const struct ms_ec_board ms_ec_ms02_ultra = {
+	.name = "MS-02 Ultra",
+	.fan_label = { "CPU Fan", "SYS Fan 1", "SYS Fan 2" },
+	.ultra = true,
+};
 
-/* Plausibility bounds for the initial probe so we refuse to register a hwmon
- * device with nonsense readings (which would indicate the EC didn't actually
- * respond, e.g. on an unlisted board loaded with force=1). */
-#define MS_EC_PROBE_TEMP_MIN_MC  (-20 * 1000)
-#define MS_EC_PROBE_TEMP_MAX_MC  (125 * 1000)
+static const struct dmi_system_id ms_ec_dmi[] = {
+	{
+		.ident = "Minisforum MS-A1",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "Micro Computer (HK) Tech Limited"),
+			DMI_MATCH(DMI_PRODUCT_NAME, "MS-A1"),
+		},
+		.driver_data = (void *)&ms_ec_ms_a1,
+	},
+	{
+		.ident = "Minisforum MS-02 Ultra",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "Micro Computer (HK) Tech Limited"),
+			DMI_MATCH(DMI_PRODUCT_NAME, "MS-02-Ultra"),
+		},
+		.driver_data = (void *)&ms_ec_ms02_ultra,
+	},
+	{ }
+};
+MODULE_DEVICE_TABLE(dmi, ms_ec_dmi);
 
-/* ------------------------------------------------------------------ */
-/*  Module parameters                                                 */
-/* ------------------------------------------------------------------ */
-
-static bool big_endian;
-module_param(big_endian, bool, 0644);
-MODULE_PARM_DESC(big_endian,
-	"Fan RPM byte order: 0 = little-endian (default, LSB at lower offset), 1 = big-endian");
+/* ---- parameters ----------------------------------------------------- */
 
 static bool force;
 module_param(force, bool, 0444);
-MODULE_PARM_DESC(force,
-	"Skip DMI match and load on any system.  Dangerous: writes to 0x6C/0x68 may glitch the i8042 keyboard controller on unlisted hardware.");
+MODULE_PARM_DESC(force, "Load without a DMI match, using the MS-A1 layout (pokes ports 0x6C/0x68 on unknown hardware)");
+
+static bool big_endian;
+module_param(big_endian, bool, 0644);
+MODULE_PARM_DESC(big_endian, "Fan rpm byte order: 0 little-endian (default), 1 big-endian");
 
 static bool debug;
 module_param(debug, bool, 0644);
-MODULE_PARM_DESC(debug, "Log every EC transaction (very verbose)");
+MODULE_PARM_DESC(debug, "Log every EC transaction");
 
-static bool allow_scan;
-module_param(allow_scan, bool, 0444);
-MODULE_PARM_DESC(allow_scan,
-	"Expose /sys/kernel/debug/ms_ec/scan_cmds.  Probes unknown EC command bytes; some may have side effects.  Off by default; set at load time with allow_scan=1.");
+static ushort xram_base = 0x1900;
+module_param(xram_base, ushort, 0644);
+MODULE_PARM_DESC(xram_base, "MS-02 Ultra: start of the 256-byte XRAM window in debugfs xram (default 0x1900, the ADC block)");
 
-/* ------------------------------------------------------------------ */
-/*  Driver state                                                      */
-/* ------------------------------------------------------------------ */
+/* ---- state ---------------------------------------------------------- */
 
 struct ms_ec {
-	struct device  *dev;
-	struct device  *hwmon;
-	struct mutex    io_lock;     /* serialize EC transactions */
-	struct dentry  *debugfs;
+	struct device *dev;
+	const struct ms_ec_board *board;
+	struct mutex lock;	/* serialises every EC transaction */
+	struct dentry *debugfs;
 };
 
-/* Single global platform device -- one EC per machine. */
+static const struct ms_ec_board *ms_ec_board_found;
 static struct platform_device *ms_ec_pdev;
 
-/* ------------------------------------------------------------------ */
-/*  Low-level EC I/O                                                  */
-/* ------------------------------------------------------------------ */
+/* ---- vendor channel I/O --------------------------------------------- */
 
-static int ms_ec_wait_status(u8 mask, u8 expected, unsigned int timeout_us)
+static int ms_ec_wait(u8 mask, u8 want, unsigned int timeout_us)
 {
-	unsigned int i, iters = timeout_us / MS_EC_POLL_INTERVAL_US;
+	unsigned int i;
 
-	for (i = 0; i < iters; i++) {
-		u8 s = inb(MS_EC_CMD_PORT);
-
-		if ((s & mask) == expected)
+	for (i = 0; i < timeout_us / MS_EC_POLL_US; i++) {
+		if ((inb(MS_EC_CMD_PORT) & mask) == want)
 			return 0;
-		udelay(MS_EC_POLL_INTERVAL_US);
+		udelay(MS_EC_POLL_US);
 	}
 	return -ETIMEDOUT;
 }
 
-/* Read one byte from the EC.  Caller must hold ec->io_lock.
- * timeout_us controls how long we wait at each IBF/OBF poll. */
-static int __ms_ec_read(struct ms_ec *ec, u8 cmd, u8 offset, u8 *val,
-			  unsigned int timeout_us)
+/* One command/offset/byte transaction.  Caller holds ec->lock. */
+static int __ms_ec_cmd(struct ms_ec *ec, u8 cmd, u8 off, u8 *val, unsigned int timeout_us)
 {
 	int ret;
 
-	lockdep_assert_held(&ec->io_lock);
+	lockdep_assert_held(&ec->lock);
 
-	/* Drain any stale data byte left in the EC's output buffer by a
-	 * previous timed-out transaction; otherwise our first OBF wait would
-	 * succeed immediately and we'd read garbage from a prior request. */
-	if (inb(MS_EC_CMD_PORT) & MS_EC_STATUS_OBF)
-		(void)inb(MS_EC_DATA_PORT);
+	if (inb(MS_EC_CMD_PORT) & MS_EC_OBF)	/* drop a stale byte from a timed-out read */
+		inb(MS_EC_DATA_PORT);
 
-	ret = ms_ec_wait_status(MS_EC_STATUS_IBF, 0, timeout_us);
-	if (ret) {
-		dev_dbg(ec->dev, "EC busy before cmd (cmd=%02x off=%02x)\n",
-			cmd, offset);
+	ret = ms_ec_wait(MS_EC_IBF, 0, timeout_us);
+	if (ret)
 		return ret;
-	}
-
 	outb(cmd, MS_EC_CMD_PORT);
-
-	ret = ms_ec_wait_status(MS_EC_STATUS_IBF, 0, timeout_us);
-	if (ret) {
-		dev_dbg(ec->dev, "EC busy after cmd (cmd=%02x off=%02x)\n",
-			cmd, offset);
+	ret = ms_ec_wait(MS_EC_IBF, 0, timeout_us);
+	if (ret)
 		return ret;
-	}
-
-	outb(offset, MS_EC_DATA_PORT);
-
-	ret = ms_ec_wait_status(MS_EC_STATUS_OBF, MS_EC_STATUS_OBF, timeout_us);
-	if (ret) {
-		dev_dbg(ec->dev, "EC timeout waiting for data (cmd=%02x off=%02x)\n",
-			cmd, offset);
+	outb(off, MS_EC_DATA_PORT);
+	ret = ms_ec_wait(MS_EC_OBF, MS_EC_OBF, timeout_us);
+	if (ret)
 		return ret;
-	}
-
 	*val = inb(MS_EC_DATA_PORT);
 
 	if (debug)
-		dev_info(ec->dev, "EC read cmd=%02x off=%02x -> %02x\n",
-			 cmd, offset, *val);
+		dev_info(ec->dev, "cmd %02x off %02x -> %02x\n", cmd, off, *val);
 	return 0;
 }
 
-static int ms_ec_read_one(struct ms_ec *ec, u8 cmd, u8 offset, u8 *val)
+static int ms_ec_temp(struct ms_ec *ec, u8 off, long *mc)
 {
+	u8 v;
 	int ret;
 
-	mutex_lock(&ec->io_lock);
-	ret = __ms_ec_read(ec, cmd, offset, val, MS_EC_POLL_TIMEOUT_US);
-	mutex_unlock(&ec->io_lock);
+	mutex_lock(&ec->lock);
+	ret = __ms_ec_cmd(ec, MS_EC_CMD_TEMP, off, &v, MS_EC_TIMEOUT_US);
+	mutex_unlock(&ec->lock);
+	if (!ret)
+		*mc = (long)(s8)v * 1000;
 	return ret;
 }
 
-/* Same as ms_ec_read_one but with a short timeout, for discovery dumps
- * where most (cmd, offset) pairs are expected to fail. */
-static int ms_ec_probe_one(struct ms_ec *ec, u8 cmd, u8 offset, u8 *val)
-{
-	int ret;
-
-	mutex_lock(&ec->io_lock);
-	ret = __ms_ec_read(ec, cmd, offset, val, MS_EC_PROBE_TIMEOUT_US);
-	mutex_unlock(&ec->io_lock);
-	return ret;
-}
-
-/* Read a 2-byte fan RPM.  We hold the lock across BOTH bytes to make sure
- * the EC doesn't change the value between low- and high-byte reads, and
- * snapshot the user-settable byte-order knob once so a mid-read toggle
- * can't produce a half-flipped result. */
-static int ms_ec_read_fan_rpm(struct ms_ec *ec, int idx, u16 *rpm)
+static int ms_ec_fan(struct ms_ec *ec, int ch, long *rpm)
 {
 	bool be = READ_ONCE(big_endian);
-	u8 lo_off, b0, b1;
+	u8 lo, hi;
 	int ret;
 
-	if (idx < 0 || idx >= MS_EC_FAN_COUNT)
-		return -EINVAL;
-
-	lo_off = ms_ec_fan_lo_offset[idx];
-
-	mutex_lock(&ec->io_lock);
-	ret = __ms_ec_read(ec, MS_EC_CMD_READ_FAN, lo_off, &b0,
-			     MS_EC_POLL_TIMEOUT_US);
+	mutex_lock(&ec->lock);	/* both bytes under one lock so they belong together */
+	ret = __ms_ec_cmd(ec, MS_EC_CMD_FAN, ms_ec_fan_lo[ch], &lo, MS_EC_TIMEOUT_US);
 	if (!ret)
-		ret = __ms_ec_read(ec, MS_EC_CMD_READ_FAN, lo_off + 1, &b1,
-				     MS_EC_POLL_TIMEOUT_US);
-	mutex_unlock(&ec->io_lock);
-
-	if (ret)
-		return ret;
-
-	/* b0 = byte at lower offset, b1 = byte at higher offset. */
-	*rpm = be ? ((u16)b0 << 8 | b1) : ((u16)b1 << 8 | b0);
-	return 0;
+		ret = __ms_ec_cmd(ec, MS_EC_CMD_FAN, ms_ec_fan_lo[ch] + 1, &hi, MS_EC_TIMEOUT_US);
+	mutex_unlock(&ec->lock);
+	if (!ret)
+		*rpm = be ? (lo << 8 | hi) : (hi << 8 | lo);
+	return ret;
 }
 
-static int ms_ec_read_temp_mc(struct ms_ec *ec, u8 offset, long *millideg)
+/* ---- MS-02 Ultra extras ---------------------------------------------- */
+
+static int ms_ec_board2(long *mc)
 {
-	u8 val;
-	int ret;
+	u8 v;
+	int ret = ec_read(MS_EC_ECRAM_BOARD2, &v);
 
-	ret = ms_ec_read_one(ec, MS_EC_CMD_READ_TEMP, offset, &val);
-	if (ret)
-		return ret;
-
-	/* EC reports temperature as signed degrees Celsius. */
-	*millideg = (long)(s8)val * 1000;
-	return 0;
+	if (!ret)
+		*mc = (long)v * 1000;
+	return ret;
 }
-
-/* ------------------------------------------------------------------ */
-/*  hwmon ABI                                                         */
-/* ------------------------------------------------------------------ */
-
-static const char * const ms_ec_temp_labels[] = { "CPU", "Board" };
-static const char * const ms_ec_fan_labels[]  = { "Fan 1", "Fan 2", "Fan 3" };
-
-static umode_t ms_ec_is_visible(const void *drvdata,
-			       enum hwmon_sensor_types type,
-			       u32 attr, int channel)
-{
-	switch (type) {
-	case hwmon_temp:
-		if (channel >= (int)ARRAY_SIZE(ms_ec_temp_labels))
-			return 0;
-		if (attr == hwmon_temp_input || attr == hwmon_temp_label)
-			return 0444;
-		break;
-	case hwmon_fan:
-		if (channel >= MS_EC_FAN_COUNT)
-			return 0;
-		if (attr == hwmon_fan_input || attr == hwmon_fan_label)
-			return 0444;
-		break;
-	default:
-		break;
-	}
-	return 0;
-}
-
-static int ms_ec_hwmon_read(struct device *dev,
-			   enum hwmon_sensor_types type,
-			   u32 attr, int channel, long *val)
-{
-	struct ms_ec *ec = dev_get_drvdata(dev);
-	u16 rpm;
-	int ret;
-
-	switch (type) {
-	case hwmon_temp:
-		if (attr != hwmon_temp_input)
-			return -EOPNOTSUPP;
-		if (channel == 0)
-			return ms_ec_read_temp_mc(ec, MS_EC_REG_TEMP_CPU, val);
-		if (channel == 1)
-			return ms_ec_read_temp_mc(ec, MS_EC_REG_TEMP_BOARD, val);
-		return -EINVAL;
-
-	case hwmon_fan:
-		if (attr != hwmon_fan_input)
-			return -EOPNOTSUPP;
-		ret = ms_ec_read_fan_rpm(ec, channel, &rpm);
-		if (ret)
-			return ret;
-		*val = rpm;
-		return 0;
-
-	default:
-		return -EOPNOTSUPP;
-	}
-}
-
-static int ms_ec_hwmon_read_string(struct device *dev,
-				  enum hwmon_sensor_types type,
-				  u32 attr, int channel, const char **str)
-{
-	switch (type) {
-	case hwmon_temp:
-		if (attr == hwmon_temp_label &&
-		    channel < (int)ARRAY_SIZE(ms_ec_temp_labels)) {
-			*str = ms_ec_temp_labels[channel];
-			return 0;
-		}
-		break;
-	case hwmon_fan:
-		if (attr == hwmon_fan_label && channel < MS_EC_FAN_COUNT) {
-			*str = ms_ec_fan_labels[channel];
-			return 0;
-		}
-		break;
-	default:
-		break;
-	}
-	return -EOPNOTSUPP;
-}
-
-static const struct hwmon_ops ms_ec_hwmon_ops = {
-	.is_visible  = ms_ec_is_visible,
-	.read        = ms_ec_hwmon_read,
-	.read_string = ms_ec_hwmon_read_string,
-};
-
-static const struct hwmon_channel_info * const ms_ec_hwmon_info[] = {
-	HWMON_CHANNEL_INFO(temp,
-		HWMON_T_INPUT | HWMON_T_LABEL,
-		HWMON_T_INPUT | HWMON_T_LABEL),
-	HWMON_CHANNEL_INFO(fan,
-		HWMON_F_INPUT | HWMON_F_LABEL,
-		HWMON_F_INPUT | HWMON_F_LABEL,
-		HWMON_F_INPUT | HWMON_F_LABEL),
-	NULL,
-};
-
-static const struct hwmon_chip_info ms_ec_chip_info = {
-	.ops  = &ms_ec_hwmon_ops,
-	.info = ms_ec_hwmon_info,
-};
-
-/* ------------------------------------------------------------------ */
-/*  debugfs: raw EC register dumps (discovery aid)                    */
-/* ------------------------------------------------------------------ */
-
-static int ms_ec_dump_show(struct seq_file *s, u8 cmd)
-{
-	struct ms_ec *ec = s->private;
-	u8 row[16];
-	bool valid[16];
-	int i, r, ret;
-	int responded = 0;
-
-	seq_printf(s,
-		"EC dump via cmd 0x%02X  (-- = no response within %u us)\n",
-		cmd, MS_EC_PROBE_TIMEOUT_US);
-	seq_puts(s, "      00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F\n");
-	seq_puts(s, "      -----------------------------------------------\n");
-
-	for (r = 0; r < 0x100; r += 0x10) {
-		if (signal_pending(current))
-			return -EINTR;
-
-		for (i = 0; i < 16; i++) {
-			ret = ms_ec_probe_one(ec, cmd, r + i, &row[i]);
-			valid[i] = (ret == 0);
-			if (valid[i])
-				responded++;
-		}
-
-		seq_printf(s, "%02X:   ", r);
-		for (i = 0; i < 16; i++) {
-			if (valid[i])
-				seq_printf(s, "%02X ", row[i]);
-			else
-				seq_puts(s, "-- ");
-		}
-		seq_putc(s, '\n');
-		cond_resched();
-	}
-
-	seq_printf(s, "\n%d / 256 offsets responded to cmd 0x%02X\n",
-		   responded, cmd);
-	return 0;
-}
-
-static int ms_ec_dump_d5_show(struct seq_file *s, void *unused)
-{
-	return ms_ec_dump_show(s, MS_EC_CMD_READ_FAN);
-}
-DEFINE_SHOW_ATTRIBUTE(ms_ec_dump_d5);
-
-static int ms_ec_dump_dd_show(struct seq_file *s, void *unused)
-{
-	return ms_ec_dump_show(s, MS_EC_CMD_READ_TEMP);
-}
-DEFINE_SHOW_ATTRIBUTE(ms_ec_dump_dd);
-
-/* ------------------------------------------------------------------ */
-/*  debugfs: read-only EC XRAM window via ITE I2EC (MS-02 Ultra only)  */
-/* ------------------------------------------------------------------ */
-
-/*
- * The MS-02 Ultra's EC is an ITE IT557x.  Its whole XRAM (PWM/tach block at
- * 0x1800, ADC block at 0x1900, firmware RAM) is reachable through the EC's
- * Super I/O config port at 0x4E/0x4F: enter config (0x87 0x87), select
- * depth-2 via index 0x2E/data 0x2F, put the address in depth-2 regs
- * 0x10/0x11 and read the byte from 0x12, then exit config (0xAA).  Method
- * from crypt0nX/MS02UltraFanControl (userspace, blocked by kernel lockdown
- * under Secure Boot; done here from kernel space instead).
- *
- * Read-only: this code writes only the SIO config index/address registers,
- * never an XRAM data byte.  The SIO chip ID (regs 0x20/0x21) must read
- * 0x55xx (IT55xx) or the dump is refused.  The port pair is claimed with
- * request_muxed_region() like every other Super I/O user in the kernel.
- * Only boards whose DMI entry sets MS_EC_HAS_I2EC expose debugfs xram; the
- * window base is the xram_base module parameter (a sysfs parameter, since
- * kernel lockdown refuses debugfs writes).
- */
-#define MS_EC_SIO_IDX   0x4E
-#define MS_EC_SIO_DAT   0x4F
-#define MS_EC_HAS_I2EC  ((void *)1)
-
-static bool ms_ec_has_i2ec;
-static ushort xram_base = 0x1900;
-module_param(xram_base, ushort, 0644);
-MODULE_PARM_DESC(xram_base,
-	"MS-02 Ultra: first XRAM address of the 256-byte window shown in debugfs xram (default 0x1900, the ADC block)");
 
 static void ms_ec_sio_w(u8 reg, u8 val)
 {
@@ -484,211 +249,195 @@ static u8 ms_ec_sio_r(u8 reg)
 
 static u8 ms_ec_i2ec_r(u16 addr)
 {
-	ms_ec_sio_w(0x2E, 0x10);
+	ms_ec_sio_w(0x2E, 0x10);	/* depth-2 I2EC address low */
 	ms_ec_sio_w(0x2F, addr & 0xFF);
-	ms_ec_sio_w(0x2E, 0x11);
+	ms_ec_sio_w(0x2E, 0x11);	/* address high */
 	ms_ec_sio_w(0x2F, addr >> 8);
-	ms_ec_sio_w(0x2E, 0x12);
+	ms_ec_sio_w(0x2E, 0x12);	/* data */
 	return ms_ec_sio_r(0x2F);
 }
 
-static int ms_ec_xram_show(struct seq_file *s, void *unused)
+/* Reads 256 XRAM bytes from base into buf and reports the SIO chip ID. */
+static int ms_ec_xram(struct ms_ec *ec, u16 base, u8 *buf, u16 *chip)
 {
-	struct ms_ec *ec = s->private;
-	u16 base = READ_ONCE(xram_base) & 0xFFF0;
-	u8 id_hi, id_lo, buf[256];
 	int i;
 
 	if (!request_muxed_region(MS_EC_SIO_IDX, 2, KBUILD_MODNAME))
 		return -EBUSY;
-	mutex_lock(&ec->io_lock);
+	mutex_lock(&ec->lock);
+	outb(0x87, MS_EC_SIO_IDX);	/* enter Super I/O config mode */
 	outb(0x87, MS_EC_SIO_IDX);
-	outb(0x87, MS_EC_SIO_IDX);
-	id_hi = ms_ec_sio_r(0x20);
-	id_lo = ms_ec_sio_r(0x21);
-	if (id_hi == 0x55)
+	*chip = ms_ec_sio_r(0x20) << 8 | ms_ec_sio_r(0x21);
+	if ((*chip >> 8) == 0x55)
 		for (i = 0; i < 256; i++)
 			buf[i] = ms_ec_i2ec_r(base + i);
-	outb(0xAA, MS_EC_SIO_IDX);
-	mutex_unlock(&ec->io_lock);
+	outb(0xAA, MS_EC_SIO_IDX);	/* leave config mode */
+	mutex_unlock(&ec->lock);
 	release_region(MS_EC_SIO_IDX, 2);
+	return (*chip >> 8) == 0x55 ? 0 : -ENODEV;
+}
 
-	seq_printf(s, "SIO chip ID 0x%02X%02X\n", id_hi, id_lo);
-	if (id_hi != 0x55) {
-		seq_puts(s, "not an ITE IT55xx EC -- refusing to read XRAM\n");
+/* ---- hwmon ---------------------------------------------------------- */
+
+static const char * const ms_ec_temp_label[] = { "CPU", "Board", "Board 2" };
+
+static umode_t ms_ec_visible(const void *data, enum hwmon_sensor_types type, u32 attr, int ch)
+{
+	const struct ms_ec *ec = data;
+
+	if (type == hwmon_temp && ch == 2 && !ec->board->ultra)
+		return 0;
+	return 0444;
+}
+
+static int ms_ec_read(struct device *dev, enum hwmon_sensor_types type, u32 attr, int ch, long *val)
+{
+	struct ms_ec *ec = dev_get_drvdata(dev);
+
+	if (type == hwmon_fan)
+		return ms_ec_fan(ec, ch, val);
+	if (type != hwmon_temp)
+		return -EOPNOTSUPP;
+	if (ch == 0)
+		return ms_ec_temp(ec, MS_EC_TEMP_CPU, val);
+	if (ch == 1)
+		return ms_ec_temp(ec, MS_EC_TEMP_BOARD, val);
+	return ms_ec_board2(val);
+}
+
+static int ms_ec_read_string(struct device *dev, enum hwmon_sensor_types type, u32 attr, int ch,
+			     const char **str)
+{
+	struct ms_ec *ec = dev_get_drvdata(dev);
+
+	*str = type == hwmon_fan ? ec->board->fan_label[ch] : ms_ec_temp_label[ch];
+	return 0;
+}
+
+static const struct hwmon_ops ms_ec_hwmon_ops = {
+	.is_visible = ms_ec_visible,
+	.read = ms_ec_read,
+	.read_string = ms_ec_read_string,
+};
+
+static const struct hwmon_channel_info * const ms_ec_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp,
+			   HWMON_T_INPUT | HWMON_T_LABEL,
+			   HWMON_T_INPUT | HWMON_T_LABEL,
+			   HWMON_T_INPUT | HWMON_T_LABEL),
+	HWMON_CHANNEL_INFO(fan,
+			   HWMON_F_INPUT | HWMON_F_LABEL,
+			   HWMON_F_INPUT | HWMON_F_LABEL,
+			   HWMON_F_INPUT | HWMON_F_LABEL),
+	NULL
+};
+
+static const struct hwmon_chip_info ms_ec_chip = {
+	.ops = &ms_ec_hwmon_ops,
+	.info = ms_ec_hwmon_info,
+};
+
+/* ---- debugfs ---------------------------------------------------------- */
+
+/* Sweeps all 256 offsets of one vendor command (discovery aid). */
+static int ms_ec_sweep(struct seq_file *s, u8 cmd)
+{
+	struct ms_ec *ec = s->private;
+	int i, ok = 0;
+	u8 v;
+
+	seq_printf(s, "cmd 0x%02X, -- = no answer in %u us\n", cmd, MS_EC_PROBE_US);
+	for (i = 0; i < 256; i++) {
+		int ret;
+
+		if (signal_pending(current))
+			return -EINTR;
+		mutex_lock(&ec->lock);
+		ret = __ms_ec_cmd(ec, cmd, i, &v, MS_EC_PROBE_US);
+		mutex_unlock(&ec->lock);
+		if ((i & 15) == 0)
+			seq_printf(s, "%02X:", i);
+		if (ret) {
+			seq_puts(s, " --");
+		} else {
+			seq_printf(s, " %02X", v);
+			ok++;
+		}
+		if ((i & 15) == 15) {
+			seq_putc(s, '\n');
+			cond_resched();
+		}
+	}
+	seq_printf(s, "%d of 256 offsets answered\n", ok);
+	return 0;
+}
+
+static int ms_ec_dump_d5_show(struct seq_file *s, void *unused) { return ms_ec_sweep(s, MS_EC_CMD_FAN); }
+DEFINE_SHOW_ATTRIBUTE(ms_ec_dump_d5);
+static int ms_ec_dump_dd_show(struct seq_file *s, void *unused) { return ms_ec_sweep(s, MS_EC_CMD_TEMP); }
+DEFINE_SHOW_ATTRIBUTE(ms_ec_dump_dd);
+
+static int ms_ec_xram_show(struct seq_file *s, void *unused)
+{
+	struct ms_ec *ec = s->private;
+	u16 base = READ_ONCE(xram_base) & 0xFFF0, chip = 0;
+	u8 buf[256];
+	int i, ret = ms_ec_xram(ec, base, buf, &chip);
+
+	if (ret == -EBUSY)
+		return ret;
+	seq_printf(s, "SIO chip ID 0x%04X\n", chip);
+	if (ret) {
+		seq_puts(s, "not an ITE IT55xx EC, XRAM not read\n");
 		return 0;
 	}
 	seq_printf(s, "XRAM 0x%04X-0x%04X\n", base, base + 0xFF);
-	seq_puts(s, "        00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F\n");
 	for (i = 0; i < 256; i += 16)
-		seq_printf(s, "%04X:   %*ph\n", base + i, 16, &buf[i]);
+		seq_printf(s, "%04X: %*ph\n", base + i, 16, &buf[i]);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(ms_ec_xram);
 
-/* ------------------------------------------------------------------ */
-/*  debugfs: command-byte sweep                                       */
-/* ------------------------------------------------------------------ */
-
-/* Candidate command bytes ranked by prior probability the MS-A1 EC
- * understands them.  Sources:
- *   - ACPI EC spec (0x80..0x84)
- *   - ITE IT85xx / IT8528 / IT8987 reverse engineering (0x85..0x9F, 0x88)
- *   - The known MS-A1 read commands (0xD5, 0xDD) plus adjacent bytes that
- *     might be sibling read/write opcodes on the same firmware. */
-static const u8 ms_ec_scan_cmds_list[] = {
-	0x80, 0x81, 0x82, 0x83, 0x84,
-	0x85, 0x86, 0x87, 0x88, 0x8F,
-	0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97,
-	0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F,
-	0xD0, 0xD1, 0xD2, 0xD3, 0xD4,
-	0xD5,
-	0xD6, 0xD7, 0xD8, 0xD9, 0xDA, 0xDB, 0xDC,
-	0xDD,
-	0xDE, 0xDF,
-	0x10, 0x11,
-};
-
-/* Offsets probed per command.  Mix of known-responsive (validates the test
- * harness and identifies sibling read commands by matching values) and a
- * few exploratory points. */
-static const u8 ms_ec_scan_offsets_list[] = {
-	0x00, 0x14, 0x18, 0x20, 0x21, 0x30, 0x40,
-};
-
-/* Some ACPI EC commands have known write or state-changing semantics; if
- * we sent them with an arbitrary offset byte as the "value", we'd actually
- * be modifying EC state.  Hard-skip those bytes in the scan. */
-static bool ms_ec_scan_cmd_unsafe(u8 cmd)
-{
-	switch (cmd) {
-	case 0x81: /* ACPI WR_EC -- writes value byte */
-	case 0x82: /* ACPI Burst Enable -- changes EC mode */
-	case 0x83: /* ACPI Burst Disable -- changes EC mode */
-		return true;
-	default:
-		return false;
-	}
-}
-
-static int ms_ec_scan_cmds_show(struct seq_file *s, void *unused)
-{
-	struct ms_ec *ec = s->private;
-	int ci, oi;
-
-	seq_printf(s,
-		"EC command-byte scan -- probe timeout %u us per (cmd, offset)\n",
-		MS_EC_PROBE_TIMEOUT_US);
-	seq_puts(s,
-		"Legend: hex = EC responded with that value; -- = no response; SKIP = unsafe cmd\n");
-	seq_puts(s,
-		"WARNING: probing unknown commands may have side effects on the EC.\n\n");
-
-	seq_puts(s, "        ");
-	for (oi = 0; oi < (int)ARRAY_SIZE(ms_ec_scan_offsets_list); oi++)
-		seq_printf(s, " 0x%02X", ms_ec_scan_offsets_list[oi]);
-	seq_putc(s, '\n');
-	seq_puts(s, "        ");
-	for (oi = 0; oi < (int)ARRAY_SIZE(ms_ec_scan_offsets_list); oi++)
-		seq_puts(s, " ----");
-	seq_putc(s, '\n');
-
-	for (ci = 0; ci < (int)ARRAY_SIZE(ms_ec_scan_cmds_list); ci++) {
-		u8 cmd = ms_ec_scan_cmds_list[ci];
-
-		if (signal_pending(current))
-			return -EINTR;
-
-		seq_printf(s, "  0x%02X:", cmd);
-
-		if (ms_ec_scan_cmd_unsafe(cmd)) {
-			for (oi = 0; oi < (int)ARRAY_SIZE(ms_ec_scan_offsets_list); oi++)
-				seq_puts(s, " SKIP");
-			seq_putc(s, '\n');
-			continue;
-		}
-
-		for (oi = 0; oi < (int)ARRAY_SIZE(ms_ec_scan_offsets_list); oi++) {
-			u8 val;
-			int ret = ms_ec_probe_one(ec, cmd,
-				ms_ec_scan_offsets_list[oi], &val);
-			if (ret == 0)
-				seq_printf(s, "   %02X", val);
-			else
-				seq_puts(s, "   --");
-		}
-		seq_putc(s, '\n');
-		cond_resched();
-	}
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(ms_ec_scan_cmds);
-
-static void ms_ec_debugfs_setup(struct ms_ec *ec)
+static void ms_ec_debugfs(struct ms_ec *ec)
 {
 	ec->debugfs = debugfs_create_dir(KBUILD_MODNAME, NULL);
-	if (IS_ERR(ec->debugfs)) {
-		ec->debugfs = NULL;
-		return;
-	}
 	debugfs_create_file("dump_d5", 0400, ec->debugfs, ec, &ms_ec_dump_d5_fops);
 	debugfs_create_file("dump_dd", 0400, ec->debugfs, ec, &ms_ec_dump_dd_fops);
-	if (ms_ec_has_i2ec) {
+	if (ec->board->ultra)
 		debugfs_create_file("xram", 0400, ec->debugfs, ec, &ms_ec_xram_fops);
-	}
-	if (allow_scan) {
-		debugfs_create_file("scan_cmds", 0400, ec->debugfs, ec,
-				    &ms_ec_scan_cmds_fops);
-		dev_info(ec->dev,
-			"scan_cmds debugfs exposed (allow_scan=1) -- probes unknown EC commands\n");
-	}
 }
 
-/* ------------------------------------------------------------------ */
-/*  Platform driver                                                   */
-/* ------------------------------------------------------------------ */
+/* ---- platform driver ---------------------------------------------------- */
 
 static int ms_ec_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct device *hwmon;
 	struct ms_ec *ec;
-	long t = 0;
+	long t;
 	int ret;
 
 	ec = devm_kzalloc(dev, sizeof(*ec), GFP_KERNEL);
 	if (!ec)
 		return -ENOMEM;
-
 	ec->dev = dev;
-	mutex_init(&ec->io_lock);
+	ec->board = ms_ec_board_found;
+	mutex_init(&ec->lock);
 	dev_set_drvdata(dev, ec);
 
-	/* Sanity probe: read CPU temperature.  If the EC doesn't respond
-	 * (e.g. force=1 on the wrong hardware) bail out before exposing a
-	 * broken hwmon node. */
-	ret = ms_ec_read_temp_mc(ec, MS_EC_REG_TEMP_CPU, &t);
-	if (ret) {
-		dev_err(dev, "EC probe failed (%d) -- refusing to register\n", ret);
-		return ret;
-	}
-	if (t < MS_EC_PROBE_TEMP_MIN_MC || t > MS_EC_PROBE_TEMP_MAX_MC) {
-		dev_err(dev, "implausible CPU temp %ld m°C -- refusing to register\n", t);
-		return -EIO;
-	}
-	dev_info(dev, "EC probe OK, CPU = %ld.%03ld °C\n",
-		 t / 1000, (t < 0 ? -t : t) % 1000);
+	/* Refuse to register unless the EC answers with a sane CPU temperature. */
+	ret = ms_ec_temp(ec, MS_EC_TEMP_CPU, &t);
+	if (ret)
+		return dev_err_probe(dev, ret, "EC did not answer\n");
+	if (t < -20000 || t > 125000)
+		return dev_err_probe(dev, -EIO, "implausible CPU temperature %ld mC\n", t);
 
-	ec->hwmon = devm_hwmon_device_register_with_info(dev, "ms_ec", ec,
-							 &ms_ec_chip_info, NULL);
-	if (IS_ERR(ec->hwmon)) {
-		ret = PTR_ERR(ec->hwmon);
-		dev_err(dev, "hwmon registration failed: %d\n", ret);
-		return ret;
-	}
+	hwmon = devm_hwmon_device_register_with_info(dev, KBUILD_MODNAME, ec, &ms_ec_chip, NULL);
+	if (IS_ERR(hwmon))
+		return PTR_ERR(hwmon);
 
-	ms_ec_debugfs_setup(ec);
-
-	dev_info(dev, "loaded (RPM byte order=%s)\n", big_endian ? "BE" : "LE");
+	ms_ec_debugfs(ec);
+	dev_info(dev, "%s EC ready, CPU %ld C\n", ec->board->name, t / 1000);
 	return 0;
 }
 
@@ -697,62 +446,32 @@ static void ms_ec_remove(struct platform_device *pdev)
 	struct ms_ec *ec = dev_get_drvdata(&pdev->dev);
 
 	debugfs_remove_recursive(ec->debugfs);
-	/* hwmon device + ec struct are devm-managed */
 }
 
 static struct platform_driver ms_ec_driver = {
-	.probe  = ms_ec_probe,
+	.probe = ms_ec_probe,
 	.remove = ms_ec_remove,
-	.driver = {
-		.name = KBUILD_MODNAME,
-	},
+	.driver = { .name = KBUILD_MODNAME },
 };
-
-/* ------------------------------------------------------------------ */
-/*  DMI gate + module init                                            */
-/* ------------------------------------------------------------------ */
-
-static const struct dmi_system_id ms_ec_dmi_table[] = {
-	{
-		.ident = "Minisforum MS-A1",
-		.matches = {
-			DMI_MATCH(DMI_SYS_VENDOR,
-				  "Micro Computer (HK) Tech Limited"),
-			DMI_MATCH(DMI_PRODUCT_NAME, "MS-A1"),
-		},
-	},
-	{
-		.ident = "Minisforum MS-02 Ultra",
-		.matches = {
-			DMI_MATCH(DMI_SYS_VENDOR,
-				  "Micro Computer (HK) Tech Limited"),
-			DMI_MATCH(DMI_PRODUCT_NAME, "MS-02-Ultra"),
-		},
-		.driver_data = MS_EC_HAS_I2EC,
-	},
-	{ }
-};
-MODULE_DEVICE_TABLE(dmi, ms_ec_dmi_table);
 
 static int __init ms_ec_init(void)
 {
+	const struct dmi_system_id *id = dmi_first_match(ms_ec_dmi);
 	int ret;
 
-	const struct dmi_system_id *id = dmi_first_match(ms_ec_dmi_table);
-
-	ms_ec_has_i2ec = id && id->driver_data == MS_EC_HAS_I2EC;
-	if (!id) {
-		if (!force) {
-			pr_info("not running on a supported Minisforum board; not loading\n");
-			return -ENODEV;
-		}
-		pr_warn("force=1: loading on unlisted hardware -- THIS MAY GLITCH KEYBOARD/EC\n");
+	if (id) {
+		ms_ec_board_found = id->driver_data;
+	} else if (force) {
+		ms_ec_board_found = &ms_ec_ms_a1;
+		pr_warn("force=1: no supported board found, using the MS-A1 layout\n");
+	} else {
+		pr_info("not a supported Minisforum board\n");
+		return -ENODEV;
 	}
 
 	ret = platform_driver_register(&ms_ec_driver);
 	if (ret)
 		return ret;
-
 	ms_ec_pdev = platform_device_register_simple(KBUILD_MODNAME, -1, NULL, 0);
 	if (IS_ERR(ms_ec_pdev)) {
 		platform_driver_unregister(&ms_ec_driver);
@@ -770,7 +489,8 @@ static void __exit ms_ec_exit(void)
 module_init(ms_ec_init);
 module_exit(ms_ec_exit);
 
-MODULE_AUTHOR("germinii");
-MODULE_DESCRIPTION("Minisforum MS-A1 / MS-02 Ultra embedded controller hwmon driver");
+MODULE_AUTHOR("Shell M. Shrader (synman)");
+MODULE_AUTHOR("germinii (msa1_ec, the original MS-A1 driver)");
+MODULE_DESCRIPTION("Minisforum MS-02 Ultra / MS-A1 embedded controller hwmon driver");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("0.3.0");
+MODULE_VERSION("1.0.0");

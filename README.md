@@ -1,12 +1,19 @@
-# minisforum-ms-ec: Minisforum MS-A1 and MS-02 Ultra EC hwmon driver
+# minisforum-ms-ec: Minisforum MS-02 Ultra and MS-A1 EC hwmon driver
 
-Fork of [Gitii/ms-a1-fan-controller](https://github.com/Gitii/ms-a1-fan-controller), extended to the
-**Minisforum MS-02 Ultra** (Intel Core Ultra 9 285HX). The module is renamed `ms_ec` (DKMS package `ms-ec`,
-hwmon name `ms_ec`) because it now serves more than one board. Everything below the MS-02 Ultra section is
-the upstream MS-A1 documentation with the new names; `docs/FINDINGS.md` is upstream's MS-A1 research, kept as is.
+A signed Linux kernel module (`ms_ec`, DKMS package `ms-ec`) that reads the fan tachs and temperatures of
+the **Minisforum MS-02 Ultra** and **MS-A1** embedded controllers through the standard `hwmon` ABI. It runs
+under Secure Boot with kernel lockdown.
 
-Maintainer of this fork: [synman](https://github.com/synman). Original MS-A1 driver: germinii
-([Gitii/ms-a1-fan-controller](https://github.com/Gitii/ms-a1-fan-controller)), GPL-2.0.
+Maintained by [synman](https://github.com/synman) (Shell M. Shrader, Shellware). GPL-2.0.
+
+## Credits
+
+- **Inspiration:** [msa1_ec](https://github.com/Gitii/ms-a1-fan-controller), the MS-A1 driver by germinii.
+  This project began as a fork of it. The MS-A1 sections below and `docs/FINDINGS.md` are germinii's work. Its `scan_cmds` sweep lives only in the original driver.
+- **EC command map:** JaxJiang reverse engineered the `0x6C`/`0x68` channel and its `0xDD`/`0xD5` reads
+  ([AIDA64 forum thread 16404][aida-thread], 2025-10-15).
+- **XRAM read method:** [crypt0nX/MS02UltraFanControl](https://github.com/crypt0nX/MS02UltraFanControl),
+  whose ITE I2EC path the driver performs in kernel space.
 
 ## MS-02 Ultra
 
@@ -20,22 +27,20 @@ chip, and the ACPI EC RAM window holds no tach bytes.
 |---|---|---|
 | `temp1` CPU | `0xDD` @ `0x20` | CPU temperature the EC's fan loop uses |
 | `temp2` Board | `0xDD` @ `0x21` | equals BIOS "System Temperature" (also ACPI EC RAM byte `0x12`) |
-| `fan1` | `0xD5` @ `0x18/0x19` | fan tach, rpm |
-| `fan2` | `0xD5` @ `0x16/0x17` | fan tach, rpm |
-| `fan3` | `0xD5` @ `0x14/0x15` | fan tach, rpm |
+| `temp3` Board 2 | ACPI EC RAM `0x13` (`ec_read`) | slow board thermistor, unnamed by BIOS and DSDT |
+| `fan1` CPU Fan | `0xD5` @ `0x18/0x19` | CPU fan tach, rpm |
+| `fan2` SYS Fan 1 | `0xD5` @ `0x16/0x17` | SYS Fan 1 tach, rpm |
+| `fan3` SYS Fan 2 | `0xD5` @ `0x14/0x15` | SYS Fan 2 tach, rpm |
 
 `0xD5` answers only offsets `0x14`-`0x19`; `0xDD` answers `0x20`-`0x22` (`0x22` reads 100, meaning
-unknown). Which physical fan (CPU, SYS1, SYS2 or PCIE header in BIOS) each tach belongs to is not mapped
-yet. As on the MS-A1 this driver only reads; fan curves are set in BIOS (Advanced > Hardware Monitor:
+unknown). The fan labels were matched against the BIOS Hardware Monitor. The PCIE fan header has no
+tach. As on the MS-A1 this driver only reads; fan curves are set in BIOS (Advanced > Hardware Monitor:
 FAN Mode, then per fan User Mode Auto / Manual Curve with 4 temperature and 4 PWM points, PWM 0-200 /
 Fixed PWM 0-200).
 
-Fan map on the MS-02 Ultra (matched against the BIOS Hardware Monitor): `fan1` = CPU fan, `fan2` = SYS Fan 1,
-`fan3` = SYS Fan 2. The PCIE fan header has no tach.
-
 ### XRAM window (MS-02 Ultra only, read-only)
 
-The MS-02 Ultra's EC is an ITE **IT5571** (Super I/O chip ID 0x5571 at port 0x4E). Since 0.3.0 the driver
+The MS-02 Ultra's EC is an ITE **IT5571** (Super I/O chip ID 0x5571 at port 0x4E). The driver
 reads any 256-byte window of the EC's XRAM through the ITE I2EC path (SIO 0x4E/0x4F, depth-2 registers
 0x10-0x12), the method from [crypt0nX/MS02UltraFanControl](https://github.com/crypt0nX/MS02UltraFanControl),
 done in kernel space because kernel lockdown blocks userspace `ioperm` under Secure Boot. It writes only the
@@ -56,8 +61,9 @@ What we have seen on BIOS 1.04 / EC 0.19:
 | `0x0428`-`0x042B` | firmware temperatures: CPU, board, CPU again, and one more (~42 C) |
 | `0x0590`-`0x05BF` | firmware fan-curve tables (temperature points and duty steps) |
 
-Which ADC channel feeds which temperature, and the physical place of ACPI EC RAM byte 0x13 (a slow board
-thermistor), are not known yet.
+Which ADC channel feeds which temperature is not known yet. ACPI EC RAM byte `0x13` (`temp3`) is a slow
+board thermistor: about 39 C idle and 47 C under load. The DSDT declares only `MSST` (`0x53`) and `CMDR`,
+`DBG0`-`DBG3` (`0x60`-`0x64`) in EC RAM, and no SSDT has an EC region, so ACPI gives it no name.
 
 ---
 
@@ -192,7 +198,6 @@ sudo mokutil --delete /var/lib/shim-signed/mok/ms-ec.der   # optional
 sudo modprobe ms_ec big_endian=1    # try if fan RPMs look wrong (~16k bogus)
 sudo modprobe ms_ec debug=1         # log every EC transaction (very noisy)
 sudo modprobe ms_ec force=1         # skip DMI check - DANGEROUS, see below
-sudo modprobe ms_ec allow_scan=1    # expose the scan_cmds discovery debugfs file
 ```
 
 | Param         | Default | Effect                                                                                 |
@@ -200,46 +205,20 @@ sudo modprobe ms_ec allow_scan=1    # expose the scan_cmds discovery debugfs fil
 | `big_endian`  | 0 (LE)  | RPM byte order (LSB-at-low-offset vs MSB-at-low-offset). Toggle if RPM looks wrong.    |
 | `debug`       | 0       | Verbose per-transaction `dev_info` logging.                                            |
 | `force`       | 0       | Bypass DMI gate. **Will write to 0x6C/0x68 on any system** - keep off on non-MS-A1.   |
-| `allow_scan`  | 0       | Expose `/sys/kernel/debug/ms_ec/scan_cmds`. See *Discovery aids* below.              |
+| `xram_base`   | 0x1900  | MS-02 Ultra only: start of the 256-byte window in debugfs `xram`. Writable in sysfs. |
 
 ## Discovery aids
 
-The module ships three debugfs files for reverse engineering the EC's command
-set (mainly useful while building out fan-control / Phase 6):
-
-| File         | Always present? | What it does                                                                 |
-|--------------|-----------------|------------------------------------------------------------------------------|
-| `dump_d5`    | yes             | 256-byte offset sweep using cmd `0xD5` (known fan-read).  Shows which offsets the fan command answers for. |
-| `dump_dd`    | yes             | 256-byte offset sweep using cmd `0xDD` (known temp-read).                    |
-| `scan_cmds`  | only when `allow_scan=1` | Sweeps ~45 candidate command bytes at a handful of known + exploratory offsets. Identifies which command bytes the EC ACKs.  |
+| File      | Boards        | What it does |
+|-----------|---------------|--------------|
+| `dump_d5` | all           | 256-offset sweep of cmd `0xD5`. Shows which offsets the fan command answers. |
+| `dump_dd` | all           | 256-offset sweep of cmd `0xDD`. |
+| `xram`    | MS-02 Ultra   | 256 bytes of EC XRAM from `xram_base`, read-only. |
 
 ```bash
-# Always-on dumps:
 sudo cat /sys/kernel/debug/ms_ec/dump_d5
 sudo cat /sys/kernel/debug/ms_ec/dump_dd
-
-# Command-byte sweep (requires opt-in, see safety notes below):
-sudo modprobe -r ms_ec
-sudo modprobe ms_ec allow_scan=1
-sudo cat /sys/kernel/debug/ms_ec/scan_cmds
 ```
-
-### `scan_cmds` safety
-
-The scanner only **reads** (cmd, offset, wait OBF, read data) — it never
-issues writes of unknown semantics. It additionally **hard-skips** these
-known-write/state-change ACPI EC opcodes:
-
-| Skipped | Why |
-|---------|-----|
-| `0x81`  | ACPI WR_EC — writes value byte to EC RAM |
-| `0x82`  | ACPI Burst Enable — changes EC mode |
-| `0x83`  | ACPI Burst Disable — changes EC mode |
-
-Even so, a "read" probe on an unknown firmware can have side effects if the
-EC interprets our `offset` byte differently. The scanner is therefore
-**off by default**.  Treat its output as a one-shot diagnostic, then unload
-and reload without `allow_scan=1` for normal operation.
 
 ## Verification
 
@@ -379,9 +358,8 @@ control (external microcontroller), see the
 - The DMI gate prevents accidental loading on other systems. Do not
   disable it (`force=1`) unless you're prepared to glitch that system's
   keyboard controller (the EC ports overlap the i8042 window).
-- `scan_cmds` (opt-in via `allow_scan=1`) probes unknown EC command bytes.
-  It only reads and hard-skips known-write ACPI commands, but treat it as a
-  diagnostic and reload without `allow_scan` for normal use.
+- The driver only reads. The XRAM reader writes only the Super I/O index and
+  address registers, never an EC data byte.
 
 ## License
 
