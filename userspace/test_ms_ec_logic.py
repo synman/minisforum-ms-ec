@@ -175,6 +175,7 @@ class Logic(unittest.TestCase):
         d.write("enable", 1, 1)
         ec.fail.add(0x31)
         self.assertEqual((d.write("enable", 1, 2), d.read("enable", 1)), (-ETIMEDOUT, 2))
+        self.assertEqual(d.warns[-1], f"pwm2: restoring the firmware value failed ({-ETIMEDOUT})")
         ec, d = mk(FakeEC(fans=(255, 70, 80)))
         self.assertEqual((d.write("enable", 1, 1), ec.log), (-EIO, []))
     def test_verify_ms_is_runtime_and_clamped(self):
