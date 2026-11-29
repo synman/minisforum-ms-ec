@@ -4,6 +4,7 @@ import json
 import os
 
 DEFAULT_PATH = "/etc/boardctl/config.json"
+TICK_CAP_S = 5.0  # a budget key is put back within one tick, so the tick is capped: at most 5 s
 DEFAULTS = {
     "tick_s": 1.0,
     "refresh_s": 5.0,
@@ -38,7 +39,7 @@ def _all(v, pred):
 
 
 CHECKS = {
-    "tick_s": lambda v: _is_num(v) and v >= 0.01,
+    "tick_s": lambda v: _is_num(v) and 0.01 <= v <= TICK_CAP_S,
     "refresh_s": lambda v: _is_num(v) and v >= 0,
     "plugins_dir": lambda v: isinstance(v, str),
     "plugins": lambda v: _all(v, lambda x: isinstance(x, dict)),
@@ -74,6 +75,9 @@ def load(path):
         raise ConfigError("unknown key(s): " + ", ".join(unknown))
     cfg = defaults()
     cfg.update(raw)
+    if _is_num(cfg["tick_s"]) and cfg["tick_s"] > TICK_CAP_S:
+        raise ConfigError(f"tick_s {cfg['tick_s']} is above the {TICK_CAP_S:g} s cap: "
+                          "a budget key is put back within one tick")
     for key, ok in CHECKS.items():
         if not ok(cfg[key]):
             raise ConfigError(f"bad value for {key}")

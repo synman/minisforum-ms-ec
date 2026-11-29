@@ -11,7 +11,7 @@ import re
 import threading
 import time
 
-from userspace.boardctl.plugin import Actuator, Plugin
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
 
 HWMON = "sys/class/hwmon"
 PARAMS = "sys/module/ms_ec/parameters"
@@ -212,7 +212,7 @@ class EcPlugin(Plugin):
     def claim(self, actuator_id):
         with open(os.path.join(self._p(PARAMS), "allow_write")) as f:
             if f.read().strip() != "Y":
-                raise RuntimeError("ms_ec allow_write is off")
+                raise OwnerActive("ms_ec allow_write is off: set the allow_write parameter to Y to let boardctl claim it")
         with open(self._pwm(actuator_id, "_enable"), "w") as f:
             f.write("1")
 

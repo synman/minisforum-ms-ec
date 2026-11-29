@@ -19,6 +19,7 @@ import unittest
 
 from . import api as api_mod
 from . import budget as budget_mod
+from . import config as config_mod
 from . import core as core_mod
 from .core import Core, Refused
 from .plugins.cpu_power import CpuPowerPlugin
@@ -1371,6 +1372,113 @@ class RealBudgetTests(unittest.TestCase):
         self.assertEqual(core.status()["budget"]["state"], "inactive")
         self.assertEqual(states[-1], {B: 90, A: 90, P1: 90, P2: 105})
         self.assertEqual([s for s in states if not budget_mod.budget_ok(s)], [])
+
+
+LATE_SPEC = {"name": "late"}
+LATE_BODY = '''
+from userspace.boardctl.plugin import OwnerActive
+
+
+class Late(Plugin):
+    """Its table is empty for the first two reads; its claim can wait on a precondition; its temp feeds trips."""
+    default_enabled = True
+
+    def __init__(self):
+        self.name = SPEC["name"]
+        self.calls = 0
+        self.attempts = {"read": 0}
+        self.wait = False
+        self.temp = 40
+
+    def actuators(self):
+        self.calls += 1
+        if self.calls <= 2:
+            return []
+        return [Actuator("x", "pct", 0, 100, "full")]
+
+    def read(self):
+        self.attempts["read"] += 1
+        return {"temp": self.temp}
+
+    def floor(self, aid, readings):
+        return 10 if readings.get(self.name + "/temp") is not None else None
+
+    def claim(self, aid):
+        if self.wait:
+            raise OwnerActive("ms_ec allow_write is off: a precondition that can come true later")
+
+    def write(self, aid, value):
+        pass
+
+    def release(self, aid):
+        pass
+
+
+PLUGIN = Late()
+'''
+
+
+class BootReadinessTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boot")  # short path: AF_UNIX sockets have a length cap
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.pdir = os.path.join(self.tmp, "plugins")
+        folder = os.path.join(self.pdir, "late")
+        os.makedirs(folder)
+        put(os.path.join(folder, "__init__.py"), HEADER + "SPEC = " + repr(LATE_SPEC) + "\n" + LATE_BODY)
+        self.path = os.path.join(self.tmp, "config.json")
+        put(self.path, json.dumps({"plugins_dir": self.pdir, "journal": os.path.join(self.tmp, "journal.jsonl"),
+                                   "socket": os.path.join(self.tmp, "b.sock"), "tick_s": 0.05, "refresh_s": 5.0,
+                                   "manage": ["late/x"], "trips": {"late/temp": 90}}))
+        self.core = Core(self.path)
+        self.plug = self.core.plugins["late"]
+        self.now = [0.0]
+        self.core.clock = lambda: self.now[0]
+
+    def test_a_waiting_claim_is_still_read_each_tick_and_feeds_trips_and_floors(self):
+        self.plug.wait = True
+        self.core.tick()
+        self.now[0] = 31.0
+        self.core.tick()  # the table was empty and is re-read 30 s on, and the keys appear
+        self.assertEqual(self.core.floors, {"late/x": 10})
+        self.assertEqual(self.core.claims, {})  # the claim waits on its precondition
+        self.assertEqual(self.core.status()["plugins"]["late"]["state"], "running")
+        self.now[0] = 62.0
+        self.plug.temp = 95
+        self.core.tick()
+        self.assertTrue(self.core.tripped)  # the waiting plugin's temp still feeds the trip
+        self.assertEqual(self.plug.attempts["read"], 3)  # read on every tick
+
+    def test_an_empty_table_is_reread_at_most_every_30_seconds_and_the_change_journaled_once(self):
+        self.core.tick()  # t=0: the table is still empty and is re-read
+        self.now[0] = 10.0
+        self.core.tick()  # within 30 s: no re-read
+        self.assertEqual(self.plug.calls, 2)
+        self.now[0] = 31.0
+        self.core.tick()  # the keys appear: picked up and claimed
+        self.assertEqual(set(self.core.claims), {"late/x"})
+        self.now[0] = 40.0
+        self.core.tick()
+        self.assertEqual(self.plug.calls, 3)
+        with open(os.path.join(self.tmp, "journal.jsonl")) as handle:
+            rows = [json.loads(line) for line in handle]
+        self.assertEqual(len([r for r in rows if "actuator table changed" in r.get("reason", "")]), 1)
+
+    def test_tick_s_above_five_seconds_is_refused_naming_the_cap(self):
+        path = os.path.join(self.tmp, "cap.json")
+        put(path, json.dumps({"tick_s": 6}))
+        with self.assertRaisesRegex(config_mod.ConfigError, "5 s cap"):
+            config_mod.load(path)
+        put(path, json.dumps({"tick_s": 5}))
+        self.assertEqual(config_mod.load(path)["tick_s"], 5)
+
+    def test_service_unit_waits_for_the_nvidia_and_module_units(self):
+        unit = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "packaging", "boardctl.service")
+        with open(unit) as handle:
+            lines = handle.read().splitlines()
+        for want in ("After=nvidia-persistenced.service systemd-modules-load.service",
+                     "Wants=nvidia-persistenced.service", "Restart=on-failure", "RestartSec=5"):
+            self.assertIn(want, lines)
 
 
 if __name__ == "__main__":

@@ -2,12 +2,15 @@
 # (systemctl enable boardctl) needs the operator's word.
 [Unit]
 Description=boardctl board management center
+After=nvidia-persistenced.service systemd-modules-load.service
+Wants=nvidia-persistenced.service
 
 [Service]
 Type=simple
 WorkingDirectory=/opt/boardctl
 ExecStart=/usr/bin/python3 -m userspace.boardctl.core --config /etc/boardctl/config.json
 Restart=on-failure
+RestartSec=5
 KillSignal=SIGTERM
 TimeoutStopSec=20
 RuntimeDirectory=boardctl

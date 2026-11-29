@@ -415,7 +415,7 @@ Run it from the repo root: `python3 -m userspace.boardctl.core --config /etc/boa
 **Plugin contract** (`plugin.py`). A plugin is a directory `<plugins_dir>/<name>/` whose `__init__.py` defines `PLUGIN`, a `Plugin` subclass with `name`, `default_enabled` and overridable `actuators()`, `read()`, `floor()`, `claim()`, `write()`, `release()` and `enabled()`. A directory whose import raises is skipped, with the error text shown in `status`. Adding a plugin needs no change to any core file.
 
 **Config** (`config.py`). Reloaded when the file changes, checked every tick, and validated as a whole. An invalid file keeps the previous config and is journaled. Keys:
-- `tick_s`, `refresh_s`: tick period and the maximum time between repeated writes of an unchanged value.
+- `tick_s`, `refresh_s`: tick period (at most 5 s, the cap is refused by name) and the maximum time between repeated writes of an unchanged value. A budget key that drifts from its last write is put back within one tick, so at most 5 s.
 - `plugins_dir`, `plugins`: the plugin directory, and per-plugin dicts; `plugins.<name>.enabled` is that plugin's own switch.
 - `manage`: the actuator keys (`<plugin>/<id>`) the core may claim.
 - `targets`: requested value per key. `inputs`: reading keys that must be present, else the key goes to its safe action.
@@ -440,6 +440,8 @@ Run it from the repo root: `python3 -m userspace.boardctl.core --config /etc/boa
 - Releasing any budget key releases the group in one pass, decreases first. A failed budget release stops that pass and freezes the group: the failed key stays claimed and is retried each tick, and nothing else moves until it releases. A budget key never falls back to `max` on a failed release.
 - An owning service that is still active (`ultra-powerguard.service` for the power limits) is not a fault. The claim raises `OwnerActive`, nothing is claimed, the reason is journaled once, and the claim retries each tick. A plugin's optional `prior(aid)` gives the prior it will restore across restarts; the budget uses it when it is not None.
 - Drift: a budget key that reads more than 1 W away from its last write is put back in the next tick whatever `refresh_s` says, and the decrease or increase is judged from the reading. A split that no longer passes the budget once the card minimums are applied is refused: the last passing split stays, or nothing is claimed when none ever passed.
+
+**Boot readiness.** A precondition that can come true later is a retry, not a fault: a claim that raises `OwnerActive` (an active owner service, or `ms_ec` `allow_write` off) claims nothing this tick and is retried, while the plugin keeps being read, so its temps still feed trips and floors. A running plugin whose actuator table is empty, or lacks a key the config manages, is re-read at most once every 30 s; a change in its table is journaled once. `packaging/boardctl.service` orders after `nvidia-persistenced.service` and `systemd-modules-load.service`, wants `nvidia-persistenced.service`, and restarts on failure after 5 s. It is still installed disabled.
 
 **API** (`api.py`). Newline-delimited JSON over the Unix socket `/run/boardctl/boardctl.sock`. The socket is mode 0660 and, when `write_group` exists, owned by that group. Replies are `{"ok": true, ...}` or `{"ok": false, "error": "..."}`.
 - Read, open to any peer: `{"op":"status"}`, `{"op":"list"}`, `{"op":"get","key":"<plugin>/<id>"}`.

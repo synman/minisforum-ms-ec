@@ -16,6 +16,7 @@ from . import plugin as plugin_mod
 
 _FAIL = object()   # a plugin call raised; that plugin is now faulted
 _UNSET = object()  # config not read yet
+TABLE_RETRY_S = 30.0  # a running plugin whose table is short of a managed key is re-read at most this often
 GROUP = budget_mod.KEYS  # the packet power budget: managed, claimed and released as one group
 
 
@@ -59,6 +60,7 @@ class Core:
         self._reloaded = False   # the config changed since the budget confs were last read
         self._frozen = set()     # budget keys whose release failed: the group is frozen until they release
         self._handed_back = False  # a trip released the group; cleared when the group is claimed again
+        self._table_read = {}  # plugin name -> when its actuator table was last re-read
         self._reload()
 
     # ----- journal and plugin plumbing -------------------------------------
@@ -101,6 +103,26 @@ class Core:
         except Exception as exc:
             self._fault(name, exc)
             return _FAIL
+
+    def _refresh_tables(self):
+        """A running plugin whose table lacks a key the config manages is re-read at most once every TABLE_RETRY_S
+        seconds, so hardware that appears after start is picked up with no edit to the config. A plugin with no
+        managed key missing, such as a read-only one with an empty table, is never re-read."""
+        manage = set(self.cfg["manage"])
+        now = self.clock()
+        for name in sorted(self.plugins):
+            if self.state.get(name) != "running":
+                continue
+            table = self.acts.get(name, {})
+            missing = [k for k in manage if _split(k)[0] == name and _split(k)[1] not in table]
+            last = self._table_read.get(name)
+            if not missing or (last is not None and now - last < TABLE_RETRY_S):
+                continue
+            self._table_read[name] = now
+            before = set(table)
+            if self._load_acts(name) and set(self.acts[name]) != before:
+                self._journal("plugin", name=name, new=sorted(self.acts[name]), reason="actuator table changed",
+                              source="core")
 
     def _claim_one(self, name, aid):
         """Claim one key. An owner that is still active is not a fault: the claim waits and is retried next tick."""
@@ -211,6 +233,7 @@ class Core:
             self._reload()
             readings = self._read_all()
             self.readings = readings
+            self._refresh_tables()
             self._update_trip(readings)
             self.floors = {}
             self._read_floors(readings)

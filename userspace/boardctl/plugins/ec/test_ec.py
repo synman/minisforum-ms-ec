@@ -414,8 +414,9 @@ class EcTests(unittest.TestCase):
 
     def test_claim_refused_when_allow_write_off(self):
         t = self.tree()
+        from userspace.boardctl.plugin import OwnerActive
         t.put("sys/module/ms_ec/parameters/allow_write", "N\n")
-        with self.assertRaisesRegex(RuntimeError, "ms_ec allow_write is off"):
+        with self.assertRaisesRegex(OwnerActive, "allow_write"):
             t.plugin().claim("pwm1")
         self.assertEqual(t.get("sys/class/hwmon/hwmon7/pwm1_enable"), "2")
 
