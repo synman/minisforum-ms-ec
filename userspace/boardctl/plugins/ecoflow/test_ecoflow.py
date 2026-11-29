@@ -163,6 +163,14 @@ class EcoFlowTests(unittest.TestCase):
         self.plugin.refresh()
         return self.plugin.read()
 
+    def test_the_fetch_thread_starts_on_the_first_read_not_on_the_table(self):
+        p = EcoFlowPlugin(root=self.root, token=lambda: TOKEN, transport=self.fake, clock=self.clock, threaded=True)
+        self.addCleanup(p.stop)
+        p.actuators()  # the core reads every plugin's table, an off plugin's too
+        self.assertIsNone(p._thread)  # so an off plugin never polls the server
+        p.read()
+        self.assertIsNotNone(p._thread)
+
     def tick(self, core):
         self.plugin.refresh()
         core.tick()

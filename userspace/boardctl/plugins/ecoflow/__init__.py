@@ -241,7 +241,6 @@ class EcoFlowPlugin(Plugin):
         self._claimed = set()  # the keys this plugin holds: only these partners may be moved
 
     def actuators(self):
-        self._ensure_thread()
         return [Actuator(aid, unit, lo, hi, "handback", untargeted="hold", below=BELOW.get(aid, ""))
                 for aid, (lo, hi, unit) in SPEC.items()]
 
@@ -293,6 +292,7 @@ class EcoFlowPlugin(Plugin):
         return (dev, age) if age <= STALE_S else (None, age)
 
     def read(self):
+        self._ensure_thread()  # started by the first read, so a plugin that is off never polls the server
         dev, age = self._cached()
         out = {"online": 0, "age_s": None if age is None else round(age, 1)}
         if dev is None:
