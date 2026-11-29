@@ -259,6 +259,29 @@ class NvmlGpuTests(unittest.TestCase):
                 writes += 1
         self.assertGreater(writes, 0)
 
+    def write_boot(self, boot, doc):
+        proc = os.path.join(self.root, "proc", "sys", "kernel", "random")
+        os.makedirs(proc, exist_ok=True)
+        with open(os.path.join(proc, "boot_id"), "w") as f:
+            f.write(boot)
+        path = os.path.join(self.root, "var", "lib", "boardctl", "nvml-gpu-saved.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(doc, f)
+
+    def test_a_saved_prior_from_another_boot_is_dropped(self):
+        self.write_boot("boot-now", {"_boot_id": "boot-before", "blackwell_power_limit_w": 70})
+        plugin = self.plugin(FakeNvml(fake_cards()))
+        plugin.claim("blackwell_power_limit_w")
+        self.assertEqual(self.saved()["blackwell_power_limit_w"], 100)  # the hardware value, not the stale prior of a gone boot
+        self.assertEqual(self.saved()["_boot_id"], "boot-now")
+
+    def test_a_saved_prior_from_the_same_boot_is_kept(self):
+        self.write_boot("boot-now", {"_boot_id": "boot-now", "blackwell_power_limit_w": 70})
+        plugin = self.plugin(FakeNvml(fake_cards()))
+        plugin.claim("blackwell_power_limit_w")
+        self.assertEqual(self.saved()["blackwell_power_limit_w"], 70)
+
 
 if __name__ == "__main__":
     unittest.main()

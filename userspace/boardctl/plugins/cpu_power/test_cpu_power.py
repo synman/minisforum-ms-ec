@@ -263,6 +263,29 @@ class CpuPowerTests(unittest.TestCase):
         p.write("pl1_w", 120)  # above the unclaimed PL2 at 110: PL1 yields to it
         self.assertEqual((limit(self.root, "pl1_w"), limit(self.root, "pl2_w")), (110, 110))
 
+    def write_boot(self, boot, doc):
+        proc = os.path.join(self.root, "proc", "sys", "kernel", "random")
+        os.makedirs(proc, exist_ok=True)
+        with open(os.path.join(proc, "boot_id"), "w") as f:
+            f.write(boot)
+        path = os.path.join(self.root, "var", "lib", "boardctl", "cpu-power-saved.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(doc, f)
+
+    def test_a_saved_prior_from_another_boot_is_dropped(self):
+        self.write_boot("boot-now", {"_boot_id": "boot-before", "pl1_w": 70})
+        p = fake(self.root)
+        p.claim("pl1_w")
+        self.assertEqual(saved(self.root)["pl1_w"], 90)  # the hardware value, not the stale prior of a gone boot
+        self.assertEqual(saved(self.root)["_boot_id"], "boot-now")
+
+    def test_a_saved_prior_from_the_same_boot_is_kept(self):
+        self.write_boot("boot-now", {"_boot_id": "boot-now", "pl1_w": 70})
+        p = fake(self.root)
+        p.claim("pl1_w")
+        self.assertEqual(saved(self.root)["pl1_w"], 70)
+
 
 if __name__ == "__main__":
     unittest.main()

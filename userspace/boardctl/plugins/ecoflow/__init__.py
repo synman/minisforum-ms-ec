@@ -7,21 +7,18 @@ switches, ecoflow_get_quotas for xboost (mppt.cfgAcXboost), quiet_mode (mppt.bee
 (mppt.cfgChgWatts) and car_input_current_ma (mppt.dcChgCurrent). Mapping read from the server's riversettings.go and
 delta3settings.go: the DELTA 3 uses the RIVER 2 rows.
 
-Threading: a daemon thread refreshes both calls every POLL_S seconds with a READ_TIMEOUT_S timeout per request. read()
-only returns the last good result and makes no call; it goes None after STALE_S. write and release call the server
-directly with a WRITE_TIMEOUT_S timeout. An unreachable or offline device is OwnerActive, a retry, never a fault.
+Threading: a daemon thread refreshes both calls every POLL_S seconds with a READ_TIMEOUT_S timeout per request, and a
+second daemon thread sends the set calls. read() only returns the last good result and makes no call; it goes None after
+STALE_S. write and release plan their set calls, queue them for the send thread and return at once; each set has a
+WRITE_TIMEOUT_S timeout. A failed or timed-out set leaves its key unconfirmed: the next write of that key raises
+OwnerActive naming the failure and queues the set again. An unreachable or offline device is OwnerActive, never a fault.
 
-Pairs: the low side yields. A discharge write is clamped to reserve - 5 and a reserve write to max charge. A claimed
-partner may be moved to keep the pair; an unclaimed partner is never moved. Release restores the prior the same way,
-moving a claimed partner up or down when the prior needs it, and that partner's own release restores its prior after.
-
-A backup_reserve_soc write turns the device's energy management on. Release does not turn it off.
-
-ac_output has floor 1, not the setting's 0: the DELTA 3 1500 feeds the Ultra, whose AC sockets power the Ultra itself,
-so boardctl never switches them off.
+Saved priors persist across boots, unlike the other plugins: the DELTA 3 keeps its settings through a reboot, so an
+entry is never dropped on a boot.
 """
 import json
 import os
+import queue
 import sys
 import threading
 import time
@@ -34,7 +31,7 @@ SN = "D361ZAH59GCE1104"
 URL = "https://ecoflow.shellware.com/mcp"
 PROTOCOL = "2025-06-18"
 READ_TIMEOUT_S = 10   # the refresh thread: up to four requests a refresh
-WRITE_TIMEOUT_S = 5   # write and release run on the board's tick path
+WRITE_TIMEOUT_S = 15  # a live release measured 4.6 s; a timeout is retried as OwnerActive
 POLL_S = 15           # the cloud is slow and rate-limited: one refresh at most this often
 STALE_S = 120         # a last good result older than this reads None
 VAULT_PATH = "/opt/node-vault-mcp/services"
@@ -149,7 +146,8 @@ class McpClient:
         try:
             return self.transport(URL, headers, json.dumps(payload).encode(), timeout)
         except Exception as exc:  # the exception text is not repeated: it may hold request details
-            raise McpError(f"ecoflow-mcp unreachable ({type(exc).__name__})") from None
+            reason = "timed out" if "timed out" in str(exc) else type(exc).__name__
+            raise McpError(f"ecoflow-mcp unreachable ({reason})") from None
 
     def _initialize(self, bearer, timeout):
         self.session = None
@@ -232,13 +230,17 @@ class EcoFlowPlugin(Plugin):
         self.reader = McpClient(token, transport)  # the refresh thread's own session
         self.writer = McpClient(token, transport)  # the tick path's own session: write and release
         self._threaded = threaded
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop = threading.Event()
         self._thread = None
         self._dev = None      # the last good device record, every setting's live value merged in
         self._fetched = None  # clock time of the last good refresh
         self._saved = {}
         self._claimed = set()  # the keys this plugin holds: only these partners may be moved
+        self._sends = queue.Queue()  # ("set", key, target, token) or ("done", aid, keys), in order
+        self._latest = {}  # key -> the token of its newest queued set; an older one is dropped unsent
+        self._intent = {}  # key -> the target queued or sent but not yet confirmed
+        self._failed = {}  # key -> (target, failure) of a set that did not land
 
     def actuators(self):
         return [Actuator(aid, unit, lo, hi, "handback", untargeted="hold", below=BELOW.get(aid, ""))
@@ -251,6 +253,8 @@ class EcoFlowPlugin(Plugin):
             if self._thread is None:
                 self._thread = threading.Thread(target=self._loop, name="ecoflow-refresh", daemon=True)
                 self._thread.start()
+                self._sender = threading.Thread(target=self._send_loop, name="ecoflow-send", daemon=True)
+                self._sender.start()
 
     def _loop(self):
         while True:
@@ -260,6 +264,7 @@ class EcoFlowPlugin(Plugin):
 
     def stop(self):
         self._stop.set()
+        self._sends.put(None)
 
     def refresh(self):
         """One status and one quota fetch, both or neither. A failure keeps the last good result, which goes stale."""
@@ -332,37 +337,118 @@ class EcoFlowPlugin(Plugin):
     def prior(self, aid):
         return self._saved.get(aid)
 
+    def _fresh_cache(self):
+        dev, _ = self._cached()
+        if dev is None or not _fresh(dev):
+            raise OwnerActive(f"ecoflow device {SN} is offline or its data is stale")
+        return dev
+
+    def _view(self, dev, key):
+        """The value a key will hold: its newest queued or sent target, else the last confirmed reading."""
+        with self._lock:
+            if key in self._intent:
+                return self._intent[key]
+        return _num(dev.get(key))
+
     def write(self, aid, value):
-        self._move(aid, _coerce(aid, value), releasing=False)
+        """Plan the writes and queue them for the send thread; returns at once."""
+        dev = self._fresh_cache()
+        self._queue(self._plan(aid, _coerce(aid, value), False, dev), dev)
 
     def release(self, aid):
+        """Queue the prior's writes; the entry and the claim go only once every write is confirmed."""
         saved = self._load()
         if aid not in saved:
             raise RuntimeError(f"no saved value for {aid}")
-        self._move(aid, _coerce(aid, saved[aid]), releasing=True)
-        self._claimed.discard(aid)
-        del saved[aid]
-        self._saved = saved
-        self._store(saved)
+        dev = self._fresh_cache()
+        plan = self._plan(aid, _coerce(aid, saved[aid]), True, dev)
+        self._queue(plan, dev, done=(aid, [k for k, _ in plan]))
 
-    def _move(self, aid, value, releasing):
-        """Send the writes for one request. An unreachable or offline device is an owner's absence: OwnerActive."""
+    def _queue(self, plan, dev, done=None):
+        """Queue the writes that differ from the view. A key whose last set failed is queued again and the call raises
+        OwnerActive naming that failure: the core retries, and the retry plans from the requeued value."""
+        with self._lock:
+            failed = [(k, *self._failed.pop(k)) for k, _ in plan if k in self._failed]
+        if failed:
+            for key, target, _ in failed:
+                self._enqueue(key, target)
+            self._kick()
+            key, target, text = failed[0]
+            raise OwnerActive(f"ecoflow set {key} = {target} failed ({text}); queued again")
+        for key, target in plan:
+            if self._view(dev, key) != target:
+                self._enqueue(key, target)
+        if done is not None:
+            self._sends.put(("done", done[0], done[1]))
+        self._kick()
+
+    def _kick(self):
+        if self._threaded:
+            self._ensure_thread()
+        else:
+            self._drain()
+
+    def _enqueue(self, key, target):
+        token = object()
+        with self._lock:
+            self._latest[key] = token
+            self._intent[key] = target
+        self._sends.put(("set", key, target, token))
+
+    def _send_loop(self):
+        while True:
+            item = self._sends.get()
+            if item is None:
+                return
+            self._run(item)
+
+    def _drain(self):
+        """Send everything queued, in order, on the calling thread: the mode without threads, which the tests use."""
+        while True:
+            try:
+                item = self._sends.get_nowait()
+            except queue.Empty:
+                return
+            if item is None:
+                return
+            self._run(item)
+
+    def _run(self, item):
+        if item[0] == "done":
+            self._finish(item[1], item[2])
+            return
+        _, key, target, token = item
+        with self._lock:
+            if self._latest.get(key) is not token:
+                return  # a later write of this key replaced it before it was sent
         try:
-            dev, _ = self._cached()
-            if dev is None or not _fresh(dev):
-                raise OwnerActive(f"ecoflow device {SN} is offline or its data is stale")
-            for key, target in self._plan(aid, value, releasing, dev):
-                if _num(dev.get(key)) == target:
-                    continue
-                result = self.writer.call("ecoflow_set_delta3_setting",
-                                          {"sn": SN, "setting": key, "value": target, "confirmed": True},
-                                          timeout=WRITE_TIMEOUT_S)
-                if result.get("confirmed") is not True:
-                    raise RuntimeError(f"{key} = {target} was not confirmed by the device")
-                with self._lock:
-                    dev[key] = target
+            result = self.writer.call("ecoflow_set_delta3_setting",
+                                      {"sn": SN, "setting": key, "value": target, "confirmed": True},
+                                      timeout=WRITE_TIMEOUT_S)
+            if result.get("confirmed") is not True:
+                raise McpError("the device did not confirm the value")
         except McpError as exc:
-            raise OwnerActive(str(exc)) from None
+            with self._lock:
+                if self._latest.get(key) is token:
+                    self._intent.pop(key, None)
+                    self._failed[key] = (target, str(exc))
+            return
+        with self._lock:
+            if self._latest.get(key) is token:
+                self._intent.pop(key, None)
+                if self._dev is not None:
+                    self._dev[key] = target
+
+    def _finish(self, aid, keys):
+        """Every write of a release is confirmed: remove its entry and its claim. A failed write leaves both."""
+        with self._lock:
+            if any(k in self._failed for k in keys):
+                return
+        saved = self._load()
+        saved.pop(aid, None)
+        self._store(saved)
+        self._saved = saved
+        self._claimed.discard(aid)
 
     def _plan(self, aid, value, releasing, dev):
         """The (setting, value) writes for one request, in an order that keeps the pair consistent: downs first in
@@ -370,7 +456,7 @@ class EcoFlowPlugin(Plugin):
         An unclaimed partner is never moved, and the requested key yields to it."""
         if aid not in PAIR:
             return [(aid, value)]
-        cur = {k: _num(dev.get(k)) for k in PAIR}
+        cur = {k: self._view(dev, k) for k in PAIR}
         if any(v is None for v in cur.values()):
             raise RuntimeError("no current reading of the discharge, reserve and charge limits")
         new = dict(cur)

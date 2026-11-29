@@ -335,6 +335,29 @@ class CpuFreqTests(unittest.TestCase):
         p.write("max_perf_pct", 10)  # below the unclaimed min: max yields to it
         self.assertEqual((pstate(self.root, "max_perf_pct"), pstate(self.root, "min_perf_pct")), (14, 14))
 
+    def write_boot(self, boot, doc):
+        proc = os.path.join(self.root, "proc", "sys", "kernel", "random")
+        os.makedirs(proc, exist_ok=True)
+        with open(os.path.join(proc, "boot_id"), "w") as f:
+            f.write(boot)
+        path = os.path.join(self.root, "var", "lib", "boardctl", "cpu-freq-saved.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(doc, f)
+
+    def test_a_saved_prior_from_another_boot_is_dropped(self):
+        self.write_boot("boot-now", {"_boot_id": "boot-before", "max_perf_pct": 70})
+        p = fake(self.root)
+        p.claim("max_perf_pct")
+        self.assertEqual(saved(self.root)["max_perf_pct"], 100)  # the hardware value, not the stale prior of a gone boot
+        self.assertEqual(saved(self.root)["_boot_id"], "boot-now")
+
+    def test_a_saved_prior_from_the_same_boot_is_kept(self):
+        self.write_boot("boot-now", {"_boot_id": "boot-now", "max_perf_pct": 70})
+        p = fake(self.root)
+        p.claim("max_perf_pct")
+        self.assertEqual(saved(self.root)["max_perf_pct"], 70)
+
 
 if __name__ == "__main__":
     unittest.main()

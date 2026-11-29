@@ -43,6 +43,29 @@ def _partner(aid):
     return None, False
 
 
+BOOT_ID = os.path.join("proc", "sys", "kernel", "random", "boot_id")
+BOOT_KEY = "_boot_id"  # a saved file records the boot it was written in; a prior from another boot names a gone state
+
+
+def _boot_id(root):
+    try:
+        with open(os.path.join(root, BOOT_ID)) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _stamped(root, saved):
+    boot = _boot_id(root)
+    return saved if boot is None else {**saved, BOOT_KEY: boot}
+
+
+def _checked(root, doc):
+    boot = _boot_id(root)
+    if boot is not None and doc.get(BOOT_KEY) != boot:
+        return {}, True
+    return {k: v for k, v in doc.items() if k != BOOT_KEY}, False
+
 class CpuFreqPlugin(Plugin):
     name = "cpu-freq"
 
@@ -127,16 +150,20 @@ class CpuFreqPlugin(Plugin):
     def _load(self):
         try:
             with open(self._path(SAVED)) as f:
-                return json.load(f)
+                doc = json.load(f)
         except FileNotFoundError:
             return {}
+        saved, stale = _checked(self.root, doc)
+        if stale:
+            self._store(saved)
+        return saved
 
     def _store(self, saved):
         path = self._path(SAVED)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump(saved, f)
+            json.dump(_stamped(self.root, saved), f)
         os.replace(tmp, path)
 
     def claim(self, aid):

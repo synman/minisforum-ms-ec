@@ -159,6 +159,12 @@ class EcoFlowTests(unittest.TestCase):
         return EcoFlowPlugin(root=root, token=lambda: token, transport=transport or self.fake, clock=self.clock,
                              threaded=False)
 
+    def wait_for(self, predicate):
+        deadline = time.monotonic() + 10
+        while not predicate() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(predicate())
+
     def refresh_read(self):
         self.plugin.refresh()
         return self.plugin.read()
@@ -329,12 +335,13 @@ class EcoFlowTests(unittest.TestCase):
         self.plugin.write(MAX, 100)
         self.assertEqual(self.fake.set_calls, [])
 
-    def test_unconfirmed_reply_stays_a_fault_not_an_owner_absence(self):
+    def test_unconfirmed_reply_is_retried_as_owner_active_not_a_fault(self):
         self.refresh_read()
         self.fake.confirm = False
-        with self.assertRaises(RuntimeError) as refused:
+        self.plugin.write("xboost", 0)  # sent, not confirmed: the write does not raise
+        with self.assertRaises(OwnerActive) as refused:
             self.plugin.write("xboost", 0)
-        self.assertNotIsInstance(refused.exception, OwnerActive)
+        self.assertIn("did not confirm", str(refused.exception))
 
     def test_charge_watts_and_car_current_round_to_allowed_steps(self):
         self.refresh_read()
@@ -382,12 +389,13 @@ class EcoFlowTests(unittest.TestCase):
 
     # ----- unreachable or offline device is an owner's absence -------------
 
-    def test_write_with_unreachable_device_raises_owner_active_and_sends_nothing(self):
+    def test_write_with_unreachable_device_fails_on_the_send_and_surfaces_on_the_next_write(self):
         self.refresh_read()
         self.fake.status_code = 500
-        self.clock.advance(20)
-        with self.assertRaises(OwnerActive):
-            self.plugin.write("xboost", 0)
+        self.plugin.write("xboost", 0)  # sent and failed: the write does not wait for the send
+        with self.assertRaises(OwnerActive) as refused:
+            self.plugin.write("xboost", 0)  # the failure surfaces here and the set is queued again
+        self.assertIn("refused (HTTP 500)", str(refused.exception))
         self.assertEqual(self.fake.set_calls, [])
 
     def test_write_with_offline_device_raises_owner_active_and_sends_nothing(self):
@@ -400,17 +408,20 @@ class EcoFlowTests(unittest.TestCase):
         self.assertIn(SN, str(refused.exception))
         self.assertEqual(self.fake.set_calls, [])
 
-    def test_release_with_unreachable_device_raises_owner_active_and_keeps_prior(self):
+    def test_release_with_unreachable_device_keeps_the_entry_until_confirmed(self):
         self.refresh_read()
         self.plugin.claim(MAX)
         self.plugin.write(MAX, 90)
         self.fake.status_code = 500
-        self.clock.advance(20)
-        with self.assertRaises(OwnerActive):
-            self.plugin.release(MAX)
+        self.plugin.release(MAX)  # queued; the send fails, so nothing is removed
         self.assertEqual(self.load_saved(), {MAX: 100})
-
-    # ----- claim, release, prior -------------------------------------------
+        self.assertIn(MAX, self.plugin._claimed)
+        self.fake.status_code = None
+        with self.assertRaises(OwnerActive):
+            self.plugin.release(MAX)  # the failure surfaces and the set is queued again
+        self.plugin.release(MAX)
+        self.assertEqual(self.load_saved(), {})
+        self.assertEqual(self.fake.value(MAX), 100)
 
     def test_claim_without_token_raises_owner_active_and_sends_nothing(self):
         """Held redundantly: claim's own no-token check refuses, and McpClient.call's no-bearer check refuses the same
@@ -541,7 +552,7 @@ class EcoFlowTests(unittest.TestCase):
         writes = [r["timeout"] for r in self.fake.requests
                   if r["method"] == "tools/call" and r["params"]["name"] == "ecoflow_set_delta3_setting"]
         self.assertEqual(set(reads), {10})
-        self.assertEqual(set(writes), {5})
+        self.assertEqual(set(writes), {15})
 
     def test_release_in_sorted_order_restores_every_prior_through_a_claimed_partner(self):
         self.refresh_read()
@@ -570,6 +581,52 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (55, 55))
         self.assertFalse(self.sets(MAX))
 
+    def gated_plugin(self):
+        """A plugin whose set calls block on a gate: the first set holds the send thread until the gate opens."""
+        gate = threading.Event()
+        fake = self.fake
+
+        def slow_set(url, headers, body, timeout):
+            if json.loads(body.decode()).get("params", {}).get("name") == "ecoflow_set_delta3_setting":
+                gate.wait(10)
+            return fake(url, headers, body, timeout)
+
+        plugin = EcoFlowPlugin(root=self.root, token=lambda: TOKEN, transport=slow_set, clock=self.clock)
+        self.addCleanup(plugin.stop)
+        self.addCleanup(gate.set)
+        self.wait_for(lambda: plugin.read()[MAX] is not None)  # the first read starts the threads
+        return plugin, gate
+
+    def test_write_queues_and_returns_while_the_send_is_blocked(self):
+        plugin, gate = self.gated_plugin()
+        started = time.monotonic()
+        plugin.write("xboost", 0)  # its send blocks on the gate
+        plugin.write(MAX, 90)      # queued behind it
+        self.assertLess(time.monotonic() - started, 1.0)
+        gate.set()
+        self.wait_for(lambda: self.fake.value(MAX) == 90)
+
+    def test_a_queued_write_replaced_by_a_later_write_of_its_key_is_dropped(self):
+        plugin, gate = self.gated_plugin()
+        plugin.write("xboost", 0)  # blocks in its send
+        plugin.write(MAX, 90)
+        plugin.write(MAX, 80)  # replaces the queued 90, which is never sent
+        gate.set()
+        self.wait_for(lambda: self.fake.value(MAX) == 80)
+        self.assertEqual([c["value"] for c in self.sets(MAX)], [80])
+
+    def test_a_timed_out_set_is_retried_as_owner_active(self):
+        def timing_out(url, headers, body, timeout):
+            if json.loads(body.decode()).get("params", {}).get("name") == "ecoflow_set_delta3_setting":
+                raise TimeoutError("timed out")
+            return self.fake(url, headers, body, timeout)
+
+        plugin = self.make(self.root, transport=timing_out)
+        plugin.refresh()
+        plugin.write("xboost", 0)
+        with self.assertRaises(OwnerActive) as refused:
+            plugin.write("xboost", 0)
+        self.assertIn("timed out", str(refused.exception))
 
 if __name__ == "__main__":
     unittest.main()

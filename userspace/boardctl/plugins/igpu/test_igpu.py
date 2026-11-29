@@ -252,6 +252,27 @@ class IgpuTests(unittest.TestCase):
         self.plugin.write("rps_min_mhz", 1500)  # crosses the unclaimed max: min yields to it
         self.assertEqual((self.value("rps_min_freq_mhz"), self.value("rps_max_freq_mhz")), (1000, 1000))
 
+    def write_boot(self, boot, doc):
+        proc = os.path.join(self.root, "proc", "sys", "kernel", "random")
+        os.makedirs(proc, exist_ok=True)
+        with open(os.path.join(proc, "boot_id"), "w") as f:
+            f.write(boot)
+        path = os.path.join(self.root, "var", "lib", "boardctl", "igpu-saved.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(doc, f)
+
+    def test_a_saved_prior_from_another_boot_is_dropped(self):
+        self.write_boot("boot-now", {"_boot_id": "boot-before", "rps_max_mhz": 1500})
+        self.plugin.claim("rps_max_mhz")
+        self.assertEqual(self.saved()["rps_max_mhz"], 2100)  # the hardware value, not the stale prior of a gone boot
+        self.assertEqual(self.saved()["_boot_id"], "boot-now")
+
+    def test_a_saved_prior_from_the_same_boot_is_kept(self):
+        self.write_boot("boot-now", {"_boot_id": "boot-now", "rps_max_mhz": 1500})
+        self.plugin.claim("rps_max_mhz")
+        self.assertEqual(self.saved()["rps_max_mhz"], 1500)
+
 
 if __name__ == "__main__":
     unittest.main()
