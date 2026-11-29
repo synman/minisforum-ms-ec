@@ -7,6 +7,7 @@ owns these, so no claim is refused. All hand back to firmware on fallback.
 import json
 import os
 import re
+import time
 
 from userspace.boardctl.plugin import Actuator, Plugin
 
@@ -16,6 +17,7 @@ SAVED = "run/boardctl/cpu-freq-saved.json"
 PSTATE_IDS = ("max_perf_pct", "min_perf_pct", "no_turbo")
 POLICY_ID = re.compile(r"policy(\d+)_(max|min)_mhz$")
 POLICY_DIR = re.compile(r"policy(\d+)$")
+READBACK_TRIES, READBACK_WAIT_S = 50, 0.01  # cpufreq applies a scaling limit through a work item, not at once
 
 
 def _num(path):
@@ -44,8 +46,9 @@ def _partner(aid):
 class CpuFreqPlugin(Plugin):
     name = "cpu-freq"
 
-    def __init__(self, root="/"):
+    def __init__(self, root="/", sleep=time.sleep):
         self.root = root
+        self._sleep = sleep
         self._prior = {}  # memory copy of the saved prior values, by actuator id
 
     def _path(self, rel):
@@ -155,7 +158,11 @@ class CpuFreqPlugin(Plugin):
     def _set(self, aid, value):
         path, per_unit = self._file(aid)
         _put(path, str(value * per_unit))
-        back = self._get(aid)
+        for _ in range(READBACK_TRIES):
+            back = self._get(aid)
+            if back is not None and abs(back - value) <= 1:
+                return
+            self._sleep(READBACK_WAIT_S)
         if back is None or abs(back - value) > 1:
             raise RuntimeError(f"{aid} reads back {back} after writing {value}")
 

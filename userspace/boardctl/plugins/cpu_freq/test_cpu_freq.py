@@ -264,6 +264,29 @@ class CpuFreqTests(unittest.TestCase):
                         self.assertTrue(low <= event["new"] <= high, event)
         self.assertGreaterEqual(writes, 100)
 
+    def test_readback_waits_for_a_late_cpufreq_update(self):
+        sleeps = []
+        p = CpuFreqPlugin(root=self.root, sleep=sleeps.append)
+        real, stale = p._get, {"left": 3}
+
+        def late(aid):  # the live kernel shows the old limit for a moment after the write
+            if aid == "policy0_max_mhz" and stale["left"]:
+                stale["left"] -= 1
+                return 5500
+            return real(aid)
+        p.claim("policy0_max_mhz")
+        p._get = late
+        p.write("policy0_max_mhz", 4000)
+        self.assertEqual(real("policy0_max_mhz"), 4000)
+        self.assertEqual(len(sleeps), 3)
+
+    def test_readback_that_never_lands_still_raises(self):
+        sleeps = []
+        p = CpuFreqPlugin(root=self.root, sleep=sleeps.append)
+        p._get = lambda aid: 5500 if aid == "policy0_max_mhz" else 800
+        with self.assertRaisesRegex(RuntimeError, "reads back 5500"):
+            p.write("policy0_max_mhz", 4000)
+        self.assertGreater(len(sleeps), 0)
 
 if __name__ == "__main__":
     unittest.main()

@@ -194,7 +194,7 @@ class NvmlGpuTests(unittest.TestCase):
         core.plugins["nvml-gpu"] = self.plugin(fake)
         core.plugin_enable("nvml-gpu", True, "test")
         core.tick()
-        self.assertEqual(fake.calls, [("lock", ADA, 210, 3000)])  # never locked at the idle clock
+        self.assertEqual(fake.calls, [("reset", ADA)])  # holding the unlocked max never sets a lock
 
     def test_claim_refused_while_powerguard_active(self):
         plugin = self.plugin(FakeNvml(fake_cards()), active=("ultra-powerguard.service",))

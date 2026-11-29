@@ -3,7 +3,7 @@
 Per card (prefix blackwell_ or ada_): power_limit_w, locked_gfx_max_mhz, gfx_offset_mhz, mem_offset_mhz.
 Each actuator is listed only when NVML states its bounds, and its floor is that minimum. power_limit_w is owned by
 ultra-powerguard.service, so claim refuses while it runs. NVML has no getter for a locked clock, so
-locked_gfx_max_mhz reads the current graphics clock, and release resets the lock. Saved prior values live in
+locked_gfx_max_mhz reads the last lock written, else the unlocked max; writing the max or releasing resets the lock. Saved prior values live in
 memory and in run/boardctl/nvml-gpu-saved.json under root.
 """
 import ctypes
@@ -201,7 +201,12 @@ class NvmlGpuPlugin(Plugin):
         uuid, kind = _split(aid)
         api = self._api()
         if kind == "locked_gfx_max_mhz":
-            api.set_locked_clocks(uuid, self._limits(aid)[0], value)
+            lo, hi = self._limits(aid)
+            if value >= hi:  # the unlocked state: a lock at the list max would cap the card's offset boost
+                api.reset_locked_clocks(uuid)
+                self._locked.pop(aid, None)
+                return
+            api.set_locked_clocks(uuid, lo, value)
             self._locked[aid] = value
             return
         if kind == "power_limit_w":
