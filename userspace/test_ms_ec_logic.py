@@ -75,6 +75,8 @@ class Driver:
             return 0
         ret = self.put(ch, self.orig[ch], restore=True)
         self.manual[ch] = False
+        if ret:
+            self.warns.append(f"pwm{ch + 1}: restoring the firmware value failed ({ret})")
         return ret
     def drive(self, ch, v):
         ret = self.put(ch, [v] * 4) or self.verify(ch, v)

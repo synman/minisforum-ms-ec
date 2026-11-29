@@ -412,6 +412,8 @@ static int ms_ec_release(struct ms_ec *ec, int ch)
 		return 0;
 	ret = ms_ec_put(ec, ch, c->orig, true);
 	c->manual = false;
+	if (ret)
+		dev_warn(ec->dev, "pwm%d: restoring the firmware value failed (%d)\n", ch + 1, ret);
 	return ret;
 }
 
