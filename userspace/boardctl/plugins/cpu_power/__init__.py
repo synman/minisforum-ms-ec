@@ -8,6 +8,7 @@ import os
 import subprocess
 
 from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
+from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 RAPL = "sys/class/powercap/intel-rapl:0"
 OWNER = "ultra-powerguard.service"
@@ -36,29 +37,6 @@ def _put(path, text):
     with open(path, "w") as f:
         f.write(text)
 
-
-BOOT_ID = os.path.join("proc", "sys", "kernel", "random", "boot_id")
-BOOT_KEY = "_boot_id"  # a saved file records the boot it was written in; a prior from another boot names a gone state
-
-
-def _boot_id(root):
-    try:
-        with open(os.path.join(root, BOOT_ID)) as f:
-            return f.read().strip()
-    except OSError:
-        return None
-
-
-def _stamped(root, saved):
-    boot = _boot_id(root)
-    return saved if boot is None else {**saved, BOOT_KEY: boot}
-
-
-def _checked(root, doc):
-    boot = _boot_id(root)
-    if boot is not None and doc.get(BOOT_KEY) != boot:
-        return {}, True
-    return {k: v for k, v in doc.items() if k != BOOT_KEY}, False
 
 class CpuPowerPlugin(Plugin):
     name = "cpu-power"

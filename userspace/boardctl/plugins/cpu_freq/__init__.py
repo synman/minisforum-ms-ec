@@ -10,6 +10,7 @@ import re
 import time
 
 from userspace.boardctl.plugin import Actuator, Plugin
+from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 PSTATE = "sys/devices/system/cpu/intel_pstate"
 POLICIES = "sys/devices/system/cpu/cpufreq"
@@ -42,29 +43,6 @@ def _partner(aid):
         return f"policy{m.group(1)}_{'min' if m.group(2) == 'max' else 'max'}_mhz", m.group(2) == "min"
     return None, False
 
-
-BOOT_ID = os.path.join("proc", "sys", "kernel", "random", "boot_id")
-BOOT_KEY = "_boot_id"  # a saved file records the boot it was written in; a prior from another boot names a gone state
-
-
-def _boot_id(root):
-    try:
-        with open(os.path.join(root, BOOT_ID)) as f:
-            return f.read().strip()
-    except OSError:
-        return None
-
-
-def _stamped(root, saved):
-    boot = _boot_id(root)
-    return saved if boot is None else {**saved, BOOT_KEY: boot}
-
-
-def _checked(root, doc):
-    boot = _boot_id(root)
-    if boot is not None and doc.get(BOOT_KEY) != boot:
-        return {}, True
-    return {k: v for k, v in doc.items() if k != BOOT_KEY}, False
 
 class CpuFreqPlugin(Plugin):
     name = "cpu-freq"

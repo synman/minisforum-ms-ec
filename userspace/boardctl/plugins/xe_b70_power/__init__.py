@@ -12,6 +12,7 @@ import json
 import os
 
 from userspace.boardctl.plugin import Actuator, Plugin
+from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 PCI_NAME = "0000:89:00.0"
 UNITS = {"gt_min_mhz": "MHz", "gt_max_mhz": "MHz", "power_cap_w": "W"}
@@ -51,29 +52,6 @@ def _device(root):
             return dev
     return None
 
-
-BOOT_ID = os.path.join("proc", "sys", "kernel", "random", "boot_id")
-BOOT_KEY = "_boot_id"  # a saved file records the boot it was written in; a prior from another boot names a gone state
-
-
-def _boot_id(root):
-    try:
-        with open(os.path.join(root, BOOT_ID)) as f:
-            return f.read().strip()
-    except OSError:
-        return None
-
-
-def _stamped(root, saved):
-    boot = _boot_id(root)
-    return saved if boot is None else {**saved, BOOT_KEY: boot}
-
-
-def _checked(root, doc):
-    boot = _boot_id(root)
-    if boot is not None and doc.get(BOOT_KEY) != boot:
-        return {}, True
-    return {k: v for k, v in doc.items() if k != BOOT_KEY}, False
 
 class XeB70PowerPlugin(Plugin):
     name = "xe-b70-power"

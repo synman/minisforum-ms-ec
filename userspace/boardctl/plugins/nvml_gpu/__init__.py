@@ -12,6 +12,7 @@ import os
 import subprocess
 
 from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
+from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 CARDS = {"blackwell_": "GPU-3e3d4d5f-96df-5440-d10d-92e8d160445c",
          "ada_": "GPU-f7d122fd-87e6-685d-cc1a-0bea2b70b169"}
@@ -43,29 +44,6 @@ def _try(fn, *args):
 def _service_active(unit):
     return subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
 
-
-BOOT_ID = os.path.join("proc", "sys", "kernel", "random", "boot_id")
-BOOT_KEY = "_boot_id"  # a saved file records the boot it was written in; a prior from another boot names a gone state
-
-
-def _boot_id(root):
-    try:
-        with open(os.path.join(root, BOOT_ID)) as f:
-            return f.read().strip()
-    except OSError:
-        return None
-
-
-def _stamped(root, saved):
-    boot = _boot_id(root)
-    return saved if boot is None else {**saved, BOOT_KEY: boot}
-
-
-def _checked(root, doc):
-    boot = _boot_id(root)
-    if boot is not None and doc.get(BOOT_KEY) != boot:
-        return {}, True
-    return {k: v for k, v in doc.items() if k != BOOT_KEY}, False
 
 class _CtypesNvml:
     """NVML over ctypes. The library loads on first use, so importing this module never fails.
