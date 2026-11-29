@@ -1,6 +1,8 @@
 """Tests for the watchdog plugin: keys, timeleft presence, unreadable files, allowlisted opens, no /dev."""
 import builtins
 import errno
+import importlib.util
+import io
 import json
 import os
 import re
@@ -16,6 +18,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_SRC = os.path.join(HERE, "__init__.py")
 ALLOWED = (r"sys/class/watchdog/watchdog\d+/(identity|timeout|timeleft|state)",)
 FORBIDDEN_IMPORT = re.compile(r"^\s*(?:from\s+\.|from\s+\S*plugins\.|import\s+\S*plugins\.)", re.M)
+ANCHOR = "        base = os.path.join(self.root, WATCHDOG)\n"  # planted probes go in read(), right after this
+WRITE_PLANT = '        with open(os.path.join(base, "watchdog0", "state"), "w"):\n            pass\n'
+DEV_PLANT = '        _text("/dev/null")\n'
 
 
 def source():
@@ -51,16 +56,18 @@ class WatchdogTests(unittest.TestCase):
     def read(self):
         return WatchdogPlugin(root=self.root).read()
 
-    def record_opens(self):
+    def record_opens(self, plugin=None):
         opened = []
         real = builtins.open
 
         def recorder(path, mode="r", *args, **kwargs):
             opened.append((str(path), mode))
+            if str(path).startswith("/dev"):
+                return io.StringIO("")  # a /dev path never reaches a real device node
             return real(path, mode, *args, **kwargs)
 
         with mock.patch("builtins.open", side_effect=recorder):
-            self.read()
+            (plugin or WatchdogPlugin(root=self.root)).read()
         return opened
 
     def test_keys_and_units(self):
@@ -93,14 +100,32 @@ class WatchdogTests(unittest.TestCase):
         self.assertIsNone(got["watchdog.iTCO_wdt.active"])
         self.assertEqual(got["watchdog.iTCO_wdt.timeout_s"], 30)
 
-    def test_opens_only_allowlisted_paths(self):
-        opened = self.record_opens()
+    def assert_opens_allowed(self, opened):
         self.assertTrue(opened)
         for path, mode in opened:
             rel = os.path.relpath(path, self.root)
             self.assertFalse(path.startswith("/dev"), path)
             self.assertEqual(mode, "r", path)
             self.assertTrue(any(re.fullmatch(p, rel) for p in ALLOWED), rel)
+
+    def planted_opens(self, src):  # the planted module's read(), under the same recorder
+        path = os.path.join(self.root, "planted_watchdog.py")
+        write(path, src)
+        spec = importlib.util.spec_from_file_location("planted_watchdog", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return self.record_opens(module.WatchdogPlugin(root=self.root))
+
+    def test_opens_only_allowlisted_paths(self):
+        self.assert_opens_allowed(self.record_opens())
+
+    def test_planted_write_or_dev_open_goes_red(self):
+        for plant in (WRITE_PLANT, DEV_PLANT):
+            with self.subTest(plant=plant):
+                planted = source().replace(ANCHOR, ANCHOR + plant)
+                self.assertIn(plant, planted)
+                with self.assertRaises(AssertionError):
+                    self.assert_opens_allowed(self.planted_opens(planted))
 
     def test_values_are_numbers_or_none(self):
         plugins = os.path.join(self.root, "plugins", "watchdog")

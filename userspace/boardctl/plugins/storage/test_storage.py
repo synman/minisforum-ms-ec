@@ -1,5 +1,7 @@
 """Tests for the storage plugin: NVMe SMART keys, off-path refresh, parse rules, serial privacy."""
 import builtins
+import importlib.util
+import io
 import json
 import os
 import re
@@ -17,6 +19,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_SRC = os.path.join(HERE, "__init__.py")
 ALLOWED = (r"sys/class/nvme/nvme\d+/(model|serial)",)
 FORBIDDEN_IMPORT = re.compile(r"^\s*(?:from\s+\.|from\s+\S*plugins\.|import\s+\S*plugins\.)", re.M)
+ANCHOR = "    def read(self):\n        self._ensure_thread()\n"  # planted probes go in read(), right after this
+WRITE_PLANT = "        with open(os.path.join(self.root, NVME, 'nvme0', 'model'), 'w'):\n            pass\n"
+DEV_PLANT = "        _text('/dev/null')\n"
 MODEL = "KINGSTON OM8PGP41024N-A0"
 SERIAL = {"nvme0": "S5K0NX7QWERTY1ABCD", "nvme1": "S5K0NX7QWERTY2WXYZ"}
 PFX0 = "nvme.KINGSTON_OM8PGP41024N-A0_ABCD."
@@ -134,6 +139,8 @@ class StorageTests(unittest.TestCase):
 
         def recorder(path, mode="r", *args, **kwargs):
             opened.append((str(path), mode))
+            if str(path).startswith("/dev"):
+                return io.StringIO("")  # a /dev path never reaches a real device node
             return real(path, mode, *args, **kwargs)
 
         with mock.patch("builtins.open", side_effect=recorder):
@@ -167,21 +174,40 @@ class StorageTests(unittest.TestCase):
         self.assertIn("nvme.nvme0_ABCD.temp_c", got)  # the model falls back to the controller name
         self.assertEqual(got["nvme.nvme0_ABCD.temp_c"], 28)
 
-    def test_opens_only_allowlisted_paths(self):
-        run = FakeNvme(self.replies)
-        plugin = self.plugin(run)
-        opened = self.record_opens(plugin)
+    def assert_opens_allowed(self, opened):
         self.assertTrue(opened)
         for path, mode in opened:
             rel = os.path.relpath(path, self.root)
             self.assertFalse(path.startswith("/dev"), path)
             self.assertEqual(mode, "r", path)
             self.assertTrue(any(re.fullmatch(p, rel) for p in ALLOWED), rel)
+
+    def planted_opens(self, src):  # the planted module's read(), under the same recorder
+        path = os.path.join(self.root, "planted_storage.py")
+        write(path, src)
+        spec = importlib.util.spec_from_file_location("planted_storage", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return self.record_opens(module.StoragePlugin(root=self.root, run=FakeNvme(self.replies),
+                                                      clock=lambda: self.t))
+
+    def test_opens_only_allowlisted_paths(self):
+        run = FakeNvme(self.replies)
+        plugin = self.plugin(run)
+        self.assert_opens_allowed(self.record_opens(plugin))
         self.assertTrue(run.calls)
         for argv in run.calls:
             self.assertEqual(argv[:2], ["nvme", "smart-log"])
             self.assertIn("-o", argv)
             self.assertIn("json", argv)
+
+    def test_planted_write_or_dev_open_goes_red(self):
+        for plant in (WRITE_PLANT, DEV_PLANT):
+            with self.subTest(plant=plant):
+                planted = source().replace(ANCHOR, ANCHOR + plant)
+                self.assertIn(plant, planted)
+                with self.assertRaises(AssertionError):
+                    self.assert_opens_allowed(self.planted_opens(planted))
 
     def test_values_are_numbers_or_none(self):
         plugins = os.path.join(self.root, "plugins", "storage")
@@ -207,6 +233,27 @@ class StorageTests(unittest.TestCase):
         src = source()
         self.assertIsNone(FORBIDDEN_IMPORT.search(src))
         self.assertIsNotNone(FORBIDDEN_IMPORT.search(src + "\nfrom ..nic import PLUGIN\n"))
+
+    def test_stale_smart_reads_none(self):
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        calls = []
+
+        def run(argv):
+            calls.append(argv)
+            if len(calls) <= 2:  # the first refresh answers both controllers
+                return self.replies[argv[2].rsplit("/", 1)[-1]]
+            gate.wait(10)  # then the nvme child hangs for good
+            return 1, ""
+
+        plugin = StoragePlugin(root=self.root, run=run, clock=lambda: self.t, interval_s=60)
+        plugin._refresh_due()  # t=0: good data for both controllers
+        self.t = 60.0
+        self.assertEqual(plugin.read()[PFX0 + "temp_c"], 28)  # 60 s old: live; the next refresh hangs
+        self.t = 121.0
+        got = plugin.read()  # 121 s old, over 2 x 60 s: None, not the last good values
+        self.assertTrue(got)
+        self.assertTrue(all(v is None for v in got.values()))
 
     def test_read_never_blocks_on_nvme(self):
         gate = threading.Event()

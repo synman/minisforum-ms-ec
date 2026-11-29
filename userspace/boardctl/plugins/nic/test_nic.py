@@ -1,6 +1,8 @@
 """Tests for the nic plugin: keys and units, device-link filter, unreadable files, allowlisted opens."""
 import builtins
 import errno
+import importlib.util
+import io
 import json
 import os
 import re
@@ -16,6 +18,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_SRC = os.path.join(HERE, "__init__.py")
 ALLOWED = (r"sys/class/net/[^/]+/(speed|carrier|operstate|statistics/(rx|tx)_bytes)",)
 FORBIDDEN_IMPORT = re.compile(r"^\s*(?:from\s+\.|from\s+\S*plugins\.|import\s+\S*plugins\.)", re.M)
+ANCHOR = "        base = os.path.join(self.root, NET)\n"  # planted probes go in read(), right after this
+WRITE_PLANT = '        with open(os.path.join(base, "eth0", "carrier"), "w"):\n            pass\n'
+DEV_PLANT = '        _text("/dev/null")\n'
 
 
 def source():
@@ -53,16 +58,18 @@ class NicTests(unittest.TestCase):
         write(os.path.join(base, "statistics", "rx_bytes"), rx + "\n")
         write(os.path.join(base, "statistics", "tx_bytes"), tx + "\n")
 
-    def record_opens(self):
+    def record_opens(self, plugin=None):
         opened = []
         real = builtins.open
 
         def recorder(path, mode="r", *args, **kwargs):
             opened.append((str(path), mode))
+            if str(path).startswith("/dev"):
+                return io.StringIO("")  # a /dev path never reaches a real device node
             return real(path, mode, *args, **kwargs)
 
         with mock.patch("builtins.open", side_effect=recorder):
-            NicPlugin(root=self.root).read()
+            (plugin or NicPlugin(root=self.root)).read()
         return opened
 
     def test_keys_and_units(self):
@@ -96,14 +103,32 @@ class NicTests(unittest.TestCase):
         self.assertIsNone(got["nic.eth0.up"])
         self.assertEqual(got["nic.eth0.rx_bytes"], 12345)
 
-    def test_opens_only_allowlisted_paths(self):
-        opened = self.record_opens()
+    def assert_opens_allowed(self, opened):
         self.assertTrue(opened)
         for path, mode in opened:
             rel = os.path.relpath(path, self.root)
             self.assertFalse(path.startswith("/dev"), path)
             self.assertEqual(mode, "r", path)
             self.assertTrue(any(re.fullmatch(p, rel) for p in ALLOWED), rel)
+
+    def planted_opens(self, src):  # the planted module's read(), under the same recorder
+        path = os.path.join(self.root, "planted_nic.py")
+        write(path, src)
+        spec = importlib.util.spec_from_file_location("planted_nic", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return self.record_opens(module.NicPlugin(root=self.root))
+
+    def test_opens_only_allowlisted_paths(self):
+        self.assert_opens_allowed(self.record_opens())
+
+    def test_planted_write_or_dev_open_goes_red(self):
+        for plant in (WRITE_PLANT, DEV_PLANT):
+            with self.subTest(plant=plant):
+                planted = source().replace(ANCHOR, ANCHOR + plant)
+                self.assertIn(plant, planted)
+                with self.assertRaises(AssertionError):
+                    self.assert_opens_allowed(self.planted_opens(planted))
 
     def test_values_are_numbers_or_none(self):
         plugins = os.path.join(self.root, "plugins", "nic")

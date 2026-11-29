@@ -3,8 +3,9 @@
 Read-only. It opens only the RAPL name, energy_uj and max_energy_range_uj files, cpufreq
 scaling_cur_freq, the two thermal_throttle counters and the three intel_pstate knobs, and writes nothing.
 Keys that are None by design: every rapl.<domain>.power_w on the first read after start, on a
-non-positive time step and while the energy file is unreadable. Such keys must never be used as a
-trips or inputs key.
+non-positive time step, while the energy file is unreadable, above 1000 W, and when a counter reset
+would read as a wrap (a delta over half the zone's max_energy_range_uj). Such keys must never be used
+as a trips or inputs key.
 """
 import os
 import re
@@ -20,6 +21,7 @@ RAPL_ZONE = re.compile(r"^intel-rapl:\d+(:\d+)?$")
 POLICY = re.compile(r"^policy\d+$")
 CPU_DIR = re.compile(r"^cpu\d+$")
 PSTATE_KEYS = ("max_perf_pct", "min_perf_pct", "no_turbo")
+MAX_POWER_W = 1000.0  # above this, a delta is a counter reset or a bad sample, not a power
 
 
 # Read helpers are copied from hwmon_ro, not shared: a shared module would couple plugins that must turn off alone.
@@ -93,11 +95,16 @@ class CpuPlugin(Plugin):
         if now <= then:
             return None
         delta = energy - before
-        if delta < 0 and wrap is not None:
+        if delta < 0:
+            if wrap is None:
+                return None
             delta += wrap  # the counter wrapped once since the previous read
         if delta < 0:
             return None
-        return delta / 1e6 / (now - then)
+        if wrap is not None and delta > wrap / 2:
+            return None  # a counter reset reads as a wrap of nearly a full range, not as a power
+        power = delta / 1e6 / (now - then)
+        return power if power <= MAX_POWER_W else None
 
     def _freq(self, out):
         base = self._p(CPUFREQ)

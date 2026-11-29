@@ -1,6 +1,7 @@
 """Tests for the cpu plugin: keys and units, unreadable files, allowlisted opens, power from energy."""
 import builtins
 import errno
+import importlib.util
 import io
 import json
 import os
@@ -22,6 +23,9 @@ ALLOWED = (
     r"sys/devices/system/cpu/intel_pstate/(max_perf_pct|min_perf_pct|no_turbo)",
 )
 FORBIDDEN_IMPORT = re.compile(r"^\s*(?:from\s+\.|from\s+\S*plugins\.|import\s+\S*plugins\.)", re.M)
+ANCHOR = "        self._throttle(out)\n"  # planted probes go in read(), right after this line
+WRITE_PLANT = '        with open(os.path.join(self._p(PSTATE), "no_turbo"), "w"):\n            pass\n'
+DEV_PLANT = '        _text("/dev/null")\n'
 
 
 def source():
@@ -70,16 +74,18 @@ class CpuTests(unittest.TestCase):
     def set_energy(self, zone, energy):
         write(self.p("sys/class/powercap", zone, "energy_uj"), f"{energy}\n")
 
-    def record_opens(self):
+    def record_opens(self, plugin=None):
         opened = []
         real = builtins.open
 
         def recorder(path, mode="r", *args, **kwargs):
             opened.append((str(path), mode))
+            if str(path).startswith("/dev"):
+                return io.StringIO("")  # a /dev path never reaches a real device node
             return real(path, mode, *args, **kwargs)
 
         with mock.patch("builtins.open", side_effect=recorder):
-            self.plugin.read()
+            (plugin or self.plugin).read()
         return opened
 
     def test_keys_and_units(self):
@@ -109,14 +115,32 @@ class CpuTests(unittest.TestCase):
         self.assertIsNone(got["freq.policy1.cur_mhz"])
         self.assertEqual(got["freq.policy0.cur_mhz"], 2400.0)
 
-    def test_opens_only_allowlisted_paths(self):
-        opened = self.record_opens()
+    def assert_opens_allowed(self, opened):
         self.assertTrue(opened)
         for path, mode in opened:
             rel = os.path.relpath(path, self.root)
             self.assertFalse(path.startswith("/dev"), path)
             self.assertEqual(mode, "r", path)
             self.assertTrue(any(re.fullmatch(p, rel) for p in ALLOWED), rel)
+
+    def planted_opens(self, src):  # the planted module's read(), under the same recorder
+        path = os.path.join(self.root, "planted_cpu.py")
+        write(path, src)
+        spec = importlib.util.spec_from_file_location("planted_cpu", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return self.record_opens(module.CpuPlugin(root=self.root, clock=lambda: self.t))
+
+    def test_opens_only_allowlisted_paths(self):
+        self.assert_opens_allowed(self.record_opens())
+
+    def test_planted_write_or_dev_open_goes_red(self):
+        for plant in (WRITE_PLANT, DEV_PLANT):
+            with self.subTest(plant=plant):
+                planted = source().replace(ANCHOR, ANCHOR + plant)
+                self.assertIn(plant, planted)
+                with self.assertRaises(AssertionError):
+                    self.assert_opens_allowed(self.planted_opens(planted))
 
     def test_values_are_numbers_or_none(self):
         plugins = self.p("plugins", "cpu")
@@ -156,6 +180,36 @@ class CpuTests(unittest.TestCase):
         self.set_energy("intel-rapl:0", 100_000_000)  # wrapped: 200 J over 2 s
         got = self.plugin.read()
         self.assertAlmostEqual(got["rapl.package-0.power_w"], 100.0)
+
+    def test_reset_is_not_read_as_wrap(self):
+        self.rapl("intel-rapl:0", "package-0", 500_000_000, max_uj=1_000_000_000)
+        self.plugin.read()
+        self.t = 2.0
+        self.set_energy("intel-rapl:0", 400_000_000)  # a reset: the wrap fix gives 900 J, over half the range
+        self.assertIsNone(self.plugin.read()["rapl.package-0.power_w"])
+        self.t = 4.0
+        self.set_energy("intel-rapl:0", 600_000_000)  # the next sane read: 200 J over 2 s
+        self.assertAlmostEqual(self.plugin.read()["rapl.package-0.power_w"], 100.0)
+
+    def test_power_over_1000w_reads_none(self):
+        self.plugin.read()  # zone range is 2**40 here, so no wrap is involved
+        self.t = 1.0
+        self.set_energy("intel-rapl:0", 2_500_000_000)  # 1500 J in 1 s
+        self.assertIsNone(self.plugin.read()["rapl.package-0.power_w"])
+        self.t = 2.0
+        self.set_energy("intel-rapl:0", 3_400_000_000)  # 900 J in 1 s: under the cap
+        self.assertAlmostEqual(self.plugin.read()["rapl.package-0.power_w"], 900.0)
+
+    def test_two_zones_use_own_range(self):
+        self.rapl("intel-rapl:0", "package-0", 900_000_000, max_uj=1_000_000_000)
+        self.rapl("intel-rapl:0:1", "core", 1_900_000_000, max_uj=2_000_000_000)
+        self.plugin.read()
+        self.t = 2.0
+        self.set_energy("intel-rapl:0", 100_000_000)  # wraps at 1e9: 200 J over 2 s
+        self.set_energy("intel-rapl:0:1", 300_000_000)  # wraps at 2e9: 400 J over 2 s
+        got = self.plugin.read()
+        self.assertAlmostEqual(got["rapl.package-0.power_w"], 100.0)
+        self.assertAlmostEqual(got["rapl.core.power_w"], 200.0)
 
     def test_power_none_on_first_read(self):
         got = self.plugin.read()

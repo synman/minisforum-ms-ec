@@ -4,7 +4,8 @@ Read-only. The only command run is `nvme smart-log /dev/<nvmeN> -o json`, at mos
 controller per interval, on a plugin thread. The only files opened are each controller's model and
 serial; the serial is read to build a key and is never exposed.
 Keys that are None by design: every nvme.* SMART key before the first refresh completes, and every
-SMART key of a controller whose last refresh failed (rc != 0, timeout, bad JSON, no nvme binary).
+SMART key of a controller whose last refresh failed (rc != 0, timeout, bad JSON, no nvme binary), and
+every SMART key of a controller whose last good data is older than 2 x interval_s (a hung nvme child).
 temp_sensor1_c and temp_sensor2_c are None when the drive does not report that sensor. Such keys
 must never be used as a trips or inputs key.
 """
@@ -103,8 +104,9 @@ class StoragePlugin(Plugin):
         except Exception:
             rc, out = None, ""
         fields = _parse(out) if rc == 0 else None
+        stamp = self.clock()
         with self.lock:
-            self.smart[ctrl] = fields
+            self.smart[ctrl] = (fields, stamp)
 
     def _refresh_due(self):
         now = self.clock()
@@ -134,10 +136,14 @@ class StoragePlugin(Plugin):
         self._ensure_thread()
         with self.lock:
             smart = dict(self.smart)
+        now = self.clock()
         out = {}
         for ctrl in self._controllers():
             ident = self._ident(ctrl)
-            fields = smart.get(ctrl) or {}
+            fields, stamp = smart.get(ctrl) or (None, None)
+            if stamp is None or now - stamp > 2 * self.interval_s:
+                fields = None  # stale: a hung nvme child must not keep showing its last good values
+            fields = fields or {}
             for field in FIELDS:
                 out[f"nvme.{ident}.{field}"] = fields.get(field)
         return out
