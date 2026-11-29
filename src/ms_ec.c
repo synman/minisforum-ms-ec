@@ -167,6 +167,7 @@ MODULE_PARM_DESC(watchdog_s, "Seconds, 5-300 (default 30), without a pwm write a
 
 struct ms_ec_chan {
 	bool manual;			/* false: FIRMWARE, true: MANUAL */
+	bool pending;			/* MANUAL and a restore is owed: the last restore write failed */
 	u8 orig[MS_EC_CPU_POINTS];	/* CPU: its four curve points; others: orig[0] is the duty */
 	unsigned long last_write;	/* jiffies of the last successful write or MANUAL entry */
 };
@@ -402,7 +403,8 @@ static int ms_ec_verify(struct ms_ec *ec, int ch, u8 v)
 	}
 }
 
-/* Caller holds fan_lock.  Back to the firmware, writing orig; still FIRMWARE if that write fails. */
+/* Caller holds fan_lock.  Back to the firmware, writing orig.  If that write fails the channel stays MANUAL
+ * and pending, orig untouched, and the watchdog retries every second. */
 static int ms_ec_release(struct ms_ec *ec, int ch)
 {
 	struct ms_ec_chan *c = &ec->chan[ch];
@@ -411,10 +413,15 @@ static int ms_ec_release(struct ms_ec *ec, int ch)
 	if (!c->manual)
 		return 0;
 	ret = ms_ec_put(ec, ch, c->orig, true);
-	c->manual = false;
-	if (ret)
+	if (ret) {
+		c->pending = true;
 		dev_warn(ec->dev, "pwm%d: restoring the firmware value failed (%d)\n", ch + 1, ret);
-	return ret;
+		queue_delayed_work(system_dfl_wq, &ec->watchdog, msecs_to_jiffies(MS_EC_TICK_MS));
+		return ret;
+	}
+	c->manual = false;
+	c->pending = false;
+	return 0;
 }
 
 static void ms_ec_release_all(struct ms_ec *ec)
@@ -450,6 +457,7 @@ static int ms_ec_manual(struct ms_ec *ec, int ch)
 	struct ms_ec_chan *c = &ec->chan[ch];
 	int i, n = ch ? 1 : MS_EC_CPU_POINTS, ret;
 
+	c->pending = false;
 	memset(c->orig, 0, sizeof(c->orig));
 	ret = ms_ec_xram_rd(ec, ch ? &ms_ec_duty_reg[ch] : ms_ec_cpu_saved, c->orig, n);
 	for (i = 0; !ret && i < n; i++)
@@ -464,7 +472,7 @@ static int ms_ec_manual(struct ms_ec *ec, int ch)
 	return ret;
 }
 
-/* Every second while a channel is MANUAL: one with no write for watchdog_s seconds goes back to the firmware. */
+/* Every second while a channel is MANUAL: one with a restore owed, or no write for watchdog_s seconds, goes back to the firmware. */
 static void ms_ec_watchdog_fn(struct work_struct *work)
 {
 	struct ms_ec *ec = container_of(to_delayed_work(work), struct ms_ec, watchdog);
@@ -473,8 +481,9 @@ static void ms_ec_watchdog_fn(struct work_struct *work)
 
 	mutex_lock(&ec->fan_lock);
 	for (i = 0; i < MS_EC_PWMS; i++) {	/* a dead curve daemon must not leave a fan low */
-		if (ec->chan[i].manual && time_after(jiffies, ec->chan[i].last_write + wd * HZ)) {
-			dev_warn(ec->dev, "pwm%d: no write for %d s, back to firmware\n", i + 1, wd);
+		if (ec->chan[i].manual && (ec->chan[i].pending || time_after(jiffies, ec->chan[i].last_write + wd * HZ))) {
+			if (!ec->chan[i].pending)
+				dev_warn(ec->dev, "pwm%d: no write for %d s, back to firmware\n", i + 1, wd);
 			ms_ec_release(ec, i);
 		}
 		any |= ec->chan[i].manual;
@@ -484,14 +493,31 @@ static void ms_ec_watchdog_fn(struct work_struct *work)
 	mutex_unlock(&ec->fan_lock);
 }
 
-/* Restore-all for remove, shutdown (down) and suspend: no channel is MANUAL afterwards. */
+/* Restore-all for remove, shutdown (down) and suspend: no channel is MANUAL afterwards.  A restore that
+ * keeps failing is tried three times, then given up with an error; a failed release re-queues the watchdog,
+ * so it is cancelled again once nothing is MANUAL. */
 static void ms_ec_restore_all(struct ms_ec *ec, bool down)
 {
+	int i, t;
+
 	cancel_delayed_work_sync(&ec->watchdog);
 	mutex_lock(&ec->fan_lock);
 	ec->down |= down;
-	ms_ec_release_all(ec);
+	for (i = 0; i < MS_EC_PWMS; i++) {
+		for (t = 0; ec->chan[i].manual; t++) {
+			if (!ms_ec_release(ec, i))
+				break;
+			if (t == 2) {
+				ec->chan[i].manual = false;
+				ec->chan[i].pending = false;
+				dev_err(ec->dev, "pwm%d: left at its manual value, the firmware restore failed\n", i + 1);
+				break;
+			}
+			msleep(100);
+		}
+	}
 	mutex_unlock(&ec->fan_lock);
+	cancel_delayed_work_sync(&ec->watchdog);
 }
 
 /* Turning allow_write off first hands every MANUAL channel back to the firmware, under fan_lock. */
@@ -561,6 +587,8 @@ static int ms_ec_enable_write(struct ms_ec *ec, int ch, long val)
 {
 	if (val != 1 && val != 2)
 		return -EINVAL;
+	if (val == 1 && ec->chan[ch].pending)	/* a restore is owed: no new takeover over it */
+		return -EBUSY;
 	if ((val == 1) == ec->chan[ch].manual)
 		return 0;
 	return val == 1 ? ms_ec_manual(ec, ch) : ms_ec_release(ec, ch);
@@ -569,7 +597,7 @@ static int ms_ec_enable_write(struct ms_ec *ec, int ch, long val)
 /* Caller holds fan_lock.  pwmN: a duty in MANUAL; any floor is userspace policy. */
 static int ms_ec_pwm_write(struct ms_ec *ec, int ch, long val)
 {
-	if (!ec->chan[ch].manual)
+	if (!ec->chan[ch].manual || ec->chan[ch].pending)
 		return -EBUSY;
 	if (val < 0 || val > 255)
 		return -EINVAL;

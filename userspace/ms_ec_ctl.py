@@ -222,6 +222,7 @@ def main(argv=None, ctl=None):
         elif a.cmd == "set":
             r = ctl.set(a.ch, a.value)
             print(f"pwm{r['channel']} ({r['name']}): requested {r['requested']}, reads back {r['pwm']} (floor {r['floor']})")
+            print(f"the value holds for {ctl.param('watchdog_s')} s unless written again")
         elif a.cmd == "auto":
             print("firmware control: " + ", ".join(ctl.auto(a.ch)))
         else:

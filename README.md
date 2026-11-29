@@ -78,8 +78,11 @@ EC duty is 0-200, hwmon pwm is 0-255. The MS-A1 has no pwm attributes.
 | `pwm4` | PCIE | `0x51` | `0x1806` | Fixed PWM |
 
 `pwmN_enable`: `1` is MANUAL, `2` is FIRMWARE (the start state). Writing `1` saves the firmware value, drives full
-duty and checks the duty register followed; if it did not, the saved value is written back and the write fails
-with EIO (`dmesg` names the BIOS mode to set). `pwmN` then takes 0-255. The module is lean on purpose: it keeps
+duty and checks the write took (SYS Fan 1, SYS Fan 2 and PCIE against their live duty registers `0x1804`-`0x1806`; a
+CPU write against the four saved curve points `0x0695`-`0x0698`, while the CPU's live duty `0x1803` then slews
+toward the curve); if it did not, the saved value is written back and the write fails
+with EIO (`dmesg` names the BIOS mode to set). If that restore write itself fails, the channel stays MANUAL and
+pending: `pwmN` and `pwmN_enable` 1 return EBUSY, `pwmN_enable` 2 retries the restore, and the watchdog retries it every second. `pwmN` then takes 0-255. The module is lean on purpose: it keeps
 no speed floor and no temperature limit. Those are policy and live in userspace (`ms_ec_ctl.py` below, or your own
 daemon). The PCIE channel has no speed reading and a fan on it is unproven.
 
