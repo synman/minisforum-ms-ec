@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import time
 
 NAMES = ("cpu", "sys1", "sys2", "pcie")
 FAN_INPUT = {"cpu": 1, "sys1": 2, "sys2": 3}  # pcie has no tach
@@ -41,8 +42,10 @@ def parse_int(text, what, lo, hi):
 
 class Ctl:
     def __init__(self, hwmon_root="/sys/class/hwmon", params="/sys/module/ms_ec/parameters",
-                 conf="/etc/ms-ec/fanctl.json", takeover="/run/ms-ec/takeover.json"):
+                 conf="/etc/ms-ec/fanctl.json", takeover="/run/ms-ec/takeover.json",
+                 live_floor="/run/ms-ec/floor.json"):
         self.hwmon_root, self.params, self.conf, self.takeover = hwmon_root, params, conf, takeover
+        self.live_path = live_floor
 
     # ---- sysfs access: the only writes go through _put ----
     def hwmon(self):
@@ -123,6 +126,30 @@ class Ctl:
             raise CtlError(f"{self.conf}: floor for {name} must be an integer 0-255")
         return v
 
+    def live_floor(self, i):
+        """The floor boardctl's ec plugin published for channel i, if the file is readable and at most 10 s old."""
+        try:
+            with open(self.live_path) as f:
+                d = json.load(f)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            print(f"ms_ec_ctl: ignoring unreadable {self.live_path}: {e}", file=sys.stderr)
+            return None
+        ts = d.get("ts") if isinstance(d, dict) else None
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            print(f"ms_ec_ctl: ignoring {self.live_path}: no usable ts", file=sys.stderr)
+            return None
+        if time.time() - ts > 10:
+            return None
+        v = d.get(f"pwm{i}")
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 255:
+            print(f"ms_ec_ctl: ignoring {self.live_path}: pwm{i} is not an integer 0-255", file=sys.stderr)
+            return None
+        return v
+
     def saved_stock(self):
         try:
             with open(self.takeover) as f:
@@ -168,6 +195,9 @@ class Ctl:
         floor = self.conf_floor(name)
         if floor is None:
             floor = stock if en == 2 else self.saved_stock().get(name)
+        live = self.live_floor(i)
+        if live is not None:
+            floor = live if floor is None else max(floor, live)
         if floor is None:
             raise CtlError(f"{name} is manual but no stock reading was saved; run 'auto {name}', then set again")
         if v < floor:
