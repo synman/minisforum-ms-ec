@@ -82,10 +82,10 @@ duty and checks the write took (SYS Fan 1, SYS Fan 2 and PCIE against their live
 CPU write against the four saved curve points `0x0695`-`0x0698`, while the CPU's live duty `0x1803` then slews
 toward the curve); if it did not, the saved value is written back and the write fails
 with EIO (`dmesg` names the BIOS mode to set). If that restore write itself fails, the channel stays MANUAL and
-pending: `pwmN` and `pwmN_enable` 1 return EBUSY, `pwmN_enable` 2 retries the restore, and the watchdog retries it every 10 s (`pwmN_enable` 2 retries at once). The failure is warned once when
+pending: `pwmN` and `pwmN_enable` 1 return EBUSY, `pwmN_enable` 2 retries the restore, and the watchdog retries it every 10 s (`pwmN_enable` 2 retries at once while `allow_write` is 1; writing `allow_write` 0 retries every pending restore at once). The failure is warned once when
 the channel enters this state, and logged once more when the restore finally succeeds, not on every retry. `pwmN` then takes 0-255. The module is lean on purpose: it keeps
 no speed floor and no temperature limit. Those are policy and live in userspace (`ms_ec_ctl.py` below, or your own
-daemon). The PCIE channel has no speed reading and a fan on it is unproven.
+daemon). The PCIE channel has no speed reading; on the MS-02 Ultra we tested, nothing audible was attached to it.
 
 Every parameter is tunable at runtime through `/sys/module/ms_ec/parameters/` (mode 0644). The pwm attributes are
 always 0644; a write with `allow_write` 0 returns EPERM.

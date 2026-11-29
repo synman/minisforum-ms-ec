@@ -15,6 +15,9 @@ FAN_INPUT = {"cpu": 1, "sys1": 2, "sys2": 3}  # pcie has no tach
 TEMPS = (("cpu", 1), ("board", 2), ("board2", 3))
 PARAMS = {"allow_write": (0, 1), "watchdog_s": (5, 300), "verify_ms": (500, 10000)}
 PENDING_MSG = "a firmware restore is owed on this fan and the module is retrying it; wait, or check dmesg"
+STILL_OWED_MSG = "the firmware restore failed and is still owed; the module retries it every 10 s, check dmesg"
+NO_RETRY_MSG = ("allow_write is 0, so this did not retry the restore; the module still retries it every 10 s, "
+                "or write allow_write 0 again to retry now")
 ERRNO_MSG = {
     errno.EPERM: "refused by the module: allow_write is 0",
     errno.EBUSY: "the channel is in firmware control; switch it to manual first",
@@ -71,7 +74,11 @@ class Ctl:
         try:
             self._put_raw(path, text)
         except OSError as e:
-            if e.errno == errno.EBUSY and os.path.basename(path).startswith("pwm") and self._num(re.sub(r"(pwm\d)(_enable)?$", r"\1_enable", path)) == 1:
+            base = os.path.basename(path)
+            owed = base.startswith("pwm") and self._num(re.sub(r"(pwm\d)(_enable)?$", r"\1_enable", path)) == 1
+            if owed and base.endswith("_enable") and text == "2":  # a restore ran, or allow_write 0 stopped it
+                why = NO_RETRY_MSG if e.errno == errno.EPERM else STILL_OWED_MSG
+            elif owed and e.errno == errno.EBUSY:
                 why = PENDING_MSG
             else:
                 why = ERRNO_MSG.get(e.errno) or (os.strerror(e.errno) if e.errno else str(e))

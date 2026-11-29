@@ -399,8 +399,10 @@ class Tree:
         self.put(self.conf, json.dumps({"floor": floor}))
 
 
-def busy(self, path, text):
-    raise OSError(errno.EBUSY, "busy")
+def raising(no):
+    def boom(self, path, text):
+        raise OSError(no, os.strerror(no))
+    return boom
 
 
 class CtlTests(unittest.TestCase):
@@ -487,7 +489,7 @@ class CtlTests(unittest.TestCase):
         for no, text in want.items():
             self.refused(failing(no).set, "sys1", "200", text=text)
         self.c.set("cpu", "200")
-        self.refused(failing(errno.EBUSY).auto, "cpu", text="restore is owed")
+        self.refused(failing(errno.EBUSY).auto, "cpu", text="still owed")
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.assertEqual(ctl.main(["set", "9", "5"], self.c), 1)
@@ -495,10 +497,13 @@ class CtlTests(unittest.TestCase):
     def test_set_on_a_pending_channel_says_a_restore_is_owed(self):
         self.t.put(os.path.join(self.t.d, "pwm2_enable"), "1")
         self.t.write_conf({"sys1": 100})
-        self.refused(self.t.ctl(type("Busy", (ctl.Ctl,), {"_put_raw": busy})).set, "sys1", "200", text="a firmware restore is owed")
-    def test_auto_on_a_pending_channel_says_a_restore_is_owed(self):
+        self.refused(self.t.ctl(type("Busy", (ctl.Ctl,), {"_put_raw": raising(errno.EBUSY)})).set, "sys1", "200", text="a firmware restore is owed")
+    def test_auto_on_a_pending_channel_says_the_restore_is_still_owed(self):
         self.t.put(os.path.join(self.t.d, "pwm2_enable"), "1")
-        self.refused(self.t.ctl(type("Busy", (ctl.Ctl,), {"_put_raw": busy})).auto, "sys1", text="a firmware restore is owed")
+        self.refused(self.t.ctl(type("Fail", (ctl.Ctl,), {"_put_raw": raising(errno.ETIMEDOUT)})).auto, "sys1", text="restore failed and is still owed")
+    def test_auto_with_allow_write_off_says_it_did_not_retry(self):
+        self.t.put(os.path.join(self.t.d, "pwm2_enable"), "1")
+        self.refused(self.t.ctl(type("Off", (ctl.Ctl,), {"_put_raw": raising(errno.EPERM)})).auto, "sys1", text="this did not retry the restore")
     def test_param_subcommand_range_checks(self):
         for name, bad in (("allow_write", "2"), ("watchdog_s", "4"), ("watchdog_s", "301"), ("verify_ms", "499"),
                           ("verify_ms", "10001"), ("verify_ms", "x"), ("min_pwm", "100"), ("failsafe_c", "85")):
