@@ -120,6 +120,18 @@ def install(plugins_dir, spec):
     put(os.path.join(folder, "__init__.py"), HEADER + "SPEC = " + repr(spec) + "\n" + BODY)
 
 
+def _try_ask(path, req):
+    """One request over a daemon socket; None while the daemon is not accepting yet."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.connect(path)
+            conn.sendall((json.dumps(req) + "\n").encode())
+            with conn.makefile() as reply:
+                return json.loads(reply.readline())
+    except (FileNotFoundError, ConnectionRefusedError):
+        return None
+
+
 class Rig:
     """A temp plugins dir with the fan and gpu fakes, a config file and a Core."""
 
@@ -596,6 +608,64 @@ class BoardctlTests(unittest.TestCase):
         rig = Rig(self.tmp)
         names = sorted(os.listdir(rig.pdir))
         self.assertEqual(_core_leaks(os.path.dirname(core_mod.__file__), names), [])
+
+    def test_floors_listed_for_unmanaged_actuators(self):
+        rig = Rig(self.tmp)  # manage is empty
+        rig.core.tick()
+        self.assertEqual(rig.core.get("fan/pwm1")["floor"], 40)
+        listed = rig.core.listing()["actuators"]["fan/pwm2"]
+        self.assertEqual((listed["floor"], listed["owner"]), (40, None))
+
+    def test_floor_called_each_tick_for_unmanaged_actuator_without_claim_or_write(self):
+        rig = Rig(self.tmp)
+        rig.core.tick()
+        rig.core.tick()
+        self.assertEqual(rig.fan().attempts["floor"], 4)  # two actuators, two ticks
+        self.assertEqual(rig.fan().attempts.get("claim", 0), 0)
+        self.assertEqual(rig.fan().attempts.get("write", 0), 0)
+        self.assertEqual(rig.core.claims, {})
+
+    def test_unmanaged_floor_exception_or_bad_type_faults_plugin(self):
+        for i, case in enumerate(["exception", "string"]):
+            with self.subTest(case=case):
+                sub = os.path.join(self.tmp, f"u{i}")
+                os.makedirs(sub)
+                rig = Rig(sub)  # unmanaged: the floor is still read and still judged
+                if case == "exception":
+                    rig.fan().faults.add("floor")
+                else:
+                    rig.fan().floor_value = "52"
+                rig.core.tick()
+                self.assertEqual(rig.core.state["fan"], "faulted")
+
+    def test_daemon_module_refuses_with_shared_class(self):
+        sub = os.path.join(self.tmp, "d")
+        os.makedirs(sub)
+        rig = Rig(sub, write_group=grp.getgrgid(os.getgid()).gr_name)
+        proc = subprocess.Popen([sys.executable, "-m", "userspace.boardctl.core", "--config", rig.path],
+                                cwd=REPO, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            answer, deadline = None, time.time() + 20
+            while answer is None and time.time() < deadline and proc.poll() is None:
+                answer = _try_ask(rig.doc["socket"], {"op": "set", "key": "fan/pwm2", "value": 60})
+                if answer is None:
+                    time.sleep(0.05)
+            self.assertIsNotNone(answer, "daemon never answered on its socket")
+            self.assertFalse(answer["ok"])
+            self.assertRegex(answer["error"], r"^refused: .*is not claimed by boardctl$")
+            proc.send_signal(signal.SIGTERM)
+            proc.wait(timeout=20)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        err = proc.stderr.read().decode()
+        proc.stderr.close()
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertNotIn("internal error", err)
+        self.assertNotIn("journal write failed", err)
+        with open(rig.doc["journal"]) as handle:
+            rows = [json.loads(line) for line in handle]  # every line must parse
+        self.assertTrue(any(r["event"] == "refused" for r in rows))
 
     def _fuzz_one(self, tmp, rng):
         rig = Rig(tmp)

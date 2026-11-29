@@ -428,7 +428,7 @@ Run it from the repo root: `python3 -m userspace.boardctl.core --config /etc/boa
 - Fallback: while tripped, or when an `inputs` reading is missing, a `full` actuator goes to `max` and a `handback` actuator is released to firmware.
 - Faults: a plugin that raises in any method is `faulted`, its keys are released (written to `max` if the release fails), and the other plugins keep running. A faulted or switched-off plugin stays so until a config reload or a `plugin` request turns it back on.
 - Shutdown: SIGTERM, SIGINT and a normal exit release every claim. SIGKILL cannot run that step. Each plugin's own failsafe, such as the EC driver watchdog, is the backstop and is named in that plugin's section.
-- Contract: `read()` returns a dict of numbers or `None` (bool is not a number), and `floor()` returns an int or `None`. Any other shape faults that plugin. Every plugin call must return quickly: the core gives no time bound, so a hung call stalls every plugin and the API.
+- Contract: `read()` returns a dict of numbers or `None` (bool is not a number), and `floor()` returns an int or `None`. Any other shape faults that plugin. `floor()` is called every tick for every actuator of every running plugin, managed or not, so `list` and `get` show each floor; only managed keys are ever claimed. Every plugin call must return quickly: the core gives no time bound, so a hung call stalls every plugin and the API.
 - Trips: a reading of a switched-off plugin is left out of trip evaluation. A trip key of a faulted or skipped plugin, or of no plugin at all, still trips.
 - Failed release: if the release and the max write both fail, the key is dropped and the plugin stays faulted until a config reload or an API `plugin` request.
 

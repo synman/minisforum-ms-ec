@@ -30,12 +30,20 @@ def default_may_write(group):
     return check
 
 
+SOL_LOCAL, LOCAL_PEERCRED = 0, 0x001  # macOS
+XUCRED = "<IIh2x16I"  # macOS struct xucred: version, uid, ngroups, groups[16]; groups[0] is the gid
+
+
 def _peer(conn):
-    option = getattr(socket, "SO_PEERCRED", None)
-    if option is None:  # no peer credentials on this platform: writes are refused
-        return -1, -1
-    _pid, uid, gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, option, struct.calcsize("3i")))
-    return uid, gid
+    """Peer (uid, primary gid): SO_PEERCRED on Linux, LOCAL_PEERCRED on macOS, else (-1, -1): writes refused."""
+    if hasattr(socket, "SO_PEERCRED"):
+        _pid, uid, gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                             struct.calcsize("3i")))
+        return uid, gid
+    if sys.platform == "darwin":
+        fields = struct.unpack(XUCRED, conn.getsockopt(SOL_LOCAL, LOCAL_PEERCRED, struct.calcsize(XUCRED)))
+        return fields[1], fields[3]
+    return -1, -1
 
 
 class Api:

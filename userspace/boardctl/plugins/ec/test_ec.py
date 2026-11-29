@@ -334,7 +334,12 @@ class EcTests(unittest.TestCase):
         c.tick()
         self.assertEqual(c.state["ec"], "running")
         self.assertEqual(c.claims, {})
-        self.assertEqual(c.floors, {})
+        # Floors are computed and published for every actuator, managed or not; nothing is claimed.
+        self.assertEqual(sorted(c.floors), ["ec/pwm1", "ec/pwm2", "ec/pwm3", "ec/pwm4"])
+        with open(os.path.join(t.root, "run/ms-ec/floor.json")) as f:
+            published = json.load(f)
+        self.assertEqual({k: published[k] for k in ("pwm1", "pwm2", "pwm3", "pwm4")},
+                         {k.split("/")[1]: v for k, v in c.floors.items()})
         self.assertEqual(c.readings["ec/pwm1"], 100)
         self.assertIsNotNone(c.readings["ec/ec_032a"])
         self.assertIsNotNone(c.readings["ec/temp_cpu"])

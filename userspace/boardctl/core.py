@@ -141,6 +141,7 @@ class Core:
             self.readings = readings
             self._update_trip(readings)
             self.floors = {}
+            self._read_floors(readings)
             for key in sorted(self.cfg["manage"]):
                 self._plan_key(key, readings)
             self._release_unrunnable()
@@ -193,21 +194,29 @@ class Core:
     def _floor_ok(act, floor):
         return floor is not None and floor <= act.max
 
-    def _plan_key(self, key, readings):
-        name, aid = _split(key)
-        act = self.acts.get(name, {}).get(aid)
-        if self.state.get(name) != "running" or act is None:
-            return
+    def _read_floors(self, readings):
+        """Ask every running plugin for the floor of every actuator, managed or not."""
+        for name in sorted(self.acts):
+            for aid, act in self.acts[name].items():
+                if self.state.get(name) != "running":
+                    break  # a call above faulted this plugin
+                self._read_floor(name, aid, act, readings)
+
+    def _read_floor(self, name, aid, act, readings):
         floor = self._run(name, lambda: self.plugins[name].floor(aid, readings))
         if floor is _FAIL:
             return
         if floor is not None and not _is_int(floor):
             self._fault(name, TypeError("floor() must return an int or None"))
             return
-        if not self._floor_ok(act, floor):
-            return
-        self.floors[key] = floor
-        if key in self.claims:
+        if self._floor_ok(act, floor):
+            self.floors[f"{name}/{aid}"] = floor
+
+    def _plan_key(self, key, readings):
+        name, aid = _split(key)
+        act = self.acts.get(name, {}).get(aid)
+        floor = self.floors.get(key)
+        if self.state.get(name) != "running" or act is None or floor is None or key in self.claims:
             return
         if act.safe == "handback" and self._unsafe(key, readings):
             return  # do not take over a key that must hand back this tick
@@ -359,4 +368,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    # Run the package module, not this __main__ copy: api.py catches the package's Refused.
+    from userspace.boardctl.core import main as package_main
+    package_main()
