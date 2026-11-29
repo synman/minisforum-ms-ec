@@ -1,0 +1,317 @@
+"""boardctl config vault tests: the VaultStore write path, the secret refusal, the signature, and the config CLI."""
+import contextlib
+import grp
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+from . import api as api_mod
+from . import cli as cli_mod
+from . import config as config_mod
+from .core import Core, Refused, store_for
+from .test_core import FakeStore, Rig
+
+VAULT_LIB = os.environ.get("BOARDCTL_VAULT_LIB", "/opt/node-vault-mcp/services")
+
+
+class VaultStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-store-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.path = os.path.join(self.tmp, "config.json")
+        self.calls = []
+        env = mock.patch.dict(os.environ)  # a store binds NVAULT_CONFIG; each test gets the environment back
+        env.start()
+        self.addCleanup(env.stop)
+
+    def runner(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        return types.SimpleNamespace(returncode=0)
+
+    def test_write_sends_json_on_stdin_never_on_argv(self):
+        store = config_mod.VaultStore(vault_config=self.path, lib=self.tmp, runner=self.runner)
+        store.write({"tick_s": 0.2})
+        argv, kwargs = self.calls[0]
+        self.assertNotIn("tick_s", " ".join(argv))
+        self.assertEqual(json.loads(kwargs["input"]), {"tick_s": 0.2})
+        self.assertIn("set", argv)
+        self.assertIn("--notes", argv)
+        self.assertEqual(kwargs["env"]["NVAULT_CONFIG"], self.path)
+
+    def test_secret_named_key_is_refused_before_the_writer_runs(self):
+        store = config_mod.VaultStore(vault_config=self.path, lib=self.tmp, runner=self.runner)
+        with self.assertRaises(config_mod.ConfigError) as raised:
+            store.write({"targets": {"password": 1}})
+        self.assertIn("named like a secret", str(raised.exception))
+        self.assertEqual(self.calls, [])
+
+    def test_nonzero_writer_exit_is_an_error(self):
+        def failing(argv, **kwargs):
+            return types.SimpleNamespace(returncode=3)
+        store = config_mod.VaultStore(vault_config=self.path, lib=self.tmp, runner=failing)
+        with self.assertRaises(config_mod.ConfigError):
+            store.write({"tick_s": 0.2})
+
+    def test_construction_binds_the_env_when_absent_and_never_overwrites(self):
+        os.environ.pop("NVAULT_CONFIG", None)
+        store = config_mod.VaultStore(vault_config=self.path, lib=self.tmp, runner=self.runner)
+        self.assertEqual(os.environ["NVAULT_CONFIG"], self.path)
+        os.environ.pop("NVAULT_CONFIG")
+        store.write({"tick_s": 0.2})  # a call binds the env too, when it was absent
+        self.assertEqual(os.environ["NVAULT_CONFIG"], self.path)
+        other = os.path.join(self.tmp, "other.json")
+        os.environ["NVAULT_CONFIG"] = other
+        with self.assertRaisesRegex(config_mod.ConfigError, "names"):
+            store.read()
+        self.assertEqual(os.environ["NVAULT_CONFIG"], other)  # refused, and never overwritten
+
+    def test_check_refuses_a_secret_named_key_at_any_depth(self):
+        with self.assertRaises(config_mod.ConfigError):
+            config_mod.check(dict(config_mod.defaults(), plugins={"x": {"api_key": "1"}}))
+
+
+class ConfigCliTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-cli-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.store = FakeStore()
+        self.store.doc = {"tick_s": 0.2}
+        self.modes = []
+        self.socket = os.path.join(self.tmp, "absent.sock")  # no daemon: the CLI writes the store directly
+
+    def editor(self, text, returncode=0):
+        """A fake $EDITOR: records the temp file's mode, writes text into the file it was given last."""
+        def run(argv):
+            path = argv[-1]
+            self.modes.append(stat.S_IMODE(os.stat(path).st_mode))
+            with open(path, "w") as handle:
+                handle.write(text)
+            return returncode
+        return run
+
+    def run_cli(self, argv, runner=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli_mod.main(["--socket", self.socket] + argv, store=self.store, runner=runner)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_show_prints_the_entry(self):
+        code, out, _ = self.run_cli(["config", "show"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), {"tick_s": 0.2})
+
+    def test_edit_valid_text_is_written_back(self):
+        code, _, _ = self.run_cli(["config", "edit"], runner=self.editor('{"tick_s": 0.3}'))
+        self.assertEqual(code, 0)
+        self.assertEqual(self.store.doc["tick_s"], 0.3)
+        self.assertEqual(self.modes, [0o600])
+
+    def test_edit_invalid_value_is_refused_and_nothing_is_written(self):
+        code, _, err = self.run_cli(["config", "edit"], runner=self.editor('{"tick_s": 99}'))
+        self.assertEqual(code, 1)
+        self.assertIn("refused", err)
+        self.assertIn("tick_s", err)
+        self.assertEqual(self.store.writes, [])
+
+    def test_edit_invalid_json_is_refused_and_nothing_is_written(self):
+        code, _, err = self.run_cli(["config", "edit"], runner=self.editor("{not json"))
+        self.assertEqual(code, 1)
+        self.assertIn("not valid JSON", err)
+        self.assertEqual(self.store.writes, [])
+
+    def test_edit_with_a_failed_editor_writes_nothing(self):
+        code, _, err = self.run_cli(["config", "edit"], runner=self.editor('{"tick_s": 0.3}', returncode=1))
+        self.assertEqual(code, 1)
+        self.assertIn("nothing was written", err)
+        self.assertEqual(self.store.writes, [])
+
+    def test_set_valid_value_is_written(self):
+        code, _, _ = self.run_cli(["config", "set", "tick_s", "0.25"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.store.doc["tick_s"], 0.25)
+
+    def test_set_secret_named_key_is_refused(self):
+        code, _, err = self.run_cli(["config", "set", "password", '"hunter2"'])
+        self.assertEqual(code, 1)
+        self.assertIn("refused", err)
+        self.assertNotIn("hunter2", err)
+        self.assertEqual(self.store.writes, [])
+
+
+    def test_a_stale_edit_is_refused_and_nothing_is_written(self):
+        def racing(argv):
+            self.store.edit({"tick_s": 0.4})  # another writer changes the entry while the editor is open
+            with open(argv[-1], "w") as handle:
+                handle.write('{"tick_s": 0.3}')
+            return 0
+        code, _, err = self.run_cli(["config", "edit"], runner=racing)
+        self.assertEqual(code, 1)
+        self.assertIn("changed since it was read", err)
+        self.assertEqual(self.store.doc, {"tick_s": 0.4})
+
+    def test_set_through_a_non_object_is_refused_in_one_line(self):
+        code, _, err = self.run_cli(["config", "set", "tick_s.x", "1"])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertIn("tick_s is not an object", err)
+        self.assertEqual(self.store.writes, [])
+
+    def test_import_writes_a_valid_file(self):
+        path = os.path.join(self.tmp, "in.json")
+        with open(path, "w") as handle:
+            json.dump({"tick_s": 0.6}, handle)
+        code, _, _ = self.run_cli(["config", "import", path])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.store.doc, {"tick_s": 0.6})
+
+    def test_import_refuses_an_invalid_file(self):
+        path = os.path.join(self.tmp, "bad.json")
+        with open(path, "w") as handle:
+            json.dump({"tick_s": 99}, handle)
+        code, _, err = self.run_cli(["config", "import", path])
+        self.assertEqual(code, 1)
+        self.assertIn("tick_s", err)
+        self.assertEqual(self.store.writes, [])
+
+
+class DaemonRouteTests(unittest.TestCase):
+    """The daemon runs in this process on its real socket: a CLI write goes through its config_put op."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-route-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.store = FakeStore()
+        self.rig = Rig(self.tmp, store=self.store, write_group=grp.getgrgid(os.getgid()).gr_name)
+        self.server = api_mod.serve(self.rig.core)
+        self.addCleanup(api_mod.close, self.server)
+        self.socket = self.rig.core.cfg["socket"]
+
+    def cli(self, argv, runner=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli_mod.main(["--socket", self.socket] + argv, store=self.store, runner=runner)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_set_goes_through_the_daemon(self):
+        code, out, _ = self.cli(["config", "set", "tick_s", "0.25"])
+        self.assertEqual(code, 0)
+        self.assertIn("through the daemon", out)
+        self.assertEqual((self.store.doc["tick_s"], self.rig.core.cfg["tick_s"]), (0.25, 0.25))
+
+    def test_import_goes_through_the_daemon(self):
+        path = os.path.join(self.tmp, "in.json")
+        with open(path, "w") as handle:
+            json.dump({"tick_s": 0.3}, handle)
+        code, _, _ = self.cli(["config", "import", path])
+        self.assertEqual(code, 0)
+        self.assertEqual((self.store.doc["tick_s"], self.rig.core.cfg["tick_s"]), (0.3, 0.3))
+
+    def test_a_stale_edit_is_refused_over_the_socket(self):
+        def racing(argv):
+            self.store.edit(dict(self.store.doc, tick_s=0.4))  # another writer moves the entry during the edit
+            with open(argv[-1], "w") as handle:
+                handle.write('{"tick_s": 0.3}')
+            return 0
+        code, _, err = self.cli(["config", "edit"], runner=racing)
+        self.assertEqual(code, 1)
+        self.assertIn("changed since it was read", err)
+        self.assertEqual(self.store.doc["tick_s"], 0.4)
+        self.assertEqual(self.rig.core.cfg["tick_s"], 0.05)  # the daemon did not take the refused write
+
+
+class StoreSelectionTests(unittest.TestCase):
+    def test_store_for_picks_the_vault_or_the_file(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("NVAULT_CONFIG", None)
+            self.assertIsNone(store_for("/etc/boardctl/config.json"))  # a path alone reads that file
+            self.assertIsInstance(store_for(None), config_mod.VaultStore)  # no path: the vault entry
+            os.environ["NVAULT_CONFIG"] = "/tmp/named-vault-config.json"
+            self.assertIsInstance(store_for("/etc/boardctl/config.json"), config_mod.VaultStore)  # env names the vault
+            self.assertEqual(os.environ["NVAULT_CONFIG"], "/tmp/named-vault-config.json")  # and is never overwritten
+
+
+class VaultIntegrationTests(unittest.TestCase):
+    """The production path: vault_secrets is imported from BOARDCTL_VAULT_LIB and a temp vault is built with its own
+    config and key file. Nothing here touches the operator's vault: NVAULT_CONFIG and every path are temp paths."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not os.path.isfile(os.path.join(VAULT_LIB, "secrets.py")):
+            reason = f"no vault library at {VAULT_LIB} (set BOARDCTL_VAULT_LIB to the node-vault-mcp services directory)"
+            print(f"skipped VaultIntegrationTests: {reason}", file=sys.stderr)
+            raise unittest.SkipTest(reason)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-vault-int-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in [k for k in os.environ if k.startswith("NVAULT_") and k != "NVAULT_CONFIG"]:
+            os.environ.pop(key)  # an operator's NVAULT_* override must not reach the temp vault
+        os.environ.pop("SECRETS_KEY", None)
+        self.cfg = os.path.join(self.tmp, "vault-config.json")
+        with open(self.cfg, "w") as handle:
+            json.dump({"vault_path": os.path.join(self.tmp, "secrets.vault"),
+                       "master_key_file": os.path.join(self.tmp, "master.key")}, handle)
+        os.environ["NVAULT_CONFIG"] = self.cfg
+        init = subprocess.run([sys.executable, os.path.join(VAULT_LIB, "secrets.py"), "init"],
+                              env=dict(os.environ), capture_output=True, text=True)
+        self.assertEqual(init.returncode, 0, init.stderr)  # writes the key file and an empty vault at the temp paths
+        if VAULT_LIB not in sys.path:
+            sys.path.insert(0, VAULT_LIB)
+        from vault_secrets import core as vault_core
+        vault_core._secrets_mod()._cached_key = None  # the library caches one master key per process; this temp vault brings its own
+        self.store = config_mod.VaultStore(vault_config=self.cfg, lib=VAULT_LIB)
+
+    def test_write_then_read_round_trips(self):
+        doc = {"tick_s": 0.3, "write_group": "boardctl"}
+        self.store.write(doc)
+        self.assertEqual(self.store.read(), doc)
+
+    def test_the_signature_changes_after_a_write(self):
+        self.assertIsNone(self.store.signature())
+        self.store.write({"tick_s": 0.3})
+        first = self.store.signature()
+        self.assertIsNotNone(first)
+        self.store.write({"tick_s": 0.4})  # same length as the first, so only the digest can tell them apart
+        self.assertNotEqual(self.store.signature(), first)
+
+    def test_a_stale_config_put_is_refused_against_the_real_vault(self):
+        pdir = os.path.join(self.tmp, "plugins")
+        os.makedirs(pdir)
+        doc = {"plugins_dir": pdir, "journal": os.path.join(self.tmp, "journal.jsonl"),
+               "socket": os.path.join(self.tmp, "b.sock"), "tick_s": 0.05}
+        self.store.write(doc)
+        core = Core(os.path.join(self.tmp, "absent.json"), root=self.tmp, store=self.store)
+        seen = self.store.signature()
+        self.store.write(dict(doc, tick_s=0.3))  # another writer moves the entry
+        with self.assertRaisesRegex(Refused, "changed since it was read"):
+            core.config_put(dict(doc, tick_s=0.4), seen, "test")
+        self.assertEqual(self.store.read()["tick_s"], 0.3)
+        core.config_put(dict(doc, tick_s=0.4), self.store.signature(), "test")
+        self.assertEqual(self.store.read()["tick_s"], 0.4)
+
+    def test_a_read_under_a_mismatched_nvault_config_is_refused(self):
+        self.store.write({"tick_s": 0.3})
+        os.environ["NVAULT_CONFIG"] = os.path.join(self.tmp, "other-config.json")
+        with self.assertRaisesRegex(config_mod.ConfigError, "names"):
+            self.store.read()
+        with self.assertRaisesRegex(config_mod.ConfigError, "names"):
+            self.store.write({"tick_s": 0.4})
+        with self.assertRaisesRegex(config_mod.ConfigError, "names"):
+            self.store.signature()
+        os.environ["NVAULT_CONFIG"] = self.cfg
+        self.assertEqual(self.store.read()["tick_s"], 0.3)  # the refused write never reached the vault
+
+
+if __name__ == "__main__":
+    unittest.main()

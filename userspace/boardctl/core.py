@@ -39,9 +39,13 @@ def _split(key):
 
 
 class Core:
-    def __init__(self, config_path=config.DEFAULT_PATH, root="/"):
+    def __init__(self, config_path=None, root="/", store=None):
         self.lock = threading.RLock()
-        self.config_path = config_path
+        self.config_path = config_path or config.DEFAULT_PATH  # the file the entry is imported from, or read in file mode
+        if store is None and config_path is None:
+            store = config.VaultStore()  # no path given: the vault entry is the default
+        self.store = store  # the boardctl-config vault entry; None reads the config file at config_path
+        self.doc = {}  # the entry as stored (store mode): what a set or clear writes back
         self.cfg = config.defaults()
         self.sig = _UNSET
         self.config_error = None
@@ -65,6 +69,8 @@ class Core:
         self._streak = {}  # plugin name -> faults in a row, reset by a clean tick
         self._retry_at = {}  # plugin name -> clock time of its next retry after a fault
         self._faulted_now = set()  # plugins that faulted during this tick
+        if self.store is not None:
+            self._import_once(self.config_path)
         self._reload()
 
     # ----- journal and plugin plumbing -------------------------------------
@@ -216,6 +222,8 @@ class Core:
     # ----- config -----------------------------------------------------------
 
     def _reload(self):
+        if self.store is not None:
+            return self._reload_vault()
         try:
             st = os.stat(self.config_path)
             sig = (st.st_mtime_ns, st.st_size, st.st_ino)
@@ -232,6 +240,109 @@ class Core:
             self._journal("config", reason=f"kept previous config: {exc}", source="reload")
             return
         self._apply(new)
+
+    def _reload_vault(self):
+        """Store mode: the config is the vault entry. Its signature is polled each tick; a change is read and checked,
+        and an invalid entry keeps the last good config and is reported."""
+        try:
+            sig = self.store.signature()
+        except config.ConfigError as exc:
+            if self.config_error != str(exc):  # journaled once per change, not every tick
+                self._journal("config", reason=f"kept previous config: {exc}", source="vault")
+            self.config_error = str(exc)
+            return
+        if sig == self.sig:
+            return
+        self.sig = sig
+        try:
+            doc = self.store.read()
+            new = config.defaults() if doc is None else config.check(doc)
+        except config.ConfigError as exc:
+            self.config_error = str(exc)
+            self._journal("config", reason=f"kept previous config: {exc}", source="vault")
+            return
+        self.doc = {} if doc is None else doc
+        self._apply(new)
+        self._adopt_overrides(new)
+
+    def _adopt_overrides(self, cfg):
+        """In store mode the budget's overrides are exactly the entry's overrides map."""
+        for key in GROUP:
+            if key in cfg["overrides"]:
+                self.overrides[key] = (cfg["overrides"][key], "vault")
+            else:
+                self.overrides.pop(key, None)
+
+    def _import_once(self, path):
+        """Entry absent and the config file present: import the file into the entry once, journal it and rename it."""
+        if not os.path.exists(path):
+            return
+        try:
+            if self.store.read() is not None:
+                return
+            with open(path) as handle:
+                raw = json.load(handle)
+            cfg = config.check(raw)
+            self.store.write(raw)
+        except (OSError, ValueError, config.ConfigError) as exc:
+            # left as it is, and journaled so the failure is visible; the file is not renamed, so the next start retries
+            self._journal("config", reason=f"not imported from {path}: {exc}", source="import")
+            return
+        self.cfg, self.doc = cfg, raw
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
+        try:
+            os.rename(path, f"{path}.imported-{stamp}")
+            note = f"renamed to {path}.imported-{stamp}"
+        except OSError as exc:
+            note = f"rename failed: {exc.strerror}"
+        self._journal("config", reason=f"imported {path} into the {config.VAULT_ENTRY} vault entry; {note}",
+                      source="import")
+
+    def _persist(self, key, value):
+        """Store an accepted set (value) or a clear (None) in the vault entry: a budget key in overrides, any other in
+        targets. Memory keeps the new config only once the entry was written."""
+        if self.store is None:
+            return
+        bucket = "overrides" if key in GROUP else "targets"
+        table = dict(self.doc.get(bucket, {}))
+        if value is None and key not in table:
+            return
+        if value is None:
+            table.pop(key)
+        else:
+            table[key] = value
+        doc = dict(self.doc, **{bucket: table})
+        self._commit(doc, key=key)
+        if value is None:
+            self._journal("clear", key=key, reason=f"removed from {bucket} in the vault entry", source="vault")
+        else:
+            self._journal("set", key=key, new=value, reason=f"stored in {bucket} of the vault entry", source="vault")
+
+    def _commit(self, doc, **where):
+        """Check a whole entry document and write it. The config is taken only once the store wrote it: a refused
+        write raises Refused and changes nothing."""
+        try:
+            cfg = config.check(doc)
+            self.store.write(doc)
+        except Exception as exc:
+            raise self._refuse(f"not stored in the {config.VAULT_ENTRY} vault entry: {exc}", "vault", **where)
+        self.doc, self.cfg, self.sig = doc, cfg, self.store.signature()
+        return cfg
+
+    def config_put(self, doc, expect, source):
+        """The whole-entry write a CLI sends while the daemon runs. Refused unless the entry still has the signature the
+        client read it at, so a stale edit never overwrites a newer entry."""
+        with self.lock:
+            if self.store is None:
+                raise self._refuse("the daemon reads a config file, not the vault entry: nothing to write", source)
+            if isinstance(expect, list):  # JSON gives a list; the store's signature is a tuple
+                expect = tuple(expect)
+            if self.store.signature() != expect:
+                raise self._refuse("the config entry changed since it was read; nothing was written, read it again", source)
+            cfg = self._commit(doc)
+            self._apply(cfg)
+            self._adopt_overrides(cfg)
+            self._journal("config", reason=f"entry written by {source}", source=source)
 
     def _apply(self, new):
         self.cfg = new
@@ -623,11 +734,13 @@ class Core:
                     raise self._refuse("the packet power budget is not in force: the config does not manage all four keys",
                                        source, key=key)
                 self._budget_check(key, value, source)
+            self._persist(key, value)
             self.overrides[key] = (value, source)
             self._journal("set", key=key, new=value, reason="accepted", source=source)
 
     def clear(self, key, source):
         with self.lock:
+            self._persist(key, None)
             if self.overrides.pop(key, None) is not None:
                 self._journal("clear", key=key, reason="override dropped", source=source)
 
@@ -677,13 +790,24 @@ class Core:
             self._release_all("shutdown")
 
 
+def store_for(config_path):
+    """The store a daemon runs on: the vault entry when no path is given or NVAULT_CONFIG is set, else the file at
+    config_path. Building the vault store binds NVAULT_CONFIG (only when absent) before any plugin loads."""
+    if config_path is None or os.environ.get("NVAULT_CONFIG"):
+        return config.VaultStore()
+    return None
+
+
 def main(argv=None):
     from . import api  # imported here: api imports core for Refused
 
     parser = argparse.ArgumentParser(prog="boardctl")
-    parser.add_argument("--config", default=config.DEFAULT_PATH)
+    parser.add_argument("--config", default=None,
+                        help="config file: the vault entry is imported from it once. Without it, or with NVAULT_CONFIG set, "
+                             "the vault entry is the config")
     args = parser.parse_args(argv)
-    core = Core(args.config)
+    # NVAULT_CONFIG (set by the unit) selects the vault entry even with a path; a path alone reads that file
+    core = Core(args.config, store=store_for(args.config))
     server = api.serve(core)
 
     def stop(_signum, _frame):

@@ -4,11 +4,17 @@ Run: python3 -m userspace.boardctl.cli [--socket PATH] <op> ...
 Exit: 0 ok, 1 refused or failed request, 2 usage error or unreachable socket.
 """
 import argparse
+import copy
 import json
+import os
+import shlex
 import socket
+import subprocess
 import sys
+import tempfile
 
 from . import budget as budget_mod
+from . import config as config_mod
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 
@@ -64,7 +70,107 @@ def _render(op, reply):
     return ["ok"]
 
 
-def main(argv=None):
+def daemon_up(path):
+    """True when a daemon answers on its socket. A running daemon owns the config entry."""
+    try:
+        _send(path, {"op": "status"})
+    except OSError:
+        return False
+    except ValueError:
+        return True
+    return True
+
+
+def _write(new, store, sig, socket_path):
+    """Check, then write. With a daemon running the write goes through its config_put op, which refuses a stale
+    signature; with none, the store is written directly after the same signature check."""
+    try:
+        config_mod.check(new)
+    except config_mod.ConfigError as exc:
+        print(f"boardctl: refused: {exc}", file=sys.stderr)
+        return 1
+    if daemon_up(socket_path):
+        try:
+            reply = _send(socket_path, {"op": "config_put", "doc": new, "expect": sig})
+        except (OSError, ValueError) as exc:
+            print(f"boardctl: the daemon did not take the write: {exc}", file=sys.stderr)
+            return 1
+        if not reply.get("ok"):
+            print(f"boardctl: {reply.get('error', 'the daemon refused the write')}", file=sys.stderr)
+            return 1
+        print("boardctl: config written through the daemon")
+        return 0
+    try:
+        if store.signature() != sig:
+            raise config_mod.ConfigError("the config entry changed since it was read; nothing was written, read it again")
+        store.write(new)
+    except config_mod.ConfigError as exc:
+        print(f"boardctl: refused: {exc}", file=sys.stderr)
+        return 1
+    print("boardctl: config written to the vault entry")
+    return 0
+
+
+def config_main(args, store, runner, socket_path):
+    """boardctl config show | edit | set | import. Show reads the entry. A write goes through the running daemon when
+    there is one, and to the entry directly when there is not; either way a changed entry is refused."""
+    if args.csub == "show":
+        try:
+            print(json.dumps(store.read() or {}, indent=2, sort_keys=True))
+        except config_mod.ConfigError as exc:
+            print(f"boardctl: refused: {exc}", file=sys.stderr)
+            return 1
+        return 0
+    try:
+        sig = store.signature()
+        doc = store.read() or {}
+    except config_mod.ConfigError as exc:
+        print(f"boardctl: refused: {exc}", file=sys.stderr)
+        return 1
+    if args.csub == "import":
+        try:
+            with open(args.file) as handle:
+                raw = json.load(handle)
+        except (OSError, ValueError) as exc:
+            print(f"boardctl: refused: cannot read {args.file}: {exc}", file=sys.stderr)
+            return 1
+        return _write(raw, store, sig, socket_path)
+    if args.csub == "set":
+        try:
+            value = json.loads(args.value)
+        except ValueError:
+            print("boardctl: the value is not JSON", file=sys.stderr)
+            return 2
+        new = copy.deepcopy(doc)
+        *parents, leaf = args.key.split(".")
+        node = new
+        for part in parents:
+            if not isinstance(node.get(part, {}), dict):
+                print(f"boardctl: refused: {args.key}: {part} is not an object", file=sys.stderr)
+                return 1
+            node = node.setdefault(part, {})
+        node[leaf] = value
+        return _write(new, store, sig, socket_path)
+    fd, path = tempfile.mkstemp(prefix="boardctl-config-", suffix=".json")  # created mode 0600
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+        if runner(shlex.split(os.environ.get("EDITOR") or "vi") + [path]) != 0:
+            print("boardctl: the editor exited non-zero; nothing was written", file=sys.stderr)
+            return 1
+        with open(path) as handle:
+            text = handle.read()
+    finally:
+        os.unlink(path)
+    try:
+        new = json.loads(text)
+    except ValueError as exc:
+        print(f"boardctl: refused: not valid JSON: {exc}", file=sys.stderr)
+        return 1
+    return _write(new, store, sig, socket_path)
+
+
+def main(argv=None, store=None, runner=None):
     parser = argparse.ArgumentParser(prog="boardctl")
     parser.add_argument("--socket", default=DEFAULT_SOCKET)
     sub = parser.add_subparsers(dest="op", required=True)
@@ -75,10 +181,21 @@ def main(argv=None):
     set_p.add_argument("key")
     set_p.add_argument("value", type=int)
     sub.add_parser("clear").add_argument("key")
+    config_p = sub.add_parser("config")
+    csub = config_p.add_subparsers(dest="csub", required=True)
+    csub.add_parser("show")
+    csub.add_parser("edit")
+    config_set = csub.add_parser("set")
+    config_set.add_argument("key")
+    config_set.add_argument("value")
+    config_import = csub.add_parser("import")
+    config_import.add_argument("file")
     plugin_p = sub.add_parser("plugin")
     plugin_p.add_argument("name")
     plugin_p.add_argument("state", choices=["on", "off"])
     args = parser.parse_args(argv)
+    if args.op == "config":
+        return config_main(args, store or config_mod.VaultStore(), runner or subprocess.call, args.socket)
 
     try:
         reply = _send(args.socket, _request(args))

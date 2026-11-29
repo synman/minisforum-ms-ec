@@ -1,5 +1,6 @@
 """boardctl tests: plugin contract, config, claims, trips, API, journal and the invariant fuzz."""
 import contextlib
+import copy
 import grp
 import hashlib
 import io
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from . import api as api_mod
 from . import budget as budget_mod
@@ -28,6 +30,11 @@ from .plugins.nvml_gpu import NvmlGpuPlugin
 from .plugins.nvml_gpu.test_nvml_gpu import ADA, BLACKWELL, FakeNvml, card
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+
+def daemon_env():
+    """The daemon's environment without NVAULT_CONFIG: a test daemon reads its own config file, never the vault."""
+    return {k: v for k, v in os.environ.items() if k != "NVAULT_CONFIG"}
 HEADER = "from userspace.boardctl.plugin import Actuator, Plugin\n"
 FAN = {"name": "fan", "acts": [["pwm1", "rpm", 0, 255, "full"], ["pwm2", "rpm", 0, 255, "handback"]],
        "sensors": ["temp_a", "temp_b", "temp_c"], "floor_sensor": "temp_a", "const": None}
@@ -159,7 +166,7 @@ def hold_core(tmp, hw, targets=None):
 class Rig:
     """A temp plugins dir with the fan and gpu fakes, a config file and a Core."""
 
-    def __init__(self, tmp, **over):
+    def __init__(self, tmp, store=None, **over):
         self.pdir = os.path.join(tmp, "plugins")
         install(self.pdir, FAN)
         install(self.pdir, GPU)
@@ -168,7 +175,9 @@ class Rig:
                     "socket": os.path.join(tmp, "b.sock"), "tick_s": 0.05, "refresh_s": 5.0}
         self.doc.update(over)
         put(self.path, json.dumps(self.doc))
-        self.core = Core(self.path)
+        if store is not None:
+            store.doc = copy.deepcopy(self.doc)  # the vault entry starts as the file's config
+        self.core = Core(self.path, store=store)
 
     def write(self, **changes):
         self.doc.update(changes)
@@ -392,7 +401,7 @@ class BoardctlTests(unittest.TestCase):
     def test_sigterm_releases_all(self):
         rig = Rig(self.tmp, manage=["fan/pwm1"])
         proc = subprocess.Popen([sys.executable, "-m", "userspace.boardctl.core", "--config", rig.path],
-                                cwd=REPO, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                cwd=REPO, env=daemon_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             deadline = time.time() + 20
             while not rig.events("claim") and time.time() < deadline and proc.poll() is None:
@@ -696,7 +705,7 @@ class BoardctlTests(unittest.TestCase):
         os.makedirs(sub)
         rig = Rig(sub, write_group=grp.getgrgid(os.getgid()).gr_name)
         proc = subprocess.Popen([sys.executable, "-m", "userspace.boardctl.core", "--config", rig.path],
-                                cwd=REPO, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                cwd=REPO, env=daemon_env(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
             answer, deadline = None, time.time() + 20
             while answer is None and time.time() < deadline and proc.poll() is None:
@@ -913,8 +922,9 @@ class BudgetRig:
     """A Core over the nvml-gpu and cpu-power budget fakes, both budget confs under tmp, and a violation log.
     Each fake calls check() after every write and release, so the packet invariant is read after each call."""
 
-    def __init__(self, tmp, nvml=None, cpu=None, b=80, a=80, **over):
+    def __init__(self, tmp, nvml=None, cpu=None, b=80, a=80, store=None, **over):
         self.tmp = tmp
+        self.store = store
         self.grace = False  # set while an external write is being put back: the per-call check waits for that tick
         pdir = os.path.join(tmp, "plugins")
         install_budget(pdir, nvml or NVML_SPEC)
@@ -927,7 +937,9 @@ class BudgetRig:
                     "manage": list(MANAGE), "trips": {"cpu-power/temp": 90}}
         self.doc.update(over)
         put(self.path, json.dumps(self.doc))
-        self.core = Core(self.path, root=tmp)
+        if store is not None:
+            store.doc = copy.deepcopy(self.doc)  # the vault entry starts as the file's config
+        self.core = Core(self.path, root=tmp, store=store)
         self.violations = []
         for plug in self.core.plugins.values():
             plug.watch = self.check
@@ -936,7 +948,7 @@ class BudgetRig:
     def restart(self):
         """A new Core over the same config: the hardware, the persisted saved priors and the counters carry over."""
         carried = {name: (dict(p.hw), dict(p.saved)) for name, p in self.core.plugins.items()}
-        self.core = Core(self.path, root=self.tmp)
+        self.core = Core(self.path, root=self.tmp, store=self.store)
         for name, plug in self.core.plugins.items():
             plug.hw, plug.saved = carried[name]
             plug.stats = self.stats[name]
@@ -1676,6 +1688,145 @@ class FaultRetryTests(unittest.TestCase):
         rig.core.tick()
         self.assertEqual(set(rig.core.claims), set(MANAGE))
         self.assertEqual(rig.core.status()["budget"]["state"], "enforcing")
+        self.assertEqual(rig.violations, [])
+
+
+class FakeStore:
+    """The vault entry in memory: the four methods of config.VaultStore, a version for the signature, and every write."""
+
+    def __init__(self):
+        self.doc = None
+        self.version = 1
+        self.writes = []
+
+    def signature(self):
+        return None if self.doc is None else ("fake", self.version)
+
+    def read(self):
+        return None if self.doc is None else copy.deepcopy(self.doc)
+
+    def write(self, doc):
+        secret = config_mod.secret_names(doc)
+        if secret:
+            raise config_mod.ConfigError("key(s) named like a secret: " + ", ".join(secret))
+        self.writes.append(copy.deepcopy(doc))
+        self.doc = copy.deepcopy(doc)
+        self.version += 1
+
+    def edit(self, doc):
+        """An operator edit made in the vault, behind the daemon's back."""
+        self.doc = copy.deepcopy(doc)
+        self.version += 1
+
+
+def journal_rows(path, event):
+    if not os.path.exists(path):
+        return []
+    with open(path) as handle:
+        rows = [json.loads(line) for line in handle]
+    return [r for r in rows if r["event"] == event]
+
+
+class VaultConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-vault-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_a_path_is_file_backed_and_no_path_is_the_vault_entry(self):
+        rig = Rig(self.tmp)
+        self.assertIsNone(rig.core.store)  # a path given: the file is the config, as before
+        with mock.patch.object(config_mod, "VaultStore", FakeStore), \
+                mock.patch.object(config_mod, "DEFAULT_PATH", os.path.join(self.tmp, "absent.json")):
+            self.assertIsInstance(Core().store, FakeStore)
+
+    def test_config_put_checks_the_signature_and_the_document(self):
+        store = FakeStore()
+        rig = Rig(self.tmp, store=store)
+        seen = store.signature()
+        store.edit(dict(store.doc, tick_s=0.3))  # the entry moves on after the client read it
+        with self.assertRaisesRegex(Refused, "changed since it was read"):
+            rig.core.config_put(dict(store.doc), list(seen), "test")  # JSON gives a list
+        with self.assertRaisesRegex(Refused, "tick_s"):
+            rig.core.config_put(dict(store.doc, tick_s=9), list(store.signature()), "test")
+        self.assertEqual(rig.core.cfg["tick_s"], 0.05)  # neither refused write changed the config
+        rig.core.config_put(dict(store.doc, tick_s=0.4), list(store.signature()), "test")
+        self.assertEqual((store.doc["tick_s"], rig.core.cfg["tick_s"]), (0.4, 0.4))
+
+    def test_config_put_without_a_vault_entry_is_refused(self):
+        rig = Rig(self.tmp)
+        with self.assertRaisesRegex(Refused, "not the vault entry"):
+            rig.core.config_put({"tick_s": 0.2}, None, "test")
+
+    def test_an_unreadable_vault_keeps_the_last_good_config(self):
+        store = FakeStore()
+        rig = Rig(self.tmp, store=store)
+
+        def unreadable():
+            raise config_mod.ConfigError("cannot read the boardctl-config vault entry: OSError")
+        store.signature = unreadable
+        rig.core._reload()
+        self.assertIn("cannot read", rig.core.config_error)
+        self.assertEqual(rig.core.cfg["tick_s"], 0.05)
+
+    def test_reload_on_vault_change(self):
+        store = FakeStore()
+        rig = Rig(self.tmp, store=store)
+        store.edit(dict(store.doc, tick_s=0.2))
+        rig.core._reload()
+        self.assertEqual(rig.core.cfg["tick_s"], 0.2)
+        self.assertIsNone(rig.core.config_error)
+
+    def test_invalid_entry_is_kept_out(self):
+        store = FakeStore()
+        rig = Rig(self.tmp, store=store)
+        store.edit(dict(store.doc, tick_s=9))
+        rig.core._reload()
+        self.assertIn("tick_s", rig.core.config_error)
+        self.assertEqual(rig.core.cfg["tick_s"], 0.05)  # the last good config stays
+        reasons = [r["reason"] for r in journal_rows(rig.doc["journal"], "config")]
+        self.assertTrue(any("kept previous config" in reason for reason in reasons))
+
+    def test_one_time_import_renames_the_file(self):
+        pdir = os.path.join(self.tmp, "plugins")
+        os.makedirs(pdir)
+        path = os.path.join(self.tmp, "config.json")
+        doc = {"tick_s": 0.3, "plugins_dir": pdir, "journal": os.path.join(self.tmp, "journal.jsonl"),
+               "socket": os.path.join(self.tmp, "b.sock")}
+        with open(path, "w") as handle:
+            json.dump(doc, handle)
+        store = FakeStore()
+        core = Core(path, root=self.tmp, store=store)
+        self.assertEqual(store.writes, [doc])
+        self.assertFalse(os.path.exists(path))
+        renamed = [n for n in os.listdir(self.tmp) if n.startswith("config.json.imported-")]
+        self.assertEqual(len(renamed), 1)
+        self.assertEqual(core.cfg["tick_s"], 0.3)
+        self.assertTrue(any("imported" in r["reason"] for r in journal_rows(doc["journal"], "config")))
+        Core(path, root=self.tmp, store=store)  # a second start imports nothing
+        self.assertEqual(len(store.writes), 1)
+
+    def test_set_and_clear_persist_across_a_new_core(self):
+        store = FakeStore()
+        rig = Rig(self.tmp, store=store, manage=["fan/pwm2"])
+        rig.core.tick()
+        rig.core.set("fan/pwm2", 60, "test")
+        self.assertEqual(store.doc["targets"], {"fan/pwm2": 60})
+        self.assertEqual(Core(rig.path, store=store).cfg["targets"], {"fan/pwm2": 60})
+        rig.core.clear("fan/pwm2", "test")
+        self.assertNotIn("fan/pwm2", store.doc["targets"])
+        self.assertEqual(Core(rig.path, store=store).cfg["targets"], {})
+
+    def test_budget_override_lives_in_overrides_and_holds_across_restart(self):
+        store = FakeStore()
+        rig = BudgetRig(self.tmp, store=store)
+        rig.core.tick()
+        rig.core.set(B, 95, "test")
+        self.assertEqual(store.doc["overrides"], {B: 95})
+        self.assertNotIn(B, store.doc.get("targets", {}))
+        rig.restart()
+        self.assertEqual(rig.core.overrides[B][0], 95)
+        rig.core.clear(B, "test")
+        self.assertEqual(store.doc["overrides"], {})
         self.assertEqual(rig.violations, [])
 
 

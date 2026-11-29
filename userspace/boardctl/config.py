@@ -1,10 +1,21 @@
-"""Config file: defaults, whole-file validation and loading."""
+"""Config: defaults, whole-document validation, loading, and the board-center vault entry that holds it.
+
+The config is one JSON object. Its source is either a file (load) or the vault entry VAULT_ENTRY (VaultStore).
+"""
 import copy
+import hashlib
 import json
 import os
+import re
+import subprocess
+import sys
 
 DEFAULT_PATH = "/etc/boardctl/config.json"
 TICK_CAP_S = 5.0  # a budget key is put back within one tick, so the tick is capped: at most 5 s
+VAULT_ENTRY = "boardctl-config"  # the board-center vault entry that holds the config
+VAULT_LIB = "/opt/node-vault-mcp/services"  # vault_secrets.core is imported from here; secrets.py sits beside it
+DEFAULT_VAULT_CONFIG = "/etc/boardctl/vault/config.json"  # NVAULT_CONFIG: the vault's signature is polled here
+SECRET_WORDS = ("password", "token", "secret", "key")
 DEFAULTS = {
     "tick_s": 1.0,
     "refresh_s": 5.0,
@@ -12,6 +23,7 @@ DEFAULTS = {
     "plugins": {},
     "manage": [],
     "targets": {},
+    "overrides": {},  # budget keys only: a set on one is kept here, never in targets
     "inputs": {},
     "trips": {},
     "trip_hysteresis": 5,
@@ -45,6 +57,7 @@ CHECKS = {
     "plugins": lambda v: _all(v, lambda x: isinstance(x, dict)),
     "manage": lambda v: isinstance(v, list) and all(isinstance(k, str) and "/" in k for k in v),
     "targets": lambda v: _all(v, _is_int),
+    "overrides": lambda v: _all(v, _is_int),
     "inputs": lambda v: _all(v, lambda x: isinstance(x, list) and all(isinstance(i, str) for i in x)),
     "trips": lambda v: _all(v, _is_num),
     "trip_hysteresis": lambda v: _is_num(v) and v >= 0,
@@ -59,20 +72,28 @@ def defaults():
     return copy.deepcopy(DEFAULTS)
 
 
-def load(path):
-    """Return a fully validated config, or raise ConfigError. A missing file is an error here."""
-    try:
-        with open(path) as handle:
-            raw = json.load(handle)
-    except OSError as exc:
-        raise ConfigError(f"cannot read {path}: {exc.strerror}") from exc
-    except ValueError as exc:
-        raise ConfigError(f"not valid JSON: {exc}") from exc
+def secret_names(node, prefix=""):
+    """Dotted paths of every key named like a secret (password, token, secret, key as a word of its name)."""
+    found = []
+    if isinstance(node, dict):
+        for name, value in node.items():
+            path = prefix + str(name)
+            if any(word in re.split(r"[^a-z0-9]+", str(name).lower()) for word in SECRET_WORDS):
+                found.append(path)
+            found += secret_names(value, path + ".")
+    return found
+
+
+def check(raw):
+    """Validate a whole config document, from a file or the vault entry, and return the full config, or raise."""
     if not isinstance(raw, dict):
         raise ConfigError("config must be a JSON object")
     unknown = sorted(set(raw) - set(DEFAULTS))
     if unknown:
         raise ConfigError("unknown key(s): " + ", ".join(unknown))
+    secret = secret_names(raw)
+    if secret:
+        raise ConfigError("key(s) named like a secret: " + ", ".join(secret))
     cfg = defaults()
     cfg.update(raw)
     if _is_num(cfg["tick_s"]) and cfg["tick_s"] > TICK_CAP_S:
@@ -82,3 +103,74 @@ def load(path):
         if not ok(cfg[key]):
             raise ConfigError(f"bad value for {key}")
     return cfg
+
+
+def load(path):
+    """Return a fully validated config from a file, or raise ConfigError. A missing file is an error here."""
+    try:
+        with open(path) as handle:
+            raw = json.load(handle)
+    except OSError as exc:
+        raise ConfigError(f"cannot read {path}: {exc.strerror}") from exc
+    except ValueError as exc:
+        raise ConfigError(f"not valid JSON: {exc}") from exc
+    return check(raw)
+
+
+class VaultStore:
+    """The boardctl-config vault entry. Reads go in-process through vault_secrets.core; writes run secrets.py with the
+    JSON on stdin and --notes, never on argv. Tests pass a fake with the same four methods."""
+
+    def __init__(self, vault_config=None, lib=VAULT_LIB, runner=subprocess.run):
+        self.vault_config = vault_config or os.environ.get("NVAULT_CONFIG", DEFAULT_VAULT_CONFIG)
+        os.environ.setdefault("NVAULT_CONFIG", self.vault_config)  # set only when absent: the vault library reads it per call
+        self.lib = lib
+        self.runner = runner
+
+    def _bind(self):
+        """Every call addresses the vault this store names. NVAULT_CONFIG is set here only when absent; one that names
+        another path refuses the call, so a read, a write and a signature can never reach different vaults."""
+        env = os.environ.get("NVAULT_CONFIG")
+        if env is not None and env != self.vault_config:
+            raise ConfigError(f"NVAULT_CONFIG names {env}, not the boardctl vault {self.vault_config}; refused")
+        os.environ.setdefault("NVAULT_CONFIG", self.vault_config)
+
+    def _entry_text(self):
+        """The entry's text, read in process through vault_secrets.core from the vault this store names; None when absent."""
+        self._bind()
+        if self.lib not in sys.path:
+            sys.path.insert(0, self.lib)
+        try:
+            from vault_secrets.core import get_secret_value
+            return get_secret_value(VAULT_ENTRY)
+        except Exception as exc:  # the message names the failure, never a value
+            raise ConfigError(f"cannot read the {VAULT_ENTRY} vault entry: {type(exc).__name__}") from exc
+
+    def signature(self):
+        """A digest of the entry text, or None when the entry is absent. The digest is taken from the entry, not from a
+        file: the config names the vault's data file, but a rewrite can keep that file's size and mtime, and only the
+        entry's own text says whether the entry changed. The price is one in-process decrypt per call."""
+        text = self._entry_text()
+        return None if text is None else hashlib.sha256(text.encode()).hexdigest()
+
+    def read(self):
+        """The entry as a dict, or None when it is absent. An unreadable entry raises ConfigError."""
+        text = self._entry_text()
+        if text is None:
+            return None
+        try:
+            return json.loads(text)
+        except ValueError as exc:
+            raise ConfigError(f"the {VAULT_ENTRY} vault entry is not valid JSON") from exc
+
+    def write(self, doc):
+        self._bind()
+        secret = secret_names(doc)
+        if secret:
+            raise ConfigError("key(s) named like a secret: " + ", ".join(secret))
+        proc = self.runner([sys.executable, os.path.join(self.lib, "secrets.py"), "set", VAULT_ENTRY,
+                            "--notes", "boardctl config (board-center vault)"],
+                           input=json.dumps(doc, sort_keys=True), text=True, capture_output=True,
+                           env={**os.environ, "NVAULT_CONFIG": self.vault_config})
+        if proc.returncode != 0:
+            raise ConfigError(f"the vault write exited {proc.returncode}; nothing was stored")

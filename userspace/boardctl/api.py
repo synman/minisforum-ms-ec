@@ -11,7 +11,7 @@ import threading
 
 from .core import Refused
 
-WRITE_OPS = ("set", "clear", "plugin")
+WRITE_OPS = ("set", "clear", "plugin", "config_put")
 
 
 def default_may_write(group):
@@ -89,6 +89,8 @@ class Api:
             core.set(req["key"], req["value"], source)
         elif op == "clear":
             core.clear(req["key"], source)
+        elif op == "config_put":
+            core.config_put(req["doc"], req["expect"], source)
         else:
             core.plugin_enable(req["name"], req["enabled"], source)
         return {}

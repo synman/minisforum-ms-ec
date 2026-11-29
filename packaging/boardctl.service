@@ -8,6 +8,7 @@ Wants=nvidia-persistenced.service
 [Service]
 Type=simple
 WorkingDirectory=/opt/boardctl
+Environment=NVAULT_CONFIG=/etc/boardctl/vault/config.json
 ExecStart=/usr/bin/python3 -m userspace.boardctl.core --config /etc/boardctl/config.json
 Restart=on-failure
 RestartSec=5
