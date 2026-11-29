@@ -19,7 +19,7 @@ USER_DIR := userspace
 MODULE   := $(SRC_DIR)/ms_ec.ko
 USER_BIN := ms_ec_read
 PKG_NAME := ms-ec
-PKG_VER  := 1.0.0
+PKG_VER  := 1.1.0
 
 MOK_DIR  ?= /var/lib/shim-signed/mok
 MOK_PRIV := $(MOK_DIR)/ms-ec.priv

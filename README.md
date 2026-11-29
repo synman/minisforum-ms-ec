@@ -34,7 +34,7 @@ chip, and the ACPI EC RAM window holds no tach bytes.
 
 `0xD5` answers only offsets `0x14`-`0x19`; `0xDD` answers `0x20`-`0x22` (`0x22` reads 100, meaning
 unknown). The fan labels were matched against the BIOS Hardware Monitor. The PCIE fan header has no
-tach. As on the MS-A1 this driver only reads; fan curves are set in BIOS (Advanced > Hardware Monitor:
+tach. Fan control is off by default (see Fan control (1.1.0)); fan modes are set in BIOS (Advanced > Hardware Monitor:
 FAN Mode, then per fan User Mode Auto / Manual Curve with 4 temperature and 4 PWM points, PWM 0-200 /
 Fixed PWM 0-200).
 
@@ -64,6 +64,55 @@ What we have seen on BIOS 1.04 / EC 0.19:
 Which ADC channel feeds which temperature is not known yet. ACPI EC RAM byte `0x13` (`temp3`) is a slow
 board thermistor: about 39 C idle and 47 C under load. The DSDT declares only `MSST` (`0x53`) and `CMDR`,
 `DBG0`-`DBG3` (`0x60`-`0x64`) in EC RAM, and no SSDT has an EC region, so ACPI gives it no name.
+
+## Fan control (1.1.0)
+
+MS-02 Ultra only. `pwm1`-`pwm4` use the vendor command `0xD5`; the live duty is read through the XRAM window.
+EC duty is 0-200, hwmon pwm is 0-255. The MS-A1 has no pwm attributes.
+
+| hwmon | fan | write (subcommand) | live duty (XRAM) | BIOS User Mode needed |
+|---|---|---|---|---|
+| `pwm1` | CPU | `0x23` `0x25` `0x27` `0x29` (all four curve points) | `0x1803` | Manual Curve |
+| `pwm2` | SYS Fan 1 | `0x31` | `0x1804` | Fixed PWM |
+| `pwm3` | SYS Fan 2 | `0x41` | `0x1805` | Fixed PWM |
+| `pwm4` | PCIE | `0x51` | `0x1806` | Fixed PWM |
+
+`pwmN_enable`: `1` is MANUAL, `2` is FIRMWARE (the start state). Writing `1` saves the firmware value, drives full
+duty and checks the duty register followed; if it did not, the saved value is written back and the write fails
+with EIO (`dmesg` names the BIOS mode to set). `pwmN` then takes 0-255. The module is lean on purpose: it keeps
+no speed floor and no temperature limit. Those are policy and live in userspace (`ms_ec_ctl.py` below, or your own
+daemon). The PCIE channel has no speed reading and a fan on it is unproven.
+
+Every parameter is tunable at runtime through `/sys/module/ms_ec/parameters/` (mode 0644). The pwm attributes are
+always 0644; a write with `allow_write` 0 returns EPERM.
+
+| Parameter | Default | Effect |
+|---|---|---|
+| `allow_write` | 0 | 0 refuses every pwm write with EPERM. Setting it to 0 first returns every MANUAL channel to firmware, then stores 0 |
+| `watchdog_s` | 30 | 5-300; a MANUAL channel with no `pwmN` write (or `pwmN_enable` 1) for this long returns to firmware |
+| `verify_ms` | 3000 | 500-10000; how long a SYS/PCIE duty register gets to follow a write before EIO |
+
+The watchdog runs every second while any channel is MANUAL, so a curve daemon that dies or hangs never leaves a fan
+low. Module unload, shutdown and suspend write the saved values back; after resume every channel is FIRMWARE.
+
+```bash
+sudo modprobe ms_ec   # then:
+echo 1 | sudo tee /sys/module/ms_ec/parameters/allow_write
+echo 1 | sudo tee pwm2_enable    # in the ms_ec hwmon directory
+echo 180 | sudo tee pwm2
+echo 2 | sudo tee pwm2_enable
+```
+
+### `userspace/ms_ec_ctl.py` (stdlib only, importable and a CLI)
+
+- `get [--json]`: per channel (`cpu`, `sys1`, `sys2`, `pcie`) enable, pwm, rpm; temps; the three parameters. Never writes.
+- `set CH VALUE`: CH is 1-4 or a name, VALUE 0-255. Refuses if `allow_write` is 0 or VALUE is under the floor.
+- `auto CH|all`: back to firmware control.
+- `param NAME VALUE`: the only way it touches module parameters (`allow_write` 0-1, `watchdog_s` 5-300, `verify_ms` 500-10000).
+
+Floor: re-read on every call from `/etc/ms-ec/fanctl.json`, `{"floor": {"cpu": N, "sys1": N, "sys2": N, "pcie": N}}`
+in hwmon units. A channel with no entry uses its pwm reading taken while it was still in firmware control (the stock
+curve), saved at takeover in `/run/ms-ec/takeover.json` and reused while it stays manual.
 
 ---
 
@@ -116,8 +165,7 @@ enrolling that key once.
     fan3_label     "Fan 3"
 
 /sys/kernel/debug/ms_ec/
-    dump_d5        Full 256-byte EC dump via cmd 0xD5 (discovery aid)
-    dump_dd        Full 256-byte EC dump via cmd 0xDD
+    xram           MS-02 Ultra: 256 bytes of EC XRAM, read-only
 ```
 
 Everything is read-only. Fan/PWM writes are **not possible** on this hardware —
@@ -211,13 +259,10 @@ sudo modprobe ms_ec force=1         # skip DMI check - DANGEROUS, see below
 
 | File      | Boards        | What it does |
 |-----------|---------------|--------------|
-| `dump_d5` | all           | 256-offset sweep of cmd `0xD5`. Shows which offsets the fan command answers. |
-| `dump_dd` | all           | 256-offset sweep of cmd `0xDD`. |
 | `xram`    | MS-02 Ultra   | 256 bytes of EC XRAM from `xram_base`, read-only. |
 
 ```bash
-sudo cat /sys/kernel/debug/ms_ec/dump_d5
-sudo cat /sys/kernel/debug/ms_ec/dump_dd
+sudo cat /sys/kernel/debug/ms_ec/xram
 ```
 
 ## Verification
@@ -242,10 +287,6 @@ sensors | sed -n '/ms_ec/,/^$/p'
 sudo apt install -y stress
 stress --cpu 8 --timeout 60 &
 watch -n1 'sensors | grep -A6 ms_ec'
-
-# 5. raw EC dump - useful for discovering the write registers
-sudo cat /sys/kernel/debug/ms_ec/dump_d5
-sudo cat /sys/kernel/debug/ms_ec/dump_dd
 ```
 
 If `tainted` is non-zero or you see `Loading of unsigned module is rejected`
@@ -358,7 +399,7 @@ control (external microcontroller), see the
 - The DMI gate prevents accidental loading on other systems. Do not
   disable it (`force=1`) unless you're prepared to glitch that system's
   keyboard controller (the EC ports overlap the i8042 window).
-- The driver only reads. The XRAM reader writes only the Super I/O index and
+- Reads only, except the MS-02 Ultra fan writes (off unless `allow_write=1`). The XRAM reader writes only the Super I/O index and
   address registers, never an EC data byte.
 
 ## License

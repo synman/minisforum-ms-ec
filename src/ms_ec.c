@@ -32,6 +32,10 @@
  *     request_muxed_region, and the read is refused unless the SIO chip ID
  *     reads 0x55xx.
  *
+ * Fan control (MS-02 Ultra only; writes need allow_write=1, settable at runtime): pwm1-pwm4
+ * write 0xD5 subcommands 0x23/0x25/0x27/0x29 (CPU curve), 0x31, 0x41 and 0x51.  Policy such
+ * as a speed floor or a temperature limit lives in userspace; README has the rules.
+ *
  * Every board is DMI-gated through ms_ec_dmi[].  force=1 skips the gate and
  * uses the MS-A1 layout.  On other hardware that pokes unknown ports.
  */
@@ -46,13 +50,16 @@
 #include <linux/hwmon.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/ioport.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/seq_file.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 #if !defined(CONFIG_X86)
 #error "ms_ec requires x86 port I/O"
@@ -69,9 +76,15 @@
 #define MS_EC_TEMP_CPU		0x20
 #define MS_EC_TEMP_BOARD	0x21
 #define MS_EC_TIMEOUT_US	100000	/* per IBF/OBF wait in normal reads */
-#define MS_EC_PROBE_US		2000	/* per wait in debugfs sweeps */
 #define MS_EC_POLL_US		10
 #define MS_EC_FANS		3
+
+/* Fan control: pwm1 CPU, pwm2 SYS Fan 1, pwm3 SYS Fan 2, pwm4 PCIE. */
+#define MS_EC_PWMS		4
+#define MS_EC_CPU_POINTS	4
+#define MS_EC_DUTY_FULL		200	/* EC duty scale is 0-200, hwmon pwm is 0-255 */
+#define MS_EC_TICK_MS		1000
+#define MS_EC_VERIFY_STEP_MS	100
 
 static const u8 ms_ec_fan_lo[MS_EC_FANS] = { 0x18, 0x16, 0x14 };
 
@@ -140,17 +153,39 @@ static ushort xram_base = 0x1900;
 module_param(xram_base, ushort, 0644);
 MODULE_PARM_DESC(xram_base, "MS-02 Ultra: start of the 256-byte XRAM window in debugfs xram (default 0x1900, the ADC block)");
 
+static bool allow_write;	/* runtime; its setter is below, once ms_ec_release_all exists */
+
+static int verify_ms = 3000;
+module_param(verify_ms, int, 0644);
+MODULE_PARM_DESC(verify_ms, "Milliseconds, 500-10000 (default 3000), a SYS/PCIE duty register gets to follow a write; clamped to range");
+
+static int watchdog_s = 30;
+module_param(watchdog_s, int, 0644);
+MODULE_PARM_DESC(watchdog_s, "Seconds, 5-300 (default 30), without a pwm write after which a MANUAL fan returns to the firmware; clamped to range");
+
 /* ---- state ---------------------------------------------------------- */
+
+struct ms_ec_chan {
+	bool manual;			/* false: FIRMWARE, true: MANUAL */
+	u8 orig[MS_EC_CPU_POINTS];	/* CPU: its four curve points; others: orig[0] is the duty */
+	unsigned long last_write;	/* jiffies of the last successful write or MANUAL entry */
+};
 
 struct ms_ec {
 	struct device *dev;
+	struct device *hwmon;
 	const struct ms_ec_board *board;
 	struct mutex lock;	/* serialises every EC transaction */
+	struct mutex fan_lock;	/* chan[] and down; taken before lock, never the other way */
+	struct ms_ec_chan chan[MS_EC_PWMS];
+	struct delayed_work watchdog;
+	bool down;		/* shut down: no further fan writes */
 	struct dentry *debugfs;
 };
 
 static const struct ms_ec_board *ms_ec_board_found;
 static struct platform_device *ms_ec_pdev;
+static DEFINE_MUTEX(ms_ec_plock);	/* ms_ec_pdev and its drvdata, against the allow_write setter */
 
 /* ---- vendor channel I/O --------------------------------------------- */
 
@@ -277,6 +312,213 @@ static int ms_ec_xram(struct ms_ec *ec, u16 base, u8 *buf, u16 *chip)
 	return (*chip >> 8) == 0x55 ? 0 : -ENODEV;
 }
 
+/* Reads n XRAM bytes, one I2EC read each; only the SIO index/address registers are written. */
+static int ms_ec_xram_rd(struct ms_ec *ec, const u16 *addr, u8 *val, int n)
+{
+	int i, ret = 0;
+
+	if (!request_muxed_region(MS_EC_SIO_IDX, 2, KBUILD_MODNAME))
+		return -EBUSY;
+	mutex_lock(&ec->lock);
+	outb(0x87, MS_EC_SIO_IDX);
+	outb(0x87, MS_EC_SIO_IDX);
+	if ((ms_ec_sio_r(0x20) << 8 | ms_ec_sio_r(0x21)) >> 8 != 0x55)
+		ret = -ENODEV;
+	else
+		for (i = 0; i < n; i++)
+			val[i] = ms_ec_i2ec_r(addr[i]);
+	outb(0xAA, MS_EC_SIO_IDX);
+	mutex_unlock(&ec->lock);
+	release_region(MS_EC_SIO_IDX, 2);
+	return ret;
+}
+
+/* ---- MS-02 Ultra fan control ------------------------------------------ */
+
+/* The only subcommands ever written: the CPU curve points, then SYS Fan 1, SYS Fan 2 and PCIE. */
+static const u8 ms_ec_cpu_sub[MS_EC_CPU_POINTS] = { 0x23, 0x25, 0x27, 0x29 };
+static const u8 ms_ec_fan_sub[MS_EC_PWMS] = { 0, 0x31, 0x41, 0x51 };
+/* Read-only XRAM: the saved CPU curve points, and each fan's live duty register. */
+static const u16 ms_ec_cpu_saved[MS_EC_CPU_POINTS] = { 0x0695, 0x0696, 0x0697, 0x0698 };
+static const u16 ms_ec_duty_reg[MS_EC_PWMS] = { 0x1803, 0x1804, 0x1805, 0x1806 };
+
+static u8 ms_ec_to_ec(int pwm) { return clamp(DIV_ROUND_CLOSEST(pwm * MS_EC_DUTY_FULL, 255), 0, MS_EC_DUTY_FULL); }
+static long ms_ec_to_hw(int duty) { return clamp(DIV_ROUND_CLOSEST(duty * 255, MS_EC_DUTY_FULL), 0, 255); }
+
+/* Caller holds ec->lock.  Sends 0xD5, sub, value, each after IBF clears. */
+static int ms_ec_pmc2_set(u8 sub, u8 value)
+{
+	const u8 seq[3] = { MS_EC_CMD_FAN, sub, value };
+	int i, ret;
+
+	if (inb(MS_EC_CMD_PORT) & MS_EC_OBF)	/* drop a stale byte, as __ms_ec_cmd does */
+		inb(MS_EC_DATA_PORT);
+	for (i = 0; i < 3; i++) {
+		ret = ms_ec_wait(MS_EC_IBF, 0, MS_EC_TIMEOUT_US);
+		if (ret)
+			return ret;
+		outb(seq[i], i ? MS_EC_DATA_PORT : MS_EC_CMD_PORT);
+	}
+	return ms_ec_wait(MS_EC_IBF, 0, MS_EC_TIMEOUT_US);
+}
+
+/* The only EC write path.  v[0] is a fan's duty; the CPU takes v[0..3], one per curve point.
+ * restore (ms_ec_release only) writes orig even while allow_write is being turned off. */
+static int ms_ec_put(struct ms_ec *ec, int ch, const u8 *v, bool restore)
+{
+	int i, n = ch ? 1 : MS_EC_CPU_POINTS, ret = 0, r;
+
+	if (!restore && !READ_ONCE(allow_write))
+		return -EPERM;
+	for (i = 0; i < n; i++)
+		if (v[i] > MS_EC_DUTY_FULL)
+			return -EINVAL;
+	mutex_lock(&ec->lock);
+	for (i = 0; i < n; i++) {
+		r = ms_ec_pmc2_set(ch ? ms_ec_fan_sub[ch] : ms_ec_cpu_sub[i], v[i]);
+		if (r && !ret)
+			ret = r;
+	}
+	mutex_unlock(&ec->lock);
+	return ret;
+}
+
+/* Caller holds fan_lock, not ec->lock.  Confirms the write took: -EIO if it did not. */
+static int ms_ec_verify(struct ms_ec *ec, int ch, u8 v)
+{
+	u8 d[MS_EC_CPU_POINTS];
+	int i, n = ch ? 1 : MS_EC_CPU_POINTS, t, limit = clamp(READ_ONCE(verify_ms), 500, 10000);
+
+	for (t = 0; ; t += MS_EC_VERIFY_STEP_MS) {
+		if (!ms_ec_xram_rd(ec, ch ? &ms_ec_duty_reg[ch] : ms_ec_cpu_saved, d, n)) {
+			for (i = 0; i < n && d[i] == v; i++)
+				;
+			if (i == n)
+				return 0;
+		}
+		if (!ch || t >= limit)	/* the CPU curve points are read once */
+			return -EIO;
+		msleep(MS_EC_VERIFY_STEP_MS);
+	}
+}
+
+/* Caller holds fan_lock.  Back to the firmware, writing orig; still FIRMWARE if that write fails. */
+static int ms_ec_release(struct ms_ec *ec, int ch)
+{
+	struct ms_ec_chan *c = &ec->chan[ch];
+	int ret;
+
+	if (!c->manual)
+		return 0;
+	ret = ms_ec_put(ec, ch, c->orig, true);
+	c->manual = false;
+	return ret;
+}
+
+static void ms_ec_release_all(struct ms_ec *ec)
+{
+	int i;
+
+	for (i = 0; i < MS_EC_PWMS; i++)
+		ms_ec_release(ec, i);
+}
+
+/* Caller holds fan_lock, channel MANUAL.  Writes v and confirms it; on failure back to the firmware. */
+static int ms_ec_drive(struct ms_ec *ec, int ch, u8 v)
+{
+	u8 buf[MS_EC_CPU_POINTS];
+	int ret;
+
+	memset(buf, v, sizeof(buf));
+	ret = ms_ec_put(ec, ch, buf, false);
+	if (!ret)
+		ret = ms_ec_verify(ec, ch, v);
+	if (ret) {
+		ms_ec_release(ec, ch);
+		dev_warn(ec->dev, "pwm%d: fan did not follow; set BIOS User Mode to Fixed PWM (SYS/PCIE) or Manual Curve (CPU)\n", ch + 1);
+		return ret;
+	}
+	ec->chan[ch].last_write = jiffies;
+	return 0;
+}
+
+/* Caller holds fan_lock.  FIRMWARE -> MANUAL at full duty, or stay FIRMWARE. */
+static int ms_ec_manual(struct ms_ec *ec, int ch)
+{
+	struct ms_ec_chan *c = &ec->chan[ch];
+	int i, n = ch ? 1 : MS_EC_CPU_POINTS, ret;
+
+	memset(c->orig, 0, sizeof(c->orig));
+	ret = ms_ec_xram_rd(ec, ch ? &ms_ec_duty_reg[ch] : ms_ec_cpu_saved, c->orig, n);
+	for (i = 0; !ret && i < n; i++)
+		if (c->orig[i] > MS_EC_DUTY_FULL)
+			ret = -EIO;
+	if (ret)
+		return ret;
+	c->manual = true;	/* so a failed write is undone through ms_ec_release */
+	ret = ms_ec_drive(ec, ch, MS_EC_DUTY_FULL);
+	if (!ret)
+		queue_delayed_work(system_dfl_wq, &ec->watchdog, msecs_to_jiffies(MS_EC_TICK_MS));
+	return ret;
+}
+
+/* Every second while a channel is MANUAL: one with no write for watchdog_s seconds goes back to the firmware. */
+static void ms_ec_watchdog_fn(struct work_struct *work)
+{
+	struct ms_ec *ec = container_of(to_delayed_work(work), struct ms_ec, watchdog);
+	int wd = clamp(READ_ONCE(watchdog_s), 5, 300), i;
+	bool any = false;
+
+	mutex_lock(&ec->fan_lock);
+	for (i = 0; i < MS_EC_PWMS; i++) {	/* a dead curve daemon must not leave a fan low */
+		if (ec->chan[i].manual && time_after(jiffies, ec->chan[i].last_write + wd * HZ)) {
+			dev_warn(ec->dev, "pwm%d: no write for %d s, back to firmware\n", i + 1, wd);
+			ms_ec_release(ec, i);
+		}
+		any |= ec->chan[i].manual;
+	}
+	if (any)
+		queue_delayed_work(system_dfl_wq, &ec->watchdog, msecs_to_jiffies(MS_EC_TICK_MS));
+	mutex_unlock(&ec->fan_lock);
+}
+
+/* Restore-all for remove, shutdown (down) and suspend: no channel is MANUAL afterwards. */
+static void ms_ec_restore_all(struct ms_ec *ec, bool down)
+{
+	cancel_delayed_work_sync(&ec->watchdog);
+	mutex_lock(&ec->fan_lock);
+	ec->down |= down;
+	ms_ec_release_all(ec);
+	mutex_unlock(&ec->fan_lock);
+}
+
+/* Turning allow_write off first hands every MANUAL channel back to the firmware, under fan_lock. */
+static int ms_ec_allow_write_set(const char *val, const struct kernel_param *kp)
+{
+	struct ms_ec *ec = NULL;
+	bool on;
+	int ret = kstrtobool(val, &on);
+
+	if (ret)
+		return ret;
+	mutex_lock(&ms_ec_plock);
+	if (!IS_ERR_OR_NULL(ms_ec_pdev))
+		ec = dev_get_drvdata(&ms_ec_pdev->dev);
+	if (ec)
+		mutex_lock(&ec->fan_lock);
+	if (!on && ec)
+		ms_ec_release_all(ec);
+	WRITE_ONCE(allow_write, on);
+	if (ec)
+		mutex_unlock(&ec->fan_lock);
+	mutex_unlock(&ms_ec_plock);
+	return 0;
+}
+
+static const struct kernel_param_ops ms_ec_allow_write_ops = { .set = ms_ec_allow_write_set, .get = param_get_bool };
+module_param_cb(allow_write, &ms_ec_allow_write_ops, &allow_write, 0644);
+MODULE_PARM_DESC(allow_write, "MS-02 Ultra: allow pwm1-pwm4 and pwm1_enable-pwm4_enable writes (default 0); setting 0 returns every fan to the firmware first");
+
 /* ---- hwmon ---------------------------------------------------------- */
 
 static const char * const ms_ec_temp_label[] = { "CPU", "Board", "Board 2" };
@@ -285,9 +527,71 @@ static umode_t ms_ec_visible(const void *data, enum hwmon_sensor_types type, u32
 {
 	const struct ms_ec *ec = data;
 
+	if (type == hwmon_pwm) {
+		if (!ec->board->ultra)
+			return 0;
+		return 0644;	/* always writable; a write with allow_write 0 returns -EPERM */
+	}
 	if (type == hwmon_temp && ch == 2 && !ec->board->ultra)
 		return 0;
 	return 0444;
+}
+
+static int ms_ec_pwm_read(struct ms_ec *ec, u32 attr, int ch, long *val)
+{
+	u8 duty;
+	int ret;
+
+	if (attr == hwmon_pwm_enable) {
+		mutex_lock(&ec->fan_lock);
+		*val = ec->chan[ch].manual ? 1 : 2;
+		mutex_unlock(&ec->fan_lock);
+		return 0;
+	}
+	ret = ms_ec_xram_rd(ec, &ms_ec_duty_reg[ch], &duty, 1);
+	if (!ret)
+		*val = ms_ec_to_hw(duty);
+	return ret;
+}
+
+/* Caller holds fan_lock.  pwmN_enable: 1 MANUAL, 2 FIRMWARE. */
+static int ms_ec_enable_write(struct ms_ec *ec, int ch, long val)
+{
+	if (val != 1 && val != 2)
+		return -EINVAL;
+	if ((val == 1) == ec->chan[ch].manual)
+		return 0;
+	return val == 1 ? ms_ec_manual(ec, ch) : ms_ec_release(ec, ch);
+}
+
+/* Caller holds fan_lock.  pwmN: a duty in MANUAL; any floor is userspace policy. */
+static int ms_ec_pwm_write(struct ms_ec *ec, int ch, long val)
+{
+	if (!ec->chan[ch].manual)
+		return -EBUSY;
+	if (val < 0 || val > 255)
+		return -EINVAL;
+	return ms_ec_drive(ec, ch, ms_ec_to_ec(val));
+}
+
+static int ms_ec_write(struct device *dev, enum hwmon_sensor_types type, u32 attr, int ch, long val)
+{
+	struct ms_ec *ec = dev_get_drvdata(dev);
+	int ret;
+
+	if (type != hwmon_pwm || (attr != hwmon_pwm_input && attr != hwmon_pwm_enable))
+		return -EOPNOTSUPP;
+	mutex_lock(&ec->fan_lock);
+	if (!READ_ONCE(allow_write))
+		ret = -EPERM;
+	else if (ec->down)
+		ret = -ENODEV;
+	else if (attr == hwmon_pwm_enable)
+		ret = ms_ec_enable_write(ec, ch, val);
+	else
+		ret = ms_ec_pwm_write(ec, ch, val);
+	mutex_unlock(&ec->fan_lock);
+	return ret;
 }
 
 static int ms_ec_read(struct device *dev, enum hwmon_sensor_types type, u32 attr, int ch, long *val)
@@ -296,6 +600,8 @@ static int ms_ec_read(struct device *dev, enum hwmon_sensor_types type, u32 attr
 
 	if (type == hwmon_fan)
 		return ms_ec_fan(ec, ch, val);
+	if (type == hwmon_pwm)
+		return ms_ec_pwm_read(ec, attr, ch, val);
 	if (type != hwmon_temp)
 		return -EOPNOTSUPP;
 	if (ch == 0)
@@ -318,6 +624,7 @@ static const struct hwmon_ops ms_ec_hwmon_ops = {
 	.is_visible = ms_ec_visible,
 	.read = ms_ec_read,
 	.read_string = ms_ec_read_string,
+	.write = ms_ec_write,
 };
 
 static const struct hwmon_channel_info * const ms_ec_hwmon_info[] = {
@@ -329,6 +636,11 @@ static const struct hwmon_channel_info * const ms_ec_hwmon_info[] = {
 			   HWMON_F_INPUT | HWMON_F_LABEL,
 			   HWMON_F_INPUT | HWMON_F_LABEL,
 			   HWMON_F_INPUT | HWMON_F_LABEL),
+	HWMON_CHANNEL_INFO(pwm,	/* MS-02 Ultra only: ms_ec_visible hides it elsewhere */
+			   HWMON_PWM_INPUT | HWMON_PWM_ENABLE,
+			   HWMON_PWM_INPUT | HWMON_PWM_ENABLE,
+			   HWMON_PWM_INPUT | HWMON_PWM_ENABLE,
+			   HWMON_PWM_INPUT | HWMON_PWM_ENABLE),
 	NULL
 };
 
@@ -338,44 +650,6 @@ static const struct hwmon_chip_info ms_ec_chip = {
 };
 
 /* ---- debugfs ---------------------------------------------------------- */
-
-/* Sweeps all 256 offsets of one vendor command (discovery aid). */
-static int ms_ec_sweep(struct seq_file *s, u8 cmd)
-{
-	struct ms_ec *ec = s->private;
-	int i, ok = 0;
-	u8 v;
-
-	seq_printf(s, "cmd 0x%02X, -- = no answer in %u us\n", cmd, MS_EC_PROBE_US);
-	for (i = 0; i < 256; i++) {
-		int ret;
-
-		if (signal_pending(current))
-			return -EINTR;
-		mutex_lock(&ec->lock);
-		ret = __ms_ec_cmd(ec, cmd, i, &v, MS_EC_PROBE_US);
-		mutex_unlock(&ec->lock);
-		if ((i & 15) == 0)
-			seq_printf(s, "%02X:", i);
-		if (ret) {
-			seq_puts(s, " --");
-		} else {
-			seq_printf(s, " %02X", v);
-			ok++;
-		}
-		if ((i & 15) == 15) {
-			seq_putc(s, '\n');
-			cond_resched();
-		}
-	}
-	seq_printf(s, "%d of 256 offsets answered\n", ok);
-	return 0;
-}
-
-static int ms_ec_dump_d5_show(struct seq_file *s, void *unused) { return ms_ec_sweep(s, MS_EC_CMD_FAN); }
-DEFINE_SHOW_ATTRIBUTE(ms_ec_dump_d5);
-static int ms_ec_dump_dd_show(struct seq_file *s, void *unused) { return ms_ec_sweep(s, MS_EC_CMD_TEMP); }
-DEFINE_SHOW_ATTRIBUTE(ms_ec_dump_dd);
 
 static int ms_ec_xram_show(struct seq_file *s, void *unused)
 {
@@ -401,8 +675,6 @@ DEFINE_SHOW_ATTRIBUTE(ms_ec_xram);
 static void ms_ec_debugfs(struct ms_ec *ec)
 {
 	ec->debugfs = debugfs_create_dir(KBUILD_MODNAME, NULL);
-	debugfs_create_file("dump_d5", 0400, ec->debugfs, ec, &ms_ec_dump_d5_fops);
-	debugfs_create_file("dump_dd", 0400, ec->debugfs, ec, &ms_ec_dump_dd_fops);
 	if (ec->board->ultra)
 		debugfs_create_file("xram", 0400, ec->debugfs, ec, &ms_ec_xram_fops);
 }
@@ -412,7 +684,6 @@ static void ms_ec_debugfs(struct ms_ec *ec)
 static int ms_ec_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct device *hwmon;
 	struct ms_ec *ec;
 	long t;
 	int ret;
@@ -423,6 +694,8 @@ static int ms_ec_probe(struct platform_device *pdev)
 	ec->dev = dev;
 	ec->board = ms_ec_board_found;
 	mutex_init(&ec->lock);
+	mutex_init(&ec->fan_lock);
+	INIT_DELAYED_WORK(&ec->watchdog, ms_ec_watchdog_fn);	/* every channel starts FIRMWARE */
 	dev_set_drvdata(dev, ec);
 
 	/* Refuse to register unless the EC answers with a sane CPU temperature. */
@@ -432,9 +705,10 @@ static int ms_ec_probe(struct platform_device *pdev)
 	if (t < -20000 || t > 125000)
 		return dev_err_probe(dev, -EIO, "implausible CPU temperature %ld mC\n", t);
 
-	hwmon = devm_hwmon_device_register_with_info(dev, KBUILD_MODNAME, ec, &ms_ec_chip, NULL);
-	if (IS_ERR(hwmon))
-		return PTR_ERR(hwmon);
+	/* Not devm: remove unregisters it first, so no write can start a channel after the restore. */
+	ec->hwmon = hwmon_device_register_with_info(dev, KBUILD_MODNAME, ec, &ms_ec_chip, NULL);
+	if (IS_ERR(ec->hwmon))
+		return PTR_ERR(ec->hwmon);
 
 	ms_ec_debugfs(ec);
 	dev_info(dev, "%s EC ready, CPU %ld C\n", ec->board->name, t / 1000);
@@ -445,13 +719,32 @@ static void ms_ec_remove(struct platform_device *pdev)
 {
 	struct ms_ec *ec = dev_get_drvdata(&pdev->dev);
 
+	mutex_lock(&ms_ec_plock);	/* the allow_write setter must not reach ec from here on */
+	dev_set_drvdata(&pdev->dev, NULL);
+	mutex_unlock(&ms_ec_plock);
+	hwmon_device_unregister(ec->hwmon);	/* waits for sysfs writes in flight */
+	ms_ec_restore_all(ec, true);
 	debugfs_remove_recursive(ec->debugfs);
 }
+
+static void ms_ec_shutdown(struct platform_device *pdev)
+{
+	ms_ec_restore_all(dev_get_drvdata(&pdev->dev), true);
+}
+
+static int ms_ec_suspend(struct device *dev)
+{
+	ms_ec_restore_all(dev_get_drvdata(dev), false);	/* resume does nothing: channels stay FIRMWARE */
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(ms_ec_pm, ms_ec_suspend, NULL);
 
 static struct platform_driver ms_ec_driver = {
 	.probe = ms_ec_probe,
 	.remove = ms_ec_remove,
-	.driver = { .name = KBUILD_MODNAME },
+	.shutdown = ms_ec_shutdown,
+	.driver = { .name = KBUILD_MODNAME, .pm = pm_sleep_ptr(&ms_ec_pm) },
 };
 
 static int __init ms_ec_init(void)
@@ -482,7 +775,13 @@ static int __init ms_ec_init(void)
 
 static void __exit ms_ec_exit(void)
 {
-	platform_device_unregister(ms_ec_pdev);
+	struct platform_device *pdev;
+
+	mutex_lock(&ms_ec_plock);
+	pdev = ms_ec_pdev;
+	ms_ec_pdev = NULL;
+	mutex_unlock(&ms_ec_plock);
+	platform_device_unregister(pdev);
 	platform_driver_unregister(&ms_ec_driver);
 }
 
@@ -493,4 +792,4 @@ MODULE_AUTHOR("Shell M. Shrader (synman)");
 MODULE_AUTHOR("germinii (msa1_ec, the original MS-A1 driver)");
 MODULE_DESCRIPTION("Minisforum MS-02 Ultra / MS-A1 embedded controller hwmon driver");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("1.0.0");
+MODULE_VERSION("1.1.0");
