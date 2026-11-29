@@ -1,0 +1,140 @@
+"""boardctl nvml_fan plugin: the two RTX cards' fans through NVML (ctypes, no pynvml).
+
+Actuators: blackwell_fan and ada_fan, pct 30-100, full on fallback. A card is claimed only
+while its rtx-fan-curve or ada-fan-curve service is inactive, so there is one writer.
+"""
+import ctypes
+import math
+import subprocess
+from fractions import Fraction
+
+from userspace.boardctl.plugin import Actuator, Plugin
+
+# One row per actuator. The curve is the one the card's service runs today: the interim floor
+# (End State). It is replaced by the driver/VBIOS auto curve once the NVIDIA auto-curve capture
+# records that curve.
+CARDS = {
+    "blackwell_fan": {"temp": "blackwell_temp", "uuid": "GPU-3e3d4d5f-96df-5440-d10d-92e8d160445c",
+                      "unit": "rtx-fan-curve.service",
+                      "curve": ((40, 30), (50, 40), (60, 55), (65, 70), (70, 85), (75, 100))},
+    "ada_fan": {"temp": "ada_temp", "uuid": "GPU-f7d122fd-87e6-685d-cc1a-0bea2b70b169",
+                "unit": "ada-fan-curve.service",
+                "curve": ((40, 30), (50, 48), (60, 65), (65, 74), (70, 85), (75, 100))},
+}
+
+
+def _curve_floor(curve, temp):
+    """Linear between points, the end values outside them, rounded up to an int."""
+    if temp <= curve[0][0]:
+        return curve[0][1]
+    if temp >= curve[-1][0]:
+        return curve[-1][1]
+    t = Fraction(temp)
+    for (x0, y0), (x1, y1) in zip(curve, curve[1:]):
+        if x0 <= t <= x1:
+            return math.ceil(y0 + (y1 - y0) * (t - x0) / (x1 - x0))
+
+
+def _try(fn):
+    """An NVML error or a missing library reads as None for that key; read never raises."""
+    try:
+        return fn()
+    except Exception:
+        return None
+
+
+class _CtypesNvml:
+    """NVML over ctypes. The library loads on first call, so importing this module never fails."""
+
+    def __init__(self):
+        self._lib = None
+
+    def _library(self):
+        if self._lib is None:
+            lib = ctypes.CDLL("libnvidia-ml.so.1")
+            rc = lib.nvmlInit_v2()
+            if rc != 0:
+                raise OSError(f"nvmlInit_v2 rc={rc}")
+            self._lib = lib
+        return self._lib
+
+    def _handle(self, uuid):
+        handle = ctypes.c_void_p()
+        rc = self._library().nvmlDeviceGetHandleByUUID(uuid.encode(), ctypes.byref(handle))
+        if rc != 0:
+            raise RuntimeError(f"nvmlDeviceGetHandleByUUID rc={rc}")
+        return handle
+
+    def temperature(self, uuid):
+        value = ctypes.c_uint()
+        rc = self._library().nvmlDeviceGetTemperature(self._handle(uuid), 0, ctypes.byref(value))
+        if rc != 0:
+            raise RuntimeError(f"nvmlDeviceGetTemperature rc={rc}")
+        return value.value
+
+    def fan_speed(self, uuid):
+        lib, handle, value = self._library(), self._handle(uuid), ctypes.c_uint()
+        if hasattr(lib, "nvmlDeviceGetFanSpeed_v2"):
+            rc = lib.nvmlDeviceGetFanSpeed_v2(handle, 0, ctypes.byref(value))
+        else:
+            rc = lib.nvmlDeviceGetFanSpeed(handle, ctypes.byref(value))
+        if rc != 0:
+            raise RuntimeError(f"nvmlDeviceGetFanSpeed rc={rc}")
+        return value.value
+
+    def set_fan_speed(self, uuid, pct):
+        return self._library().nvmlDeviceSetFanSpeed_v2(self._handle(uuid), 0, pct)
+
+    def set_default_fan_speed(self, uuid):
+        return self._library().nvmlDeviceSetDefaultFanSpeed_v2(self._handle(uuid), 0)
+
+
+def _service_active(unit):
+    return subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+
+
+class NvmlFanPlugin(Plugin):
+    name = "nvml-fan"
+    default_enabled = True
+
+    def __init__(self, nvml=None, service_active=_service_active):
+        self._nvml = nvml
+        self._service_active = service_active
+
+    def _api(self):
+        if self._nvml is None:
+            self._nvml = _CtypesNvml()
+        return self._nvml
+
+    def actuators(self):
+        return [Actuator(aid, "pct", 30, 100, "full") for aid in CARDS]
+
+    def read(self):
+        out = {}
+        for aid, card in CARDS.items():
+            out[card["temp"]] = _try(lambda: self._api().temperature(card["uuid"]))
+            out[aid] = _try(lambda: self._api().fan_speed(card["uuid"]))
+        return out
+
+    def floor(self, aid, readings):
+        card = CARDS[aid]
+        temp = readings.get(f"{self.name}/{card['temp']}")
+        return None if temp is None else _curve_floor(card["curve"], temp)
+
+    def claim(self, aid):
+        unit = CARDS[aid]["unit"]
+        if self._service_active(unit):
+            raise RuntimeError(f"{unit} is active; stop it before boardctl claims {aid}")
+
+    def write(self, aid, value):
+        rc = self._api().set_fan_speed(CARDS[aid]["uuid"], value)
+        if rc != 0:
+            raise RuntimeError(f"nvmlDeviceSetFanSpeed_v2 rc={rc} for {aid}")
+
+    def release(self, aid):
+        rc = self._api().set_default_fan_speed(CARDS[aid]["uuid"])
+        if rc != 0:
+            raise RuntimeError(f"nvmlDeviceSetDefaultFanSpeed_v2 rc={rc} for {aid}")
+
+
+PLUGIN = NvmlFanPlugin()

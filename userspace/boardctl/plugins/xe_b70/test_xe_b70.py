@@ -1,0 +1,162 @@
+"""xe_b70 tests: fake sysfs trees and a fake restore runner, no real hardware."""
+import builtins
+import json
+import math
+import os
+import random
+import tempfile
+import unittest
+from fractions import Fraction
+from unittest import mock
+
+from userspace.boardctl.core import Core
+from userspace.boardctl.plugins.xe_b70 import XeB70Plugin
+
+PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+PCI = os.path.join("sys", "bus", "pci", "devices", "0000:89:00.0")
+FACTORY = ((35, 38), (50, 51), (64, 77), (69, 128), (74, 204), (78, 255), (84, 255), (90, 255), (94, 255), (95, 255))
+RESTORE = "/data/b70-tune/fanapply.sh"
+
+
+def factory_floor(temp):
+    """Test-side reference for the fuzz: exact interpolation of the factory table, rounded up."""
+    if temp <= FACTORY[0][0]:
+        return FACTORY[0][1]
+    if temp >= FACTORY[-1][0]:
+        return FACTORY[-1][1]
+    for (x0, y0), (x1, y1) in zip(FACTORY, FACTORY[1:]):
+        if x0 <= temp <= x1:
+            return math.ceil(y0 + Fraction(y1 - y0, x1 - x0) * (temp - x0))
+
+
+def make_tree(root, hwmon="hwmon3", name="xe", temps=(60000, 55000), pwm=100):
+    """A fake hwmon. The auto-point files hold values that would be wrong if they were ever used."""
+    dev = os.path.join(root, PCI, "hwmon", hwmon)
+    os.makedirs(dev)
+    files = {"name": name, "temp2_input": temps[0], "temp3_input": temps[1], "fan1_input": 1200,
+             "pwm1_enable": 2, "pwm1": pwm, "pwm1_auto_point1_temp": 9999, "pwm1_auto_point1_pwm": 7}
+    for key, value in files.items():
+        write_file(dev, key, value)
+    return dev
+
+
+def write_file(dev, name, value):
+    with open(os.path.join(dev, name), "w") as f:
+        f.write(str(value))
+
+
+def read_file(dev, name):
+    with open(os.path.join(dev, name)) as f:
+        return f.read().strip()
+
+
+def write_config(tmp, manage, targets=None):
+    doc = {"plugins_dir": PLUGINS_DIR, "journal": os.path.join(tmp, "journal.jsonl"),
+           "socket": os.path.join(tmp, "boardctl.sock"), "manage": manage, "targets": targets or {},
+           "plugins": {"ec": {"enabled": False}, "hwmon_ro": {"enabled": False}}}
+    path = os.path.join(tmp, "config.json")
+    with open(path, "w") as f:
+        json.dump(doc, f)
+    return path
+
+
+class XeB70Tests(unittest.TestCase):
+    def test_floor_interpolates_factory_table(self):
+        plugin = XeB70Plugin(root="/nonexistent")
+        cases = [(30, 38), (35, 38), (42.5, 45), (50, 51), (57, 64), (64, 77), (66.5, 103), (69, 128),
+                 (71.5, 166), (74, 204), (76, 230), (80, 255), (95, 255), (96, 255)]
+        for temp, want in cases:
+            with self.subTest(temp=temp):
+                self.assertEqual(plugin.floor("fan", {"xe-b70/temp_pkg": temp, "xe-b70/temp_vram": temp}), want)
+
+    def test_floor_uses_hotter_of_pkg_and_vram(self):
+        plugin = XeB70Plugin(root="/nonexistent")
+        self.assertEqual(plugin.floor("fan", {"xe-b70/temp_pkg": 50, "xe-b70/temp_vram": 64}), 77)
+        self.assertEqual(plugin.floor("fan", {"xe-b70/temp_pkg": 64, "xe-b70/temp_vram": 50}), 77)
+        self.assertEqual(plugin.floor("fan", {"xe-b70/temp_vram": 64}), 77)
+        self.assertIsNone(plugin.floor("fan", {"xe-b70/temp_pkg": None, "xe-b70/temp_vram": None}))
+        self.assertIsNone(plugin.floor("fan", {}))
+
+    def test_never_opens_auto_point_attributes(self):
+        real_open, opened = builtins.open, []
+
+        def spy(path, *args, **kwargs):
+            opened.append(str(path))
+            return real_open(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory(prefix="xe") as root:
+            make_tree(root)
+            plugin = XeB70Plugin(root=root, run=lambda argv: 0)
+            with mock.patch("builtins.open", spy):
+                readings = plugin.read()
+                plugin.floor("fan", {"xe-b70/temp_pkg": 60, "xe-b70/temp_vram": 55})
+                plugin.claim("fan")
+                plugin.write("fan", 120)
+                plugin.release("fan")
+        self.assertEqual(readings["pwm1"], 100)
+        self.assertTrue(opened)
+        self.assertFalse([p for p in opened if "auto_point" in p])
+
+    def test_picks_xe_not_xe_oc(self):
+        with tempfile.TemporaryDirectory(prefix="xe") as root:
+            make_tree(root, hwmon="hwmon2", name="xe_oc", temps=(99000, 98000), pwm=7)
+            make_tree(root)
+            readings = XeB70Plugin(root=root).read()
+        self.assertEqual(readings["temp_pkg"], 60)
+        self.assertEqual(readings["pwm1"], 100)
+        with tempfile.TemporaryDirectory(prefix="xe") as only_oc:
+            make_tree(only_oc, name="xe_oc")
+            self.assertIsNone(XeB70Plugin(root=only_oc).read()["temp_pkg"])
+
+    def test_claim_writes_manual_and_write_sets_pwm1(self):
+        with tempfile.TemporaryDirectory(prefix="xe") as root:
+            dev = make_tree(root)
+            plugin = XeB70Plugin(root=root)
+            plugin.claim("fan")
+            plugin.write("fan", 200)
+            self.assertEqual(read_file(dev, "pwm1_enable"), "1")
+            # 200 truncates to 78 %, so the smallest byte that runs at 79 % or more is 202.
+            self.assertEqual(read_file(dev, "pwm1"), "202")
+
+    def test_release_runs_fanapply_and_raises_on_failure(self):
+        calls, rc = [], [0]
+        plugin = XeB70Plugin(root="/nonexistent", run=lambda argv: calls.append(argv) or rc[0])
+        plugin.release("fan")
+        self.assertEqual(calls, [["/bin/bash", RESTORE]])
+        rc[0] = 1
+        with self.assertRaisesRegex(RuntimeError, "fanapply"):
+            plugin.release("fan")
+
+    def test_write_never_truncates_below_requested(self):
+        with tempfile.TemporaryDirectory(prefix="xe") as root:
+            dev = make_tree(root)
+            plugin = XeB70Plugin(root=root)
+            for v in range(256):
+                with self.subTest(v=v):
+                    plugin.write("fan", v)
+                    w = int(read_file(dev, "pwm1"))
+                    bound = Fraction(v * 100, 255)  # the driver truncates w to (w * 100) // 255 percent
+                    self.assertGreaterEqual(w, v)
+                    self.assertGreaterEqual(Fraction(w * 100 // 255), bound)
+                    minimal = min(c for c in range(256) if c >= v and Fraction(c * 100 // 255) >= bound)
+                    self.assertEqual(w, minimal)
+
+    def test_core_never_writes_below_b70_floor(self):
+        for seed in range(200):
+            rng = random.Random(seed)
+            with self.subTest(seed=seed), tempfile.TemporaryDirectory(prefix="xe") as root, \
+                    tempfile.TemporaryDirectory(prefix="xec") as tmp:
+                dev = make_tree(root)
+                core = Core(write_config(tmp, ["xe-b70/fan"], {"xe-b70/fan": 0}))  # ask for less than the floor
+                core.plugins["xe-b70"] = XeB70Plugin(root=root, run=lambda argv: 0)
+                for _ in range(12):
+                    pkg, vram = rng.randint(20, 98), rng.randint(20, 98)
+                    write_file(dev, "temp2_input", pkg * 1000)
+                    write_file(dev, "temp3_input", vram * 1000)
+                    core.tick()
+                    self.assertEqual(read_file(dev, "pwm1_enable"), "1")
+                    self.assertGreaterEqual(int(read_file(dev, "pwm1")), factory_floor(max(pkg, vram)))
+
+
+if __name__ == "__main__":
+    unittest.main()

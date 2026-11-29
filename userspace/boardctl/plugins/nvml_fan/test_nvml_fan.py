@@ -1,0 +1,165 @@
+"""nvml_fan tests: fakes only, no real NVML and no systemd."""
+import json
+import math
+import os
+import random
+import tempfile
+import unittest
+from fractions import Fraction
+from unittest import mock
+
+from userspace.boardctl.core import Core
+from userspace.boardctl.plugins.nvml_fan import NvmlFanPlugin
+
+PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+BLACKWELL = "GPU-3e3d4d5f-96df-5440-d10d-92e8d160445c"
+ADA = "GPU-f7d122fd-87e6-685d-cc1a-0bea2b70b169"
+UUID = {"blackwell_fan": BLACKWELL, "ada_fan": ADA}
+TEMP_KEY = {"blackwell_fan": "blackwell_temp", "ada_fan": "ada_temp"}
+# Independent expected values (temp C, floor pct), worked by hand from the service curves.
+EXPECTED = {
+    "blackwell_fan": [(35, 30), (40, 30), (42, 32), (45, 35), (50, 40), (55, 48), (60, 55), (62, 61),
+                      (65, 70), (70, 85), (75, 100), (80, 100)],
+    "ada_fan": [(35, 30), (40, 30), (45, 39), (50, 48), (55, 57), (60, 65), (62, 69), (65, 74),
+                (67, 79), (70, 85), (72, 91), (75, 100), (90, 100)],
+}
+CURVES = {
+    "blackwell_fan": ((40, 30), (50, 40), (60, 55), (65, 70), (70, 85), (75, 100)),
+    "ada_fan": ((40, 30), (50, 48), (60, 65), (65, 74), (70, 85), (75, 100)),
+}
+
+
+def curve_floor(curve, temp):
+    """Test-side reference for the fuzz: exact interpolation, rounded up."""
+    if temp <= curve[0][0]:
+        return curve[0][1]
+    if temp >= curve[-1][0]:
+        return curve[-1][1]
+    for (x0, y0), (x1, y1) in zip(curve, curve[1:]):
+        if x0 <= temp <= x1:
+            return math.ceil(y0 + Fraction(y1 - y0, x1 - x0) * (temp - x0))
+
+
+class FakeNvml:
+    """Stands in for the NVML wrapper. A table value that is an exception is raised instead."""
+
+    def __init__(self, temps, fans):
+        self.temps, self.fans = dict(temps), dict(fans)
+        self.sets, self.defaults = [], []
+        self.set_rc = self.default_rc = 0
+
+    @staticmethod
+    def _get(table, uuid):
+        value = table[uuid]
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    def temperature(self, uuid):
+        return self._get(self.temps, uuid)
+
+    def fan_speed(self, uuid):
+        return self._get(self.fans, uuid)
+
+    def set_fan_speed(self, uuid, pct):
+        self.sets.append((uuid, pct))
+        return self.set_rc
+
+    def set_default_fan_speed(self, uuid):
+        self.defaults.append(uuid)
+        return self.default_rc
+
+
+def plugin_for(nvml, active=()):
+    return NvmlFanPlugin(nvml=nvml, service_active=lambda unit: unit in active)
+
+
+def write_config(tmp, manage, targets=None):
+    doc = {"plugins_dir": PLUGINS_DIR, "journal": os.path.join(tmp, "journal.jsonl"),
+           "socket": os.path.join(tmp, "boardctl.sock"), "manage": manage, "targets": targets or {},
+           "plugins": {"ec": {"enabled": False}, "hwmon_ro": {"enabled": False}}}
+    path = os.path.join(tmp, "config.json")
+    with open(path, "w") as f:
+        json.dump(doc, f)
+    return path
+
+
+class NvmlFanTests(unittest.TestCase):
+    def test_floor_matches_service_curves(self):
+        plugin = plugin_for(FakeNvml({}, {}))
+        for aid, cases in EXPECTED.items():
+            for temp, want in cases:
+                with self.subTest(card=aid, temp=temp):
+                    self.assertEqual(plugin.floor(aid, {f"nvml-fan/{TEMP_KEY[aid]}": temp}), want)
+
+    def test_floor_none_without_temp(self):
+        plugin = plugin_for(FakeNvml({}, {}))
+        for aid in EXPECTED:
+            self.assertIsNone(plugin.floor(aid, {}))
+            self.assertIsNone(plugin.floor(aid, {f"nvml-fan/{TEMP_KEY[aid]}": None}))
+
+    def test_claim_refused_while_service_active(self):
+        with self.assertRaisesRegex(RuntimeError, "rtx-fan-curve.service"):
+            plugin_for(FakeNvml({}, {}), ("rtx-fan-curve.service",)).claim("blackwell_fan")
+        with self.assertRaisesRegex(RuntimeError, "ada-fan-curve.service"):
+            plugin_for(FakeNvml({}, {}), ("ada-fan-curve.service",)).claim("ada_fan")
+        plugin_for(FakeNvml({}, {}), ("rtx-fan-curve.service",)).claim("ada_fan")  # its own unit is down
+
+    def test_write_and_release_call_nvml_and_raise_on_rc(self):
+        nvml = FakeNvml({}, {})
+        plugin = plugin_for(nvml)
+        plugin.write("ada_fan", 57)
+        plugin.release("blackwell_fan")
+        self.assertEqual(nvml.sets, [(ADA, 57)])
+        self.assertEqual(nvml.defaults, [BLACKWELL])
+        nvml.set_rc = 4
+        with self.assertRaisesRegex(RuntimeError, "rc=4"):
+            plugin.write("ada_fan", 60)
+        nvml.default_rc = 9
+        with self.assertRaisesRegex(RuntimeError, "rc=9"):
+            plugin.release("blackwell_fan")
+
+    def test_missing_library_reads_none_and_does_not_raise(self):
+        none = {"blackwell_temp": None, "ada_temp": None, "blackwell_fan": None, "ada_fan": None}
+        gone = OSError("no libnvidia-ml.so.1")
+        self.assertEqual(plugin_for(FakeNvml({BLACKWELL: gone, ADA: gone}, {BLACKWELL: gone, ADA: gone})).read(), none)
+        with mock.patch("ctypes.CDLL", side_effect=OSError("libnvidia-ml.so.1: cannot open")):
+            self.assertEqual(NvmlFanPlugin().read(), none)  # the real default wrapper, library absent
+        partial = FakeNvml({BLACKWELL: 41, ADA: RuntimeError("rc=999")}, {BLACKWELL: 33, ADA: 48})
+        self.assertEqual(plugin_for(partial).read(),
+                         {"blackwell_temp": 41, "ada_temp": None, "blackwell_fan": 33, "ada_fan": 48})
+
+    def test_runs_under_core_with_empty_manage(self):
+        with tempfile.TemporaryDirectory(prefix="nvml") as tmp:
+            core = Core(write_config(tmp, []))
+            nvml = FakeNvml({BLACKWELL: 41, ADA: 50}, {BLACKWELL: 30, ADA: 48})
+            core.plugins["nvml-fan"] = plugin_for(nvml)
+            core.tick()
+            status, actuators = core.status(), core.listing()["actuators"]
+        self.assertEqual(status["plugins"]["nvml-fan"]["state"], "running")
+        self.assertEqual(status["claims"], {})
+        self.assertEqual(actuators["nvml-fan/blackwell_fan"]["floor"], 31)
+        self.assertEqual(actuators["nvml-fan/ada_fan"]["floor"], 48)
+        self.assertEqual(nvml.sets + nvml.defaults, [])
+
+    def test_core_never_writes_below_nvml_floor(self):
+        for seed in range(200):
+            rng = random.Random(seed)
+            with self.subTest(seed=seed), tempfile.TemporaryDirectory(prefix="nvml") as tmp:
+                nvml = FakeNvml({}, {BLACKWELL: 30, ADA: 30})
+                targets = {"nvml-fan/blackwell_fan": 0, "nvml-fan/ada_fan": 0}  # ask for less than the floor
+                core = Core(write_config(tmp, ["nvml-fan/blackwell_fan", "nvml-fan/ada_fan"], targets))
+                core.plugins["nvml-fan"] = plugin_for(nvml)
+                for _ in range(12):
+                    temps = {"blackwell_fan": rng.randint(20, 98), "ada_fan": rng.randint(20, 98)}
+                    nvml.temps = {BLACKWELL: temps["blackwell_fan"], ADA: temps["ada_fan"]}
+                    before = len(nvml.sets)
+                    core.tick()
+                    for uuid, pct in nvml.sets[before:]:
+                        aid = "blackwell_fan" if uuid == BLACKWELL else "ada_fan"
+                        self.assertGreaterEqual(pct, curve_floor(CURVES[aid], temps[aid]))
+                self.assertTrue(nvml.sets)
+
+
+if __name__ == "__main__":
+    unittest.main()
