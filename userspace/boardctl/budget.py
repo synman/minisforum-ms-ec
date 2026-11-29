@@ -6,8 +6,10 @@ releases them together. The split below is the request for each key. The GPU wat
 /etc/rtx-power.conf and /etc/rtx-power-ada.conf, which stay the single source of truth; a refused split keeps the
 last good one.
 
-This guard has NO off state. No pref, no config key and no flag turns it off. It replaces ultra-powerguard.service,
-which kept the same limits, because the box's 350 W supply tripped twice on 2026-11-24 without a guard in place.
+This guard has no off switch: no pref, config key or flag disables the rule while the group is managed. It is inactive
+only when the plugins are disabled, when `manage` lacks one of the four keys, after a trip hands the group back, and
+while a failed release freezes it; `status()` reports which as `budget`. It replaces ultra-powerguard.service, which
+kept the same limits, because the box's 350 W supply tripped twice on 2026-11-24 without a guard in place.
 """
 import os
 import re

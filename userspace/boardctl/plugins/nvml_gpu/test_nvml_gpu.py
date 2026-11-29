@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from userspace.boardctl.core import Core
+from userspace.boardctl.plugin import OwnerActive
 from userspace.boardctl.plugins.nvml_gpu import NvmlGpuPlugin
 
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -223,6 +224,19 @@ class NvmlGpuTests(unittest.TestCase):
         self.assertEqual(listed["nvml-gpu/blackwell_locked_gfx_max_mhz"]["floor"], 210)
         self.assertEqual(core.status()["claims"], {})
         self.assertEqual(fake.calls, [])
+
+    def test_owner_active_raises_owner_active_and_claims_nothing(self):
+        fake = FakeNvml({BLACKWELL: card(90, (55, 95)), ADA: card(40, (25, 65))})
+        with self.assertRaises(OwnerActive):
+            self.plugin(fake, active=("ultra-powerguard.service",)).claim("blackwell_power_limit_w")
+        self.assertFalse(os.path.exists(os.path.join(self.root, "run", "boardctl", "nvml-gpu-saved.json")))
+
+    def test_prior_is_the_first_saved_prior_across_a_restart(self):
+        fake = FakeNvml({BLACKWELL: card(90, (55, 95)), ADA: card(40, (25, 65))})
+        self.assertIsNone(self.plugin(fake).prior("blackwell_power_limit_w"))
+        self.plugin(fake).claim("blackwell_power_limit_w")  # saves 90
+        self.assertEqual(self.plugin(fake).prior("blackwell_power_limit_w"), 90)
+        self.assertIsNone(self.plugin(fake).prior("ada_power_limit_w"))
 
     def test_core_writes_stay_inside_nvml_bounds(self):
         writes = 0

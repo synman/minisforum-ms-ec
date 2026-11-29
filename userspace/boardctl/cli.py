@@ -8,6 +8,8 @@ import json
 import socket
 import sys
 
+from . import budget as budget_mod
+
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 
 
@@ -42,6 +44,11 @@ def _render(op, reply):
         lines = [f"plugin {name}: {p['state']}" + (f" ({p['error']})" if p.get("error") else "")
                  for name, p in sorted(reply["plugins"].items())]
         lines.append(f"tripped: {'yes' if reply['tripped'] else 'no'}")
+        budget = reply.get("budget")
+        if budget:
+            split = budget.get("split") or {}
+            parts = [f"{label} {split[key]} W" for label, key in zip(("B", "A", "P1", "P2"), budget_mod.KEYS) if key in split]
+            lines.append(f"budget: {budget['state']} ({budget['reason']})" + (f"; split {', '.join(parts)}" if parts else ""))
         lines += [f"claimed: {key} by {owner}" for key, owner in sorted(reply["claims"].items())]
         for field in ("config_error", "journal_error"):
             if reply.get(field):

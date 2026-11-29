@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from userspace.boardctl.core import Core
+from userspace.boardctl.plugin import OwnerActive
 from userspace.boardctl.plugins import cpu_power as cpu_power_mod
 from userspace.boardctl.plugins.cpu_power import OWNER, CpuPowerPlugin
 
@@ -220,6 +221,19 @@ class CpuPowerTests(unittest.TestCase):
                                 p.write(aid, value)
                         self.assertTrue(all(15 <= limit(root, k) <= 125 for k in ("pl1_w", "pl2_w")))
         self.assertGreaterEqual(writes, 100)
+
+    def test_owner_active_raises_owner_active_and_claims_nothing(self):
+        with self.assertRaises(OwnerActive):
+            fake(self.root, lambda unit: unit == OWNER).claim("pl1_w")
+        self.assertFalse(os.path.exists(os.path.join(self.root, SAVED)))
+
+    def test_prior_is_the_first_saved_prior_across_a_restart(self):
+        self.assertIsNone(fake(self.root).prior("pl1_w"))
+        fake(self.root).claim("pl1_w")  # saves 90
+        fake(self.root).write("pl1_w", 60)
+        restarted = fake(self.root)
+        self.assertEqual(restarted.prior("pl1_w"), 90)  # not the 60 W it was written to
+        self.assertIsNone(restarted.prior("pl2_w"))
 
     def test_core_managing_only_the_pair_claims_nothing(self):
         core = Core(write_config(self.tmp, manage=["cpu-power/pl1_w", "cpu-power/pl2_w"]))

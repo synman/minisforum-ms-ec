@@ -19,6 +19,10 @@ class Actuator:
     below: str = ""  # id of the partner actuator in this plugin that bounds this key from above; the low side yields
 
 
+class OwnerActive(RuntimeError):
+    """A claim refused because the service that owns the key is active. Not a fault: the core retries the claim."""
+
+
 class Plugin:
     """Override what the plugin owns. Every method may raise; the core then faults the plugin."""
 
@@ -42,6 +46,10 @@ class Plugin:
 
     def release(self, actuator_id):
         pass
+
+    def prior(self, actuator_id):
+        """The prior a release restores when the plugin keeps one across restarts; None when it keeps none."""
+        return None
 
     def enabled(self, config):
         entry = config.get("plugins", {}).get(self.name)

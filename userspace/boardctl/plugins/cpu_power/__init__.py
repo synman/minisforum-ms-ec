@@ -7,7 +7,7 @@ import json
 import os
 import subprocess
 
-from userspace.boardctl.plugin import Actuator, Plugin
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
 
 RAPL = "sys/class/powercap/intel-rapl:0"
 OWNER = "ultra-powerguard.service"
@@ -83,9 +83,12 @@ class CpuPowerPlugin(Plugin):
             json.dump(saved, f)
         os.replace(tmp, path)
 
+    def prior(self, aid):
+        return self._load().get(aid)  # the first prior saved; a claim keeps it across restarts
+
     def claim(self, aid):
         if self._service_active(OWNER):
-            raise RuntimeError(f"{OWNER} is active; it owns the CPU power limits, so boardctl cannot claim {aid}")
+            raise OwnerActive(f"{OWNER} is active; it owns the CPU power limits, so boardctl cannot claim {aid}")
         saved = self._load()  # an entry left by an earlier run is the true prior owner's value: keep it
         if aid not in saved:
             current = self._watts(aid)

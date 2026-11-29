@@ -75,24 +75,26 @@ class SplitTests(unittest.TestCase):
 
 
 def _fuzz_one(tmp, rng):
-    """One seed: random confs (some invalid), card maxes, overrides, write failures, faults, trips and reloads.
-    The invariant is read after every hardware call by the fakes; returns (problems, writes)."""
+    """One seed: random confs (some invalid), card maxes, a start with PL2 possibly under 90 W (so the claim pushes),
+    overrides, write failures, faults, trips, config reloads and restarts. The invariant is read after every
+    hardware call by the fakes. Returns (problems, post-claim counts of writes, releases and partner pushes)."""
     maxb, maxa = rng.randint(60, 200), rng.randint(60, 200)
     b = rng.randint(60, min(maxb, 135))
     a = rng.randint(60, min(maxa, 195 - b))
-    p2 = rng.randint(90, min(110, 285 - a - b))
+    p1 = rng.randint(15, 90)
+    p2 = rng.randint(p1, min(110, 285 - a - b))
     nvml = dict(NVML_SPEC, acts=[["blackwell_power_limit_w", "W", 60, maxb, "handback", "hold"],
                                  ["ada_power_limit_w", "W", 60, maxa, "handback", "hold"]],
                 hw={"blackwell_power_limit_w": b, "ada_power_limit_w": a})
-    cpu = dict(CPU_SPEC, hw={"pl1_w": rng.randint(15, 90), "pl2_w": p2})
+    cpu = dict(CPU_SPEC, hw={"pl1_w": p1, "pl2_w": p2})
     rig = BudgetRig(tmp, nvml=nvml, cpu=cpu, b=rng.choice([None, rng.randint(0, 300)]),
-                    a=rng.choice([None, rng.randint(0, 300)]))
-    core = rig.core
-    nv, cp = core.plugins["nvml-gpu"], core.plugins["cpu-power"]
-    problems, steps = [], 0
-    core.tick()  # a clean first claim, so every seed writes; the random steps follow
+                    a=rng.choice([None, rng.randint(0, 300)]), refresh_s=0.0)
+    rig.core.tick()  # a clean first claim; the counts below start after it
+    base = rig.stats_total()
+    problems = []
     for step in range(60):
-        steps += 1
+        core = rig.core
+        nv, cp = core.plugins["nvml-gpu"], core.plugins["cpu-power"]
         op = rng.random()
         if op < 0.08:
             try:
@@ -115,34 +117,45 @@ def _fuzz_one(tmp, rng):
                       targets={B_KEY: rng.randint(60, 200)})
         elif op < 0.43:
             core.plugin_enable(rng.choice(["nvml-gpu", "cpu-power"]), rng.random() < 0.7, "fuzz")
-        core.tick()
+        elif op < 0.45:
+            rig.restart()
+        rig.core.tick()
+        core = rig.core
         held = [k for k in MANAGE if k in core.claims]
         if len(held) not in (0, len(MANAGE)) and not core._frozen:  # a frozen group keeps the failed key claimed
             problems.append(f"step {step} group not all-or-none: {held}")
         if rig.violations:
             problems.append(f"step {step} packet invariant broken: {rig.violations[0]}")
             break
-    writes = nv.attempts.get("write", 0) + cp.attempts.get("write", 0)
-    if writes == 0:
-        problems.append("no write happened")
-    return problems, writes
+    total = rig.stats_total()
+    post = {k: total[k] - base[k] for k in total}
+    return problems, post
 
 
 class BudgetFuzzTests(unittest.TestCase):
     def test_fuzz_packet_invariant(self):
-        seeds, writes, failing = 0, 0, []
+        seeds, failing = 0, []
+        totals = {"write": 0, "release": 0, "push": 0}
         for seed in range(300):
             tmp = tempfile.mkdtemp(prefix="bz")
             try:
-                problems, n = _fuzz_one(tmp, random.Random(seed))
+                problems, post = _fuzz_one(tmp, random.Random(seed))
             finally:
                 shutil.rmtree(tmp, True)
             seeds += 1
-            writes += n
+            for k in totals:
+                totals[k] += post[k]
+            print(f"seed {seed}: post-claim writes {post['write']}, releases {post['release']}, "
+                  f"partner pushes {post['push']}")
             if problems:
                 failing.append((seed, problems[:2]))
-        print(f"\nfuzz_budget: {seeds} seeds, {writes} writes, {len(failing)} failing seeds")
+        mean = totals["write"] / seeds
+        print(f"fuzz_budget: {seeds} seeds, {totals['write']} post-claim writes (mean {mean:.1f} per seed), "
+              f"{totals['release']} releases, {totals['push']} partner pushes, {len(failing)} failing seeds")
         self.assertEqual(failing, [], f"first failure: {failing[:1]}")
+        self.assertGreaterEqual(mean, 20)
+        self.assertGreater(totals["release"], 0)
+        self.assertGreater(totals["push"], 0)
 
 
 if __name__ == "__main__":

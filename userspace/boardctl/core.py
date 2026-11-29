@@ -58,6 +58,7 @@ class Core:
         self._notes = {}         # standing condition -> the reason last journaled (journaled once per change)
         self._reloaded = False   # the config changed since the budget confs were last read
         self._frozen = set()     # budget keys whose release failed: the group is frozen until they release
+        self._handed_back = False  # a trip released the group; cleared when the group is claimed again
         self._reload()
 
     # ----- journal and plugin plumbing -------------------------------------
@@ -100,6 +101,43 @@ class Core:
         except Exception as exc:
             self._fault(name, exc)
             return _FAIL
+
+    def _claim_one(self, name, aid):
+        """Claim one key. An owner that is still active is not a fault: the claim waits and is retried next tick."""
+        try:
+            self.plugins[name].claim(aid)
+        except plugin_mod.OwnerActive as exc:
+            self._note(f"owner {name}/{aid}", str(exc))
+            return False
+        except Exception as exc:
+            self._fault(name, exc)
+            return False
+        self._note(f"owner {name}/{aid}", None)
+        return True
+
+    def _prior_of(self, key, reading):
+        """The prior a release restores: the plugin's own when it keeps one, else the reading taken at claim."""
+        name, aid = _split(key)
+        prior = self._run(name, lambda: self.plugins[name].prior(aid))
+        return reading if prior is _FAIL or prior is None else prior
+
+    def _budget_status(self):
+        """The budget guard's state, its reason and the current split, for status and the CLI."""
+        off = sorted({_split(k)[0] for k in GROUP if self.state.get(_split(k)[0]) != "running"})
+        waiting = [v for tag, v in self._notes.items() if tag == "claim" or tag.startswith("owner")]
+        if not self._group_on():
+            state, reason = "inactive", "manage does not list all four budget keys"
+        elif self._frozen:
+            state, reason = "frozen", f"a budget release failed; retrying {', '.join(sorted(self._frozen))}"
+        elif all(k in self.claims for k in GROUP):
+            state, reason = "enforcing", "all four keys claimed"
+        elif self._handed_back:
+            state, reason = "handed back", "a trip handed the group back; it is claimed again when the trip clears"
+        elif off:
+            state, reason = "inactive", f"plugins not running: {', '.join(off)}"
+        else:
+            state, reason = "inactive", waiting[0] if waiting else "budget group not claimed yet"
+        return {"state": state, "reason": reason, "split": dict(self.split)}
 
     # ----- config -----------------------------------------------------------
 
@@ -281,7 +319,7 @@ class Core:
             held = readings.get(key)
             if held is None:
                 return  # nothing to hold at: do not take the key
-        if self._run(name, lambda: self.plugins[name].claim(aid)) is _FAIL:
+        if not self._claim_one(name, aid):
             return
         self.claims[key] = name
         if held is not None:
@@ -297,19 +335,20 @@ class Core:
             if (self.state.get(name) != "running" or self._act(key) is None or self.floors.get(key) is None
                     or readings.get(key) is None or self._unsafe(key, readings)):
                 return
-        # a release returns each key to its prior: the reading at claim, or the prior a failed release left in the plugin
-        priors = {key: self.group_prior.get(key, readings[key]) for key in GROUP}
+        # a release returns each key to its prior: the plugin's own prior when it keeps one, else the reading at claim
+        priors = {key: self._prior_of(key, readings[key]) for key in GROUP}
         if not (budget_mod.budget_ok({key: readings[key] for key in GROUP}) and budget_mod.budget_ok(priors)):
             return self._note("claim", "budget group not claimed: the readings, or a prior kept from a failed release, break the packet budget")
         for key in GROUP:
             name, aid = _split(key)
-            if self._run(name, lambda: self.plugins[name].claim(aid)) is _FAIL:
+            if not self._claim_one(name, aid):
                 for done in [k for k in GROUP if k in self.claims]:
                     self._release_one(done, "budget claim failed")
-                return self._note("claim", f"budget group not claimed: claim failed on {key}; released the others")
+                return self._note("claim", f"budget group not claimed: {key} is not claimable this tick; released the others")
             self.claims[key] = name
             self.holds[key] = readings[key]
             self.group_prior[key] = priors[key]
+        self._handed_back = False
         self._note("claim", None)
         self._journal("claim", key="budget", reason="budget group claimed", source="core")
 
@@ -413,6 +452,8 @@ class Core:
         if key not in GROUP:
             return self._release_one(key, reason)
         keys = [k for k in GROUP if k in self.claims]
+        if reason == "safe handback":
+            self._handed_back = True
 
         def decrease(k):
             return self.written.get(k, (self.group_prior[k],))[0] > self.group_prior[k]
@@ -510,7 +551,8 @@ class Core:
             plugins = {n: {"state": "skipped", "error": e} for n, e in self.skipped.items()}
             plugins.update({n: {"state": s, "error": self.errors.get(n)} for n, s in self.state.items()})
             return {"plugins": plugins, "tripped": self.tripped, "claims": dict(self.claims),
-                    "config_error": self.config_error, "journal_error": self.journal_error}
+                    "config_error": self.config_error, "journal_error": self.journal_error,
+                    "budget": self._budget_status()}
 
     def listing(self):
         with self.lock:

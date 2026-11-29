@@ -21,6 +21,10 @@ from . import api as api_mod
 from . import budget as budget_mod
 from . import core as core_mod
 from .core import Core, Refused
+from .plugins.cpu_power import CpuPowerPlugin
+from .plugins.cpu_power.test_cpu_power import limit, make_tree
+from .plugins.nvml_gpu import NvmlGpuPlugin
+from .plugins.nvml_gpu.test_nvml_gpu import ADA, BLACKWELL, FakeNvml, card
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 HEADER = "from userspace.boardctl.plugin import Actuator, Plugin\n"
@@ -799,6 +803,9 @@ class BoardctlTests(unittest.TestCase):
 
 
 BUDGET_BODY = '''
+from userspace.boardctl.plugin import OwnerActive
+
+
 class BudgetFake(Plugin):
     """Records every hardware call through watch(); cpu-power moves the partner first, as the real plugin does."""
     default_enabled = True
@@ -810,6 +817,8 @@ class BudgetFake(Plugin):
         self.faults = set()
         self.owned, self.saved, self.attempts = set(), {}, {}
         self.hot = False  # test hook: a trip reading on the package
+        self.owner_active = False  # test hook: the owning service is up, so claim raises OwnerActive
+        self.stats = {"write": 0, "release": 0, "push": 0}
         self.watch = lambda: None
 
     def _hit(self, method):
@@ -831,16 +840,23 @@ class BudgetFake(Plugin):
 
     def claim(self, aid):
         self._hit("claim")
+        if self.owner_active:
+            raise OwnerActive("owner active for budget test")
         self.saved.setdefault(aid, self.hw[aid])
         self.owned.add(aid)
+
+    def prior(self, aid):
+        return self.saved.get(aid)
 
     def _ordered(self, aid, value):
         if self.name == "cpu-power":
             pl1, pl2 = self.hw["pl1_w"], self.hw["pl2_w"]
             if aid == "pl1_w" and value > pl2:
                 self.hw["pl2_w"] = value
+                self.stats["push"] += 1
             if aid == "pl2_w" and value < pl1:
                 self.hw["pl1_w"] = value
+                self.stats["push"] += 1
         self.hw[aid] = value
 
     def write(self, aid, value):
@@ -849,6 +865,7 @@ class BudgetFake(Plugin):
             if aid not in self.owned or not self.acts[aid].min <= value <= self.acts[aid].max:
                 raise RuntimeError("refused " + aid + " " + str(value))
             self._ordered(aid, value)
+            self.stats["write"] += 1
         finally:
             self.watch()
 
@@ -857,6 +874,7 @@ class BudgetFake(Plugin):
         try:
             self._ordered(aid, self.saved.pop(aid))
             self.owned.discard(aid)
+            self.stats["release"] += 1
         finally:
             self.watch()
 
@@ -908,6 +926,19 @@ class BudgetRig:
         self.violations = []
         for plug in self.core.plugins.values():
             plug.watch = self.check
+        self.stats = {name: plug.stats for name, plug in self.core.plugins.items()}
+
+    def restart(self):
+        """A new Core over the same config: the hardware, the persisted saved priors and the counters carry over."""
+        carried = {name: (dict(p.hw), dict(p.saved)) for name, p in self.core.plugins.items()}
+        self.core = Core(self.path, root=self.tmp)
+        for name, plug in self.core.plugins.items():
+            plug.hw, plug.saved = carried[name]
+            plug.stats = self.stats[name]
+            plug.watch = self.check
+
+    def stats_total(self):
+        return {k: sum(s[k] for s in self.stats.values()) for k in ("write", "release", "push")}
 
     def watts(self):
         nv, cpu = self.core.plugins["nvml-gpu"].hw, self.core.plugins["cpu-power"].hw
@@ -964,7 +995,7 @@ class BudgetGroupTests(unittest.TestCase):
         rig.core.tick()
         self.assertEqual(rig.core.claims, {})
         self.assertEqual(rig.core.plugins["nvml-gpu"].owned, set())
-        self.assertEqual(len(rig.notes("claim failed on cpu-power/pl1_w")), 1)
+        self.assertEqual(len(rig.notes("cpu-power/pl1_w is not claimable this tick")), 1)
 
     def test_targets_for_budget_keys_are_ignored(self):
         rig = BudgetRig(self.tmp, targets={B: 150})
@@ -1065,6 +1096,7 @@ class BudgetGroupTests(unittest.TestCase):
         cpu.faults.add("release")
         rig.core.shutdown()
         self.assertEqual(rig.core._frozen, {P1})
+        self.assertEqual(rig.core.status()["budget"]["state"], "frozen")
         self.assertEqual(set(rig.core.claims), set(MANAGE))  # the failed key goes first, so nothing else moved
         self.assertEqual(rig.violations, [])
         cpu.faults.discard("release")
@@ -1080,6 +1112,36 @@ class BudgetGroupTests(unittest.TestCase):
         self.assertEqual(rig.core.claims, {})
         self.assertEqual(rig.core.plugins["nvml-gpu"].owned, set())
         self.assertEqual(rig.violations, [])
+
+    def test_owner_active_claims_none_then_claims_without_a_fault(self):
+        rig = BudgetRig(self.tmp)
+        cpu = rig.core.plugins["cpu-power"]
+        cpu.owner_active = True
+        rig.core.tick()
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(rig.core.status()["plugins"]["cpu-power"]["state"], "running")
+        self.assertEqual(len(rig.notes("owner active for budget test")), 1)
+        cpu.owner_active = False
+        rig.core.tick()
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        self.assertEqual(rig.core.status()["budget"]["state"], "enforcing")
+        self.assertEqual(rig.violations, [])
+
+    def test_status_budget_reports_each_state(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        budget = rig.core.status()["budget"]
+        self.assertEqual((budget["state"], budget["split"]), ("enforcing", dict(zip(MANAGE, (80, 80, 90, 110)))))
+        rig.write(manage=[B])
+        rig.core.tick()
+        self.assertEqual(rig.core.status()["budget"]["state"], "inactive")
+        rig.write(manage=list(MANAGE))
+        rig.core.tick()
+        self.assertEqual(rig.core.status()["budget"]["state"], "enforcing")
+        rig.core.plugins["cpu-power"].hot = True
+        rig.core.tick()
+        self.assertEqual(rig.core.status()["budget"]["state"], "handed back")
 
     def test_override_that_no_longer_fits_is_dropped(self):
         rig = BudgetRig(self.tmp)
@@ -1138,6 +1200,133 @@ class PairHoldTests(unittest.TestCase):
 def _writes(path):
     with open(path) as handle:
         return [json.loads(line) for line in handle if json.loads(line)["event"] == "write"]
+
+
+PLUGIN_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins")
+OWNER_UNIT = "ultra-powerguard.service"
+
+
+def real_rig(tmp, b, a, active, fake):
+    """A Core over copies of the real cpu_power and nvml_gpu plugins: the RAPL tree under tmp and the given FakeNvml.
+    active["on"] is the owning service's state for the power limits."""
+    pdir = os.path.join(tmp, "plugins")
+    for name in ("cpu_power", "nvml_gpu"):
+        shutil.copytree(os.path.join(PLUGIN_ROOT, name), os.path.join(pdir, name), dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns("test_*.py", "__pycache__"))
+    put_conf(tmp, "rtx-power.conf", b)
+    put_conf(tmp, "rtx-power-ada.conf", a)
+    path = os.path.join(tmp, "config.json")
+    put(path, json.dumps({"plugins_dir": pdir, "journal": os.path.join(tmp, "journal.jsonl"),
+                          "socket": os.path.join(tmp, "b.sock"), "tick_s": 0.05, "refresh_s": 0.0,
+                          "manage": list(MANAGE), "trips": {}}))
+    core = Core(path, root=tmp)
+    svc = lambda unit: active["on"] and unit == OWNER_UNIT
+    core.plugins["cpu-power"] = CpuPowerPlugin(root=tmp, service_active=svc)
+    core.plugins["nvml-gpu"] = NvmlGpuPlugin(nvml=fake, service_active=svc, root=tmp)
+    core.plugin_enable("cpu-power", True, "test")
+    core.plugin_enable("nvml-gpu", True, "test")
+    return core
+
+
+def watts_of(fake, tmp):
+    return {B: fake.cards[BLACKWELL]["power"], A: fake.cards[ADA]["power"],
+            P1: limit(tmp, "pl1_w"), P2: limit(tmp, "pl2_w")}
+
+
+def watched(core, fake, tmp):
+    """The four watts, now and after every real write and release, in call order."""
+    states = [watts_of(fake, tmp)]
+    for name in ("cpu-power", "nvml-gpu"):
+        plug = core.plugins[name]
+        for method in ("write", "release"):
+            setattr(plug, method, _recording(getattr(plug, method), lambda: states.append(watts_of(fake, tmp))))
+    return states
+
+
+def _recording(real, after):
+    def call(*args):
+        try:
+            return real(*args)
+        finally:
+            after()
+    return call
+
+
+def moves(states):
+    """Each change between consecutive states, as (key, +1 raise or -1 lower), in call order."""
+    out = []
+    for prev, cur in zip(states, states[1:]):
+        for key in MANAGE:
+            if cur[key] != prev[key]:
+                out.append((key, 1 if cur[key] > prev[key] else -1))
+    return out
+
+
+class RealBudgetTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="realbud")  # short path: AF_UNIX sockets have a length cap
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        make_tree(self.tmp, pl1=90, pl2=105)
+        self.fake = FakeNvml({BLACKWELL: card(90, (60, 200)), ADA: card(90, (30, 200))})
+        self.active = {"on": False}
+
+    def rig(self):
+        core = real_rig(self.tmp, 90, 90, self.active, self.fake)
+        return core, watched(core, self.fake, self.tmp)
+
+    def test_claim_split_lowers_before_it_raises_and_releases_to_priors(self):
+        core, states = self.rig()
+        core.tick()
+        self.assertEqual(set(core.claims), set(MANAGE))
+        self.assertEqual(states[-1], {B: 90, A: 90, P1: 90, P2: 105})
+        start = len(states)
+        put_conf(self.tmp, "rtx-power.conf", 80)  # lowers B and raises P2 (min(110, 285 - 80 - 90))
+        core.tick()
+        self.assertEqual(moves(states[start - 1:]), [(B, -1), (P2, 1)])
+        self.assertEqual(states[-1], {B: 80, A: 90, P1: 90, P2: 110})
+        start = len(states)
+        core.shutdown()
+        self.assertEqual(moves(states[start - 1:]), [(P2, -1), (B, 1)])  # decreases first on release too
+        self.assertEqual(states[-1], {B: 90, A: 90, P1: 90, P2: 105})
+        self.assertEqual([s for s in states if not budget_mod.budget_ok(s)], [])
+
+    def test_restart_releases_to_the_saved_prior_not_the_claim_reading(self):
+        os.makedirs(os.path.join(self.tmp, "run", "boardctl"), exist_ok=True)
+        put(os.path.join(self.tmp, "run", "boardctl", "cpu-power-saved.json"), json.dumps({"pl1_w": 80}))
+        core, states = self.rig()
+        core.tick()
+        self.assertEqual(set(core.claims), set(MANAGE))
+        core.shutdown()
+        self.assertEqual(states[-1][P1], 80)
+        self.assertEqual([s for s in states if not budget_mod.budget_ok(s)], [])
+
+    def test_owner_active_holds_the_group_then_claims(self):
+        self.active["on"] = True
+        core, _ = self.rig()
+        core.tick()
+        core.tick()
+        self.assertEqual(core.claims, {})
+        self.assertEqual(core.status()["budget"]["state"], "inactive")
+        self.assertEqual({core.status()["plugins"][n]["state"] for n in ("cpu-power", "nvml-gpu")}, {"running"})
+        with open(os.path.join(self.tmp, "journal.jsonl")) as handle:
+            rows = [json.loads(line) for line in handle]
+        self.assertEqual(len([r for r in rows if OWNER_UNIT + " is active" in r.get("reason", "")]), 1)
+        self.active["on"] = False
+        core.tick()
+        self.assertEqual(set(core.claims), set(MANAGE))
+        self.assertEqual(core.status()["budget"]["state"], "enforcing")
+
+
+    def test_a_saved_prior_that_breaks_the_budget_holds_the_claim(self):
+        os.makedirs(os.path.join(self.tmp, "run", "boardctl"), exist_ok=True)
+        put(os.path.join(self.tmp, "run", "boardctl", "cpu-power-saved.json"), json.dumps({"pl2_w": 60}))
+        core, states = self.rig()  # a P2 prior of 60 W would leave PL1 (90 W) above it
+        core.tick()
+        core.tick()
+        self.assertEqual(core.claims, {})
+        self.assertEqual(core.status()["budget"]["state"], "inactive")
+        self.assertEqual(states[-1], {B: 90, A: 90, P1: 90, P2: 105})
+        self.assertEqual([s for s in states if not budget_mod.budget_ok(s)], [])
 
 
 if __name__ == "__main__":

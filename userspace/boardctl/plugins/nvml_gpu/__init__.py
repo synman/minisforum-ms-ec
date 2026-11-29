@@ -11,7 +11,7 @@ import json
 import os
 import subprocess
 
-from userspace.boardctl.plugin import Actuator, Plugin
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
 
 CARDS = {"blackwell_": "GPU-3e3d4d5f-96df-5440-d10d-92e8d160445c",
          "ada_": "GPU-f7d122fd-87e6-685d-cc1a-0bea2b70b169"}
@@ -184,10 +184,13 @@ class NvmlGpuPlugin(Plugin):
         bounds = _try(self._limits, aid)
         return None if bounds is None else bounds[0]
 
+    def prior(self, aid):
+        return self._load().get(aid)  # the first prior saved; a claim keeps it across restarts
+
     def claim(self, aid):
         owner = KINDS[_split(aid)[1]][1]
         if owner and self._service_active(owner):
-            raise RuntimeError(f"{owner} is active and owns {aid}; stop it before boardctl claims {aid}")
+            raise OwnerActive(f"{owner} is active and owns {aid}; stop it before boardctl claims {aid}")
         saved = self._load()  # a value left by an earlier run is the true prior owner's value: keep it
         if aid not in saved:
             prior = self._current(aid)
