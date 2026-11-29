@@ -8,8 +8,8 @@ LOGDIR=/root/ms-ec-fanctl; LOG=$LOGDIR/gate-$(date +%F).log
 [ "$(cat /sys/module/ms_ec/srcversion 2>/dev/null)" = "$EXPECT" ] || { echo "ABORT: running srcversion is not $EXPECT"; exit 1; }
 [ "$(modinfo -F srcversion ms_ec)" = "$EXPECT" ] || { echo "ABORT: installed srcversion is not $EXPECT"; exit 1; }
 systemctl is-active --quiet boardctl && { echo "ABORT: boardctl is running; it also writes xram_base"; exit 1; }
-for u in $(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null); do
-  [ "$u" -lt 15 ] || { echo "ABORT: a GPU reads ${u}% busy; run the gate at idle"; exit 1; }
+for g in $(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null); do
+  [ "$g" -lt 80 ] || { echo "ABORT: a GPU core reads ${g} C, at or above the 80 C stop"; exit 1; }
 done
 mkdir -p "$LOGDIR" && exec > >(tee -a "$LOG") 2>&1
 WD0=$(cat $P/watchdog_s)
