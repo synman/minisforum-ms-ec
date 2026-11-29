@@ -1,0 +1,73 @@
+"""Plugin contract: the base class every plugin subclasses, and discovery.
+
+A plugin is a directory <plugins_dir>/<name>/ whose __init__.py defines a
+module-level object PLUGIN. The core never names a plugin.
+"""
+import importlib.util
+import os
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Actuator:
+    id: str
+    unit: str
+    min: int
+    max: int
+    safe: str  # "full": write max on fallback; "handback": release to firmware
+
+
+class Plugin:
+    """Override what the plugin owns. Every method may raise; the core then faults the plugin."""
+
+    name = "unnamed"
+    default_enabled = False
+
+    def actuators(self):
+        return []
+
+    def read(self):
+        return {}
+
+    def floor(self, actuator_id, readings):
+        return None
+
+    def claim(self, actuator_id):
+        pass
+
+    def write(self, actuator_id, value):
+        pass
+
+    def release(self, actuator_id):
+        pass
+
+    def enabled(self, config):
+        entry = config.get("plugins", {}).get(self.name)
+        if not isinstance(entry, dict) or "enabled" not in entry:
+            return self.default_enabled
+        value = entry["enabled"]
+        return value if isinstance(value, bool) else True
+
+
+def discover(plugins_dir):
+    """Import every <plugins_dir>/<dir>/__init__.py. Return (plugins by name, skipped by dir)."""
+    found, skipped = {}, {}
+    if not os.path.isdir(plugins_dir):
+        return found, skipped
+    for entry in sorted(os.listdir(plugins_dir)):
+        init = os.path.join(plugins_dir, entry, "__init__.py")
+        if not os.path.isfile(init):
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location(
+                f"boardctl_plugin_{entry}", init,
+                submodule_search_locations=[os.path.dirname(init)])
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            plugin = module.PLUGIN
+            if plugin.name in found:
+                raise ValueError(f"duplicate plugin name {plugin.name}")
+            found[plugin.name] = plugin
+        except Exception as exc:  # a broken plugin is skipped, never fatal
+            skipped[entry] = f"{type(exc).__name__}: {exc}"
+    return found, skipped

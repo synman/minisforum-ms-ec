@@ -406,6 +406,35 @@ control (external microcontroller), see the
 - Reads only, except the MS-02 Ultra fan writes (off unless `allow_write=1`). The XRAM reader writes only the Super I/O index and
   address registers, never an EC data byte.
 
+## Board management center (boardctl)
+
+`userspace/boardctl` is one daemon that reads every sensor and is the only writer of the fans, power and clock controls it manages. The core holds no device knowledge, curves or floors; plugins supply all of that. It installs disabled: no plugin is enabled by default and `manage` is empty, so it claims nothing until the operator sets both.
+
+Run it from the repo root: `python3 -m userspace.boardctl.core --config /etc/boardctl/config.json`. Tests: `python3 -m unittest userspace/boardctl/test_core.py`.
+
+**Plugin contract** (`plugin.py`). A plugin is a directory `<plugins_dir>/<name>/` whose `__init__.py` defines `PLUGIN`, a `Plugin` subclass with `name`, `default_enabled` and overridable `actuators()`, `read()`, `floor()`, `claim()`, `write()`, `release()` and `enabled()`. A directory whose import raises is skipped, with the error text shown in `status`. Adding a plugin needs no change to any core file.
+
+**Config** (`config.py`). Reloaded when the file changes, checked every tick, and validated as a whole. An invalid file keeps the previous config and is journaled. Keys:
+- `tick_s`, `refresh_s`: tick period and the maximum time between repeated writes of an unchanged value.
+- `plugins_dir`, `plugins`: the plugin directory, and per-plugin dicts; `plugins.<name>.enabled` is that plugin's own switch.
+- `manage`: the actuator keys (`<plugin>/<id>`) the core may claim.
+- `targets`: requested value per key. `inputs`: reading keys that must be present, else the key goes to its safe action.
+- `trips`: reading key to trip value. `trip_hysteresis`, `trip_clear_ticks`: the clear rule.
+- `socket`, `journal`, `write_group`.
+
+**Safety rules.**
+- Floor: a claimed key is never written below its factory floor for that tick. A floor of `None` (or one above `max`) releases the key.
+- Trip: a trip reading at or above its value, or missing, trips the state. It clears only after every trip reading is below its value minus `trip_hysteresis` for `trip_clear_ticks` consecutive ticks.
+- Fallback: while tripped, or when an `inputs` reading is missing, a `full` actuator goes to `max` and a `handback` actuator is released to firmware.
+- Faults: a plugin that raises in any method is `faulted`, its keys are released (written to `max` if the release fails), and the other plugins keep running. A faulted or switched-off plugin stays so until a config reload or a `plugin` request turns it back on.
+- Shutdown: SIGTERM, SIGINT and a normal exit release every claim. SIGKILL cannot run that step. Each plugin's own failsafe, such as the EC driver watchdog, is the backstop and is named in that plugin's section.
+
+**API** (`api.py`). Newline-delimited JSON over the Unix socket `/run/boardctl/boardctl.sock`. Replies are `{"ok": true, ...}` or `{"ok": false, "error": "..."}`.
+- Read, open to any peer: `{"op":"status"}`, `{"op":"list"}`, `{"op":"get","key":"<plugin>/<id>"}`.
+- Write, gated by `may_write(uid, gid)`: uid 0 or a member of `write_group` (default `boardctl`), judged by `SO_PEERCRED`. Peers without credentials are refused. `{"op":"set","key":...,"value":N}`, `{"op":"clear","key":...}`, `{"op":"plugin","name":...,"enabled":true|false}`.
+
+**Journal** (`journal.jsonl`, append-only JSON lines): `ts`, `event`, `key` or `name`, `old`, `new`, `reason`, `source`. Events: `write`, `release`, `claim`, `refused`, `config`, `plugin`, `trip`, plus `set` and `clear` for accepted override changes. Every write and release is journaled, including failed attempts.
+
 ## License
 
 GPL-2.0. See SPDX headers in each source file.
