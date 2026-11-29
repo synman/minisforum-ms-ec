@@ -10,6 +10,7 @@ from fractions import Fraction
 from unittest import mock
 
 from userspace.boardctl.core import Core
+from userspace.boardctl.plugin import OwnerActive
 from userspace.boardctl.plugins.nvml_fan import NvmlFanPlugin
 
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -108,6 +109,8 @@ class NvmlFanTests(unittest.TestCase):
             self.assertIsNone(plugin.floor(aid, {f"nvml-fan/{TEMP_KEY[aid]}": None}))
 
     def test_claim_refused_while_service_active(self):
+        with self.assertRaises(OwnerActive):
+            plugin_for(FakeNvml({}, {}), ("rtx-fan-curve.service",)).claim("blackwell_fan")
         with self.assertRaisesRegex(RuntimeError, "rtx-fan-curve.service"):
             plugin_for(FakeNvml({}, {}), ("rtx-fan-curve.service",)).claim("blackwell_fan")
         with self.assertRaisesRegex(RuntimeError, "ada-fan-curve.service"):
@@ -150,6 +153,20 @@ class NvmlFanTests(unittest.TestCase):
         self.assertEqual(actuators["nvml-fan/blackwell_fan"]["floor"], 31)
         self.assertEqual(actuators["nvml-fan/ada_fan"]["floor"], 48)
         self.assertEqual(nvml.sets + nvml.defaults, [])
+
+    def test_owner_refusal_keeps_the_other_card_fan_claimed(self):
+        active = {"rtx-fan-curve.service"}
+        nvml = FakeNvml({BLACKWELL: 60, ADA: 60}, {BLACKWELL: 50, ADA: 50})
+        with tempfile.TemporaryDirectory(prefix="nvmlfan") as tmp:
+            core = Core(write_config(tmp, ["nvml-fan/blackwell_fan", "nvml-fan/ada_fan"]))
+            core.plugins["nvml-fan"] = NvmlFanPlugin(nvml=nvml, service_active=lambda unit: unit in active)
+            core.tick()
+            core.tick()
+            self.assertEqual(set(core.claims), {"nvml-fan/ada_fan"})  # the refused card waits; the other keeps its fan
+            self.assertEqual(core.status()["plugins"]["nvml-fan"]["state"], "running")
+            active.clear()
+            core.tick()
+            self.assertEqual(set(core.claims), {"nvml-fan/blackwell_fan", "nvml-fan/ada_fan"})
 
     def test_core_never_writes_below_nvml_floor(self):
         for seed in range(200):

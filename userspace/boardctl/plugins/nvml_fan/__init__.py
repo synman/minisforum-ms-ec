@@ -8,7 +8,7 @@ import math
 import subprocess
 from fractions import Fraction
 
-from userspace.boardctl.plugin import Actuator, Plugin
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
 
 # One row per actuator. The curve is the one the card's service runs today: the interim floor
 # (End State). It is replaced by the driver/VBIOS auto curve once the NVIDIA auto-curve capture
@@ -124,7 +124,7 @@ class NvmlFanPlugin(Plugin):
     def claim(self, aid):
         unit = CARDS[aid]["unit"]
         if self._service_active(unit):
-            raise RuntimeError(f"{unit} is active; stop it before boardctl claims {aid}")
+            raise OwnerActive(f"{unit} is active; stop it before boardctl claims {aid}")
 
     def write(self, aid, value):
         rc = self._api().set_fan_speed(CARDS[aid]["uuid"], value)

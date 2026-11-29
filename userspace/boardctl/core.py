@@ -124,7 +124,7 @@ class Core:
     def _budget_status(self):
         """The budget guard's state, its reason and the current split, for status and the CLI."""
         off = sorted({_split(k)[0] for k in GROUP if self.state.get(_split(k)[0]) != "running"})
-        waiting = [v for tag, v in self._notes.items() if tag == "claim" or tag.startswith("owner")]
+        waiting = [v for tag, v in self._notes.items() if tag in ("split", "claim") or tag.startswith("owner")]
         if not self._group_on():
             state, reason = "inactive", "manage does not list all four budget keys"
         elif self._frozen:
@@ -132,7 +132,7 @@ class Core:
         elif all(k in self.claims for k in GROUP):
             state, reason = "enforcing", "all four keys claimed"
         elif self._handed_back:
-            state, reason = "handed back", "a trip handed the group back; it is claimed again when the trip clears"
+            state, reason = "handed back", "a missing input of a budget key handed the group back; claimed again when it returns"
         elif off:
             state, reason = "inactive", f"plugins not running: {', '.join(off)}"
         else:
@@ -234,9 +234,14 @@ class Core:
             act = self._act(key)
             if act is not None:
                 bounds[key] = (act.min, act.max)
-        self.split, refusal = self.budget.refresh(bounds, self._reloaded)
+        split, refusal = self.budget.refresh(bounds, self._reloaded)
         self._reloaded = False
         self._note("split", refusal)
+        if split is None:  # no split ever passed: nothing is claimed, and a held group is released
+            if any(k in self.claims for k in GROUP):
+                self._release(GROUP[0], "no budget split in force")
+            return
+        self.split = split
         watts = {k: self.overrides[k][0] if k in self.overrides else self.split[k] for k in GROUP}
         if not budget_mod.budget_ok(watts):
             for key in GROUP:
@@ -284,6 +289,10 @@ class Core:
     def _unsafe(self, key, readings):
         return self.tripped or any(readings.get(r) is None for r in self.cfg["inputs"].get(key, []))
 
+    def _input_unsafe(self, key, readings):
+        """A budget key's own inputs: a missing one hands the group back; a trip alone does not."""
+        return any(readings.get(r) is None for r in self.cfg["inputs"].get(key, []))
+
     @staticmethod
     def _floor_ok(act, floor):
         return floor is not None and floor <= act.max
@@ -328,12 +337,12 @@ class Core:
 
     def _plan_group(self, readings):
         """Claim the budget group all four or none, and only from readings that already keep the packet budget."""
-        if not self._group_on() or any(key in self.claims for key in GROUP):
+        if not self._group_on() or any(key in self.claims for key in GROUP) or not self.split:
             return
         for key in GROUP:
             name = _split(key)[0]
             if (self.state.get(name) != "running" or self._act(key) is None or self.floors.get(key) is None
-                    or readings.get(key) is None or self._unsafe(key, readings)):
+                    or readings.get(key) is None or self._input_unsafe(key, readings)):
                 return
         # a release returns each key to its prior: the plugin's own prior when it keeps one, else the reading at claim
         priors = {key: self._prior_of(key, readings[key]) for key in GROUP}
@@ -369,7 +378,8 @@ class Core:
             if floor is None:
                 self._release(key, "no floor proven")
                 continue
-            if self._unsafe(key, readings):
+            unsafe = self._input_unsafe(key, readings) if key in GROUP else self._unsafe(key, readings)
+            if unsafe:
                 if act.safe == "handback":
                     self._release(key, "safe handback")
                     continue
@@ -377,6 +387,8 @@ class Core:
             else:
                 request, source = self._request(key, floor)
                 target = min(max(max(floor, request), act.min), act.max)
+                if key in GROUP and self.tripped and readings.get(key) is not None:
+                    target = min(target, readings[key])  # a trip never raises a budget key
             wanted[key] = (target, source)
         for key, (target, source) in sorted(wanted.items()):  # a low side yields: never above its partner's target
             act = self._act(key)
@@ -388,10 +400,15 @@ class Core:
         plans = []
         for key, (target, source) in sorted(wanted.items()):
             last = self.written.get(key)
-            if last is None or last[0] != target or self.clock() - last[1] >= self.cfg["refresh_s"]:
+            # a budget key that reads more than 1 W off its last write is put back this tick, whatever refresh_s says
+            drift = key in GROUP and readings.get(key) is not None and last is not None \
+                and abs(readings[key] - last[0]) > 1
+            if drift or last is None or last[0] != target or self.clock() - last[1] >= self.cfg["refresh_s"]:
                 plans.append((key, target, source))
 
-        def current(key):
+        def current(key):  # a budget key is judged from what the hardware reads, not from what boardctl last wrote
+            if key in GROUP and readings.get(key) is not None:
+                return readings[key]
             last = self.written.get(key)
             return last[0] if last is not None else readings.get(key)
 

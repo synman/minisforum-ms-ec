@@ -73,11 +73,35 @@ class SplitTests(unittest.TestCase):
         self.assertIsNone(why)
         self.assertEqual(split[B_KEY], 70)
 
+    def test_card_minimum_that_breaks_the_budget_keeps_the_last_passing_split(self):
+        self.conf(80, 80)
+        passed, _ = self.bud.refresh(BOUNDS, False)
+        split, why = self.bud.refresh(dict(BOUNDS, **{B_KEY: (150, 200)}), False)  # 150 + 80 + 110 > 285
+        self.assertEqual(split, passed)
+        self.assertIn("breaks the 285 W budget", why)
+
+    def test_no_split_when_no_split_ever_passed(self):
+        self.conf(80, 80)
+        split, why = self.bud.refresh(dict(BOUNDS, **{B_KEY: (150, 200)}), False)
+        self.assertIsNone(split)
+        self.assertIn("breaks the 285 W budget", why)
+        fresh = Budget(self.tmp)
+        put_conf(self.tmp, "rtx-power.conf", None)  # no good split, and the FALLBACK's clamp breaks too
+        split, why = fresh.refresh(dict(BOUNDS, **{B_KEY: (150, 200)}), False)
+        self.assertIsNone(split)
+        self.assertIsNotNone(why)
+
+
+def _enforcing(core):
+    return all(k in core.claims for k in MANAGE) and not core._frozen
+
 
 def _fuzz_one(tmp, rng):
     """One seed: random confs (some invalid), card maxes, a start with PL2 possibly under 90 W (so the claim pushes),
-    overrides, write failures, faults, trips, config reloads and restarts. The invariant is read after every
-    hardware call by the fakes. Returns (problems, post-claim counts of writes, releases and partner pushes)."""
+    overrides, write failures, faults, trips, config reloads, restarts and external writes that move a budget key
+    behind boardctl's back, sometimes past the budget. The invariant is read after every hardware call by the fakes,
+    except during the one tick that puts an external write back, where it is read at the tick's end.
+    Returns (problems, post-claim counts of writes, releases, partner pushes and external writes)."""
     maxb, maxa = rng.randint(60, 200), rng.randint(60, 200)
     b = rng.randint(60, min(maxb, 135))
     a = rng.randint(60, min(maxa, 195 - b))
@@ -91,7 +115,7 @@ def _fuzz_one(tmp, rng):
                     a=rng.choice([None, rng.randint(0, 300)]), refresh_s=0.0)
     rig.core.tick()  # a clean first claim; the counts below start after it
     base = rig.stats_total()
-    problems = []
+    problems, externals = [], 0
     for step in range(60):
         core = rig.core
         nv, cp = core.plugins["nvml-gpu"], core.plugins["cpu-power"]
@@ -119,8 +143,21 @@ def _fuzz_one(tmp, rng):
             core.plugin_enable(rng.choice(["nvml-gpu", "cpu-power"]), rng.random() < 0.7, "fuzz")
         elif op < 0.45:
             rig.restart()
+        elif op < 0.48 and _enforcing(core) and not nv.faults and not cp.faults:
+            key = rng.choice(MANAGE)
+            plug = core.plugins[key.split("/", 1)[0]]
+            aid = key.split("/", 1)[1]
+            act = plug.acts[aid]
+            value = min(max(plug.hw[aid] + rng.choice([-30, -5, 5, 20, 40]), act.min), act.max)
+            rig.external(key, value)  # behind boardctl's back, sometimes past the budget
+            rig.grace = True
+            externals += 1
         rig.core.tick()
         core = rig.core
+        if rig.grace:  # the first tick after an external write: the invariant must hold by its end
+            rig.grace = False
+            if not budget_mod.budget_ok(rig.watts()):
+                problems.append(f"step {step} invariant broken one tick after an external write")
         held = [k for k in MANAGE if k in core.claims]
         if len(held) not in (0, len(MANAGE)) and not core._frozen:  # a frozen group keeps the failed key claimed
             problems.append(f"step {step} group not all-or-none: {held}")
@@ -129,13 +166,14 @@ def _fuzz_one(tmp, rng):
             break
     total = rig.stats_total()
     post = {k: total[k] - base[k] for k in total}
+    post["external"] = externals
     return problems, post
 
 
 class BudgetFuzzTests(unittest.TestCase):
     def test_fuzz_packet_invariant(self):
         seeds, failing = 0, []
-        totals = {"write": 0, "release": 0, "push": 0}
+        totals = {"write": 0, "release": 0, "push": 0, "external": 0}
         for seed in range(300):
             tmp = tempfile.mkdtemp(prefix="bz")
             try:
@@ -146,16 +184,18 @@ class BudgetFuzzTests(unittest.TestCase):
             for k in totals:
                 totals[k] += post[k]
             print(f"seed {seed}: post-claim writes {post['write']}, releases {post['release']}, "
-                  f"partner pushes {post['push']}")
+                  f"partner pushes {post['push']}, external writes {post['external']}")
             if problems:
                 failing.append((seed, problems[:2]))
         mean = totals["write"] / seeds
         print(f"fuzz_budget: {seeds} seeds, {totals['write']} post-claim writes (mean {mean:.1f} per seed), "
-              f"{totals['release']} releases, {totals['push']} partner pushes, {len(failing)} failing seeds")
+              f"{totals['release']} releases, {totals['push']} partner pushes, "
+              f"{totals['external']} external writes, {len(failing)} failing seeds")
         self.assertEqual(failing, [], f"first failure: {failing[:1]}")
         self.assertGreaterEqual(mean, 20)
         self.assertGreater(totals["release"], 0)
         self.assertGreater(totals["push"], 0)
+        self.assertGreater(totals["external"], 0)
 
 
 if __name__ == "__main__":

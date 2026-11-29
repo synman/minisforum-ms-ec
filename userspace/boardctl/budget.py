@@ -7,8 +7,8 @@ releases them together. The split below is the request for each key. The GPU wat
 last good one.
 
 This guard has no off switch: no pref, config key or flag disables the rule while the group is managed. It is inactive
-only when the plugins are disabled, when `manage` lacks one of the four keys, after a trip hands the group back, and
-while a failed release freezes it; `status()` reports which as `budget`. It replaces ultra-powerguard.service, which
+only when the plugins are disabled, when `manage` lacks one of the four keys, when a missing input of a budget key hands
+the group back, and while a failed release freezes it; `status()` reports which as `budget`. It replaces ultra-powerguard.service, which
 kept the same limits, because the box's 350 W supply tripped twice on 2026-11-24 without a guard in place.
 """
 import os
@@ -52,6 +52,7 @@ class Budget:
         self.root = root
         self._conf = {}   # conf key -> (file signature, watts or None, reason or None), reread on a signature change
         self.good = None  # the last good split, key -> watts
+        self.passed = None  # the last split that passed the budget after the card minimums were applied
 
     def _read(self, key, reload):
         path = os.path.join(self.root, CONF[key])
@@ -83,5 +84,9 @@ class Budget:
                 self.good = {B_KEY: b, A_KEY: a, P1_KEY: PL1_W, P2_KEY: p2}
             else:
                 refusal = f"B {b} W + A {a} W leave PL2 {p2} W under {PL2_MIN_W} W of the {BUDGET_W} W budget"
-        split = self.good or dict(zip(KEYS, FALLBACK))
-        return {k: _clamp(k, v, bounds) for k, v in split.items()}, refusal
+        clamped = {k: _clamp(k, v, bounds) for k, v in (self.good or dict(zip(KEYS, FALLBACK))).items()}
+        if budget_ok(clamped):
+            self.passed = clamped
+            return dict(clamped), refusal
+        refusal = f"the split {clamped} breaks the {BUDGET_W} W budget once the card minimums are applied"
+        return (dict(self.passed) if self.passed else None), refusal

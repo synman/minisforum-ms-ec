@@ -818,6 +818,7 @@ class BudgetFake(Plugin):
         self.owned, self.saved, self.attempts = set(), {}, {}
         self.hot = False  # test hook: a trip reading on the package
         self.owner_active = False  # test hook: the owning service is up, so claim raises OwnerActive
+        self.no_temp = False  # test hook: the temperature input is missing
         self.stats = {"write": 0, "release": 0, "push": 0}
         self.watch = lambda: None
 
@@ -833,6 +834,8 @@ class BudgetFake(Plugin):
         self._hit("read")
         out = dict(self.hw)
         out["temp"] = 95 if self.hot else 40
+        if self.no_temp:
+            del out["temp"]
         return out
 
     def floor(self, aid, readings):
@@ -911,6 +914,7 @@ class BudgetRig:
 
     def __init__(self, tmp, nvml=None, cpu=None, b=80, a=80, **over):
         self.tmp = tmp
+        self.grace = False  # set while an external write is being put back: the per-call check waits for that tick
         pdir = os.path.join(tmp, "plugins")
         install_budget(pdir, nvml or NVML_SPEC)
         install_budget(pdir, cpu or CPU_SPEC)
@@ -944,7 +948,14 @@ class BudgetRig:
         nv, cpu = self.core.plugins["nvml-gpu"].hw, self.core.plugins["cpu-power"].hw
         return {B: nv["blackwell_power_limit_w"], A: nv["ada_power_limit_w"], P1: cpu["pl1_w"], P2: cpu["pl2_w"]}
 
+    def external(self, key, watts):
+        """A value changed behind boardctl's back: the hardware is set directly, no plugin call."""
+        name, aid = key.split("/", 1)
+        self.core.plugins[name].hw[aid] = watts
+
     def check(self):
+        if self.grace:
+            return
         if not budget_mod.budget_ok(self.watts()):
             self.violations.append(self.watts())
 
@@ -1045,13 +1056,46 @@ class BudgetGroupTests(unittest.TestCase):
         self.assertEqual(rig.core.plugins["cpu-power"].owned, set())
         self.assertEqual(rig.violations, [])
 
-    def test_trip_releases_the_whole_group(self):
+    def test_global_trip_keeps_the_group_and_never_raises_it(self):
         rig = BudgetRig(self.tmp)
         rig.core.tick()
         rig.core.plugins["cpu-power"].hot = True
         rig.core.tick()
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        self.assertEqual(rig.core.status()["budget"]["state"], "enforcing")
+        put_conf(self.tmp, "rtx-power.conf", 90)  # a raise while tripped is held at the reading
+        rig.core.tick()
+        self.assertEqual(rig.watts()[B], 80)
+        self.assertEqual(rig.violations, [])
+
+    def test_missing_input_of_a_budget_key_hands_the_group_back(self):
+        rig = BudgetRig(self.tmp, inputs={B: ["cpu-power/temp"]})
+        rig.core.tick()
+        rig.core.plugins["cpu-power"].no_temp = True
+        rig.core.tick()
         self.assertEqual(rig.core.claims, {})
-        self.assertEqual(rig.core.plugins["nvml-gpu"].owned, set())
+        self.assertEqual(rig.core.status()["budget"]["state"], "handed back")
+        self.assertEqual(rig.violations, [])
+
+    def test_card_minimum_above_the_request_claims_nothing(self):
+        acts = [["blackwell_power_limit_w", "W", 150, 200, "handback", "hold"],
+                ["ada_power_limit_w", "W", 60, 200, "handback", "hold"]]
+        rig = BudgetRig(self.tmp, nvml=dict(NVML_SPEC, acts=acts))
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(rig.core.split, {})
+        self.assertEqual(rig.core.status()["budget"]["state"], "inactive")
+        self.assertEqual(len(rig.notes("breaks the 285 W budget")), 1)
+
+    def test_external_write_is_put_back_within_one_tick_lowering_first(self):
+        rig = BudgetRig(self.tmp, refresh_s=1000.0)  # no refresh can be what puts it back
+        rig.core.tick()
+        rig.external(B, 100)  # B raised 20 W behind boardctl's back: a decrease to put back
+        rig.external(P2, 90)  # P2 lowered: an increase to put back, sorted after B
+        n = len(rig.events("write"))
+        rig.core.tick()
+        self.assertEqual([e["key"] for e in rig.events("write")[n:]], [B, P2])
+        self.assertEqual(rig.watts(), {B: 80, A: 80, P1: 90, P2: 110})
         self.assertEqual(rig.violations, [])
 
     def test_release_order_decreases_first(self):
@@ -1129,7 +1173,7 @@ class BudgetGroupTests(unittest.TestCase):
         self.assertEqual(rig.violations, [])
 
     def test_status_budget_reports_each_state(self):
-        rig = BudgetRig(self.tmp)
+        rig = BudgetRig(self.tmp, inputs={B: ["cpu-power/temp"]})
         rig.core.tick()
         budget = rig.core.status()["budget"]
         self.assertEqual((budget["state"], budget["split"]), ("enforcing", dict(zip(MANAGE, (80, 80, 90, 110)))))
@@ -1139,7 +1183,7 @@ class BudgetGroupTests(unittest.TestCase):
         rig.write(manage=list(MANAGE))
         rig.core.tick()
         self.assertEqual(rig.core.status()["budget"]["state"], "enforcing")
-        rig.core.plugins["cpu-power"].hot = True
+        rig.core.plugins["cpu-power"].no_temp = True  # the budget key's own input is missing
         rig.core.tick()
         self.assertEqual(rig.core.status()["budget"]["state"], "handed back")
 
