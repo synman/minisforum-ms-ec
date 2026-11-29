@@ -43,6 +43,8 @@ RETRY_DEFAULT_S = 2                   # api.go:298-309: a 429 or 503 waits Retry
 RETRY_CAP_S = 30
 BACKOFF_START_S = 5                   # hub.go:46-47 connectBackoffBase and connectBackoffMax
 BACKOFF_MAX_S = 300
+LOGIN_BACKOFF_S = 60                  # a refused or failed sign-in: 60 s, doubling, capped at 1 h (the operator's rule)
+LOGIN_BACKOFF_MAX_S = 3600
 CLIENT_FROM = "HomeAssistant"         # hub.go:37 clientFrom
 MQTT_PORT = 8883                      # api.go:116: the only broker port accepted
 READBACK_TRIES = 3                    # commands.go readBack: re-read until the sent value shows
@@ -326,6 +328,8 @@ class AppApi:
         self._session = None               # the held MQTT session (hub.go:315-320)
         self._failures = 0                 # consecutive failed connects or drops; sets the backoff
         self._retry_at = 0.0
+        self._login_failures = 0           # refused or failed sign-ins in a row (see _login)
+        self._login_retry_at = 0.0
 
     def has_login(self):
         return self.credentials() is not None
@@ -376,6 +380,20 @@ class AppApi:
         return data if isinstance(data, dict) else {}
 
     def _login(self):
+        """A refused or failed sign-in waits 60 s, doubling to 1 h, before the next one: ecoflow-mcp signs in with the
+        same account, so a sign-in refused every 15 s is churn the account's owner would see."""
+        if self.clock() < self._login_retry_at:
+            raise AppApiError("EcoFlow sign-in is backing off after a refused sign-in")
+        try:
+            self._sign_in()
+        except AppApiError:
+            self._login_failures += 1
+            self._login_retry_at = self.clock() + min(LOGIN_BACKOFF_S * 2 ** (self._login_failures - 1),
+                                                      LOGIN_BACKOFF_MAX_S)
+            raise
+        self._login_failures = 0
+
+    def _sign_in(self):
         creds = self.credentials()
         if creds is None:
             raise AppApiError("no EcoFlow app login in the board-center vault")
@@ -417,7 +435,8 @@ class AppApi:
             if not _is_ecoflow_host(host) or port != MQTT_PORT:  # api.go:115-120
                 raise AppApiError("EcoFlow MQTT certification returned an unexpected broker")
             self._broker = {"host": host, "port": port, "username": account, "password": password,
-                            "client_id": "ANDROID_" + secrets.token_hex(16).upper() + "_" + self._uid}  # hub.go:385
+                            "client_id": "BOARDCTL_" + secrets.token_hex(16).upper() + "_" + self._uid}  # hub.go:385 is ANDROID_<random>_<uid>
+            # for ecoflow-mcp on the same account: this client's own prefix means the two ids can never be equal.
         return self._broker
 
     def _close(self):
@@ -460,7 +479,8 @@ class AppApi:
         mid = str(next(_IDS))
         session.publish(_topic(self._uid, sn, "get"), _envelope("1.1", 0, "latestQuotas", {}, mid))
         reply = session.wait_for(_topic(self._uid, sn, "get_reply"),
-                                 lambda doc: doc.get("operateType") == "latestQuotas", timeout)
+                                 lambda doc: doc.get("operateType") == "latestQuotas" and str(doc.get("id")) == mid,
+                                 timeout)  # matched by id as well: a reply to an earlier request is not this one
         data = reply.get("data") if isinstance(reply.get("data"), dict) else {}
         online = _truthy(data.get("online"))  # hub.go:559-562: an offline reply invalidates everything cached
         quota_map = data.get("quotaMap") if isinstance(data.get("quotaMap"), dict) else {}

@@ -165,6 +165,7 @@ class FakeCloud:
         self.set_requests = 0  # set publishes the device has answered (counted under set_cond)
         self.set_cond = threading.Condition()
         self.set_entered = threading.Event()  # a set has reached the device and may be held there
+        self.stale_get = False  # the next get is answered after a reply to an earlier request, with another id
 
     def expire(self):
         self.token = None
@@ -220,7 +221,12 @@ class FakeCloud:
                 return []
             data = {"online": 1 if self.device_online else 0,
                     "quotaMap": dict(self.quotas) if self.device_online else {}}
-            return [(base + "get_reply", {"id": doc["id"], "operateType": "latestQuotas", "data": data})]
+            replies = [(base + "get_reply", {"id": doc["id"], "operateType": "latestQuotas", "data": data})]
+            if self.stale_get:  # a reply to an earlier request, first on the wire, with another id and other values
+                stale = {"id": "stale-0", "operateType": "latestQuotas",
+                         "data": {"online": 1, "quotaMap": {"bms_emsStatus.maxChargeSoc": 1}}}
+                replies.insert(0, (base + "get_reply", stale))
+            return replies
         if leaf == "set":
             self.set_entered.set()
             if self.gate_sets is not None:
@@ -306,6 +312,13 @@ class EcoFlowTests(unittest.TestCase):
         self.clock = FakeClock()
         self.sleeps = []
         self.plugin = self.make(self.root)
+
+    def stop_threads(self, plugin):
+        """Stops the plugin's threads and waits for them, so no worker writes into the temp root after cleanup."""
+        plugin.stop()
+        for thread in (plugin._thread, getattr(plugin, "_sender", None)):
+            if thread is not None:
+                thread.join(10)
 
     def sleep(self, seconds):
         self.sleeps.append(seconds)  # the limiter and Retry-After waits: recorded, and they move the fake clock
@@ -472,15 +485,14 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(reading["online"], 1)
         self.assertEqual(reading["soc_percent"], 64)  # bms_emsStatus.lcdShowSoc
         self.assertEqual(reading["data_age_seconds"], 0)
-        self.assertIs(type(reading["backup_reserve_enabled"]), int)
-        self.assertEqual(reading["backup_reserve_enabled"], 1)  # pd.watchIsConfig
+        self.assertIsNone(reading["backup_reserve_enabled"])  # pd.watchIsConfig 1 is outside its range 0..0
         self.assertEqual(reading["dc_output_enabled"], 0)
         self.assertIsNone(reading.get("remaining_minutes"))  # a key the device did not report is no reading
 
     def test_array_keys_flatten_to_element_names(self):
         """sanitize.go:70-93: element 1 of pd.reserved is the grid bypass state."""
-        self.fake.quotas["pd.reserved"] = [0, 1]
-        self.assertEqual(self.refresh_read()["grid_bypass_disabled"], 1)
+        self.fake.quotas["pd.reserved"] = [1, 0]  # element 1 is 0: inside the grid range 0..0, so it reads
+        self.assertEqual(self.refresh_read()["grid_bypass_disabled"], 0)
 
     def test_offline_device_reads_none_for_every_value(self):
         self.fake.device_online = False
@@ -769,7 +781,7 @@ class EcoFlowTests(unittest.TestCase):
         gate = threading.Event()
         self.fake.gate_reads = gate
         plugin = EcoFlowPlugin(root=self.root, cloud=self.cloud(), clock=self.clock)
-        self.addCleanup(plugin.stop)
+        self.addCleanup(self.stop_threads, plugin)
         self.addCleanup(gate.set)
         self.assertIsNone(plugin.read()[MAX])  # starts the refresh thread, whose read is held at the gate
         gate.set()
@@ -797,7 +809,7 @@ class EcoFlowTests(unittest.TestCase):
         gate = threading.Event()
         self.fake.gate_sets = gate
         plugin = EcoFlowPlugin(root=self.root, cloud=self.cloud(), clock=self.clock)
-        self.addCleanup(plugin.stop)
+        self.addCleanup(self.stop_threads, plugin)
         self.addCleanup(gate.set)
         plugin.read()  # starts the threads
         self.assertTrue(plugin.refresh())
@@ -884,9 +896,10 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.fake.set_calls, [])
 
     def test_core_clamps_power_cut_targets_and_the_plugin_keeps_running(self):
-        """Two mechanisms hold this: the actuator range (SPEC, grid 0..0 and ac timeout 0..0) makes the core clamp the
-        targets 1 and 30 to 0, and the plugin's POWER_SAFE refusal refuses any power-cutting value that reaches it.
-        Mutating one of them alone leaves this test green; both must go for it to fail."""
+        """Two mechanisms hold the power-cut values: the actuator range (SPEC) and the plugin's POWER_SAFE refusal.
+        Here the live ac timeout is 720, outside its range, so the plugin reads no reading and the core takes no
+        hold: nothing is written. Mutating one of the two guards alone leaves this test green; both must go for it to
+        fail (the targets 1 and 30 then reach the device)."""
         self.fake.quotas.update({"mppt.acStandbyMins": 720, "pd.reserved.1": 0})
         core_dir = os.path.join(self.root, "clamp")
         os.makedirs(core_dir)
@@ -899,9 +912,8 @@ class EcoFlowTests(unittest.TestCase):
         self.tick(core)
         self.tick(core)
         sent = [c["value"] for c in self.fake.set_calls if c["setting"] in ("grid_bypass_disabled", "ac_timeout_minutes")]
-        self.assertTrue(sent)  # the clamped ac timeout was sent...
-        self.assertTrue(all(value == 0 for value in sent))  # ...and only as 0: nothing nonzero reached the device
-        self.assertEqual(self.fake.quotas["mppt.acStandbyMins"], 0)
+        self.assertEqual(sent, [])  # the live 720 is outside the range: no reading, no hold, nothing written
+        self.assertEqual(self.fake.quotas["mppt.acStandbyMins"], 720)
         self.assertEqual(core.state["ecoflow"], "running")
         self.assertNotIn("ecoflow", core.errors)
 
@@ -980,6 +992,98 @@ class EcoFlowTests(unittest.TestCase):
             api._fail()
             delays.append(api._retry_at - self.clock.now)
         self.assertEqual(delays, [5, 10, 20, 40, 80, 160, 300, 300])
+
+    # ----- round 3: nothing unasked, sign-in backoff, client id, reply id -------------
+
+    # live values outside their range, one per power-safe or ranged key: the device starts here
+    OUT_OF_RANGE = {"ac_timeout_minutes": ("mppt.acStandbyMins", 720), "unit_timeout_minutes": ("pd.standbyMin", 720),
+                    "ac_always_on": ("pd.acAutoOutConfig", 0), "grid_bypass_disabled": ("pd.reserved.1", 1),
+                    "ac_output": ("mppt.cfgAcEnabled", 0)}
+
+    def _start_out_of_range(self):
+        for quota, live in self.OUT_OF_RANGE.values():
+            self.fake.quotas[quota] = live
+
+    def _sets_sent(self):
+        return sum(1 for topic, _ in self.fake.published if topic.endswith("/set"))
+
+    def test_claim_and_read_send_nothing_from_a_live_value_outside_its_range(self):
+        """Two guards hold this: the core clamps to the actuator range, and the plugin reads an out-of-range value as
+        no reading, so the core's untargeted hold takes nothing (core.py:519). This test checks the claim and read
+        side only: a claim saves the prior and sends nothing, and read() reports None for each key."""
+        self._start_out_of_range()
+        reading = self.refresh_read()
+        for aid in self.OUT_OF_RANGE:
+            self.plugin.claim(aid)
+            self.assertIsNone(reading[aid], aid)
+        self.assertEqual(self.fake.set_calls, [])
+        self.assertEqual(self._sets_sent(), 0)
+
+    def test_untargeted_hold_sends_nothing_for_those_keys(self):
+        self._start_out_of_range()
+        core_dir = os.path.join(self.root, "hold")
+        os.makedirs(core_dir)
+        keys = [PREFIX + aid for aid in self.OUT_OF_RANGE]
+        core = Core(write_config(core_dir, keys, {}))  # managed, no target: every key is an untargeted hold
+        core.clock = self.clock
+        core.plugins["ecoflow"] = self.plugin
+        core.plugin_enable("ecoflow", True, "test")
+        self.tick(core)
+        self.tick(core)
+        self.assertEqual(self.fake.set_calls, [])
+        self.assertEqual(self._sets_sent(), 0)
+        self.assertEqual(core.state["ecoflow"], "running")
+
+    def test_release_with_an_out_of_range_prior_sends_nothing_and_reports_it(self):
+        self.fake.quotas["mppt.acStandbyMins"] = 720
+        self.refresh_read()
+        self.plugin.claim("ac_timeout_minutes")
+        self.assertEqual(self.plugin.release("ac_timeout_minutes"), ["ac_timeout_minutes"])
+        self.assertEqual(self.fake.set_calls, [])
+        self.assertEqual(self.load_saved(), {"ac_timeout_minutes": 720})  # the prior is kept, not restored
+
+    def test_a_refused_sign_in_backs_off_60_seconds_then_doubles_to_an_hour(self):
+        api = self.cloud()
+        self.fake.login_status = 401
+        with self.assertRaises(AppApiError):
+            api.read_quotas(SN)
+        self.assertEqual(self.fake.logins, 1)
+        with self.assertRaises(AppApiError) as waiting:
+            api.read_quotas(SN)
+        self.assertIn("backing off", str(waiting.exception))
+        self.assertEqual(self.fake.logins, 1)  # no sign-in is attempted while backing off
+        self.clock.advance(10)  # past the session's own 5 s backoff: now only the sign-in backoff can hold
+        with self.assertRaises(AppApiError) as signing_in:
+            api.read_quotas(SN)
+        self.assertIn("sign-in is backing off", str(signing_in.exception))
+        self.assertEqual(self.fake.logins, 1)
+        self.clock.advance(50)  # 60 s after the refusal
+        with self.assertRaises(AppApiError):
+            api.read_quotas(SN)
+        self.assertEqual(self.fake.logins, 2)
+        self.assertEqual(api._login_retry_at - self.clock.now, 120)  # the second refusal doubles the wait
+        api._login_failures = 10
+        self.clock.advance(120)
+        with self.assertRaises(AppApiError):
+            api.read_quotas(SN)
+        self.assertEqual(api._login_retry_at - self.clock.now, 3600)  # capped at an hour
+
+    def test_client_id_is_never_the_ecoflow_mcp_form(self):
+        """hub.go:385 gives ecoflow-mcp ANDROID_<random>_<uid> for this account. This client uses BOARDCTL_, so the two
+        ids cannot be equal, and one client cannot knock the other's session off the broker."""
+        self.refresh_read()
+        client_id = self.fake.connects[0][0]
+        self.assertTrue(client_id.startswith("BOARDCTL_"))
+        self.assertTrue(client_id.endswith("_" + UID))
+        self.assertFalse(client_id.startswith("ANDROID_"))
+
+    def test_a_get_reply_with_another_id_is_not_taken_for_this_request(self):
+        """The set path matches its reply by id (hub.go:575-577); this matches get replies by id too, so a reply to
+        an earlier request, first on the wire, is ignored. (ecoflow-mcp's own get path matches by operateType only,
+        hub.go:553; this is a deliberate stricter rule.)"""
+        self.fake.stale_get = True
+        self.refresh_read()
+        self.assertEqual(self.plugin.read()[MAX], 100)
 
     # ----- the vault store the core reads: NVAULT_CONFIG is never overwritten --------
 

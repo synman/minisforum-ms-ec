@@ -106,6 +106,20 @@ def _coerce(aid, value):
     return value
 
 
+def _within(aid, value):
+    """True when the plugin would send value for aid as it is, with no clamp: inside the actuator range, the
+    power-safe value where one is set, and in the allowed set where one is. This is the second of the two guards;
+    the first is the actuator range the core clamps to."""
+    if value is None:
+        return False
+    lo, hi, _ = SPEC[aid]
+    if aid in POWER_SAFE and value != POWER_SAFE[aid]:
+        return False
+    if aid in ALLOWED and value not in ALLOWED[aid]:
+        return False
+    return lo <= value <= hi
+
+
 class EcoFlowPlugin(Plugin):
     name = "ecoflow"
     default_enabled = False
@@ -184,8 +198,9 @@ class EcoFlowPlugin(Plugin):
         for key, value in dev.items():
             if key != "online":
                 out[key] = _num(value) if fresh else None
-        for aid in SPEC:
-            out[aid] = _num(dev.get(aid)) if fresh else None
+        for aid in SPEC:  # a value outside the range reads None: the core takes no hold of it, so it writes nothing
+            value = _num(dev.get(aid)) if fresh else None
+            out[aid] = value if _within(aid, value) else None
         return out
 
     def floor(self, aid, readings):
@@ -237,6 +252,8 @@ class EcoFlowPlugin(Plugin):
         saved = self._load()
         if aid not in saved:
             raise RuntimeError(f"no saved value for {aid}")
+        if not _within(aid, saved[aid]):
+            return [aid]  # a prior outside the range is never sent: nothing is restored, and the release reports it
         dev = self._fresh_cache()
         plan = self._plan(aid, _coerce(aid, saved[aid]), True, dev)
         keys = [k for k, _ in plan]
