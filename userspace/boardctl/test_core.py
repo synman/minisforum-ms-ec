@@ -1513,5 +1513,151 @@ class BootReadinessTests(unittest.TestCase):
             self.assertIn(want, lines)
 
 
+FLAKY_SPEC = {"name": "flaky"}
+FLAKY_BODY = '''
+class Flaky(Plugin):
+    """Its reads raise while fail_reads is positive; otherwise it reads a temp and has one key."""
+    default_enabled = True
+
+    def __init__(self):
+        self.name = SPEC["name"]
+        self.calls = 0
+        self.fail_reads = 0
+        self.temp = 40
+
+    def actuators(self):
+        return [Actuator("x", "pct", 0, 100, "full")]
+
+    def read(self):
+        self.calls += 1
+        if self.fail_reads > 0:
+            self.fail_reads -= 1
+            raise RuntimeError("transient read failure")
+        return {"temp": self.temp}
+
+    def floor(self, aid, readings):
+        return 10 if readings.get(self.name + "/temp") is not None else None
+
+    def claim(self, aid):
+        pass
+
+    def write(self, aid, value):
+        pass
+
+    def release(self, aid):
+        pass
+
+
+PLUGIN = Flaky()
+'''
+
+
+class FaultRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="retry")  # short path: AF_UNIX sockets have a length cap
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.pdir = os.path.join(self.tmp, "plugins")
+        folder = os.path.join(self.pdir, "flaky")
+        os.makedirs(folder)
+        put(os.path.join(folder, "__init__.py"), HEADER + "SPEC = " + repr(FLAKY_SPEC) + "\n" + FLAKY_BODY)
+        self.journal = os.path.join(self.tmp, "journal.jsonl")
+        self.doc = {"plugins_dir": self.pdir, "journal": self.journal, "socket": os.path.join(self.tmp, "b.sock"),
+                    "tick_s": 0.05, "refresh_s": 5.0, "manage": ["flaky/x"]}
+        self.path = os.path.join(self.tmp, "config.json")
+        put(self.path, json.dumps(self.doc))
+        self.core = Core(self.path)
+        self.plug = self.core.plugins["flaky"]
+        self.now = [0.0]
+        self.core.clock = lambda: self.now[0]
+
+    def status(self):
+        return self.core.status()["plugins"]["flaky"]
+
+    def test_transient_read_fault_heals_after_five_seconds(self):
+        self.plug.fail_reads = 1
+        self.core.tick()
+        self.assertEqual((self.status()["state"], self.status()["retry_in_s"]), ("faulted", 5.0))
+        self.now[0] = 4.9
+        self.core.tick()
+        self.assertEqual(self.status()["state"], "faulted")
+        self.now[0] = 5.0
+        self.core.tick()
+        self.assertEqual(self.status()["state"], "running")
+        self.assertEqual(set(self.core.claims), {"flaky/x"})
+        with open(self.journal) as handle:
+            rows = [json.loads(line) for line in handle]
+        self.assertEqual(len([r for r in rows if r.get("reason") == "retry after fault"]), 1)
+
+    def test_three_faults_in_a_row_back_off_five_ten_and_twenty_seconds(self):
+        self.plug.fail_reads = 3
+        retry_in = []
+        self.core.tick()  # fault 1 at t=0
+        retry_in.append(self.status()["retry_in_s"])
+        self.now[0] = 5.0
+        self.core.tick()  # the retry at 5 s faults again
+        retry_in.append(self.status()["retry_in_s"])
+        self.now[0] = 15.0
+        self.core.tick()  # the retry at 15 s faults a third time
+        retry_in.append(self.status()["retry_in_s"])
+        self.assertEqual(retry_in, [5.0, 10.0, 20.0])
+        self.now[0] = 35.0
+        self.core.tick()  # the reads have healed
+        self.assertEqual(self.status()["state"], "running")
+
+    def test_clean_tick_resets_the_backoff(self):
+        self.plug.fail_reads = 1
+        self.core.tick()  # fault at 0, retry at 5
+        self.now[0] = 5.0
+        self.core.tick()  # heals, and that tick is clean
+        self.plug.fail_reads = 1
+        self.now[0] = 6.0
+        self.core.tick()  # a fresh fault backs off 5 s again, not 10
+        self.assertEqual(self.status()["retry_in_s"], 5.0)
+
+    def test_backoff_doubles_and_is_capped_at_300_seconds(self):
+        self.assertEqual([Core._backoff(s) for s in (1, 2, 3, 4)], [5.0, 10.0, 20.0, 40.0])
+        self.assertEqual(Core._backoff(10), 300.0)
+
+    def test_switched_off_plugin_is_never_retried(self):
+        self.plug.fail_reads = 1
+        self.core.tick()
+        self.core.plugin_enable("flaky", False, "test")
+        calls = self.plug.calls
+        self.now[0] = 100.0
+        self.core.tick()
+        self.assertEqual(self.status()["state"], "off")
+        self.assertEqual(self.plug.calls, calls)
+        self.doc["plugins"] = {"flaky": {"enabled": False}}  # and by config, from a fresh fault
+        put(self.path, json.dumps(self.doc))
+        self.core.plugin_enable("flaky", True, "test")
+        self.plug.fail_reads = 1
+        self.core.tick()
+        put(self.path, json.dumps(self.doc))
+        self.now[0] = 200.0
+        self.core.tick()
+        self.assertEqual(self.status()["state"], "off")
+        self.assertEqual(self.status()["retry_in_s"], None)
+
+    def test_budget_group_is_claimed_again_after_its_plugin_heals(self):
+        btmp = tempfile.mkdtemp(prefix="budretry")  # its own plugins dir: this one holds the flaky plugin
+        self.addCleanup(shutil.rmtree, btmp, True)
+        rig = BudgetRig(btmp)
+        now = [100.0]
+        rig.core.clock = lambda: now[0]
+        rig.core.tick()
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        nvml = rig.core.plugins["nvml-gpu"]
+        nvml.faults.add("read")
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(rig.core.status()["plugins"]["nvml-gpu"]["state"], "faulted")
+        nvml.faults.discard("read")
+        now[0] = 105.0
+        rig.core.tick()
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        self.assertEqual(rig.core.status()["budget"]["state"], "enforcing")
+        self.assertEqual(rig.violations, [])
+
+
 if __name__ == "__main__":
     unittest.main()

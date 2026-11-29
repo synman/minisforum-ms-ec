@@ -449,6 +449,8 @@ Run it from the repo root: `python3 -m userspace.boardctl.core --config /etc/boa
 
 **Journal** (`journal.jsonl`, append-only JSON lines): `ts`, `event`, `key` or `name`, `old`, `new`, `reason`, `source`. Events: `write`, `release`, `claim`, `refused`, `config`, `plugin`, `trip`, plus `set` and `clear` for accepted override changes. Every write and release is journaled, including failed attempts. A journal write failure never interrupts a write, release or shutdown: it is printed to stderr and shown as `journal_error` in `status`. The journal has no rotation yet; it grows until an operator truncates it.
 
+**Fault retry.** A plugin faulted by an exception in `read`, `floor`, `write`, `release` or `claim` is no longer dead until a config edit: it is set back to `running` once its backoff has passed, with its actuator table re-read. The backoff is 5 s after the first fault in a row, doubled after each further fault, capped at 300 s; a tick with no fault from that plugin resets it. The fault, each retry and each change are journaled once, and `status` shows a faulted plugin's `retry_in_s`. A plugin switched off by config or by `plugin` is never retried. A budget group whose plugin heals is claimed again through the normal claim gate.
+
 ## License
 
 GPL-2.0. See SPDX headers in each source file.

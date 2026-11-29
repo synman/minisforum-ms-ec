@@ -62,6 +62,9 @@ class Core:
         self._frozen = set()     # budget keys whose release failed: the group is frozen until they release
         self._handed_back = False  # a trip released the group; cleared when the group is claimed again
         self._table_read = {}  # plugin name -> when its actuator table was last re-read
+        self._streak = {}  # plugin name -> faults in a row, reset by a clean tick
+        self._retry_at = {}  # plugin name -> clock time of its next retry after a fault
+        self._faulted_now = set()  # plugins that faulted during this tick
         self._reload()
 
     # ----- journal and plugin plumbing -------------------------------------
@@ -91,8 +94,17 @@ class Core:
         self._journal("refused", reason=msg, source=source, **where)
         return Refused(f"refused: {msg}")
 
+    @staticmethod
+    def _backoff(streak):
+        """Seconds before the retry after the streak-th fault in a row: 5 s, doubled per fault, at most 300 s."""
+        return min(5.0 * 2 ** (streak - 1), 300.0)
+
     def _fault(self, name, exc):
         self.errors[name] = f"{type(exc).__name__}: {exc}"
+        self._faulted_now.add(name)
+        streak = self._streak.get(name, 0) + 1
+        self._streak[name] = streak
+        self._retry_at[name] = self.clock() + self._backoff(streak)
         if self.state.get(name) != "faulted":
             self.state[name] = "faulted"
             self._journal("plugin", name=name, new="faulted", reason=self.errors[name], source="core")
@@ -104,6 +116,31 @@ class Core:
         except Exception as exc:
             self._fault(name, exc)
             return _FAIL
+
+    def _retry_faulted(self):
+        """A plugin faulted by an exception is set back to running once its backoff has passed, with its table
+        re-read. A plugin that is off (by config or plugin_enable) is never retried: only a faulted one is."""
+        now = self.clock()
+        for name in sorted(self.plugins):
+            at = self._retry_at.get(name)
+            if self.state.get(name) != "faulted" or at is None or now < at:
+                continue
+            self.errors.pop(name, None)
+            self.state[name] = "running"
+            self._journal("plugin", name=name, new="running", reason="retry after fault", source="core")
+            self._load_acts(name)  # a fault here faults the plugin again, with the longer backoff
+
+    def _settle_streaks(self):
+        """A clean tick, with no fault from a running plugin, resets its backoff."""
+        for name in self.plugins:
+            if self.state.get(name) == "running" and name not in self._faulted_now:
+                self._streak.pop(name, None)
+                self._retry_at.pop(name, None)
+
+    def _retry_in(self, name, state):
+        if state != "faulted" or name not in self._retry_at:
+            return None
+        return round(max(0.0, self._retry_at[name] - self.clock()), 1)
 
     def _refresh_tables(self):
         """A running plugin whose table lacks a key the config manages is re-read at most once every TABLE_RETRY_S
@@ -246,6 +283,8 @@ class Core:
     def tick(self):
         with self.lock:
             self._reload()
+            self._faulted_now = set()
+            self._retry_faulted()
             readings = self._read_all()
             self.readings = readings
             self._refresh_tables()
@@ -261,6 +300,7 @@ class Core:
             self._release_unrunnable()
             self._drive_all(readings)
             self._release_unrunnable()
+            self._settle_streaks()
 
     def _set_split(self):
         """Read this tick's budget split. Budget overrides that no longer fit the split are dropped."""
@@ -610,7 +650,8 @@ class Core:
     def status(self):
         with self.lock:
             plugins = {n: {"state": "skipped", "error": e} for n, e in self.skipped.items()}
-            plugins.update({n: {"state": s, "error": self.errors.get(n)} for n, s in self.state.items()})
+            plugins.update({n: {"state": s, "error": self.errors.get(n), "retry_in_s": self._retry_in(n, s)}
+                            for n, s in self.state.items()})
             return {"plugins": plugins, "tripped": self.tripped, "claims": dict(self.claims),
                     "config_error": self.config_error, "journal_error": self.journal_error,
                     "budget": self._budget_status()}
