@@ -7,7 +7,12 @@ LOGDIR=/root/ms-ec-fanctl; LOG=$LOGDIR/gate-$(date +%F).log
 [ "$(id -u)" = 0 ] || { echo "ABORT: run as root"; exit 1; }
 [ "$(cat /sys/module/ms_ec/srcversion 2>/dev/null)" = "$EXPECT" ] || { echo "ABORT: running srcversion is not $EXPECT"; exit 1; }
 [ "$(modinfo -F srcversion ms_ec)" = "$EXPECT" ] || { echo "ABORT: installed srcversion is not $EXPECT"; exit 1; }
+systemctl is-active --quiet boardctl && { echo "ABORT: boardctl is running; it also writes xram_base"; exit 1; }
+for u in $(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null); do
+  [ "$u" -lt 15 ] || { echo "ABORT: a GPU reads ${u}% busy; run the gate at idle"; exit 1; }
+done
 mkdir -p "$LOGDIR" && exec > >(tee -a "$LOG") 2>&1
+WD0=$(cat $P/watchdog_s)
 xr() { echo $1 > $XB; /usr/bin/grep -E "^$2:" /sys/kernel/debug/ms_ec/xram | awk -v c=$3 '{print $c}'; echo 0x1900 > $XB; }
 hw() { for d in $H/hwmon*; do [ "$(cat $d/name)" = ms_ec ] && echo $d; done; }
 duty() { echo "$(xr 0x1800 1800 5) $(xr 0x1800 1800 6) $(xr 0x1800 1800 7) $(xr 0x1800 1800 8)"; }
@@ -16,13 +21,17 @@ pass=0; fail=0
 ok() { if [ "$2" = "$3" ]; then echo "PASS $1: $2"; pass=$((pass+1)); else echo "FAIL $1: got [$2] want [$3]"; fail=$((fail+1)); fi; }
 cleanup() {
   for e in $(hw)/pwm*_enable; do echo 2 > $e 2>/dev/null; done
-  echo 0 > $P/allow_write; echo 30 > $P/watchdog_s
+  echo 0 > $P/allow_write; echo "$WD0" > $P/watchdog_s
   echo "cleanup: enables $(cat $(hw)/pwm1_enable $(hw)/pwm2_enable $(hw)/pwm3_enable $(hw)/pwm4_enable | tr '\n' ' ') allow_write $(cat $P/allow_write) watchdog $(cat $P/watchdog_s) duty $(duty) pts $(pts)"
 }
 trap cleanup EXIT
 echo "== before $(date +%T): duty $(duty) pts $(pts)"
 [ "$(duty | cut -d' ' -f2-)" = "c8 c8 c8" ] && [ "$(pts)" = "64 a0 c8 c8" ] || { echo "ABORT: baseline SYS/PCIE duty not c8 c8 c8 or curve not 64 a0 c8 c8"; trap - EXIT; exit 1; }
 h=$(hw)
+# The raw steps below bypass every floor; at idle they clear the factory duty, above about 78 C they would not.
+for t in $(cat $h/temp1_input $h/temp2_input $h/temp3_input); do
+  [ $((t / 1000)) -lt 60 ] || { echo "ABORT: an EC temperature reads $((t / 1000)) C, at or above 60 C"; trap - EXIT; exit 1; }
+done
 echo "== A: allow_write=0"
 echo 0 > $P/allow_write; ok A.param "$(cat $P/allow_write)" "N"
 echo 1 > $h/pwm2_enable 2>/dev/null; ok A.write-refused "$?" 1
