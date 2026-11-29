@@ -1,0 +1,125 @@
+"""boardctl cpu-power plugin: the package power limits PL1 and PL2 through Intel RAPL sysfs.
+
+Actuators: pl1_w and pl2_w, watts 15-125, handed back to firmware on fallback. ultra-powerguard.service
+owns both limits, so a claim is refused while it runs: there is never a second writer.
+"""
+import json
+import os
+import subprocess
+
+from userspace.boardctl.plugin import Actuator, Plugin
+
+RAPL = "sys/class/powercap/intel-rapl:0"
+OWNER = "ultra-powerguard.service"
+SAVED = "run/boardctl/cpu-power-saved.json"
+# Fixed bounds: constraint_0_max_power_uw reads 55 W, below the live PL1 of 90 W, so it is no usable bound.
+MIN_W, MAX_W = 15, 125
+LIMIT = {"pl1_w": "constraint_0_power_limit_uw", "pl2_w": "constraint_1_power_limit_uw"}
+WINDOW = {"pl1_window_s": "constraint_0_time_window_us", "pl2_window_s": "constraint_1_time_window_us"}
+ACTUATORS = [Actuator(aid, "W", MIN_W, MAX_W, "handback") for aid in LIMIT]
+
+
+def _service_active(unit):
+    return subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+
+
+def _num(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _put(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+class CpuPowerPlugin(Plugin):
+    name = "cpu-power"
+
+    def __init__(self, root="/", service_active=_service_active):
+        self.root = root
+        self._service_active = service_active
+        self._prior = {}  # memory copy of the saved prior values, watts by actuator id
+
+    def _path(self, rel):
+        return os.path.join(self.root, rel)
+
+    def _limit_path(self, aid):
+        return self._path(os.path.join(RAPL, LIMIT[aid]))
+
+    def _watts(self, aid):
+        uw = _num(self._limit_path(aid))
+        return None if uw is None else uw // 1_000_000
+
+    def read(self):
+        out = {aid: self._watts(aid) for aid in LIMIT}
+        for key, rel in WINDOW.items():
+            us = _num(self._path(os.path.join(RAPL, rel)))
+            out[key] = None if us is None else us / 1_000_000
+        return out
+
+    def actuators(self):
+        return list(ACTUATORS)
+
+    def floor(self, aid, readings):
+        return None if readings.get(f"{self.name}/{aid}") is None else MIN_W
+
+    def _load(self):
+        try:
+            with open(self._path(SAVED)) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
+    def _store(self, saved):
+        path = self._path(SAVED)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(saved, f)
+        os.replace(tmp, path)
+
+    def claim(self, aid):
+        if self._service_active(OWNER):
+            raise RuntimeError(f"{OWNER} is active; it owns the CPU power limits, so boardctl cannot claim {aid}")
+        saved = self._load()  # an entry left by an earlier run is the true prior owner's value: keep it
+        if aid not in saved:
+            current = self._watts(aid)
+            if current is None:
+                raise RuntimeError(f"cannot read {aid}; refusing to claim it")
+            saved[aid] = current
+            self._store(saved)
+        self._prior = saved
+
+    def write(self, aid, value):
+        if not MIN_W <= value <= MAX_W:
+            raise RuntimeError(f"{value} W is outside {MIN_W}-{MAX_W} for {aid}")
+        pl1, pl2 = self._watts("pl1_w"), self._watts("pl2_w")
+        if pl1 is None or pl2 is None:
+            raise RuntimeError("cannot read PL1 and PL2; refusing to write")
+        if aid == "pl1_w" and value > pl2:
+            raise RuntimeError(f"PL1 {value} W is above the current PL2 {pl2} W")
+        if aid == "pl2_w" and value < pl1:
+            raise RuntimeError(f"PL2 {value} W is below the current PL1 {pl1} W")
+        _put(self._limit_path(aid), str(value * 1_000_000))
+        back = self._watts(aid)
+        if back is None or abs(back - value) > 1:
+            raise RuntimeError(f"{aid} reads back {back} W after writing {value} W")
+
+    def release(self, aid):
+        if aid not in self._prior:
+            raise RuntimeError(f"no saved prior value for {aid}")
+        prior = self._prior[aid]
+        _put(self._limit_path(aid), str(prior * 1_000_000))  # restores the saved pair; no order check here
+        if self._watts(aid) != prior:
+            raise RuntimeError(f"{aid} did not restore to {prior} W")
+        saved = self._load()
+        saved.pop(aid, None)
+        self._store(saved)
+        self._prior = saved
+
+
+PLUGIN = CpuPowerPlugin()
