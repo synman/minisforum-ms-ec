@@ -5,6 +5,7 @@ import errno
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -30,6 +31,15 @@ class Fake(Plugin):
 
 PLUGIN = Fake()
 '''
+
+
+def private_plugins(parent, *names):
+    """A plugins_dir holding copies of only the named plugin directories, never the real one."""
+    dest = os.path.join(parent, "plugins")
+    for name in names:
+        shutil.copytree(os.path.join(PLUGINS_DIR, name), os.path.join(dest, name),
+                        ignore=shutil.ignore_patterns("test_*.py", "__pycache__"))
+    return dest
 
 
 def _write(path, text):
@@ -151,15 +161,14 @@ class HwmonRoTests(unittest.TestCase):
         self.assertTrue(opened)
         self.assertTrue(all(mode == "r" for _path, mode in opened), opened)
 
-    def test_runs_under_core_with_ec(self):
+    def test_runs_under_core(self):
         cfg_path = os.path.join(self.root, "config.json")
         _write(cfg_path, json.dumps({
-            "plugins_dir": PLUGINS_DIR,
+            "plugins_dir": private_plugins(self.root, "hwmon_ro"),
             "socket": os.path.join(self.root, "b.sock"),
             "journal": os.path.join(self.root, "journal.jsonl"),
         }))
         status = core.Core(cfg_path).status()
-        self.assertEqual(status["plugins"]["ec"]["state"], "running")
         self.assertEqual(status["plugins"]["hwmon-ro"]["state"], "running")
         self.assertEqual(status["claims"], {})
         self.assertIsNone(status["config_error"])
@@ -205,6 +214,22 @@ class HwmonRoTests(unittest.TestCase):
         finally:
             api.close(server)
             c.shutdown()
+
+    def test_core_tests_use_private_plugins_dir(self):
+        seen = []
+        real_init = core.Core.__init__
+
+        def spy(obj, config_path, *args, **kwargs):
+            with open(config_path) as f:
+                seen.append(os.path.realpath(json.load(f).get("plugins_dir", PLUGINS_DIR)))
+            return real_init(obj, config_path, *args, **kwargs)
+
+        with mock.patch.object(core.Core, "__init__", spy):
+            for name in unittest.TestLoader().getTestCaseNames(HwmonRoTests):
+                if name != "test_core_tests_use_private_plugins_dir":
+                    HwmonRoTests(name).run(unittest.TestResult())
+        self.assertTrue(seen, "no Core was built, so the guard is vacuous")
+        self.assertNotIn(os.path.realpath(PLUGINS_DIR), seen)
 
 
 if __name__ == "__main__":

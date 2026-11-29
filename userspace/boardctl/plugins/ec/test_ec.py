@@ -43,6 +43,15 @@ REF_SYS2_LO = [(25, 0, 0), (46, 22, 30), (56, 42, 34), (62, 53, 40), (72, 59, 48
 REF_SYS1 = [(25, 0, 0), (51, 20, 22), (55, 48, 34), (91, 52, 50), (100, 90, 66), (255, 90, 200)]
 
 
+def private_plugins(parent, *names):
+    """A plugins_dir holding copies of only the named plugin directories, never the real one."""
+    dest = os.path.join(parent, "plugins")
+    for name in names:
+        shutil.copytree(os.path.join(PLUGINS, name), os.path.join(dest, name),
+                        ignore=shutil.ignore_patterns("test_*.py", "__pycache__"))
+    return dest
+
+
 def dump_text(mem):
     """Render addresses as debugfs xram rows: 'XXXX:' then 16 hex bytes per 16-byte row."""
     lines = []
@@ -175,7 +184,8 @@ class EcTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d)
         path = os.path.join(d, "config.json")
         with open(path, "w") as f:
-            json.dump({"plugins_dir": PLUGINS, "manage": manage, "journal": os.path.join(d, "journal.jsonl")}, f)
+            json.dump({"plugins_dir": private_plugins(d, "ec"), "manage": manage,
+                       "journal": os.path.join(d, "journal.jsonl")}, f)
         return path
 
     def test_floor_matches_fanhold_tables(self):
@@ -373,6 +383,22 @@ class EcTests(unittest.TestCase):
                     self.assertGreaterEqual(value, c.floors[key], f"seed {seed}: {key} written {value}")
                 writes += len(log)
         self.assertGreater(writes, 200)
+
+    def test_core_tests_use_private_plugins_dir(self):
+        seen = []
+        real_init = core_mod.Core.__init__
+
+        def spy(obj, config_path, *args, **kwargs):
+            with open(config_path) as f:
+                seen.append(os.path.realpath(json.load(f).get("plugins_dir", PLUGINS)))
+            return real_init(obj, config_path, *args, **kwargs)
+
+        with mock.patch.object(core_mod.Core, "__init__", spy):
+            for name in unittest.TestLoader().getTestCaseNames(EcTests):
+                if name != "test_core_tests_use_private_plugins_dir":
+                    EcTests(name).run(unittest.TestResult())
+        self.assertTrue(seen, "no Core was built, so the guard is vacuous")
+        self.assertNotIn(os.path.realpath(PLUGINS), seen)
 
 
 class LiveFloorTests(unittest.TestCase):

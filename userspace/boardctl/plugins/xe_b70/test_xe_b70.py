@@ -4,6 +4,7 @@ import json
 import math
 import os
 import random
+import shutil
 import tempfile
 import unittest
 from fractions import Fraction
@@ -50,10 +51,18 @@ def read_file(dev, name):
         return f.read().strip()
 
 
+def private_plugins(parent, *names):
+    """A plugins_dir holding copies of only the named plugin directories, never the real one."""
+    dest = os.path.join(parent, "plugins")
+    for name in names:
+        shutil.copytree(os.path.join(PLUGINS_DIR, name), os.path.join(dest, name),
+                        ignore=shutil.ignore_patterns("test_*.py", "__pycache__"))
+    return dest
+
+
 def write_config(tmp, manage, targets=None):
-    doc = {"plugins_dir": PLUGINS_DIR, "journal": os.path.join(tmp, "journal.jsonl"),
-           "socket": os.path.join(tmp, "boardctl.sock"), "manage": manage, "targets": targets or {},
-           "plugins": {"ec": {"enabled": False}, "hwmon_ro": {"enabled": False}}}
+    doc = {"plugins_dir": private_plugins(tmp, "xe_b70"), "journal": os.path.join(tmp, "journal.jsonl"),
+           "socket": os.path.join(tmp, "boardctl.sock"), "manage": manage, "targets": targets or {}}
     path = os.path.join(tmp, "config.json")
     with open(path, "w") as f:
         json.dump(doc, f)
@@ -156,6 +165,22 @@ class XeB70Tests(unittest.TestCase):
                     core.tick()
                     self.assertEqual(read_file(dev, "pwm1_enable"), "1")
                     self.assertGreaterEqual(int(read_file(dev, "pwm1")), factory_floor(max(pkg, vram)))
+
+    def test_core_tests_use_private_plugins_dir(self):
+        seen = []
+        real_init = Core.__init__
+
+        def spy(obj, config_path, *args, **kwargs):
+            with open(config_path) as f:
+                seen.append(os.path.realpath(json.load(f).get("plugins_dir", PLUGINS_DIR)))
+            return real_init(obj, config_path, *args, **kwargs)
+
+        with mock.patch.object(Core, "__init__", spy):
+            for name in unittest.TestLoader().getTestCaseNames(XeB70Tests):
+                if name != "test_core_tests_use_private_plugins_dir":
+                    XeB70Tests(name).run(unittest.TestResult())
+        self.assertTrue(seen, "no Core was built, so the guard is vacuous")
+        self.assertNotIn(os.path.realpath(PLUGINS_DIR), seen)
 
 
 if __name__ == "__main__":

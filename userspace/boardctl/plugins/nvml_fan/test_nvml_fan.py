@@ -3,6 +3,7 @@ import json
 import math
 import os
 import random
+import shutil
 import tempfile
 import unittest
 from fractions import Fraction
@@ -74,10 +75,18 @@ def plugin_for(nvml, active=()):
     return NvmlFanPlugin(nvml=nvml, service_active=lambda unit: unit in active)
 
 
+def private_plugins(parent, *names):
+    """A plugins_dir holding copies of only the named plugin directories, never the real one."""
+    dest = os.path.join(parent, "plugins")
+    for name in names:
+        shutil.copytree(os.path.join(PLUGINS_DIR, name), os.path.join(dest, name),
+                        ignore=shutil.ignore_patterns("test_*.py", "__pycache__"))
+    return dest
+
+
 def write_config(tmp, manage, targets=None):
-    doc = {"plugins_dir": PLUGINS_DIR, "journal": os.path.join(tmp, "journal.jsonl"),
-           "socket": os.path.join(tmp, "boardctl.sock"), "manage": manage, "targets": targets or {},
-           "plugins": {"ec": {"enabled": False}, "hwmon_ro": {"enabled": False}}}
+    doc = {"plugins_dir": private_plugins(tmp, "nvml_fan"), "journal": os.path.join(tmp, "journal.jsonl"),
+           "socket": os.path.join(tmp, "boardctl.sock"), "manage": manage, "targets": targets or {}}
     path = os.path.join(tmp, "config.json")
     with open(path, "w") as f:
         json.dump(doc, f)
@@ -159,6 +168,22 @@ class NvmlFanTests(unittest.TestCase):
                         aid = "blackwell_fan" if uuid == BLACKWELL else "ada_fan"
                         self.assertGreaterEqual(pct, curve_floor(CURVES[aid], temps[aid]))
                 self.assertTrue(nvml.sets)
+
+    def test_core_tests_use_private_plugins_dir(self):
+        seen = []
+        real_init = Core.__init__
+
+        def spy(obj, config_path, *args, **kwargs):
+            with open(config_path) as f:
+                seen.append(os.path.realpath(json.load(f).get("plugins_dir", PLUGINS_DIR)))
+            return real_init(obj, config_path, *args, **kwargs)
+
+        with mock.patch.object(Core, "__init__", spy):
+            for name in unittest.TestLoader().getTestCaseNames(NvmlFanTests):
+                if name != "test_core_tests_use_private_plugins_dir":
+                    NvmlFanTests(name).run(unittest.TestResult())
+        self.assertTrue(seen, "no Core was built, so the guard is vacuous")
+        self.assertNotIn(os.path.realpath(PLUGINS_DIR), seen)
 
 
 if __name__ == "__main__":
