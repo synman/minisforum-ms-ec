@@ -84,6 +84,7 @@
 #define MS_EC_CPU_POINTS	4
 #define MS_EC_DUTY_FULL		200	/* EC duty scale is 0-200, hwmon pwm is 0-255 */
 #define MS_EC_TICK_MS		1000
+#define MS_EC_RETRY_S		10	/* a pending restore is retried this often */
 #define MS_EC_VERIFY_STEP_MS	100
 
 static const u8 ms_ec_fan_lo[MS_EC_FANS] = { 0x18, 0x16, 0x14 };
@@ -168,6 +169,7 @@ MODULE_PARM_DESC(watchdog_s, "Seconds, 5-300 (default 30), without a pwm write a
 struct ms_ec_chan {
 	bool manual;			/* false: FIRMWARE, true: MANUAL */
 	bool pending;			/* MANUAL and a restore is owed: the last restore write failed */
+	unsigned long retry_at;		/* jiffies: the watchdog retries a pending restore from here on */
 	u8 orig[MS_EC_CPU_POINTS];	/* CPU: its four curve points; others: orig[0] is the duty */
 	unsigned long last_write;	/* jiffies of the last successful write or MANUAL entry */
 };
@@ -414,11 +416,16 @@ static int ms_ec_release(struct ms_ec *ec, int ch)
 		return 0;
 	ret = ms_ec_put(ec, ch, c->orig, true);
 	if (ret) {
+		if (!c->pending)	/* one warning per entry into pending, not one per retry */
+			dev_warn(ec->dev, "pwm%d: restoring the firmware value failed (%d), retrying every %d s\n",
+				 ch + 1, ret, MS_EC_RETRY_S);
 		c->pending = true;
-		dev_warn(ec->dev, "pwm%d: restoring the firmware value failed (%d)\n", ch + 1, ret);
+		c->retry_at = jiffies + MS_EC_RETRY_S * HZ;	/* a dead EC holds ec->lock for seconds per try */
 		queue_delayed_work(system_dfl_wq, &ec->watchdog, msecs_to_jiffies(MS_EC_TICK_MS));
 		return ret;
 	}
+	if (c->pending)
+		dev_info(ec->dev, "pwm%d: the firmware value is restored\n", ch + 1);
 	c->manual = false;
 	c->pending = false;
 	return 0;
@@ -481,7 +488,8 @@ static void ms_ec_watchdog_fn(struct work_struct *work)
 
 	mutex_lock(&ec->fan_lock);
 	for (i = 0; i < MS_EC_PWMS; i++) {	/* a dead curve daemon must not leave a fan low */
-		if (ec->chan[i].manual && (ec->chan[i].pending || time_after(jiffies, ec->chan[i].last_write + wd * HZ))) {
+		if (ec->chan[i].manual && (ec->chan[i].pending ? time_after_eq(jiffies, ec->chan[i].retry_at) :
+						  time_after(jiffies, ec->chan[i].last_write + wd * HZ))) {
 			if (!ec->chan[i].pending)
 				dev_warn(ec->dev, "pwm%d: no write for %d s, back to firmware\n", i + 1, wd);
 			ms_ec_release(ec, i);

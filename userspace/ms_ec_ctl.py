@@ -14,6 +14,7 @@ NAMES = ("cpu", "sys1", "sys2", "pcie")
 FAN_INPUT = {"cpu": 1, "sys1": 2, "sys2": 3}  # pcie has no tach
 TEMPS = (("cpu", 1), ("board", 2), ("board2", 3))
 PARAMS = {"allow_write": (0, 1), "watchdog_s": (5, 300), "verify_ms": (500, 10000)}
+PENDING_MSG = "a firmware restore is owed on this fan and the module is retrying it; wait, or check dmesg"
 ERRNO_MSG = {
     errno.EPERM: "refused by the module: allow_write is 0",
     errno.EBUSY: "the channel is in firmware control; switch it to manual first",
@@ -70,7 +71,10 @@ class Ctl:
         try:
             self._put_raw(path, text)
         except OSError as e:
-            why = ERRNO_MSG.get(e.errno) or (os.strerror(e.errno) if e.errno else str(e))
+            if e.errno == errno.EBUSY and os.path.basename(path).startswith("pwm") and self._num(re.sub(r"(pwm\d)(_enable)?$", r"\1_enable", path)) == 1:
+                why = PENDING_MSG
+            else:
+                why = ERRNO_MSG.get(e.errno) or (os.strerror(e.errno) if e.errno else str(e))
             raise CtlError(f"writing {os.path.basename(path)}: {why}") from e
 
     def param(self, name):

@@ -50,6 +50,7 @@ class Driver:
         self.manual, self.orig, self.last_write = [False] * 4, [[0] * 4 for _ in range(4)], [0] * 4
         self.armed = self.down = self.gone = False
         self.pending, self.warns, self.errs, self.nr_writes = [False] * 4, [], [], 0
+        self.retry_at = [0] * 4
     def put(self, ch, vals, restore=False):  # the only EC write path
         if not restore and not self.allow_write:
             return -EPERM
@@ -76,9 +77,12 @@ class Driver:
             return 0
         ret = self.put(ch, self.orig[ch], restore=True)
         if ret:
-            self.pending[ch], self.armed = True, True
-            self.warns.append(f"pwm{ch + 1}: restoring the firmware value failed ({ret})")
+            if not self.pending[ch]:  # one warning per entry into pending
+                self.warns.append(f"pwm{ch + 1}: restoring the firmware value failed ({ret}), retrying every 10 s")
+            self.pending[ch], self.armed, self.retry_at[ch] = True, True, self.ec.now + 10000
             return ret
+        if self.pending[ch]:
+            self.warns.append(f"pwm{ch + 1}: the firmware value is restored")
         self.manual[ch] = self.pending[ch] = False
         return 0
     def drive(self, ch, v):
@@ -125,7 +129,7 @@ class Driver:
     def tick(self):  # the watchdog work, every second while armed
         wd = min(300, max(5, self.watchdog_s)) * 1000
         if self.armed:
-            [self.release(c) for c in range(4) if self.manual[c] and (self.pending[c] or self.ec.now > self.last_write[c] + wd)]
+            [self.release(c) for c in range(4) if self.manual[c] and (self.ec.now >= self.retry_at[c] if self.pending[c] else self.ec.now > self.last_write[c] + wd)]
         self.armed = self.armed and any(self.manual)
     def set_allow_write(self, on):  # the param setter: off first returns every channel to the firmware
         if not on:
@@ -190,7 +194,7 @@ class Logic(unittest.TestCase):
         d.write("enable", 1, 1)
         ec.fail.add(0x31)
         self.assertEqual((d.write("enable", 1, 2), d.read("enable", 1)), (-ETIMEDOUT, 1))
-        self.assertEqual(d.warns[-1], f"pwm2: restoring the firmware value failed ({-ETIMEDOUT})")
+        self.assertEqual(d.warns[-1], f"pwm2: restoring the firmware value failed ({-ETIMEDOUT}), retrying every 10 s")
         ec, d = mk(FakeEC(fans=(255, 70, 80)))
         self.assertEqual((d.write("enable", 1, 1), ec.log), (-EIO, []))
     def test_failed_restore_keeps_orig(self):
@@ -206,11 +210,41 @@ class Logic(unittest.TestCase):
         d.write("enable", 1, 1)
         ec.fail.add(0x31)
         d.write("enable", 1, 2)
+        ec.now += 10000
         d.tick()
         self.assertEqual((d.manual[1], d.pending[1], d.armed), (True, True, True))
         ec.fail.clear()
+        ec.now += 10000
         d.tick()
         self.assertEqual((d.manual[1], d.pending[1], ec.log[-1], d.armed), (False, False, (0x31, 60), False))
+    def test_pending_retry_waits_ten_seconds(self):
+        ec, d = mk()
+        d.write("enable", 1, 1)
+        ec.fail.add(0x31)
+        d.write("enable", 1, 2)
+        n = len(ec.log)
+        d.tick()
+        ec.now += 9999
+        d.tick()
+        self.assertEqual(ec.log[n:], [])
+        ec.now += 1
+        d.tick()
+        self.assertEqual(ec.log[n:], [(0x31, 60)])
+        self.assertEqual(d.write("enable", 1, 2), -ETIMEDOUT)  # enable=2 retries at once
+        self.assertEqual(len(ec.log) - n, 2)
+    def test_pending_warns_once_and_logs_the_restore(self):
+        ec, d = mk()
+        d.write("enable", 1, 1)
+        ec.fail.add(0x31)
+        d.write("enable", 1, 2)
+        for _ in range(3):
+            ec.now += 10000
+            d.tick()
+        self.assertEqual(d.warns, [f"pwm2: restoring the firmware value failed ({-ETIMEDOUT}), retrying every 10 s"])
+        ec.fail.clear()
+        ec.now += 10000
+        d.tick()
+        self.assertEqual(d.warns[1:], ["pwm2: the firmware value is restored"])
     def test_pending_refuses_drive_and_takeover(self):
         ec, d = mk()
         d.write("enable", 1, 1)
@@ -365,6 +399,10 @@ class Tree:
         self.put(self.conf, json.dumps({"floor": floor}))
 
 
+def busy(self, path, text):
+    raise OSError(errno.EBUSY, "busy")
+
+
 class CtlTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -449,11 +487,18 @@ class CtlTests(unittest.TestCase):
         for no, text in want.items():
             self.refused(failing(no).set, "sys1", "200", text=text)
         self.c.set("cpu", "200")
-        self.refused(failing(errno.EBUSY).auto, "cpu", text="firmware control")
+        self.refused(failing(errno.EBUSY).auto, "cpu", text="restore is owed")
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             self.assertEqual(ctl.main(["set", "9", "5"], self.c), 1)
         self.assertIn("unknown channel", err.getvalue())
+    def test_set_on_a_pending_channel_says_a_restore_is_owed(self):
+        self.t.put(os.path.join(self.t.d, "pwm2_enable"), "1")
+        self.t.write_conf({"sys1": 100})
+        self.refused(self.t.ctl(type("Busy", (ctl.Ctl,), {"_put_raw": busy})).set, "sys1", "200", text="a firmware restore is owed")
+    def test_auto_on_a_pending_channel_says_a_restore_is_owed(self):
+        self.t.put(os.path.join(self.t.d, "pwm2_enable"), "1")
+        self.refused(self.t.ctl(type("Busy", (ctl.Ctl,), {"_put_raw": busy})).auto, "sys1", text="a firmware restore is owed")
     def test_param_subcommand_range_checks(self):
         for name, bad in (("allow_write", "2"), ("watchdog_s", "4"), ("watchdog_s", "301"), ("verify_ms", "499"),
                           ("verify_ms", "10001"), ("verify_ms", "x"), ("min_pwm", "100"), ("failsafe_c", "85")):
