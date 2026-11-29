@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import signal
+import sys
 import threading
 import time
 
@@ -14,6 +15,14 @@ from . import plugin as plugin_mod
 
 _FAIL = object()   # a plugin call raised; that plugin is now faulted
 _UNSET = object()  # config not read yet
+
+
+def _is_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
 
 
 class Refused(Exception):
@@ -39,16 +48,23 @@ class Core:
         self.readings = {}
         self.tripped, self.clear_ticks, self.stop = False, 0, False
         self.clock = time.monotonic  # injectable for tests
+        self.journal_error = None
         self._reload()
 
     # ----- journal and plugin plumbing -------------------------------------
 
     def _journal(self, event, **fields):
-        path = self.cfg["journal"]
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        """Append one line. A failure is kept as journal_error and printed; it never interrupts the caller."""
         line = {"ts": round(time.time(), 3), "event": event, **fields}
-        with open(path, "a") as handle:
-            handle.write(json.dumps(line, sort_keys=True) + "\n")
+        try:
+            path = self.cfg["journal"]
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            with open(path, "a") as handle:
+                handle.write(json.dumps(line, sort_keys=True) + "\n")
+            self.journal_error = None
+        except Exception as exc:
+            self.journal_error = f"{type(exc).__name__}: {exc}"
+            print(f"boardctl: journal write failed: {self.journal_error}", file=sys.stderr)
 
     def _refuse(self, msg, source, **where):
         self._journal("refused", reason=msg, source=source, **where)
@@ -140,8 +156,8 @@ class Core:
             values = self._run(name, lambda: self.plugins[name].read())
             if values is _FAIL:
                 continue
-            if not isinstance(values, dict):
-                self._fault(name, TypeError("read() must return a dict"))
+            if not isinstance(values, dict) or not all(v is None or _is_num(v) for v in values.values()):
+                self._fault(name, TypeError("read() must return a dict of numbers or None"))
                 continue
             readings.update({f"{name}/{k}": v for k, v in values.items()})
         return readings
@@ -150,6 +166,8 @@ class Core:
         hyst = self.cfg["trip_hysteresis"]
         hot, below = False, True
         for key, limit in self.cfg["trips"].items():
+            if self.state.get(key.split("/", 1)[0]) == "off":
+                continue  # a switched-off plugin's readings are deliberately left out
             value = readings.get(key)
             if value is None:  # a missing trip reading fails closed
                 hot, below = True, False
@@ -181,7 +199,12 @@ class Core:
         if self.state.get(name) != "running" or act is None:
             return
         floor = self._run(name, lambda: self.plugins[name].floor(aid, readings))
-        if floor is _FAIL or not self._floor_ok(act, floor):
+        if floor is _FAIL:
+            return
+        if floor is not None and not _is_int(floor):
+            self._fault(name, TypeError("floor() must return an int or None"))
+            return
+        if not self._floor_ok(act, floor):
             return
         self.floors[key] = floor
         if key in self.claims:
@@ -288,7 +311,7 @@ class Core:
             plugins = {n: {"state": "skipped", "error": e} for n, e in self.skipped.items()}
             plugins.update({n: {"state": s, "error": self.errors.get(n)} for n, s in self.state.items()})
             return {"plugins": plugins, "tripped": self.tripped, "claims": dict(self.claims),
-                    "config_error": self.config_error}
+                    "config_error": self.config_error, "journal_error": self.journal_error}
 
     def listing(self):
         with self.lock:

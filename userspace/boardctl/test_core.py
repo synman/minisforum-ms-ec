@@ -1,11 +1,16 @@
 """boardctl tests: plugin contract, config, claims, trips, API, journal and the invariant fuzz."""
+import contextlib
+import grp
 import hashlib
+import io
 import json
 import os
 import random
+import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,7 +28,8 @@ FAN = {"name": "fan", "acts": [["pwm1", "rpm", 0, 255, "full"], ["pwm2", "rpm", 
 GPU = {"name": "gpu", "acts": [["clk", "MHz", 0, 100, "full"]], "sensors": ["load"],
        "floor_sensor": None, "const": 10}
 KEYS = ["fan/pwm1", "fan/pwm2", "gpu/clk", "gpu/nope"]
-METHODS = ["actuators", "read", "floor", "claim", "write", "release"]
+METHODS = ["actuators", "read", "floor", "claim", "write", "release", "read_bad", "floor_bad"]
+CORE_FILES = ("plugin.py", "config.py", "core.py", "api.py")
 BODY = '''
 class Fake(Plugin):
     default_enabled = True
@@ -40,6 +46,7 @@ class Fake(Plugin):
         self.attempts = {}
         self.violations = []
         self.log = []
+        self.floor_value = None  # test hook: a wrong-typed or odd floor to return
 
     def _hit(self, method):
         self.attempts[method] = self.attempts.get(method, 0) + 1
@@ -54,6 +61,8 @@ class Fake(Plugin):
         self._hit("read")
         values = dict(self.sensors)
         values.update(self.hw)
+        if "read_bad" in self.faults:  # fuzz menu: a string where a number belongs
+            values[SPEC["sensors"][0]] = "hot"
         return {k: (None if k in self.none else v) for k, v in values.items()}
 
     def floor(self, aid, readings):
@@ -63,6 +72,10 @@ class Fake(Plugin):
         else:
             raw = readings.get(self.name + "/" + SPEC["floor_sensor"])
             value = None if raw is None else int(raw)
+        if self.floor_value is not None:
+            value = self.floor_value
+        if "floor_bad" in self.faults:  # fuzz menu: a string floor
+            value = "52"
         self.floor_now[aid] = value
         return value
 
@@ -160,6 +173,20 @@ def _invariant_problems(core):
         if core.tripped and plug.hw[aid] != plug.acts[aid].max:
             out.append(f"I4 tripped but not at max {key}")
     return out
+
+
+def _core_leaks(pkg_dir, names):
+    """Core files that import a plugins package or name a plugin directory."""
+    found = []
+    for fname in CORE_FILES:
+        with open(os.path.join(pkg_dir, fname)) as handle:
+            text = handle.read()
+        if re.search(r"^\s*(from|import)\s+\S*plugins\b", text, re.M):
+            found.append(f"{fname}: imports a plugins package")
+        for name in names:
+            if re.search(r"\b%s\b" % re.escape(name), text):
+                found.append(f"{fname}: names plugin {name}")
+    return found
 
 
 def _journal_delta(path, pos, counts):
@@ -478,6 +505,97 @@ class BoardctlTests(unittest.TestCase):
         before = rig.fan().attempts["write"]
         rig.core.tick()  # target 255 equals the last written value: must still write
         self.assertEqual(rig.fan().attempts["write"], before + 1)
+
+    def test_non_number_reading_faults_plugin(self):
+        for i, value in enumerate(["hot", True, [1]]):
+            with self.subTest(value=value):
+                sub = os.path.join(self.tmp, f"r{i}")
+                os.makedirs(sub)
+                rig = Rig(sub, manage=["fan/pwm1"], trips={"fan/temp_b": 80})
+                rig.core.tick()
+                rig.fan().sensors["temp_b"] = value  # the trip key itself
+                rig.core.tick()
+                self.assertEqual(rig.core.state["fan"], "faulted")
+                self.assertNotIn("fan/pwm1", rig.core.claims)
+
+    def test_non_int_floor_faults_plugin(self):
+        for i, value in enumerate(["52", 52.5, True]):
+            with self.subTest(value=value):
+                sub = os.path.join(self.tmp, f"f{i}")
+                os.makedirs(sub)
+                rig = Rig(sub, manage=["fan/pwm1"])
+                rig.fan().floor_value = value
+                rig.core.tick()
+                self.assertEqual(rig.core.state["fan"], "faulted")
+                self.assertNotIn("fan/pwm1", rig.core.claims)
+
+    def test_float_reading_is_accepted(self):
+        rig = Rig(self.tmp, manage=["fan/pwm1"], trips={"fan/temp_b": 80})
+        rig.fan().sensors["temp_b"] = 40.5
+        rig.core.tick()
+        self.assertEqual(rig.core.state["fan"], "running")
+        self.assertIn("fan/pwm1", rig.core.claims)
+
+    def test_switched_off_plugin_trip_key_is_ignored(self):
+        rig = Rig(self.tmp, plugins={"gpu": {"enabled": False}}, trips={"gpu/load": 10})
+        rig.core.tick()
+        self.assertEqual(rig.core.state["gpu"], "off")
+        self.assertFalse(rig.core.tripped)
+
+    def test_faulted_skipped_and_unknown_trip_keys_still_trip(self):
+        for i, key in enumerate(["fan/temp_b", "broken/x", "ghost/x"]):
+            with self.subTest(key=key):
+                sub = os.path.join(self.tmp, f"t{i}")
+                os.makedirs(os.path.join(sub, "plugins", "broken"))
+                put(os.path.join(sub, "plugins", "broken", "__init__.py"), "raise RuntimeError('boom')\n")
+                rig = Rig(sub, trips={key: 80})
+                rig.fan().faults.add("read")  # the fan is faulted; its trip key must still count
+                rig.core.tick()
+                self.assertTrue(rig.core.tripped)
+
+    def test_release_and_write_failure_drops_key_and_isolates(self):
+        rig = Rig(self.tmp, manage=["fan/pwm1", "gpu/clk"], targets={"gpu/clk": 50})
+        rig.core.tick()
+        rig.fan().faults.update({"release", "write"})  # EC driver: release raises, then every write raises
+        gpu_reads = rig.gpu().attempts["read"]
+        rig.core.plugin_enable("fan", False, "test")
+        self.assertNotIn("fan/pwm1", rig.core.claims)
+        self.assertEqual(rig.core.state["fan"], "faulted")
+        failed = [e["event"] for e in rig.events() if e.get("key") == "fan/pwm1" and "failed" in e["reason"]]
+        self.assertEqual(sorted(failed), ["release", "write"])
+        rig.core.tick()
+        rig.core.tick()
+        self.assertEqual(rig.core.state["fan"], "faulted")  # no automatic re-arm
+        self.assertNotIn("fan/pwm1", rig.core.claims)
+        self.assertEqual(rig.gpu().attempts["read"], gpu_reads + 2)  # the other plugin keeps ticking
+        self.assertEqual(rig.gpu().hw["clk"], 50)
+
+    def test_journal_failure_still_releases_every_key(self):
+        rig = Rig(self.tmp, manage=["fan/pwm1", "fan/pwm2"])
+        rig.core.tick()
+        self.assertEqual(len(rig.core.claims), 2)
+        put(os.path.join(self.tmp, "blocker"), "a file, not a directory")
+        rig.write(journal=os.path.join(self.tmp, "blocker", "journal.jsonl"))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rig.core.tick()  # the reload cannot journal; the tick still runs
+            rig.core.shutdown()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(rig.fan().owned, set())
+        self.assertIsNotNone(rig.core.status()["journal_error"])
+        self.assertIn("journal write failed", err.getvalue())
+
+    def test_socket_mode_and_group(self):
+        rig = Rig(self.tmp, write_group=grp.getgrgid(os.getgid()).gr_name)
+        server = api_mod.serve(rig.core)
+        self.addCleanup(api_mod.close, server)
+        st = os.stat(rig.core.cfg["socket"])
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o660)
+        self.assertEqual(st.st_gid, os.getgid())
+
+    def test_core_names_no_plugin(self):
+        rig = Rig(self.tmp)
+        names = sorted(os.listdir(rig.pdir))
+        self.assertEqual(_core_leaks(os.path.dirname(core_mod.__file__), names), [])
 
     def _fuzz_one(self, tmp, rng):
         rig = Rig(tmp)

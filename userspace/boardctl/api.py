@@ -6,6 +6,7 @@ import pwd
 import socket
 import socketserver
 import struct
+import sys
 import threading
 
 from .core import Refused
@@ -100,6 +101,16 @@ def serve(core, may_write=None):
             self.wfile.write((json.dumps(reply) + "\n").encode())
 
     server = socketserver.UnixStreamServer(path, Handler)
+    os.chmod(path, 0o660)
+    try:
+        gid = grp.getgrnam(core.cfg["write_group"]).gr_gid
+    except KeyError:
+        gid = None  # no such group: keep the default group
+    if gid is not None:
+        try:
+            os.chown(path, -1, gid)
+        except OSError as exc:
+            print(f"boardctl: cannot set socket group: {exc}", file=sys.stderr)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
