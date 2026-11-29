@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 
 DEFAULT_PATH = "/etc/boardctl/config.json"
 TICK_CAP_S = 5.0  # a budget key is put back within one tick, so the tick is capped: at most 5 s
@@ -16,6 +17,9 @@ VAULT_ENTRY = "boardctl-config"  # the board-center vault entry that holds the c
 VAULT_LIB = "/opt/node-vault-mcp/services"  # vault_secrets.core is imported from here; secrets.py sits beside it
 DEFAULT_VAULT_CONFIG = "/etc/boardctl/vault/config.json"  # NVAULT_CONFIG: the vault's signature is polled here
 SECRET_WORDS = ("password", "token", "secret", "key")
+# The vault takes a blocking file lock: a read or a write that waits on it must not hold the tick or the core lock.
+READ_TIMEOUT_S = 0.5  # a read past this is refused, and the last good config stays
+WRITE_TIMEOUT_S = 10.0  # a write past this is killed, and nothing is stored
 DEFAULTS = {
     "tick_s": 1.0,
     "refresh_s": 5.0,
@@ -126,6 +130,7 @@ class VaultStore:
         os.environ.setdefault("NVAULT_CONFIG", self.vault_config)  # set only when absent: the vault library reads it per call
         self.lib = lib
         self.runner = runner
+        self._reader = None  # the one read in flight: while it is blocked on the vault lock, no second read starts
 
     def _bind(self):
         """Every call addresses the vault this store names. NVAULT_CONFIG is set here only when absent; one that names
@@ -136,15 +141,32 @@ class VaultStore:
         os.environ.setdefault("NVAULT_CONFIG", self.vault_config)
 
     def _entry_text(self):
-        """The entry's text, read in process through vault_secrets.core from the vault this store names; None when absent."""
+        """The entry's text, read in process through vault_secrets.core from the vault this store names; None when absent.
+        The read runs in a worker thread with a bound: the library hard-stops with SystemExit on an unreadable vault, and
+        takes a blocking lock. A hard stop becomes ConfigError here (the daemon keeps running); a read past the bound is
+        refused, and no second read starts while the first is still blocked."""
         self._bind()
+        if self._reader is not None and self._reader.is_alive():
+            raise ConfigError("the vault read is still blocked on its lock; keeping the last good config")
         if self.lib not in sys.path:
             sys.path.insert(0, self.lib)
-        try:
-            from vault_secrets.core import get_secret_value
-            return get_secret_value(VAULT_ENTRY)
-        except Exception as exc:  # the message names the failure, never a value
-            raise ConfigError(f"cannot read the {VAULT_ENTRY} vault entry: {type(exc).__name__}") from exc
+        result = {}
+
+        def read():
+            try:
+                from vault_secrets.core import get_secret_value
+                result["text"] = get_secret_value(VAULT_ENTRY)
+            except BaseException as exc:  # a library hard stop is SystemExit: it must not end the daemon
+                result["error"] = exc
+
+        self._reader = threading.Thread(target=read, daemon=True)
+        self._reader.start()
+        self._reader.join(READ_TIMEOUT_S)
+        if self._reader.is_alive():
+            raise ConfigError(f"the vault read did not finish in {READ_TIMEOUT_S:g} s (blocked on the vault lock?)")
+        if "error" in result:  # the message names the failure, never a value
+            raise ConfigError(f"cannot read the {VAULT_ENTRY} vault entry: {type(result['error']).__name__}")
+        return result.get("text")
 
     def signature(self):
         """A digest of the entry text, or None when the entry is absent. The digest is taken from the entry, not from a
@@ -168,9 +190,12 @@ class VaultStore:
         secret = secret_names(doc)
         if secret:
             raise ConfigError("key(s) named like a secret: " + ", ".join(secret))
-        proc = self.runner([sys.executable, os.path.join(self.lib, "secrets.py"), "set", VAULT_ENTRY,
-                            "--notes", "boardctl config (board-center vault)"],
-                           input=json.dumps(doc, sort_keys=True), text=True, capture_output=True,
-                           env={**os.environ, "NVAULT_CONFIG": self.vault_config})
+        try:
+            proc = self.runner([sys.executable, os.path.join(self.lib, "secrets.py"), "set", VAULT_ENTRY,
+                                "--notes", "boardctl config (board-center vault)"],
+                               input=json.dumps(doc, sort_keys=True), text=True, capture_output=True,
+                               timeout=WRITE_TIMEOUT_S, env={**os.environ, "NVAULT_CONFIG": self.vault_config})
+        except subprocess.TimeoutExpired as exc:  # secrets.py waits on the vault lock; a stuck write is killed
+            raise ConfigError(f"the vault write did not finish in {WRITE_TIMEOUT_S:g} s; nothing was stored") from exc
         if proc.returncode != 0:
             raise ConfigError(f"the vault write exited {proc.returncode}; nothing was stored")

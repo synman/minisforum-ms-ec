@@ -5,10 +5,13 @@ import io
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -164,6 +167,30 @@ class ConfigCliTests(unittest.TestCase):
         self.assertIn("tick_s is not an object", err)
         self.assertEqual(self.store.writes, [])
 
+    def test_a_refused_socket_means_no_daemon_so_the_store_is_written(self):
+        path = os.path.join(self.tmp, "stale.sock")
+        dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        dead.bind(path)
+        dead.close()  # the socket file is left behind with nothing listening
+        self.socket = path
+        code, _, _ = self.run_cli(["config", "set", "tick_s", "0.25"])
+        self.assertEqual(code, 0)
+        self.assertEqual(self.store.doc["tick_s"], 0.25)
+
+    def test_a_daemon_that_does_not_answer_refuses_and_writes_nothing(self):
+        path = os.path.join(self.tmp, "mute.sock")
+        mute = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        mute.bind(path)
+        mute.listen(1)  # accepts the connection and never answers
+        self.addCleanup(mute.close)
+        self.socket = path
+        with mock.patch.object(cli_mod, "SEND_TIMEOUT_S", 0.3):
+            code, _, err = self.run_cli(["config", "set", "tick_s", "0.25"])
+        self.assertEqual(code, 1)
+        self.assertIn("did not answer", err)
+        self.assertEqual(self.store.doc["tick_s"], 0.2)
+        self.assertEqual(self.store.writes, [])
+
     def test_import_writes_a_valid_file(self):
         path = os.path.join(self.tmp, "in.json")
         with open(path, "w") as handle:
@@ -225,6 +252,109 @@ class DaemonRouteTests(unittest.TestCase):
         self.assertIn("changed since it was read", err)
         self.assertEqual(self.store.doc["tick_s"], 0.4)
         self.assertEqual(self.rig.core.cfg["tick_s"], 0.05)  # the daemon did not take the refused write
+
+    def test_config_put_from_a_peer_that_may_not_write_is_refused(self):
+        api = api_mod.Api(self.rig.core, may_write=lambda uid, gid: False)
+        req = {"op": "config_put", "doc": {"tick_s": 0.3}, "expect": list(self.store.signature())}
+        reply = api.reply(json.dumps(req).encode(), 4321, 4321)
+        self.assertFalse(reply["ok"])
+        self.assertIn("may not write", reply["error"])
+        self.assertEqual(self.store.doc["tick_s"], 0.05)
+        self.assertEqual(self.store.writes, [])
+
+
+class FakeVaultLibrary:
+    """Stands in for vault_secrets.core: the entry text, a hard stop (SystemExit, as the library raises on an unreadable
+    vault), or a read that waits on the vault lock, as the test sets it."""
+
+    def __init__(self):
+        self.text = None
+        self.mode = "ok"
+        self.release = threading.Event()
+
+    def get_secret_value(self, name):
+        if self.mode == "exit":
+            print("Vault decryption failed: fake", file=sys.stderr)
+            raise SystemExit(2)
+        if self.mode == "block":
+            self.release.wait(30)
+        return self.text
+
+
+class VaultFailureTests(unittest.TestCase):
+    """The library's failures as the daemon sees them: a hard stop, a read blocked on the vault lock, a stuck write."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-vault-fail-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        self.fake = FakeVaultLibrary()
+        self.addCleanup(self.fake.release.set)
+        library = types.ModuleType("vault_secrets.core")
+        library.get_secret_value = self.fake.get_secret_value
+        package = types.ModuleType("vault_secrets")
+        package.core = library
+        modules = mock.patch.dict(sys.modules, {"vault_secrets": package, "vault_secrets.core": library})
+        modules.start()
+        self.addCleanup(modules.stop)
+        defaults = mock.patch.dict(config_mod.DEFAULTS, {"plugins_dir": os.path.join(self.tmp, "plugins"),
+                                                        "journal": os.path.join(self.tmp, "journal.jsonl"),
+                                                        "socket": os.path.join(self.tmp, "b.sock")})
+        defaults.start()
+        self.addCleanup(defaults.stop)
+        os.makedirs(os.path.join(self.tmp, "plugins"))
+        self.store = config_mod.VaultStore(vault_config=os.path.join(self.tmp, "vault-config.json"), lib=self.tmp)
+
+    def good_entry(self):
+        self.fake.text = json.dumps({"plugins_dir": os.path.join(self.tmp, "plugins"),
+                                     "journal": os.path.join(self.tmp, "journal.jsonl"),
+                                     "socket": os.path.join(self.tmp, "b.sock"), "tick_s": 0.2})
+
+    def test_a_hard_stop_at_boot_keeps_the_daemon_up_with_no_config(self):
+        self.fake.mode = "exit"
+        core = Core(os.path.join(self.tmp, "absent.json"), root=self.tmp, store=self.store)
+        self.assertIn("cannot read", core.status()["config_error"])
+        self.assertEqual(core.cfg["manage"], [])  # no config: nothing is managed, so the budget guard is inactive
+        core.tick()  # the daemon still ticks, on the defaults
+        self.assertEqual(core.claims, {})
+
+    def test_a_hard_stop_mid_run_keeps_the_last_good_config(self):
+        self.good_entry()
+        core = Core(os.path.join(self.tmp, "absent.json"), root=self.tmp, store=self.store)
+        self.assertEqual(core.cfg["tick_s"], 0.2)
+        self.fake.mode = "exit"
+        core._reload()
+        self.assertIn("cannot read", core.config_error)
+        core.tick()
+        self.assertEqual(core.cfg["tick_s"], 0.2)
+
+    def test_a_read_past_its_bound_is_refused_and_never_joined_twice(self):
+        self.fake.mode = "block"
+        with mock.patch.object(config_mod, "READ_TIMEOUT_S", 0.2):
+            started = time.monotonic()
+            with self.assertRaisesRegex(config_mod.ConfigError, "did not finish"):
+                self.store.signature()
+            self.assertLess(time.monotonic() - started, 5)
+            with self.assertRaisesRegex(config_mod.ConfigError, "still blocked"):
+                self.store.signature()  # no second read starts while the first is blocked
+        self.fake.release.set()
+        self.store._reader.join(5)
+        self.assertIsNone(self.store.signature())  # the blocked read finished and the next one runs
+
+    def test_a_write_past_its_bound_is_killed_and_nothing_is_stored(self):
+        calls = []
+
+        def stuck(argv, **kwargs):
+            calls.append(kwargs["timeout"])
+            return subprocess.run([sys.executable, "-c", "import time; time.sleep(30)"],
+                                  timeout=kwargs["timeout"], capture_output=True)
+        store = config_mod.VaultStore(vault_config=self.store.vault_config, lib=self.tmp, runner=stuck)
+        with mock.patch.object(config_mod, "WRITE_TIMEOUT_S", 0.5):
+            with self.assertRaisesRegex(config_mod.ConfigError, "nothing was stored"):
+                store.write({"tick_s": 0.3})
+        self.assertEqual(calls, [0.5])
 
 
 class StoreSelectionTests(unittest.TestCase):

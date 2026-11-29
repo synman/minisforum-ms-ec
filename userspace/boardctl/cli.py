@@ -17,6 +17,7 @@ from . import budget as budget_mod
 from . import config as config_mod
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
+SEND_TIMEOUT_S = 10.0  # a daemon slower than this to answer is not down: a write is refused, never sent around it
 
 
 def _request(args):
@@ -33,7 +34,7 @@ def _request(args):
 
 def _send(path, req):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(10)
+        sock.settimeout(SEND_TIMEOUT_S)
         sock.connect(path)
         sock.sendall((json.dumps(req) + "\n").encode())
         with sock.makefile("rb") as stream:
@@ -70,15 +71,16 @@ def _render(op, reply):
     return ["ok"]
 
 
-def daemon_up(path):
-    """True when a daemon answers on its socket. A running daemon owns the config entry."""
+def daemon_state(path):
+    """'down' only when nothing listens: the socket is absent or refuses the connection. A daemon that answers is 'up'.
+    Any other failure (a timeout, a broken reply) is 'unknown', and the write is refused rather than sent around it."""
     try:
         _send(path, {"op": "status"})
-    except OSError:
-        return False
-    except ValueError:
-        return True
-    return True
+    except (FileNotFoundError, ConnectionRefusedError):
+        return "down"
+    except (OSError, ValueError):
+        return "unknown"
+    return "up"
 
 
 def _write(new, store, sig, socket_path):
@@ -89,11 +91,16 @@ def _write(new, store, sig, socket_path):
     except config_mod.ConfigError as exc:
         print(f"boardctl: refused: {exc}", file=sys.stderr)
         return 1
-    if daemon_up(socket_path):
+    state = daemon_state(socket_path)
+    if state == "unknown":
+        print("boardctl: refused: the daemon did not answer; nothing was written", file=sys.stderr)
+        return 1
+    if state == "up":
         try:
             reply = _send(socket_path, {"op": "config_put", "doc": new, "expect": sig})
         except (OSError, ValueError) as exc:
-            print(f"boardctl: the daemon did not take the write: {exc}", file=sys.stderr)
+            print(f"boardctl: refused: no confirmation from the daemon ({exc}); run `boardctl config show` before retrying",
+                  file=sys.stderr)
             return 1
         if not reply.get("ok"):
             print(f"boardctl: {reply.get('error', 'the daemon refused the write')}", file=sys.stderr)
