@@ -59,7 +59,7 @@ echo 5 > $P/watchdog_s
 echo 1 > $h/pwm2_enable; echo 180 > $h/pwm2; sleep 1; ok C.manual "$(xr 0x1800 1800 6)" "8d"
 sleep 9; ok C.handback "$(cat $h/pwm2_enable) $(xr 0x1800 1800 6)" "2 c8"
 dmesg | /usr/bin/grep -E 'no write for' | tail -1
-echo 30 > $P/watchdog_s
+echo "$WD0" > $P/watchdog_s
 echo "== E: allow_write off at runtime while manual"
 echo 1 > $h/pwm2_enable; echo 180 > $h/pwm2; sleep 1; ok E.manual "$(xr 0x1800 1800 6)" "8d"
 echo 0 > $P/allow_write; sleep 1; ok E.released "$(cat $P/allow_write) $(cat $h/pwm2_enable) $(xr 0x1800 1800 6)" "N 2 c8"
