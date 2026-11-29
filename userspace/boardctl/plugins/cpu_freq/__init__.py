@@ -13,7 +13,7 @@ from userspace.boardctl.plugin import Actuator, Plugin
 
 PSTATE = "sys/devices/system/cpu/intel_pstate"
 POLICIES = "sys/devices/system/cpu/cpufreq"
-SAVED = "run/boardctl/cpu-freq-saved.json"
+SAVED = "var/lib/boardctl/cpu-freq-saved.json"  # StateDirectory: a restart keeps the first prior
 PSTATE_IDS = ("max_perf_pct", "min_perf_pct", "no_turbo")
 POLICY_ID = re.compile(r"policy(\d+)_(max|min)_mhz$")
 POLICY_DIR = re.compile(r"policy(\d+)$")
@@ -50,6 +50,7 @@ class CpuFreqPlugin(Plugin):
         self.root = root
         self._sleep = sleep
         self._prior = {}  # memory copy of the saved prior values, by actuator id
+        self._claimed = set()  # the keys this plugin holds: only these partners may be moved
 
     def _path(self, rel):
         return os.path.join(self.root, rel)
@@ -147,6 +148,7 @@ class CpuFreqPlugin(Plugin):
             saved[aid] = current
             self._store(saved)
         self._prior = saved
+        self._claimed.add(aid)
 
     def write(self, aid, value):
         bounds = self._bounds(aid)
@@ -176,13 +178,17 @@ class CpuFreqPlugin(Plugin):
             if other is None:
                 raise RuntimeError(f"cannot read {partner}; refusing to write {aid}")
             if (is_low and value > other) or (not is_low and value < other):
-                self._set(partner, value)
+                if partner in self._claimed:
+                    self._set(partner, value)
+                else:
+                    value = other  # an unclaimed partner is never moved: the written key yields to it
         self._set(aid, value)
 
     def release(self, aid):
         if aid not in self._prior:
             raise RuntimeError(f"no saved prior value for {aid}")
         self._ordered(aid, self._prior[aid])
+        self._claimed.discard(aid)
         saved = self._load()
         saved.pop(aid, None)
         self._store(saved)

@@ -17,7 +17,7 @@ MODULE = "userspace.boardctl.plugins.cpu_power"
 REAL_PUT = cpu_power_mod._put
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 RAPL = "sys/class/powercap/intel-rapl:0"
-SAVED = "run/boardctl/cpu-power-saved.json"
+SAVED = "var/lib/boardctl/cpu-power-saved.json"
 
 
 def make_tree(root, pl1=90, pl2=110, rapl_max=55):
@@ -148,6 +148,8 @@ class CpuPowerTests(unittest.TestCase):
 
     def test_pair_write_moves_partner_instead_of_refusing(self):
         p = fake(self.root)  # PL1 90, PL2 110
+        p.claim("pl1_w")
+        p.claim("pl2_w")
         p.write("pl1_w", 120)  # above PL2: PL2 moves to 120 first
         self.assertEqual((limit(self.root, "pl1_w"), limit(self.root, "pl2_w")), (120, 120))
         p.write("pl2_w", 80)  # below PL1 120: PL1 moves to 80 first
@@ -243,6 +245,23 @@ class CpuPowerTests(unittest.TestCase):
         self.assertEqual(core.status()["claims"], {})
         self.assertEqual((limit(self.root, "pl1_w"), limit(self.root, "pl2_w")), (90, 110))
         self.assertTrue(any("budget needs all four keys" in e.get("reason", "") for e in journal_events(self.tmp)))
+
+    def test_claimed_partner_moves_on_release_and_both_priors_return(self):
+        p = fake(self.root)
+        p.claim("pl1_w")
+        p.claim("pl2_w")
+        p.write("pl2_w", 60)  # the claimed PL1 moves down with it
+        self.assertEqual((limit(self.root, "pl1_w"), limit(self.root, "pl2_w")), (60, 60))
+        p.release("pl1_w")  # sorted order: PL1 first; its prior 90 needs the claimed PL2 up
+        p.release("pl2_w")
+        self.assertEqual((limit(self.root, "pl1_w"), limit(self.root, "pl2_w")), (90, 110))
+        self.assertEqual(p._claimed, set())
+
+    def test_unclaimed_partner_is_never_moved(self):
+        p = fake(self.root)
+        p.claim("pl1_w")  # PL2 stays unclaimed
+        p.write("pl1_w", 120)  # above the unclaimed PL2 at 110: PL1 yields to it
+        self.assertEqual((limit(self.root, "pl1_w"), limit(self.root, "pl2_w")), (110, 110))
 
 
 if __name__ == "__main__":

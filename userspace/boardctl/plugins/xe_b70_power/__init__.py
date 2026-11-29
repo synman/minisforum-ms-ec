@@ -2,7 +2,9 @@
 
 Actuators: gt_min_mhz and gt_max_mhz (bounds rpn_freq to rp0_freq, read live; min never above max) and power_cap_w
 (50 W to power1_crit, read live). Floor is the hardware minimum. No service owns these, so claim never refuses.
-Claim saves the prior values in memory and in run/boardctl/xe-b70-power-saved.json; release writes them back.
+Claim saves the prior values in memory and in var/lib/boardctl/xe-b70-power-saved.json (StateDirectory, so a restart
+keeps the first prior); release writes them back. A pair partner is moved only when it is claimed; an unclaimed partner
+is never moved, and the written key yields to it.
 The fan (pwm*) belongs to the xe_b70 plugin and is never opened here.
 """
 import glob
@@ -18,7 +20,7 @@ PARTNER = {"gt_min_mhz": "gt_max_mhz", "gt_max_mhz": "gt_min_mhz"}
 GT_STEP_MHZ = 50
 POWER_STEP_W = 1
 POWER_FLOOR_W = 50
-SAVED = os.path.join("run", "boardctl", "xe-b70-power-saved.json")
+SAVED = os.path.join("var", "lib", "boardctl", "xe-b70-power-saved.json")
 
 
 def _read(path):
@@ -57,6 +59,7 @@ class XeB70PowerPlugin(Plugin):
     def __init__(self, root="/"):
         self.root = root
         self._saved = {}
+        self._claimed = set()  # the keys this plugin holds: only these partners may be moved
 
     def _gt(self):
         dev = _device(self.root)
@@ -128,6 +131,7 @@ class XeB70PowerPlugin(Plugin):
             saved[aid] = prior
         self._saved = saved
         self._store(saved)
+        self._claimed.add(aid)
 
     def write(self, aid, value):
         self._ordered(aid, value)
@@ -138,7 +142,10 @@ class XeB70PowerPlugin(Plugin):
         partner = PARTNER.get(aid)
         now = None if partner is None else self._value(partner)
         if now is not None and ((aid == "gt_min_mhz" and value > now) or (aid == "gt_max_mhz" and value < now)):
-            self._put(partner, value)
+            if partner in self._claimed:
+                self._put(partner, value)
+            else:
+                value = now  # an unclaimed partner is never moved: the written key yields to it
         self._put(aid, value)
 
     def _put(self, aid, value):
@@ -155,6 +162,7 @@ class XeB70PowerPlugin(Plugin):
         if aid not in self._saved:
             raise RuntimeError(f"no saved value for {aid}")
         self._ordered(aid, self._saved[aid])
+        self._claimed.discard(aid)
         del self._saved[aid]
         self._store(self._saved)
 

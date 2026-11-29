@@ -1,14 +1,21 @@
 """boardctl ecoflow plugin: the DELTA 3 1500 power station's charge, discharge and output settings through the operator's ecoflow-mcp server.
 
 Actuators: max_charge_soc, min_discharge_soc and backup_reserve_soc, which keep min_discharge_soc + 5 <= backup_reserve_soc
-<= max_charge_soc (the low side yields: a write is clamped, never pushes its partner up); ac_charge_watts; the 0/1
-switches ac_output, xboost, car_charger, dc_output and quiet_mode; and car_input_current_ma. Each setting's current value
-is read from the device's own field: ecoflow_get_status for the SOC limits and output switches, ecoflow_get_quotas for
-the four keys status does not carry. One refresh makes both calls, and both share the POLL_S cache.
+<= max_charge_soc; ac_charge_watts; the 0/1 switches ac_output, xboost, car_charger, dc_output and quiet_mode; and
+car_input_current_ma. Each setting reads its own readback key: ecoflow_get_status for the SOC limits and the three output
+switches, ecoflow_get_quotas for xboost (mppt.cfgAcXboost), quiet_mode (mppt.beepState, 1 = quiet), ac_charge_watts
+(mppt.cfgChgWatts) and car_input_current_ma (mppt.dcChgCurrent). Mapping read from the server's riversettings.go and
+delta3settings.go: the DELTA 3 uses the RIVER 2 rows.
 
-The integration basis is the operator's ecoflow-mcp server over streamable HTTP: never the EcoFlow cloud API, never Home
-Assistant. No service owns these keys, so claim refuses only when the bearer is missing or the device is offline or stale.
-Claim saves each prior in memory and in run/boardctl/ecoflow-saved.json; release writes it back.
+Threading: a daemon thread refreshes both calls every POLL_S seconds with a READ_TIMEOUT_S timeout per request. read()
+only returns the last good result and makes no call; it goes None after STALE_S. write and release call the server
+directly with a WRITE_TIMEOUT_S timeout. An unreachable or offline device is OwnerActive, a retry, never a fault.
+
+Pairs: the low side yields. A discharge write is clamped to reserve - 5 and a reserve write to max charge. A claimed
+partner may be moved to keep the pair; an unclaimed partner is never moved. Release restores the prior the same way,
+moving a claimed partner up or down when the prior needs it, and that partner's own release restores its prior after.
+
+A backup_reserve_soc write turns the device's energy management on. Release does not turn it off.
 
 ac_output has floor 1, not the setting's 0: the DELTA 3 1500 feeds the Ultra, whose AC sockets power the Ultra itself,
 so boardctl never switches them off.
@@ -16,6 +23,7 @@ so boardctl never switches them off.
 import json
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -25,12 +33,13 @@ from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
 SN = "D361ZAH59GCE1104"
 URL = "https://ecoflow.shellware.com/mcp"
 PROTOCOL = "2025-06-18"
-TIMEOUT_S = 10
-POLL_S = 15      # the cloud is slow and rate-limited: one status call at most this often
-STALE_S = 120    # data older than this reads as stale
+READ_TIMEOUT_S = 10   # the refresh thread: up to four requests a refresh
+WRITE_TIMEOUT_S = 5   # write and release run on the board's tick path
+POLL_S = 15           # the cloud is slow and rate-limited: one refresh at most this often
+STALE_S = 120         # a last good result older than this reads None
 VAULT_PATH = "/opt/node-vault-mcp/services"
 BEARER_KEY = "ecoflow-mcp-bearer"
-SAVED = os.path.join("run", "boardctl", "ecoflow-saved.json")
+SAVED = os.path.join("var", "lib", "boardctl", "ecoflow-saved.json")  # StateDirectory: a restart keeps the first prior
 SPEC = {  # setting: (min, max, unit)
     "max_charge_soc": (50, 100, "%"),
     "min_discharge_soc": (0, 30, "%"),
@@ -45,13 +54,14 @@ SPEC = {  # setting: (min, max, unit)
 }
 CAR_CHOICES = (4000, 6000, 8000)
 MAX_CHARGE, MIN_DISCHARGE, BACKUP = "max_charge_soc", "min_discharge_soc", "backup_reserve_soc"
+PAIR = (MIN_DISCHARGE, BACKUP, MAX_CHARGE)  # the order downs are written in; ups go in reverse
 BELOW = {MIN_DISCHARGE: BACKUP, BACKUP: MAX_CHARGE}
 # setting -> the status field that holds its current value (booleans read as 1 or 0)
 STATUS_FIELD = {MAX_CHARGE: "max_charge_soc_percent", MIN_DISCHARGE: "min_discharge_soc_percent",
                 BACKUP: "backup_reserve_soc_percent", "ac_output": "ac_output_enabled",
                 "dc_output": "dc_output_enabled", "car_charger": "car_output_enabled"}
 # setting -> the quota key that holds its current value, read by ecoflow_get_quotas
-QUOTA_KEY = {"xboost": "inv.cfgAcXboost", "quiet_mode": "pd.beepMode", "ac_charge_watts": "mppt.cfgChgWatts",
+QUOTA_KEY = {"xboost": "mppt.cfgAcXboost", "quiet_mode": "mppt.beepState", "ac_charge_watts": "mppt.cfgChgWatts",
              "car_input_current_ma": "mppt.dcChgCurrent"}
 
 
@@ -118,7 +128,8 @@ def _payload(result, tool):
 
 
 class McpClient:
-    """Streamable-HTTP MCP client: initialize once and reuse the session; re-initialize once on a stale session."""
+    """Streamable-HTTP MCP client: initialize once and reuse the session; re-initialize once on a stale session.
+    One client is used by one thread: the refresh thread and the tick path each own a client and so a session."""
 
     def __init__(self, token, transport=_http):
         self.token = token
@@ -130,44 +141,44 @@ class McpClient:
         self._ids += 1
         return self._ids
 
-    def _post(self, payload, bearer):
+    def _post(self, payload, bearer, timeout):
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                    "Authorization": f"Bearer {bearer}"}
         if self.session is not None:
             headers["Mcp-Session-Id"] = self.session
         try:
-            return self.transport(URL, headers, json.dumps(payload).encode(), TIMEOUT_S)
+            return self.transport(URL, headers, json.dumps(payload).encode(), timeout)
         except Exception as exc:  # the exception text is not repeated: it may hold request details
             raise McpError(f"ecoflow-mcp unreachable ({type(exc).__name__})") from None
 
-    def _initialize(self, bearer):
+    def _initialize(self, bearer, timeout):
         self.session = None
         req_id = self._next_id()
         status, headers, text = self._post({"jsonrpc": "2.0", "id": req_id, "method": "initialize", "params": {
             "protocolVersion": PROTOCOL, "capabilities": {},
-            "clientInfo": {"name": "boardctl-ecoflow", "version": "1"}}}, bearer)
+            "clientInfo": {"name": "boardctl-ecoflow", "version": "1"}}}, bearer, timeout)
         if status >= 300:
             raise McpError(f"ecoflow-mcp initialize refused (HTTP {status})")
         if "error" in _rpc_reply(text, req_id):
             raise McpError("ecoflow-mcp initialize failed")
         self.session = _header(headers, "Mcp-Session-Id")
-        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, bearer)
+        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, bearer, timeout)
 
-    def call(self, tool, arguments):
+    def call(self, tool, arguments, timeout=READ_TIMEOUT_S):
         """Call one tool and return its JSON object. Raises McpError on transport, HTTP, RPC or isError failure."""
         bearer = self.token()
         if not bearer:
             raise McpError("no ecoflow-mcp bearer on this host")
         if self.session is None:
-            self._initialize(bearer)
+            self._initialize(bearer, timeout)
         reinitialized = False
         while True:
             req_id = self._next_id()
             status, _, text = self._post({"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
-                                          "params": {"name": tool, "arguments": arguments}}, bearer)
+                                          "params": {"name": tool, "arguments": arguments}}, bearer, timeout)
             if status in (400, 404) and not reinitialized:  # a stale session: one fresh handshake, one retry
                 reinitialized = True
-                self._initialize(bearer)
+                self._initialize(bearer, timeout)
                 continue
             if status >= 300:
                 raise McpError(f"{tool} refused (HTTP {status})")
@@ -191,7 +202,7 @@ def _num(value):
 
 
 def _fresh(dev):
-    """Online, with data no older than STALE_S. An offline or stale device reads None for every value."""
+    """Online, with device data no older than STALE_S. An offline or stale device reads None for every value."""
     age = _num(dev.get("data_age_seconds"))
     return _num(dev.get("online")) == 1 and age is not None and age <= STALE_S
 
@@ -214,47 +225,76 @@ class EcoFlowPlugin(Plugin):
     name = "ecoflow"
     default_enabled = False
 
-    def __init__(self, root="/", token=_vault_token, transport=_http, clock=time.monotonic):
+    def __init__(self, root="/", token=_vault_token, transport=_http, clock=time.monotonic, threaded=True):
         self.root = root
         self.token = token
         self.clock = clock
-        self.client = McpClient(token, transport)
+        self.reader = McpClient(token, transport)  # the refresh thread's own session
+        self.writer = McpClient(token, transport)  # the tick path's own session: write and release
+        self._threaded = threaded
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+        self._dev = None      # the last good device record, every setting's live value merged in
+        self._fetched = None  # clock time of the last good refresh
         self._saved = {}
-        self._dev = None      # the device record from the last status call
-        self._fetched = None  # clock time of the last status call, whether it succeeded or not
+        self._claimed = set()  # the keys this plugin holds: only these partners may be moved
 
     def actuators(self):
+        self._ensure_thread()
         return [Actuator(aid, unit, lo, hi, "handback", untargeted="hold", below=BELOW.get(aid, ""))
                 for aid, (lo, hi, unit) in SPEC.items()]
 
-    def _device(self):
-        """The device record from the last refresh: the status device plus each setting's live value. A refresh makes
-        both calls; none is made again within POLL_S seconds, whether the refresh succeeded or not."""
-        now = self.clock()
-        if self._fetched is None or now - self._fetched >= POLL_S:
-            self._fetched = now
-            self._dev = None
-            status = self.client.call("ecoflow_get_status", {"sn": SN})
-            quotas = self.client.call("ecoflow_get_quotas", {"sn": SN, "keys": list(QUOTA_KEY.values())})
-            devices = status.get("devices") or []
-            mine = next((d for d in devices if isinstance(d, dict) and d.get("sn") == SN), None)
-            if mine is not None:
-                dev = dict(mine)
-                for aid, field in STATUS_FIELD.items():
-                    dev[aid] = mine.get(field)
-                values = quotas.get("quotas") or {}
-                for aid, key in QUOTA_KEY.items():
-                    dev[aid] = values.get(key)
-                self._dev = dev
-        return self._dev
+    def _ensure_thread(self):
+        if not self._threaded:
+            return
+        with self._lock:
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._loop, name="ecoflow-refresh", daemon=True)
+                self._thread.start()
+
+    def _loop(self):
+        while True:
+            self.refresh()
+            if self._stop.wait(POLL_S):
+                return
+
+    def stop(self):
+        self._stop.set()
+
+    def refresh(self):
+        """One status and one quota fetch, both or neither. A failure keeps the last good result, which goes stale."""
+        try:
+            status = self.reader.call("ecoflow_get_status", {"sn": SN})
+            quotas = self.reader.call("ecoflow_get_quotas", {"sn": SN, "keys": list(QUOTA_KEY.values())})
+        except McpError:
+            return False
+        mine = next((d for d in status.get("devices") or [] if isinstance(d, dict) and d.get("sn") == SN), None)
+        if mine is None:
+            return False
+        dev = dict(mine)
+        for aid, field in STATUS_FIELD.items():
+            dev[aid] = mine.get(field)
+        values = quotas.get("quotas") or {}
+        for aid, key in QUOTA_KEY.items():
+            dev[aid] = values.get(key)
+        with self._lock:
+            self._dev = dev
+            self._fetched = self.clock()
+        return True
+
+    def _cached(self):
+        """The last good device record and its age, or (None, age) when it is older than STALE_S."""
+        with self._lock:
+            dev, fetched = self._dev, self._fetched
+        if dev is None:
+            return None, None
+        age = self.clock() - fetched
+        return (dev, age) if age <= STALE_S else (None, age)
 
     def read(self):
-        try:
-            dev = self._device()
-        except McpError:
-            dev = None  # unreachable: every value reads None, so the keys hand back to the firmware
-        age = None if self._fetched is None else round(self.clock() - self._fetched, 1)
-        out = {"online": 0, "age_s": age}
+        dev, age = self._cached()
+        out = {"online": 0, "age_s": None if age is None else round(age, 1)}
         if dev is None:
             out.update({aid: None for aid in SPEC})
             return out
@@ -276,10 +316,7 @@ class EcoFlowPlugin(Plugin):
     def claim(self, aid):
         if not self.token():
             raise OwnerActive("no ecoflow-mcp bearer on this host")
-        try:
-            dev = self._device()
-        except McpError as exc:
-            raise OwnerActive(str(exc)) from None
+        dev, _ = self._cached()
         if dev is None or not _fresh(dev):
             raise OwnerActive(f"ecoflow device {SN} is offline or its data is stale")
         saved = self._load()  # a value left by an earlier run is the true prior owner's value: keep it
@@ -290,70 +327,79 @@ class EcoFlowPlugin(Plugin):
             saved[aid] = prior
         self._saved = saved
         self._store(saved)
+        self._claimed.add(aid)
 
     def prior(self, aid):
         return self._saved.get(aid)
 
     def write(self, aid, value):
-        """Write aid and any partner it moves. An unreachable or offline device is an owner's absence: OwnerActive,
-        which the core retries, never a fault."""
-        try:
-            dev = self._device()
-            if dev is None or not _fresh(dev):
-                raise OwnerActive(f"ecoflow device {SN} is offline or its data is stale")
-            value = _coerce(aid, value)
-            for key, target in self._plan(aid, value):
-                self._set(key, target)
-        except McpError as exc:
-            raise OwnerActive(str(exc)) from None
+        self._move(aid, _coerce(aid, value), releasing=False)
 
     def release(self, aid):
         saved = self._load()
         if aid not in saved:
             raise RuntimeError(f"no saved value for {aid}")
-        self.write(aid, saved[aid])
+        self._move(aid, _coerce(aid, saved[aid]), releasing=True)
+        self._claimed.discard(aid)
         del saved[aid]
         self._saved = saved
         self._store(saved)
 
-    def _current(self, aid):
-        dev = self._device()
-        value = None if dev is None else _num(dev.get(aid))
-        if value is None:
-            raise RuntimeError(f"no current reading of {aid}")
-        return value
+    def _move(self, aid, value, releasing):
+        """Send the writes for one request. An unreachable or offline device is an owner's absence: OwnerActive."""
+        try:
+            dev, _ = self._cached()
+            if dev is None or not _fresh(dev):
+                raise OwnerActive(f"ecoflow device {SN} is offline or its data is stale")
+            for key, target in self._plan(aid, value, releasing, dev):
+                if _num(dev.get(key)) == target:
+                    continue
+                result = self.writer.call("ecoflow_set_delta3_setting",
+                                          {"sn": SN, "setting": key, "value": target, "confirmed": True},
+                                          timeout=WRITE_TIMEOUT_S)
+                if result.get("confirmed") is not True:
+                    raise RuntimeError(f"{key} = {target} was not confirmed by the device")
+                with self._lock:
+                    dev[key] = target
+        except McpError as exc:
+            raise OwnerActive(str(exc)) from None
 
-    def _plan(self, aid, value):
-        """The (setting, value) writes for one request. The low side yields and never pushes its partner up:
-        a discharge limit is clamped to reserve - 5 and a reserve to max charge, so the pair settles. A high side
-        lowered under the low side moves the low side down first."""
-        if aid == MIN_DISCHARGE:
-            return [(aid, min(value, self._current(BACKUP) - 5))]
-        if aid == BACKUP:
-            value = min(value, self._current(MAX_CHARGE))
-            return self._lower_discharge(value) + [(aid, value)]
-        if aid == MAX_CHARGE and value < self._current(BACKUP):
-            # max charge is at least 50 and the discharge limit at most 30, so the discharge limit never moves here
-            return [(BACKUP, value), (aid, value)]
-        return [(aid, value)]
+    def _plan(self, aid, value, releasing, dev):
+        """The (setting, value) writes for one request, in an order that keeps the pair consistent: downs first in
+        PAIR order, then ups in reverse. A write never raises a partner; a release may move a claimed partner either way.
+        An unclaimed partner is never moved, and the requested key yields to it."""
+        if aid not in PAIR:
+            return [(aid, value)]
+        cur = {k: _num(dev.get(k)) for k in PAIR}
+        if any(v is None for v in cur.values()):
+            raise RuntimeError("no current reading of the discharge, reserve and charge limits")
+        new = dict(cur)
+        new[aid] = value
 
-    def _lower_discharge(self, reserve):
-        """The discharge write that keeps reserve - 5 >= discharge limit, or no write when it already holds."""
-        low = self._current(MIN_DISCHARGE)
-        return [(MIN_DISCHARGE, reserve - 5)] if low > reserve - 5 else []
+        def movable(key, up):
+            return key != aid and key in self._claimed and (releasing or not up)
 
-    def _set(self, aid, value):
-        """Send one setting unless the last status already shows it; an unconfirmed reply raises."""
-        dev = self._device()
-        if dev is None:
-            raise RuntimeError("ecoflow device is not reporting")
-        if _num(dev.get(aid)) == value:
-            return
-        result = self.client.call("ecoflow_set_delta3_setting",
-                                  {"sn": SN, "setting": aid, "value": value, "confirmed": True})
-        if result.get("confirmed") is not True:
-            raise RuntimeError(f"{aid} = {value} was not confirmed by the device")
-        dev[aid] = value
+        for _ in range(3):
+            if new[MIN_DISCHARGE] + 5 > new[BACKUP]:
+                if movable(BACKUP, up=True):
+                    new[BACKUP] = new[MIN_DISCHARGE] + 5
+                elif movable(MIN_DISCHARGE, up=False) or aid == MIN_DISCHARGE:
+                    new[MIN_DISCHARGE] = new[BACKUP] - 5
+                else:
+                    new[BACKUP] = new[MIN_DISCHARGE] + 5
+            if new[BACKUP] > new[MAX_CHARGE]:
+                if movable(MAX_CHARGE, up=True):
+                    new[MAX_CHARGE] = new[BACKUP]
+                elif movable(BACKUP, up=False) or aid == BACKUP:
+                    new[BACKUP] = new[MAX_CHARGE]
+                else:
+                    new[MAX_CHARGE] = new[BACKUP]
+        if not new[MIN_DISCHARGE] + 5 <= new[BACKUP] <= new[MAX_CHARGE]:
+            raise RuntimeError("no order of writes keeps min discharge + 5 <= backup reserve <= max charge")
+        keys = [k for k in PAIR if k == aid or new[k] != cur[k]]
+        downs = [k for k in PAIR if k in keys and new[k] < cur[k]]
+        ups = [k for k in reversed(PAIR) if k in keys and new[k] >= cur[k]]
+        return [(k, new[k]) for k in downs + ups]
 
     def _path(self):
         return os.path.join(self.root, SAVED)

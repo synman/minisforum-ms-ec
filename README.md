@@ -414,6 +414,8 @@ Run it from the repo root: `python3 -m userspace.boardctl.core --config /etc/boa
 
 **Plugin contract** (`plugin.py`). A plugin is a directory `<plugins_dir>/<name>/` whose `__init__.py` defines `PLUGIN`, a `Plugin` subclass with `name`, `default_enabled` and overridable `actuators()`, `read()`, `floor()`, `claim()`, `write()`, `release()` and `enabled()`. A directory whose import raises is skipped, with the error text shown in `status`. Adding a plugin needs no change to any core file.
 
+**Saved priors and pairs.** Each plugin keeps its saved priors in `var/lib/boardctl/<plugin>-saved.json` under root, the path the unit's `StateDirectory=boardctl` provides. `/run` is cleared on every stop and crash, so it cannot hold them: a restart keeps the first prior. A pair plugin (`ecoflow`, `xe-b70-power`, `igpu`, `cpu-freq`, `cpu-power`) moves a partner only when the core has claimed it. An unclaimed partner is never moved; the written key yields to it. Release restores each prior the same way, moving a claimed partner up or down when the prior needs it, and that partner's own release restores its prior after. The `ecoflow` plugin refreshes on its own daemon thread, so `read()` never waits on the cloud.
+
 **Config** (`config.py`). Reloaded when the file changes, checked every tick, and validated as a whole. An invalid file keeps the previous config and is journaled. Keys:
 - `tick_s`, `refresh_s`: tick period (at most 5 s, the cap is refused by name) and the maximum time between repeated writes of an unchanged value. A budget key that drifts from its last write is put back within one tick, so at most 5 s.
 - `plugins_dir`, `plugins`: the plugin directory, and per-plugin dicts; `plugins.<name>.enabled` is that plugin's own switch.

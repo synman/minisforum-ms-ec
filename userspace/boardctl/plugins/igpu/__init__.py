@@ -3,7 +3,8 @@
 Actuators: rps_min_mhz, rps_max_mhz and rps_boost_mhz, each bounded by rps_RPn_freq_mhz to rps_RP0_freq_mhz read live,
 with min never above max. The iGPU is the card that has gt/gt0 and whose device is not 0000:89:00.0 (the B70).
 No service owns these, so claim never refuses. Floor is RPn. Claim saves prior values in memory and in
-run/boardctl/igpu-saved.json; release writes them back.
+var/lib/boardctl/igpu-saved.json (StateDirectory: a restart keeps the first prior); release writes them back.
+A pair partner is moved only when it is claimed; an unclaimed partner is never moved, and the written key yields to it.
 """
 import glob
 import json
@@ -15,7 +16,7 @@ B70_PCI = "0000:89:00.0"
 FILES = {"rps_min_mhz": "rps_min_freq_mhz", "rps_max_mhz": "rps_max_freq_mhz", "rps_boost_mhz": "rps_boost_freq_mhz"}
 PARTNER = {"rps_min_mhz": "rps_max_mhz", "rps_max_mhz": "rps_min_mhz"}
 GT_STEP_MHZ = 50
-SAVED = os.path.join("run", "boardctl", "igpu-saved.json")
+SAVED = os.path.join("var", "lib", "boardctl", "igpu-saved.json")
 
 
 def _num(path):
@@ -48,6 +49,7 @@ class IgpuPlugin(Plugin):
     def __init__(self, root="/"):
         self.root = root
         self._saved = {}
+        self._claimed = set()  # the keys this plugin holds: only these partners may be moved
 
     def _file(self, aid):
         gt = _gt(self.root)
@@ -92,6 +94,7 @@ class IgpuPlugin(Plugin):
             saved[aid] = prior
         self._saved = saved
         self._store(saved)
+        self._claimed.add(aid)
 
     def write(self, aid, value):
         self._ordered(aid, value)
@@ -102,7 +105,10 @@ class IgpuPlugin(Plugin):
         partner = PARTNER.get(aid)
         now = None if partner is None else self._value(partner)
         if now is not None and ((aid == "rps_min_mhz" and value > now) or (aid == "rps_max_mhz" and value < now)):
-            self._put(partner, value)
+            if partner in self._claimed:
+                self._put(partner, value)
+            else:
+                value = now  # an unclaimed partner is never moved: the written key yields to it
         self._put(aid, value)
 
     def _put(self, aid, value):
@@ -118,6 +124,7 @@ class IgpuPlugin(Plugin):
         if aid not in self._saved:
             raise RuntimeError(f"no saved value for {aid}")
         self._ordered(aid, self._saved[aid])
+        self._claimed.discard(aid)
         del self._saved[aid]
         self._store(self._saved)
 

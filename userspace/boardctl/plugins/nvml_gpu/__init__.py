@@ -4,7 +4,7 @@ Per card (prefix blackwell_ or ada_): power_limit_w, locked_gfx_max_mhz, gfx_off
 Each actuator is listed only when NVML states its bounds, and its floor is that minimum. power_limit_w is owned by
 ultra-powerguard.service, so claim refuses while it runs. NVML has no getter for a locked clock, so
 locked_gfx_max_mhz reads the last lock written, else the unlocked max; writing the max or releasing resets the lock. Saved prior values live in
-memory and in run/boardctl/nvml-gpu-saved.json under root.
+memory and in var/lib/boardctl/nvml-gpu-saved.json under root.
 """
 import ctypes
 import json
@@ -23,7 +23,7 @@ CLOCK_GRAPHICS, CLOCK_MEM = 0, 2
 CLOCK_LIST_MAX = 512
 POWER_STEP_W = 1
 OFFSET_STEP_MHZ = 10  # the live card does not round-trip an offset exactly (3599 reads back 3598)
-SAVED = os.path.join("run", "boardctl", "nvml-gpu-saved.json")
+SAVED = os.path.join("var", "lib", "boardctl", "nvml-gpu-saved.json")  # StateDirectory: a restart keeps the first prior
 
 
 def _split(aid):

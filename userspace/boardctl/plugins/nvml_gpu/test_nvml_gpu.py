@@ -118,7 +118,7 @@ class NvmlGpuTests(unittest.TestCase):
         return NvmlGpuPlugin(nvml=fake, service_active=lambda unit: unit in active, root=self.root)
 
     def saved(self):
-        with open(os.path.join(self.root, "run", "boardctl", "nvml-gpu-saved.json")) as f:
+        with open(os.path.join(self.root, "var", "lib", "boardctl", "nvml-gpu-saved.json")) as f:
             return json.load(f)
 
     def test_bounds_come_from_nvml_not_constants(self):
@@ -229,7 +229,7 @@ class NvmlGpuTests(unittest.TestCase):
         fake = FakeNvml({BLACKWELL: card(90, (55, 95)), ADA: card(40, (25, 65))})
         with self.assertRaises(OwnerActive):
             self.plugin(fake, active=("ultra-powerguard.service",)).claim("blackwell_power_limit_w")
-        self.assertFalse(os.path.exists(os.path.join(self.root, "run", "boardctl", "nvml-gpu-saved.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "var", "lib", "boardctl", "nvml-gpu-saved.json")))
 
     def test_prior_is_the_first_saved_prior_across_a_restart(self):
         fake = FakeNvml({BLACKWELL: card(90, (55, 95)), ADA: card(40, (25, 65))})

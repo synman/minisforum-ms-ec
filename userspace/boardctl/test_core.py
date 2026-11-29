@@ -1336,8 +1336,8 @@ class RealBudgetTests(unittest.TestCase):
         self.assertEqual([s for s in states if not budget_mod.budget_ok(s)], [])
 
     def test_restart_releases_to_the_saved_prior_not_the_claim_reading(self):
-        os.makedirs(os.path.join(self.tmp, "run", "boardctl"), exist_ok=True)
-        put(os.path.join(self.tmp, "run", "boardctl", "cpu-power-saved.json"), json.dumps({"pl1_w": 80}))
+        os.makedirs(os.path.join(self.tmp, "var", "lib", "boardctl"), exist_ok=True)
+        put(os.path.join(self.tmp, "var", "lib", "boardctl", "cpu-power-saved.json"), json.dumps({"pl1_w": 80}))
         core, states = self.rig()
         core.tick()
         self.assertEqual(set(core.claims), set(MANAGE))
@@ -1363,8 +1363,8 @@ class RealBudgetTests(unittest.TestCase):
 
 
     def test_a_saved_prior_that_breaks_the_budget_holds_the_claim(self):
-        os.makedirs(os.path.join(self.tmp, "run", "boardctl"), exist_ok=True)
-        put(os.path.join(self.tmp, "run", "boardctl", "cpu-power-saved.json"), json.dumps({"pl2_w": 60}))
+        os.makedirs(os.path.join(self.tmp, "var", "lib", "boardctl"), exist_ok=True)
+        put(os.path.join(self.tmp, "var", "lib", "boardctl", "cpu-power-saved.json"), json.dumps({"pl2_w": 60}))
         core, states = self.rig()  # a P2 prior of 60 W would leave PL1 (90 W) above it
         core.tick()
         core.tick()

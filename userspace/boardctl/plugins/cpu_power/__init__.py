@@ -11,7 +11,7 @@ from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
 
 RAPL = "sys/class/powercap/intel-rapl:0"
 OWNER = "ultra-powerguard.service"
-SAVED = "run/boardctl/cpu-power-saved.json"
+SAVED = "var/lib/boardctl/cpu-power-saved.json"  # StateDirectory: a restart keeps the first prior
 # Fixed bounds: constraint_0_max_power_uw reads 55 W, below the live PL1 of 90 W, so it is no usable bound.
 MIN_W, MAX_W = 15, 125
 LIMIT = {"pl1_w": "constraint_0_power_limit_uw", "pl2_w": "constraint_1_power_limit_uw"}
@@ -44,6 +44,7 @@ class CpuPowerPlugin(Plugin):
         self.root = root
         self._service_active = service_active
         self._prior = {}  # memory copy of the saved prior values, watts by actuator id
+        self._claimed = set()  # the keys this plugin holds: only these partners may be moved
 
     def _path(self, rel):
         return os.path.join(self.root, rel)
@@ -97,6 +98,7 @@ class CpuPowerPlugin(Plugin):
             saved[aid] = current
             self._store(saved)
         self._prior = saved
+        self._claimed.add(aid)
 
     def write(self, aid, value):
         if not MIN_W <= value <= MAX_W:
@@ -116,15 +118,22 @@ class CpuPowerPlugin(Plugin):
         if pl1 is None or pl2 is None:
             raise RuntimeError("cannot read PL1 and PL2; refusing to write")
         if aid == "pl1_w" and value > pl2:
-            self._set("pl2_w", value)
+            if "pl2_w" in self._claimed:
+                self._set("pl2_w", value)
+            else:
+                value = pl2  # an unclaimed partner is never moved: the written key yields to it
         if aid == "pl2_w" and value < pl1:
-            self._set("pl1_w", value)
+            if "pl1_w" in self._claimed:
+                self._set("pl1_w", value)
+            else:
+                value = pl1
         self._set(aid, value)
 
     def release(self, aid):
         if aid not in self._prior:
             raise RuntimeError(f"no saved prior value for {aid}")
         self._ordered(aid, self._prior[aid])
+        self._claimed.discard(aid)
         saved = self._load()
         saved.pop(aid, None)
         self._store(saved)

@@ -98,7 +98,7 @@ class IgpuTests(unittest.TestCase):
             return int(f.read())
 
     def saved(self):
-        with open(os.path.join(self.root, "run", "boardctl", "igpu-saved.json")) as f:
+        with open(os.path.join(self.root, "var", "lib", "boardctl", "igpu-saved.json")) as f:
             return json.load(f)
 
     def test_bounds_read_live_and_decoy_card_ignored(self):
@@ -128,6 +128,8 @@ class IgpuTests(unittest.TestCase):
         self.assertEqual(self.saved(), {})
 
     def test_write_moves_partner_instead_of_refusing(self):
+        self.plugin.claim("rps_min_mhz")
+        self.plugin.claim("rps_max_mhz")
         self.plugin.write("rps_max_mhz", 1000)  # min 300 stays below it
         self.plugin.write("rps_min_mhz", 1500)  # crosses max 1000: max moves to 1500 first
         self.assertEqual((self.value("rps_min_freq_mhz"), self.value("rps_max_freq_mhz")), (1500, 1500))
@@ -212,7 +214,7 @@ class IgpuTests(unittest.TestCase):
         self.assertEqual(listed["igpu/rps_min_mhz"]["floor"], 300)
         self.assertEqual(listed["igpu/rps_boost_mhz"]["floor"], 300)
         self.assertEqual(core.status()["claims"], {})
-        self.assertFalse(os.path.exists(os.path.join(self.root, "run")))
+        self.assertFalse(os.path.exists(os.path.join(self.root, "var")))
 
     def test_core_writes_stay_inside_hardware_bounds(self):
         writes = 0
@@ -232,6 +234,23 @@ class IgpuTests(unittest.TestCase):
                 self.assertTrue(lo <= entry["new"] <= hi, entry)
                 writes += 1
         self.assertGreater(writes, 0)
+
+    def test_claimed_partner_moves_on_release_and_both_priors_return(self):
+        put(os.path.join(self.gt, "rps_max_freq_mhz"), 1000)
+        before = (self.value("rps_min_freq_mhz"), self.value("rps_max_freq_mhz"))
+        self.plugin.claim("rps_min_mhz")
+        self.plugin.claim("rps_max_mhz")
+        self.plugin.write("rps_min_mhz", 1200)  # the claimed max moves up with it
+        self.plugin.release("rps_max_mhz")  # sorted order: max first; its prior needs the claimed min down
+        self.plugin.release("rps_min_mhz")
+        self.assertEqual((self.value("rps_min_freq_mhz"), self.value("rps_max_freq_mhz")), before)
+        self.assertEqual(self.plugin._claimed, set())
+
+    def test_unclaimed_partner_is_never_moved_and_the_written_key_yields(self):
+        put(os.path.join(self.gt, "rps_max_freq_mhz"), 1000)
+        self.plugin.claim("rps_min_mhz")  # the max stays unclaimed
+        self.plugin.write("rps_min_mhz", 1500)  # crosses the unclaimed max: min yields to it
+        self.assertEqual((self.value("rps_min_freq_mhz"), self.value("rps_max_freq_mhz")), (1000, 1000))
 
 
 if __name__ == "__main__":

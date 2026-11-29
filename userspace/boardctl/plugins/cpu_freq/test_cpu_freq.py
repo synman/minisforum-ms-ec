@@ -17,7 +17,7 @@ REAL_PUT = cpu_freq_mod._put
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PSTATE = "sys/devices/system/cpu/intel_pstate"
 POLICIES = "sys/devices/system/cpu/cpufreq"
-SAVED = "run/boardctl/cpu-freq-saved.json"
+SAVED = "var/lib/boardctl/cpu-freq-saved.json"
 
 
 def put(path, text):
@@ -182,6 +182,10 @@ class CpuFreqTests(unittest.TestCase):
 
     def test_pair_write_moves_partner_instead_of_refusing(self):
         p = fake(self.root)  # pstate 100/14, policy0 800-5500
+        p.claim("max_perf_pct")
+        p.claim("min_perf_pct")
+        p.claim("policy0_max_mhz")
+        p.claim("policy0_min_mhz")
         p.write("max_perf_pct", 10)  # below min 14: min moves to 10 first
         self.assertEqual((pstate(self.root, "max_perf_pct"), pstate(self.root, "min_perf_pct")), (10, 10))
         p.write("min_perf_pct", 60)  # above max 10: max moves to 60 first
@@ -312,6 +316,25 @@ class CpuFreqTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "reads back 5500"):
             p.write("policy0_max_mhz", 4000)
         self.assertGreater(len(sleeps), 0)
+    def test_claimed_pair_moves_both_ways_and_releases_to_both_priors_in_sorted_order(self):
+        p = fake(self.root)
+        before = (pstate(self.root, "max_perf_pct"), pstate(self.root, "min_perf_pct"))
+        p.claim("max_perf_pct")
+        p.claim("min_perf_pct")
+        p.write("max_perf_pct", 10)  # the claimed min moves down with it
+        p.write("min_perf_pct", 40)  # the claimed max moves up with it
+        self.assertEqual((pstate(self.root, "max_perf_pct"), pstate(self.root, "min_perf_pct")), (40, 40))
+        p.release("max_perf_pct")  # sorted order
+        p.release("min_perf_pct")
+        self.assertEqual((pstate(self.root, "max_perf_pct"), pstate(self.root, "min_perf_pct")), before)
+        self.assertEqual(p._claimed, set())
+
+    def test_unclaimed_pct_partner_is_never_moved(self):
+        p = fake(self.root)
+        p.claim("max_perf_pct")  # the min stays unclaimed at 14
+        p.write("max_perf_pct", 10)  # below the unclaimed min: max yields to it
+        self.assertEqual((pstate(self.root, "max_perf_pct"), pstate(self.root, "min_perf_pct")), (14, 14))
+
 
 if __name__ == "__main__":
     unittest.main()
