@@ -432,6 +432,13 @@ Run it from the repo root: `python3 -m userspace.boardctl.core --config /etc/boa
 - Trips: a reading of a switched-off plugin is left out of trip evaluation. A trip key of a faulted or skipped plugin, or of no plugin at all, still trips.
 - Failed release: if the release and the max write both fail, the key is dropped and the plugin stays faulted until a config reload or an API `plugin` request.
 
+**Packet power budget** (`budget.py`). Four keys, `nvml-gpu/blackwell_power_limit_w` (B), `nvml-gpu/ada_power_limit_w` (A), `cpu-power/pl1_w` (P1) and `cpu-power/pl2_w` (P2), keep B + A + P2 <= 285 W and P1 <= P2 at every step. It replaces `ultra-powerguard.service`, and it has no off state: no pref, config key or flag turns it off.
+- One group: the config manages all four keys or none. A partial set is journaled once (`budget needs all four keys`) and manages none. The group claims all four or none, and only from readings that already keep the budget.
+- The split is the request. B and A come from `/etc/rtx-power.conf` and `/etc/rtx-power-ada.conf` (a `POWER_LIMIT_W=<int>` line), each clamped to its live max. P1 is 90 W and P2 is `min(110, 285 - B - A)`. A split that leaves P2 under 90 W, or an unreadable conf, is refused: the last good split stays, and before any good split the fallback is 70, 70, 90, 110 W. `targets` for these keys are ignored (journaled once).
+- `set` on a budget key is refused unless the new value keeps the budget against the other keys' requests. An override that stops fitting the split is dropped.
+- Each tick writes every decrease before any increase, across all keys. A failed budget decrease skips the budget increases of that tick.
+- Releasing any budget key releases the group in one pass, decreases first. A failed budget release stops that pass and freezes the group: the failed key stays claimed and is retried each tick, and nothing else moves until it releases. A budget key never falls back to `max` on a failed release.
+
 **API** (`api.py`). Newline-delimited JSON over the Unix socket `/run/boardctl/boardctl.sock`. The socket is mode 0660 and, when `write_group` exists, owned by that group. Replies are `{"ok": true, ...}` or `{"ok": false, "error": "..."}`.
 - Read, open to any peer: `{"op":"status"}`, `{"op":"list"}`, `{"op":"get","key":"<plugin>/<id>"}`.
 - Write, gated by `may_write(uid, gid)`: uid 0 or a member of `write_group` (default `boardctl`), judged by `SO_PEERCRED`. Peers without credentials are refused. `{"op":"set","key":...,"value":N}`, `{"op":"clear","key":...}`, `{"op":"plugin","name":...,"enabled":true|false}`.

@@ -16,7 +16,8 @@ SAVED = "run/boardctl/cpu-power-saved.json"
 MIN_W, MAX_W = 15, 125
 LIMIT = {"pl1_w": "constraint_0_power_limit_uw", "pl2_w": "constraint_1_power_limit_uw"}
 WINDOW = {"pl1_window_s": "constraint_0_time_window_us", "pl2_window_s": "constraint_1_time_window_us"}
-ACTUATORS = [Actuator(aid, "W", MIN_W, MAX_W, "handback", untargeted="hold") for aid in LIMIT]
+ACTUATORS = [Actuator("pl1_w", "W", MIN_W, MAX_W, "handback", untargeted="hold", below="pl2_w"),
+             Actuator("pl2_w", "W", MIN_W, MAX_W, "handback", untargeted="hold")]
 
 
 def _service_active(unit):

@@ -18,6 +18,7 @@ import time
 import unittest
 
 from . import api as api_mod
+from . import budget as budget_mod
 from . import core as core_mod
 from .core import Core, Refused
 
@@ -795,6 +796,348 @@ class BoardctlTests(unittest.TestCase):
                 failing.append((seed, problems[:3]))
         print(f"\nfuzz_invariants: {seeds} seeds, {steps} steps, {len(failing)} failing seeds")
         self.assertEqual(failing, [], f"first failure: {failing[:1]}")
+
+
+BUDGET_BODY = '''
+class BudgetFake(Plugin):
+    """Records every hardware call through watch(); cpu-power moves the partner first, as the real plugin does."""
+    default_enabled = True
+
+    def __init__(self):
+        self.name = SPEC["name"]
+        self.acts = {a[0]: Actuator(*a) for a in SPEC["acts"]}
+        self.hw = dict(SPEC["hw"])
+        self.faults = set()
+        self.owned, self.saved, self.attempts = set(), {}, {}
+        self.hot = False  # test hook: a trip reading on the package
+        self.watch = lambda: None
+
+    def _hit(self, method):
+        self.attempts[method] = self.attempts.get(method, 0) + 1
+        if method in self.faults:
+            raise RuntimeError("injected " + method + " fault")
+
+    def actuators(self):
+        return list(self.acts.values())
+
+    def read(self):
+        self._hit("read")
+        out = dict(self.hw)
+        out["temp"] = 95 if self.hot else 40
+        return out
+
+    def floor(self, aid, readings):
+        return self.acts[aid].min
+
+    def claim(self, aid):
+        self._hit("claim")
+        self.saved.setdefault(aid, self.hw[aid])
+        self.owned.add(aid)
+
+    def _ordered(self, aid, value):
+        if self.name == "cpu-power":
+            pl1, pl2 = self.hw["pl1_w"], self.hw["pl2_w"]
+            if aid == "pl1_w" and value > pl2:
+                self.hw["pl2_w"] = value
+            if aid == "pl2_w" and value < pl1:
+                self.hw["pl1_w"] = value
+        self.hw[aid] = value
+
+    def write(self, aid, value):
+        self._hit("write")
+        try:
+            if aid not in self.owned or not self.acts[aid].min <= value <= self.acts[aid].max:
+                raise RuntimeError("refused " + aid + " " + str(value))
+            self._ordered(aid, value)
+        finally:
+            self.watch()
+
+    def release(self, aid):
+        self._hit("release")
+        try:
+            self._ordered(aid, self.saved.pop(aid))
+            self.owned.discard(aid)
+        finally:
+            self.watch()
+
+
+PLUGIN = BudgetFake()
+'''
+NVML_SPEC = {"name": "nvml-gpu",
+             "acts": [["blackwell_power_limit_w", "W", 60, 200, "handback", "hold"],
+                      ["ada_power_limit_w", "W", 60, 200, "handback", "hold"]],
+             "hw": {"blackwell_power_limit_w": 80, "ada_power_limit_w": 80}}
+CPU_SPEC = {"name": "cpu-power",
+            "acts": [["pl1_w", "W", 15, 125, "handback", "hold"], ["pl2_w", "W", 15, 125, "handback", "hold"]],
+            "hw": {"pl1_w": 90, "pl2_w": 110}}
+MANAGE = list(budget_mod.KEYS)
+B, A, P1, P2 = MANAGE
+
+
+def install_budget(plugins_dir, spec):
+    folder = os.path.join(plugins_dir, spec["name"])
+    os.makedirs(folder, exist_ok=True)
+    put(os.path.join(folder, "__init__.py"), HEADER + "SPEC = " + repr(spec) + "\n" + BUDGET_BODY)
+
+
+def put_conf(root, name, watts):
+    """A budget conf under root/etc. watts None writes a file the reader must refuse."""
+    path = os.path.join(root, "etc", name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    put(path, "junk\n" if watts is None else f"POWER_LIMIT_W={watts}\n")
+
+
+class BudgetRig:
+    """A Core over the nvml-gpu and cpu-power budget fakes, both budget confs under tmp, and a violation log.
+    Each fake calls check() after every write and release, so the packet invariant is read after each call."""
+
+    def __init__(self, tmp, nvml=None, cpu=None, b=80, a=80, **over):
+        self.tmp = tmp
+        pdir = os.path.join(tmp, "plugins")
+        install_budget(pdir, nvml or NVML_SPEC)
+        install_budget(pdir, cpu or CPU_SPEC)
+        put_conf(tmp, "rtx-power.conf", b)
+        put_conf(tmp, "rtx-power-ada.conf", a)
+        self.path = os.path.join(tmp, "config.json")
+        self.doc = {"plugins_dir": pdir, "journal": os.path.join(tmp, "journal.jsonl"),
+                    "socket": os.path.join(tmp, "b.sock"), "tick_s": 0.05, "refresh_s": 5.0,
+                    "manage": list(MANAGE), "trips": {"cpu-power/temp": 90}}
+        self.doc.update(over)
+        put(self.path, json.dumps(self.doc))
+        self.core = Core(self.path, root=tmp)
+        self.violations = []
+        for plug in self.core.plugins.values():
+            plug.watch = self.check
+
+    def watts(self):
+        nv, cpu = self.core.plugins["nvml-gpu"].hw, self.core.plugins["cpu-power"].hw
+        return {B: nv["blackwell_power_limit_w"], A: nv["ada_power_limit_w"], P1: cpu["pl1_w"], P2: cpu["pl2_w"]}
+
+    def check(self):
+        if not budget_mod.budget_ok(self.watts()):
+            self.violations.append(self.watts())
+
+    def write(self, **changes):
+        self.doc.update(changes)
+        put(self.path, json.dumps(self.doc))
+
+    def events(self, event=None):
+        with open(self.doc["journal"]) as handle:
+            rows = [json.loads(line) for line in handle]
+        return [r for r in rows if event is None or r["event"] == event]
+
+    def notes(self, text):
+        return [r for r in self.events("config") if text in r["reason"]]
+
+
+class BudgetGroupTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="bg")  # short path: AF_UNIX sockets have a length cap
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_partial_group_manages_none_and_journals_once(self):
+        """Held redundantly by two mechanisms: _plan_group claims only a whole group, and _managed drops a
+        partial group's keys. Removing either alone stays green; removing both turns this red."""
+        rig = BudgetRig(self.tmp, manage=[B])
+        rig.core.tick()
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(rig.core.plugins["nvml-gpu"].attempts.get("claim", 0), 0)
+        self.assertEqual(len(rig.notes("budget needs all four keys")), 1)
+
+    def test_group_claims_all_four_together(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        self.assertEqual(rig.violations, [])
+
+    def test_claim_refused_when_readings_break_budget(self):
+        hot = dict(NVML_SPEC, hw={"blackwell_power_limit_w": 100, "ada_power_limit_w": 100})
+        rig = BudgetRig(self.tmp, nvml=hot)
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(len(rig.notes("break the packet budget")), 1)
+
+    def test_claim_failure_releases_the_others(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.plugins["cpu-power"].faults.add("claim")
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(rig.core.plugins["nvml-gpu"].owned, set())
+        self.assertEqual(len(rig.notes("claim failed on cpu-power/pl1_w")), 1)
+
+    def test_targets_for_budget_keys_are_ignored(self):
+        rig = BudgetRig(self.tmp, targets={B: 150})
+        rig.core.tick()
+        self.assertEqual(rig.watts()[B], 80)
+        self.assertEqual(len(rig.notes("budget targets ignored")), 1)
+
+    def test_override_refused_over_budget_and_accepted_within(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        with self.assertRaisesRegex(Refused, "packet power budget"):
+            rig.core.set(B, 120, "test")
+        rig.core.set(B, 95, "test")
+        rig.core.tick()
+        self.assertEqual(rig.watts()[B], 95)
+        self.assertEqual(rig.violations, [])
+
+    def test_decrease_written_before_increase(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        n = len(rig.events("write"))
+        put_conf(self.tmp, "rtx-power.conf", 100)
+        put_conf(self.tmp, "rtx-power-ada.conf", 60)
+        rig.core.tick()
+        self.assertEqual([e["key"] for e in rig.events("write")[n:]], [A, B])
+        self.assertEqual(rig.violations, [])
+
+    def test_failed_decrease_skips_budget_increases(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        rig.core.plugins["cpu-power"].faults.add("write")
+        put_conf(self.tmp, "rtx-power.conf", 90)
+        put_conf(self.tmp, "rtx-power-ada.conf", 95)
+        before = rig.core.plugins["nvml-gpu"].attempts.get("write", 0)
+        rig.core.tick()
+        self.assertEqual(rig.core.plugins["nvml-gpu"].attempts.get("write", 0), before)
+        self.assertEqual(len([e for e in rig.events("skip") if e["key"] in (A, B)]), 2)
+        self.assertEqual(rig.violations, [])
+
+    def test_fault_releases_the_whole_group(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        rig.core.plugins["cpu-power"].faults.add("read")
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(rig.core.plugins["nvml-gpu"].owned, set())
+        self.assertEqual(rig.core.plugins["cpu-power"].owned, set())
+        self.assertEqual(rig.violations, [])
+
+    def test_trip_releases_the_whole_group(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        rig.core.plugins["cpu-power"].hot = True
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(rig.core.plugins["nvml-gpu"].owned, set())
+        self.assertEqual(rig.violations, [])
+
+    def test_release_order_decreases_first(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        put_conf(self.tmp, "rtx-power.conf", 90)
+        put_conf(self.tmp, "rtx-power-ada.conf", 95)
+        rig.core.tick()
+        n = len(rig.events("release"))
+        rig.core.shutdown()
+        self.assertEqual([e["key"] for e in rig.events("release")[n:]], [A, B, P1, P2])
+        self.assertEqual(rig.violations, [])
+
+    def test_refused_split_keeps_last_good(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        put_conf(self.tmp, "rtx-power.conf", 90)
+        put_conf(self.tmp, "rtx-power-ada.conf", 90)
+        rig.core.tick()
+        self.assertEqual(rig.watts(), {B: 90, A: 90, P1: 90, P2: 105})
+        put_conf(self.tmp, "rtx-power.conf", 100)
+        put_conf(self.tmp, "rtx-power-ada.conf", 100)
+        rig.core.tick()
+        self.assertEqual(rig.watts(), {B: 90, A: 90, P1: 90, P2: 105})
+        self.assertEqual(len(rig.notes("leave PL2 85 W")), 1)
+        put_conf(self.tmp, "rtx-power-ada.conf", None)
+        rig.core.tick()
+        self.assertEqual(rig.watts(), {B: 90, A: 90, P1: 90, P2: 105})
+        self.assertEqual(rig.violations, [])
+
+    def test_fallback_before_any_good_split(self):
+        rig = BudgetRig(self.tmp, b=None, a=None)
+        rig.core.tick()
+        self.assertEqual(rig.core.split, dict(zip(MANAGE, budget_mod.FALLBACK)))
+        self.assertEqual(rig.watts(), dict(zip(MANAGE, budget_mod.FALLBACK)))
+        self.assertEqual(rig.violations, [])
+
+    def test_failed_budget_release_freezes_then_retries_clean(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        cpu = rig.core.plugins["cpu-power"]
+        cpu.faults.add("release")
+        rig.core.shutdown()
+        self.assertEqual(rig.core._frozen, {P1})
+        self.assertEqual(set(rig.core.claims), set(MANAGE))  # the failed key goes first, so nothing else moved
+        self.assertEqual(rig.violations, [])
+        cpu.faults.discard("release")
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(rig.core._frozen, set())
+        self.assertEqual(rig.violations, [])
+
+    def test_plugin_switch_off_releases_the_whole_group(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        rig.core.plugin_enable("cpu-power", False, "test")
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(rig.core.plugins["nvml-gpu"].owned, set())
+        self.assertEqual(rig.violations, [])
+
+    def test_override_that_no_longer_fits_is_dropped(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        rig.core.set(B, 60, "test")
+        rig.core.set(A, 115, "test")
+        rig.core.clear(B, "test")
+        rig.core.tick()
+        self.assertEqual(rig.core.overrides, {})
+        self.assertEqual(rig.violations, [])
+
+
+PAIR = {"name": "pair", "acts": [["lo", "MHz", 800, 3000, "handback", "hold", "hi"],
+                                  ["hi", "MHz", 800, 3000, "handback", "hold"]],
+        "sensors": [], "floor_sensor": None, "const": 800}
+
+
+class PairHoldTests(unittest.TestCase):
+    def test_held_low_yields_to_overridden_high_and_returns(self):
+        tmp = tempfile.mkdtemp(prefix="pairhold")  # short path: AF_UNIX sockets have a length cap
+        self.addCleanup(shutil.rmtree, tmp, True)
+        pdir = os.path.join(tmp, "plugins")
+        install(pdir, PAIR)
+        path = os.path.join(tmp, "config.json")
+        journal = os.path.join(tmp, "journal.jsonl")
+        put(path, json.dumps({"plugins_dir": pdir, "journal": journal, "socket": os.path.join(tmp, "b.sock"),
+                              "tick_s": 0.05, "refresh_s": 5.0, "manage": ["pair/lo", "pair/hi"]}))
+        core = Core(path)
+        plug = core.plugins["pair"]
+        plug.hw.update(lo=2800, hi=2800)
+        now = [100.0]
+        core.clock = lambda: now[0]
+        core.tick()
+        self.assertEqual(set(core.claims), {"pair/lo", "pair/hi"})
+        core.set("pair/hi", 2400, "test")
+        before = len(_writes(journal))
+        now[0] += 6.0  # past refresh_s
+        core.tick()
+        self.assertEqual(plug.hw["lo"], 2400)  # the low side yields in the same tick, from the high side's planned target
+        for _ in range(2):
+            now[0] += 6.0
+            core.tick()
+        self.assertEqual(plug.hw, {"lo": 2400, "hi": 2400})
+        settled = {}
+        for e in _writes(journal)[before:]:
+            settled.setdefault(e["key"], set()).add(e["new"])
+        self.assertEqual(settled, {"pair/lo": {2400}, "pair/hi": {2400}})  # no oscillating writes
+        core.clear("pair/hi", "test")
+        for _ in range(2):
+            now[0] += 6.0
+            core.tick()
+        self.assertEqual(plug.hw, {"lo": 2800, "hi": 2800})
+        self.assertEqual(plug.violations, [])
+
+
+def _writes(path):
+    with open(path) as handle:
+        return [json.loads(line) for line in handle if json.loads(line)["event"] == "write"]
 
 
 if __name__ == "__main__":

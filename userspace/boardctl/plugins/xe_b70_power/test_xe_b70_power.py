@@ -171,6 +171,34 @@ class XeB70PowerTests(unittest.TestCase):
                 self.assertEqual((self.value(os.path.join(gt, "min_freq")), self.value(os.path.join(gt, "max_freq"))),
                                  start)
 
+    def test_held_low_yields_to_overridden_high_and_returns(self):
+        low, high = PREFIX + "gt_min_mhz", PREFIX + "gt_max_mhz"
+        put(os.path.join(self.gt, "min_freq"), 2800)
+        put(os.path.join(self.gt, "max_freq"), 2800)
+        now = [100.0]
+        core = Core(write_config(self.root, [low, high]))
+        core.plugins["xe-b70-power"] = XeB70PowerPlugin(root=self.root)
+        core.plugin_enable("xe-b70-power", True, "test")
+        core.clock = lambda: now[0]
+        core.tick()
+        core.set(high, 2400, "test")
+        before = len(journal_writes(self.root))
+        for _ in range(3):
+            now[0] += 6.0  # past refresh_s, so every tick would rewrite an unchanged value
+            core.tick()
+        self.assertEqual((self.value(os.path.join(self.gt, "min_freq")), self.value(os.path.join(self.gt, "max_freq"))),
+                         (2400, 2400))
+        settled = {}
+        for e in journal_writes(self.root)[before:]:
+            settled.setdefault(e["key"], set()).add(e["new"])
+        self.assertEqual(settled, {low: {2400}, high: {2400}})
+        core.clear(high, "test")
+        for _ in range(2):
+            now[0] += 6.0
+            core.tick()
+        self.assertEqual((self.value(os.path.join(self.gt, "min_freq")), self.value(os.path.join(self.gt, "max_freq"))),
+                         (2800, 2800))
+
     def test_readback_mismatch_raises(self):
         skewed = lambda path, value: REAL_WRITE(path, value + 200)
         with mock.patch.object(xe, "_write_file", side_effect=skewed):

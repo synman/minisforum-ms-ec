@@ -167,6 +167,32 @@ class IgpuTests(unittest.TestCase):
                 self.assertEqual(
                     (self.value_in(gt, "rps_min_freq_mhz"), self.value_in(gt, "rps_max_freq_mhz")), start)
 
+    def test_held_low_yields_to_overridden_high_and_returns(self):
+        low, high = PREFIX + "rps_min_mhz", PREFIX + "rps_max_mhz"
+        put(os.path.join(self.gt, "rps_min_freq_mhz"), 2000)
+        put(os.path.join(self.gt, "rps_max_freq_mhz"), 2000)
+        now = [100.0]
+        core = Core(write_config(self.root, [low, high]))
+        core.plugins["igpu"] = IgpuPlugin(root=self.root)
+        core.plugin_enable("igpu", True, "test")
+        core.clock = lambda: now[0]
+        core.tick()
+        core.set(high, 1500, "test")
+        before = len(journal_writes(self.root))
+        for _ in range(3):
+            now[0] += 6.0  # past refresh_s, so every tick would rewrite an unchanged value
+            core.tick()
+        self.assertEqual((self.value("rps_min_freq_mhz"), self.value("rps_max_freq_mhz")), (1500, 1500))
+        settled = {}
+        for e in journal_writes(self.root)[before:]:
+            settled.setdefault(e["key"], set()).add(e["new"])
+        self.assertEqual(settled, {low: {1500}, high: {1500}})
+        core.clear(high, "test")
+        for _ in range(2):
+            now[0] += 6.0
+            core.tick()
+        self.assertEqual((self.value("rps_min_freq_mhz"), self.value("rps_max_freq_mhz")), (2000, 2000))
+
     def value_in(self, gt, name):
         with open(os.path.join(gt, name)) as f:
             return int(f.read())

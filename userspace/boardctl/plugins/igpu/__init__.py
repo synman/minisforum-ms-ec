@@ -68,7 +68,8 @@ class IgpuPlugin(Plugin):
         bounds = self._bounds()
         if bounds is None:
             return []
-        return [Actuator(aid, "MHz", bounds[0], bounds[1], "handback", untargeted="hold") for aid in FILES]
+        return [Actuator(aid, "MHz", bounds[0], bounds[1], "handback", untargeted="hold",
+                         below="rps_max_mhz" if aid == "rps_min_mhz" else "") for aid in FILES]
 
     def read(self):
         out = {aid: self._value(aid) for aid in FILES}

@@ -106,13 +106,14 @@ class CpuFreqPlugin(Plugin):
 
     def actuators(self):
         table = [Actuator("max_perf_pct", "pct", 1, 100, "handback", untargeted="hold"),
-                 Actuator("min_perf_pct", "pct", 1, 100, "handback", untargeted="hold"),
+                 Actuator("min_perf_pct", "pct", 1, 100, "handback", untargeted="hold", below="max_perf_pct"),
                  Actuator("no_turbo", "flag", 0, 1, "handback", untargeted="hold")]
         for n in self._policies():
             bounds = self._policy_bounds(n)
             if bounds is None:
                 continue
-            table += [Actuator(f"policy{n}_{kind}_mhz", "MHz", bounds[0], bounds[1], "handback", untargeted="hold")
+            table += [Actuator(f"policy{n}_{kind}_mhz", "MHz", bounds[0], bounds[1], "handback", untargeted="hold",
+                               below=f"policy{n}_max_mhz" if kind == "min" else "")
                       for kind in ("max", "min")]
         return table
 

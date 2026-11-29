@@ -214,6 +214,31 @@ class CpuFreqTests(unittest.TestCase):
                 core.shutdown()
                 self.assertEqual(hardware(root), start)
 
+    def test_held_low_yields_to_overridden_high_and_returns(self):
+        keys = ["cpu-freq/min_perf_pct", "cpu-freq/max_perf_pct"]
+        set_start(self.root, (60, 60, 4000, 4000))
+        now = [100.0]
+        core = Core(write_config(self.tmp, keys))
+        core.plugins[NAME] = fake(self.root)
+        core.plugin_enable(NAME, True, "test")
+        core.clock = lambda: now[0]
+        core.tick()
+        core.set("cpu-freq/max_perf_pct", 40, "test")
+        before = len([e for e in journal_events(self.tmp) if e["event"] == "write"])
+        for _ in range(3):
+            now[0] += 6.0  # past refresh_s, so every tick would rewrite an unchanged value
+            core.tick()
+        self.assertEqual((pstate(self.root, "max_perf_pct"), pstate(self.root, "min_perf_pct")), (40, 40))
+        settled = {}
+        for e in [e for e in journal_events(self.tmp) if e["event"] == "write"][before:]:
+            settled.setdefault(e["key"], set()).add(e["new"])
+        self.assertEqual(settled, {keys[0]: {40}, keys[1]: {40}})
+        core.clear("cpu-freq/max_perf_pct", "test")
+        for _ in range(2):
+            now[0] += 6.0
+            core.tick()
+        self.assertEqual((pstate(self.root, "max_perf_pct"), pstate(self.root, "min_perf_pct")), (60, 60))
+
     def test_write_bounds_are_enforced(self):
         p = fake(self.root)
         with self.assertRaisesRegex(RuntimeError, "outside 1-100"):

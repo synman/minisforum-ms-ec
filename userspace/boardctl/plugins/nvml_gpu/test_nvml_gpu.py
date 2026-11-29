@@ -16,6 +16,8 @@ ADA = "GPU-f7d122fd-87e6-685d-cc1a-0bea2b70b169"
 PREFIX = "nvml-gpu/"
 KEYS = ["power_limit_w", "locked_gfx_max_mhz", "gfx_offset_mhz", "mem_offset_mhz"]
 MANAGED = [PREFIX + p + k for p in ("blackwell_", "ada_") for k in KEYS]
+# The power limits are the packet budget's (a partial budget group manages none), so the Core run covers the rest.
+CORE_KEYS = [key for key in MANAGED if not key.endswith("power_limit_w")]
 # Bounds the fake NVML states; the fuzz checks every journaled write against these.
 BOUNDS = {"blackwell_power_limit_w": (60, 100), "ada_power_limit_w": (30, 70),
           "blackwell_locked_gfx_max_mhz": (210, 3000), "ada_locked_gfx_max_mhz": (210, 3000),
@@ -228,15 +230,15 @@ class NvmlGpuTests(unittest.TestCase):
             rng = random.Random(seed)
             tmp = os.path.join(self.root, f"seed{seed}")
             fake = FakeNvml(fake_cards())
-            targets = {key: rng.randint(-2000, 5000) for key in MANAGED}
-            core = Core(write_config(tmp, MANAGED, targets))
+            targets = {key: rng.randint(-2000, 5000) for key in CORE_KEYS}
+            core = Core(write_config(tmp, CORE_KEYS, targets))
             core.plugins["nvml-gpu"] = NvmlGpuPlugin(nvml=fake, service_active=lambda unit: False, root=tmp)
             core.plugin_enable("nvml-gpu", True, "fuzz")
             for _ in range(6):
                 core.tick()
-            self.assertEqual(len(core.claims), len(MANAGED))
+            self.assertEqual(len(core.claims), len(CORE_KEYS))
             core.shutdown()
-            self.assertEqual(fake.cards[BLACKWELL]["power"], 100)  # release wrote the prior limit back
+            self.assertEqual(fake.cards[BLACKWELL]["power"], 100)  # unmanaged here: the power limit is never written
             for entry in journal_writes(tmp):
                 lo, hi = BOUNDS[entry["key"].split("/", 1)[1]]
                 self.assertTrue(lo <= entry["new"] <= hi, entry)

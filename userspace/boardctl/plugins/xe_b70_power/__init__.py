@@ -102,7 +102,8 @@ class XeB70PowerPlugin(Plugin):
         for aid, unit in UNITS.items():
             bounds = self._bounds(aid)
             if bounds is not None:
-                out.append(Actuator(aid, unit, bounds[0], bounds[1], "handback", untargeted="hold"))
+                out.append(Actuator(aid, unit, bounds[0], bounds[1], "handback", untargeted="hold",
+                                    below="gt_max_mhz" if aid == "gt_min_mhz" else ""))
         return out
 
     def read(self):

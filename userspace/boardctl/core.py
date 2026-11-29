@@ -10,11 +10,13 @@ import sys
 import threading
 import time
 
+from . import budget as budget_mod
 from . import config
 from . import plugin as plugin_mod
 
 _FAIL = object()   # a plugin call raised; that plugin is now faulted
 _UNSET = object()  # config not read yet
+GROUP = budget_mod.KEYS  # the packet power budget: managed, claimed and released as one group
 
 
 def _is_num(v):
@@ -35,7 +37,7 @@ def _split(key):
 
 
 class Core:
-    def __init__(self, config_path=config.DEFAULT_PATH):
+    def __init__(self, config_path=config.DEFAULT_PATH, root="/"):
         self.lock = threading.RLock()
         self.config_path = config_path
         self.cfg = config.defaults()
@@ -50,6 +52,12 @@ class Core:
         self.tripped, self.clear_ticks, self.stop = False, 0, False
         self.clock = time.monotonic  # injectable for tests
         self.journal_error = None
+        self.budget = budget_mod.Budget(root)
+        self.split = {}          # this tick's budget split: the request for each budget key, {} when not managed
+        self.group_prior = {}    # budget key -> the reading taken at claim: the prior its release returns to
+        self._notes = {}         # standing condition -> the reason last journaled (journaled once per change)
+        self._reloaded = False   # the config changed since the budget confs were last read
+        self._frozen = set()     # budget keys whose release failed: the group is frozen until they release
         self._reload()
 
     # ----- journal and plugin plumbing -------------------------------------
@@ -66,6 +74,14 @@ class Core:
         except Exception as exc:
             self.journal_error = f"{type(exc).__name__}: {exc}"
             print(f"boardctl: journal write failed: {self.journal_error}", file=sys.stderr)
+
+    def _note(self, tag, reason):
+        """Journal a standing condition once per change: the same reason again is silent, None clears it."""
+        if reason is None:
+            self._notes.pop(tag, None)
+        elif self._notes.get(tag) != reason:
+            self._notes[tag] = reason
+            self._journal("config", reason=reason, source="budget")
 
     def _refuse(self, msg, source, **where):
         self._journal("refused", reason=msg, source=source, **where)
@@ -108,9 +124,9 @@ class Core:
     def _apply(self, new):
         self.cfg = new
         self.config_error = None
+        self._reloaded = True
         if new["plugins_dir"] != self._discovered:
-            for key in sorted(self.claims):
-                self._release(key, "plugins_dir changed")
+            self._release_all("plugins_dir changed")
             self._discovered = new["plugins_dir"]
             self.plugins, self.skipped = plugin_mod.discover(self._discovered)
             self.acts, self.state, self.errors = {}, {}, {}
@@ -123,6 +139,8 @@ class Core:
             if on is _FAIL:
                 continue
             self.state[name] = "running" if on else "off"
+        if self._group_on() and set(GROUP) & set(new["targets"]):
+            self._journal("config", reason="budget targets ignored: the budget split is the request", source="reload")
         self._journal("config", reason="applied", source="reload")
 
     def _load_acts(self, name):
@@ -132,6 +150,21 @@ class Core:
             return False
         self.acts[name] = acts
         return True
+
+    def _act(self, key):
+        name, aid = _split(key)
+        return self.acts.get(name, {}).get(aid)
+
+    def _group_on(self):
+        return set(GROUP) <= set(self.cfg["manage"])
+
+    def _partial(self):
+        return bool(set(GROUP) & set(self.cfg["manage"])) and not self._group_on()
+
+    def _managed(self):
+        """The keys the config manages. A partial budget group manages none of its four keys."""
+        manage = set(self.cfg["manage"])
+        return manage if self._group_on() else manage - set(GROUP)
 
     # ----- tick -------------------------------------------------------------
 
@@ -143,12 +176,34 @@ class Core:
             self._update_trip(readings)
             self.floors = {}
             self._read_floors(readings)
-            for key in sorted(self.cfg["manage"]):
-                self._plan_key(key, readings)
+            self._note("group", "budget needs all four keys" if self._partial() else None)
+            self._set_split()
+            self._plan_group(readings)
+            for key in sorted(self._managed()):
+                if key not in GROUP:
+                    self._plan_key(key, readings)
             self._release_unrunnable()
-            for key in sorted(self.claims):
-                self._drive(key, readings)
+            self._drive_all(readings)
             self._release_unrunnable()
+
+    def _set_split(self):
+        """Read this tick's budget split. Budget overrides that no longer fit the split are dropped."""
+        self.split = {}
+        if not self._group_on():
+            return
+        bounds = {}
+        for key in GROUP:
+            act = self._act(key)
+            if act is not None:
+                bounds[key] = (act.min, act.max)
+        self.split, refusal = self.budget.refresh(bounds, self._reloaded)
+        self._reloaded = False
+        self._note("split", refusal)
+        watts = {k: self.overrides[k][0] if k in self.overrides else self.split[k] for k in GROUP}
+        if not budget_mod.budget_ok(watts):
+            for key in GROUP:
+                if self.overrides.pop(key, None) is not None:
+                    self._journal("clear", key=key, reason="override no longer fits the packet budget", source="budget")
 
     def _read_all(self):
         readings = {}
@@ -233,29 +288,96 @@ class Core:
             self.holds[key] = held
         self._journal("claim", key=key, reason="floor proven", source="core")
 
-    def _drive(self, key, readings):
-        name, aid = _split(key)
-        act = self.acts.get(name, {}).get(aid)
-        if self.state.get(name) != "running" or act is None:
-            return  # released by _release_unrunnable
-        floor = self.floors.get(key)
-        if floor is None:
-            return self._release(key, "no floor proven")
-        if self._unsafe(key, readings):
-            if act.safe == "handback":
-                return self._release(key, "safe handback")
-            target, source = act.max, "safe fallback"
-        else:
-            request, source = self._request(key, floor)
-            target = min(max(max(floor, request), act.min), act.max)
-        last = self.written.get(key)
-        if last is None or last[0] != target or self.clock() - last[1] >= self.cfg["refresh_s"]:
+    def _plan_group(self, readings):
+        """Claim the budget group all four or none, and only from readings that already keep the packet budget."""
+        if not self._group_on() or any(key in self.claims for key in GROUP):
+            return
+        for key in GROUP:
+            name = _split(key)[0]
+            if (self.state.get(name) != "running" or self._act(key) is None or self.floors.get(key) is None
+                    or readings.get(key) is None or self._unsafe(key, readings)):
+                return
+        # a release returns each key to its prior: the reading at claim, or the prior a failed release left in the plugin
+        priors = {key: self.group_prior.get(key, readings[key]) for key in GROUP}
+        if not (budget_mod.budget_ok({key: readings[key] for key in GROUP}) and budget_mod.budget_ok(priors)):
+            return self._note("claim", "budget group not claimed: the readings, or a prior kept from a failed release, break the packet budget")
+        for key in GROUP:
+            name, aid = _split(key)
+            if self._run(name, lambda: self.plugins[name].claim(aid)) is _FAIL:
+                for done in [k for k in GROUP if k in self.claims]:
+                    self._release_one(done, "budget claim failed")
+                return self._note("claim", f"budget group not claimed: claim failed on {key}; released the others")
+            self.claims[key] = name
+            self.holds[key] = readings[key]
+            self.group_prior[key] = priors[key]
+        self._note("claim", None)
+        self._journal("claim", key="budget", reason="budget group claimed", source="core")
+
+    def _drive_all(self, readings):
+        """Plan every claimed key, then write every decrease before any increase. A failed budget decrease skips
+        every budget increase of the tick."""
+        wanted = {}  # claimed key -> (target, source) this tick
+        for key in sorted(self.claims):
+            if key not in self.claims:
+                continue  # a release earlier in this loop took it: budget keys release together
+            if key in GROUP and self._frozen:
+                continue  # a failed budget release froze the group: nothing moves until it is retried clean
+            name = _split(key)[0]
+            act = self._act(key)
+            if self.state.get(name) != "running" or act is None:
+                continue  # released by _release_unrunnable
+            floor = self.floors.get(key)
+            if floor is None:
+                self._release(key, "no floor proven")
+                continue
+            if self._unsafe(key, readings):
+                if act.safe == "handback":
+                    self._release(key, "safe handback")
+                    continue
+                target, source = act.max, "safe fallback"
+            else:
+                request, source = self._request(key, floor)
+                target = min(max(max(floor, request), act.min), act.max)
+            wanted[key] = (target, source)
+        for key, (target, source) in sorted(wanted.items()):  # a low side yields: never above its partner's target
+            act = self._act(key)
+            if act.below:
+                partner = f"{_split(key)[0]}/{act.below}"
+                held = wanted[partner][0] if partner in wanted else readings.get(partner)
+                if held is not None:
+                    wanted[key] = (max(min(target, held), self.floors[key]), source)
+        plans = []
+        for key, (target, source) in sorted(wanted.items()):
+            last = self.written.get(key)
+            if last is None or last[0] != target or self.clock() - last[1] >= self.cfg["refresh_s"]:
+                plans.append((key, target, source))
+
+        def current(key):
+            last = self.written.get(key)
+            return last[0] if last is not None else readings.get(key)
+
+        down = [p for p in plans if current(p[0]) is not None and p[1] < current(p[0])]
+        up = [p for p in plans if p not in down]
+        budget_failed = False
+        for key, target, source in down:
+            if self.state.get(_split(key)[0]) != "running":
+                continue
+            if not self._write(key, target, source) and key in GROUP:
+                budget_failed = True
+        for key, target, source in up:
+            if self.state.get(_split(key)[0]) != "running":
+                continue
+            if key in GROUP and budget_failed:
+                self._journal("skip", key=key, new=target, reason="a budget decrease failed this tick", source=source)
+                continue
             self._write(key, target, source)
 
     def _request(self, key, floor):
-        """The requested value and its source: an override, else a target, else a hold, else the floor."""
+        """The requested value and its source: an override, else the budget split, else a target, else a hold, else the floor."""
         if key in self.overrides:
             return self.overrides[key]
+        if key in GROUP:
+            return self.split[key], "budget"
         if key in self.cfg["targets"]:
             return self.cfg["targets"][key], "tick"
         if key in self.holds:
@@ -263,12 +385,16 @@ class Core:
         return floor, "tick"
 
     def _release_unrunnable(self):
-        managed = set(self.cfg["manage"])
+        managed = self._managed()
         for key in sorted(self.claims):
+            if key not in self.claims:
+                continue  # a group release above took it
             if self.state.get(self.claims[key]) != "running":
                 self._release(key, "plugin not running")
             elif key not in managed:
                 self._release(key, "key not managed")
+            elif key in self._frozen:
+                self._release(key, "retry: a budget release failed")
 
     def _write(self, key, value, source):
         name, aid = _split(key)
@@ -278,23 +404,62 @@ class Core:
                       reason="ok" if ok else f"failed: {self.errors[name]}")
         if ok:
             self.written[key] = (value, self.clock())
+        return ok
 
     def _release(self, key, reason):
+        """Release one key. A budget key releases the whole group in one pass: decreases first, then increases,
+        each judged from the current written value to the prior read at claim time. A failed budget release stops
+        the pass and freezes the group until that key releases."""
+        if key not in GROUP:
+            return self._release_one(key, reason)
+        keys = [k for k in GROUP if k in self.claims]
+
+        def decrease(k):
+            return self.written.get(k, (self.group_prior[k],))[0] > self.group_prior[k]
+
+        for k in sorted(keys, key=lambda k: (not decrease(k), k)):
+            if not self._release_one(k, reason):
+                return
+
+    def _release_one(self, key, reason):
+        """Release one key; True when the plugin released it. A failed budget release keeps the claim and freezes."""
         name, aid = _split(key)
         old = self.written.get(key, (None, 0))[0]
-        self.claims.pop(key, None)
-        self.holds.pop(key, None)
         if self._run(name, lambda: self.plugins[name].release(aid)) is not _FAIL:
+            self.claims.pop(key, None)
+            self.holds.pop(key, None)
             self.written.pop(key, None)
-            return self._journal("release", key=key, old=old, reason=reason, source="core")
+            self.group_prior.pop(key, None)  # a failed release keeps it: the plugin still holds that prior
+            self._frozen.discard(key)
+            self._journal("release", key=key, old=old, reason=reason, source="core")
+            return True
         self._journal("release", key=key, old=old, source="core",
                       reason=f"{reason}; release failed: {self.errors[name]}")
-        act = self.acts.get(name, {}).get(aid)
+        if key in GROUP:
+            self._frozen.add(key)  # the claim stays and the next tick retries it
+            return False
+        self.claims.pop(key, None)
+        self.holds.pop(key, None)
+        act = self._act(key)
         if act is not None:
             self._write(key, act.max, "release failed")
         self.written.pop(key, None)
+        return False
+
+    def _release_all(self, reason):
+        for key in sorted(self.claims):
+            if key in self.claims:
+                self._release(key, reason)
 
     # ----- requests ---------------------------------------------------------
+
+    def _budget_check(self, key, value, source):
+        """A budget override must keep the packet budget against the other keys' current requests."""
+        watts = {k: self.overrides[k][0] if k in self.overrides else self.split[k] for k in GROUP}
+        watts[key] = value
+        if not budget_mod.budget_ok(watts):
+            raise self._refuse(f"{value} W for {key} would break the {budget_mod.BUDGET_W} W packet power budget "
+                               "(B + A + PL2 <= 285 W, PL1 <= PL2) against the other keys' requests", source, key=key)
 
     def set(self, key, value, source):
         with self.lock:
@@ -311,6 +476,11 @@ class Core:
                 raise self._refuse(f"no factory floor is known for {key}", source, key=key)
             if value < floor:
                 raise self._refuse(f"{value} is below the factory floor {floor} for {key}", source, key=key)
+            if key in GROUP:
+                if not self.split:
+                    raise self._refuse("the packet power budget is not in force: the config does not manage all four keys",
+                                       source, key=key)
+                self._budget_check(key, value, source)
             self.overrides[key] = (value, source)
             self._journal("set", key=key, new=value, reason="accepted", source=source)
 
@@ -332,7 +502,8 @@ class Core:
                 self.state[name] = "running"
             if self.state[name] != "running":  # off or faulted: give the keys back now, not next tick
                 for key in sorted(k for k, owner in self.claims.items() if owner == name):
-                    self._release(key, "plugin off" if not on else "plugin faulted")
+                    if key in self.claims:
+                        self._release(key, "plugin off" if not on else "plugin faulted")
 
     def status(self):
         with self.lock:
@@ -359,8 +530,7 @@ class Core:
 
     def shutdown(self):
         with self.lock:
-            for key in sorted(self.claims):
-                self._release(key, "shutdown")
+            self._release_all("shutdown")
 
 
 def main(argv=None):

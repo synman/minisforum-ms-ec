@@ -98,6 +98,7 @@ class CpuPowerTests(unittest.TestCase):
     def test_bounds_are_fixed_and_the_rapl_max_file_is_ignored(self):
         acts = {a.id: a for a in fake(self.root).actuators()}
         self.assertEqual(set(acts), {"pl1_w", "pl2_w"})
+        self.assertEqual({a.id: a.below for a in acts.values()}, {"pl1_w": "pl2_w", "pl2_w": ""})
         for a in acts.values():  # the max file reads 55 W here; the bound stays 125
             self.assertEqual((a.unit, a.min, a.max, a.safe), ("W", 15, 125, "handback"))
 
@@ -155,7 +156,6 @@ class CpuPowerTests(unittest.TestCase):
         patch = mock.patch(f"{MODULE}._put", side_effect=kernel_pair(REAL_PUT))
         patch.start()
         self.addCleanup(patch.stop)
-        keys = ["cpu-power/pl1_w", "cpu-power/pl2_w"]
         cases = [((40, 60), (100, 120)),  # raise both: PL1 goes first and crosses PL2
                  ((100, 120), (40, 60))]  # lower both
         for start, target in cases:
@@ -163,13 +163,14 @@ class CpuPowerTests(unittest.TestCase):
                 tmp = tempfile.mkdtemp(prefix="cpupower-pair")
                 self.addCleanup(shutil.rmtree, tmp, True)
                 root = make_tree(tmp, pl1=start[0], pl2=start[1])
-                core = Core(write_config(tmp, keys, {keys[0]: target[0], keys[1]: target[1]}))
-                core.plugins[NAME] = fake(root)
-                core.plugin_enable(NAME, True, "test")
-                core.tick()
-                self.assertEqual(core.status()["plugins"][NAME]["state"], "running")
+                p = fake(root)
+                p.claim("pl1_w")
+                p.claim("pl2_w")
+                p.write("pl1_w", target[0])
+                p.write("pl2_w", target[1])
                 self.assertEqual((limit(root, "pl1_w"), limit(root, "pl2_w")), target)
-                core.shutdown()
+                p.release("pl1_w")
+                p.release("pl2_w")
                 self.assertEqual((limit(root, "pl1_w"), limit(root, "pl2_w")), start)
 
     def test_write_bounds_and_unreadable_pair_refuse(self):
@@ -198,23 +199,36 @@ class CpuPowerTests(unittest.TestCase):
         self.assertEqual(limit(self.root, "pl1_w"), 90)
         self.assertEqual(limit(self.root, "pl2_w"), 110)
 
-    def test_core_fuzz_every_write_lies_within_bounds(self):
-        keys = ["cpu-power/pl1_w", "cpu-power/pl2_w"]
+    def test_fuzz_every_plugin_write_lies_within_bounds(self):
         writes = 0
         for seed in range(100):
             rng = random.Random(seed)
             with self.subTest(seed=seed), tempfile.TemporaryDirectory(prefix="cpupower-fuzz") as tmp:
-                make_tree(tmp)
-                targets = {key: rng.randint(-50, 250) for key in keys}  # in and out of range
-                core = Core(write_config(tmp, keys, targets))
-                core.plugins[NAME] = fake(tmp)
+                root = make_tree(tmp)
+                p = fake(root)
+                p.claim("pl1_w")
+                p.claim("pl2_w")
                 for _ in range(4):
-                    core.tick()
-                for event in journal_events(tmp):
-                    if event["event"] == "write":
-                        writes += 1
-                        self.assertTrue(15 <= event["new"] <= 125, event)
+                    for aid in ("pl1_w", "pl2_w"):
+                        value = rng.randint(-50, 250)  # in and out of range
+                        if 15 <= value <= 125:
+                            p.write(aid, value)
+                            writes += 1
+                            self.assertEqual(limit(root, aid), value)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "outside 15-125"):
+                                p.write(aid, value)
+                        self.assertTrue(all(15 <= limit(root, k) <= 125 for k in ("pl1_w", "pl2_w")))
         self.assertGreaterEqual(writes, 100)
+
+    def test_core_managing_only_the_pair_claims_nothing(self):
+        core = Core(write_config(self.tmp, manage=["cpu-power/pl1_w", "cpu-power/pl2_w"]))
+        core.plugins[NAME] = fake(self.root)
+        core.tick()
+        core.tick()
+        self.assertEqual(core.status()["claims"], {})
+        self.assertEqual((limit(self.root, "pl1_w"), limit(self.root, "pl2_w")), (90, 110))
+        self.assertTrue(any("budget needs all four keys" in e.get("reason", "") for e in journal_events(self.tmp)))
 
 
 if __name__ == "__main__":
