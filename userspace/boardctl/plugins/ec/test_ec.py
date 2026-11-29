@@ -137,8 +137,8 @@ class Tree:
     def xram(self, mem):
         self.put("sys/kernel/debug/ms_ec/xram", dump_text(mem))
 
-    def plugin(self):
-        return EcPlugin(root=self.root)
+    def plugin(self, clock=time.monotonic):
+        return EcPlugin(root=self.root, clock=clock)
 
 
 class Recorder:
@@ -173,6 +173,37 @@ class SpyLock:
         return False
 
 
+class FakeClock:
+    """A monotonic clock the test advances by hand."""
+    now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class FailWrite(Recorder):
+    """A Recorder whose write of one text raises EIO, as a failed xram window select would."""
+
+    def __init__(self, f, path, log, bad):
+        super().__init__(f, path, log)
+        self.bad = bad
+
+    def write(self, text):
+        if text == self.bad:
+            raise OSError(errno.EIO, "xram window select failed")
+        return super().write(text)
+
+
+def base_writer(log, bad=None):
+    """An open() wrapper logging every xram_base write to log; writing the text bad raises EIO."""
+    def wrapped(path, mode="r", *a, **kw):
+        f = real_open(path, mode, *a, **kw)
+        if "w" not in mode or not str(path).endswith("xram_base"):
+            return f
+        return FailWrite(f, str(path), log, bad)
+    return wrapped
+
+
 class EcTests(unittest.TestCase):
     def tree(self):
         d = tempfile.mkdtemp()
@@ -190,12 +221,14 @@ class EcTests(unittest.TestCase):
 
     def test_floor_matches_fanhold_tables(self):
         t = self.tree()
-        p = t.plugin()
+        clock = FakeClock()
+        p = t.plugin(clock)
         rng = random.Random(7)
         for temp in range(20, 101):
             for sel in (0x00, 0xB0):
                 for f43 in (0, 1):
                     with self.subTest(t=temp, sel=sel, f43=f43):
+                        clock.now += ecmod.TABLE_TTL_S + 1  # fresh PCIE bytes every case, so each case re-reads the tables
                         x = inputs(temp, sel, f43, rng)
                         t.xram({a: x[a] for a in ALL})
                         t.temps(temp, x["b1"], x["b2"])
@@ -292,6 +325,75 @@ class EcTests(unittest.TestCase):
         self.assertEqual(spy.entries, 1)
         self.assertEqual(spy.held, 0)
         self.assertEqual(unheld, [])
+
+    def test_table_windows_read_at_most_every_60s(self):
+        t = self.tree()
+        clock = FakeClock()
+        p = t.plugin(clock)
+        writes, seen = [], []
+        with mock.patch.object(builtins, "open", base_writer(writes)):
+            for offset in (0, 30, 59, 60, 90, 120):
+                clock.now = 1000.0 + offset
+                del writes[:]
+                p.read()
+                seen.append(sorted({int(text, 16) for _, text in writes if text != "0x1900"}))
+        every, inputs_only = sorted(WINDOWS), sorted(ecmod.INPUT_WINDOWS)
+        self.assertEqual(seen, [every, inputs_only, inputs_only, every, inputs_only, every])
+
+    def test_input_windows_read_every_call(self):
+        t = self.tree()
+        clock = FakeClock()
+        p = t.plugin(clock)
+        writes = []
+        with mock.patch.object(builtins, "open", base_writer(writes)):
+            p.read()  # the first read also fills the table cache
+            for offset in (1, 2):  # inside the same table interval
+                clock.now = 1000.0 + offset
+                t.xram({**{a: 0 for a in ALL}, 0x032A: 10 + offset})
+                del writes[:]
+                r = p.read()
+                self.assertEqual(r["ec_032a"], 10 + offset)
+                self.assertEqual(sorted({int(text, 16) for _, text in writes if text != "0x1900"}),
+                                 sorted(ecmod.INPUT_WINDOWS))
+
+    def test_failed_table_reread_drops_cache(self):
+        t = self.tree()
+        clock = FakeClock()
+        p = t.plugin(clock)
+        t.xram({**{a: 0 for a in ALL}, 0x0590: 0x5A})
+        p.read()
+        self.assertEqual(p._tables[0x0590][0], 0x5A)
+
+        clock.now = 1061.0  # the 60 s interval has lapsed: this read re-reads the tables, and that re-read fails
+        with mock.patch.object(builtins, "open", base_writer([], hex(0x0590))):
+            r = p.read()
+        self.assertEqual(p._tables, {})  # the stale bytes are dropped, not kept
+        self.assertIsNotNone(r["ec_032a"])  # the input windows still read
+        clock.now = 1062.0
+        p.read()
+        self.assertEqual(p._tables, {})  # no retry inside 60 s of the failed attempt
+        clock.now = 1122.0
+        p.read()
+        self.assertEqual(p._tables[0x0590][0], 0x5A)
+
+    def test_floor_publishes_once_per_tick(self):
+        t = self.tree()
+        p = t.plugin()
+        published = []
+
+        def spy(src, dst):
+            published.append(dst)
+            real_replace(src, dst)
+
+        floor_file = os.path.join(t.root, ecmod.FLOOR_FILE)
+        readings = prefixed(p.read())
+        with mock.patch.object(os, "replace", side_effect=spy):
+            values = [p.floor(aid, readings) for aid in ("pwm1", "pwm2", "pwm3", "pwm4")]
+            self.assertEqual(published, [floor_file])
+            live = json.loads(t.get(ecmod.FLOOR_FILE))
+            self.assertEqual(values, [live[k] for k in ("pwm1", "pwm2", "pwm3", "pwm4")])
+            p.floor("pwm1", prefixed(p.read()))  # the next tick's readings dict publishes again
+        self.assertEqual(published, [floor_file, floor_file])
 
     def test_reads_only_named_windows(self):
         t = self.tree()

@@ -19,6 +19,9 @@ XRAM = "sys/kernel/debug/ms_ec/xram"
 DMI_EC = "sys/class/dmi/id/ec_firmware_release"
 FLOOR_FILE = "run/ms-ec/floor.json"
 WINDOWS = (0x0320, 0x0420, 0x0440, 0x0590, 0x05B0)
+INPUT_WINDOWS = WINDOWS[:3]  # read on every call
+TABLE_WINDOWS = WINDOWS[3:]  # PCIE table bytes, re-read at most every TABLE_TTL_S
+TABLE_TTL_S = 60
 EC_ADDRS = (0x032A, 0x032E, 0x0428, 0x0429, 0x042A, 0x042B, 0x0443) + tuple(range(0x0590, 0x0598)) + tuple(range(0x05B0, 0x05C0))
 EC_NAMES = tuple(f"ec_{a:04x}" for a in EC_ADDRS)
 ROW = re.compile(r"^([0-9A-Fa-f]{4}):((?: [0-9A-Fa-f]{2}){16})")
@@ -57,8 +60,12 @@ class EcPlugin(Plugin):
     name = "ec"
     default_enabled = True
 
-    def __init__(self, root="/"):
+    def __init__(self, root="/", clock=time.monotonic):
         self.root = root
+        self.clock = clock
+        self._tables = {}        # PCIE table rows from the last timed re-read
+        self._tables_at = None   # clock reading of the last table re-read attempt
+        self._memo = None        # (readings, copy of them, ec_ok, floors) for the readings being served
 
     def _p(self, rel):
         return os.path.join(self.root, rel)
@@ -88,11 +95,11 @@ class EcPlugin(Plugin):
                 continue
         return None
 
-    def _xram_rows(self):
+    def _xram_rows(self, windows):
         base_path = os.path.join(self._p(PARAMS), "xram_base")
         rows = {}
         try:
-            for base in WINDOWS:
+            for base in windows:
                 with open(base_path, "w") as f:
                     f.write(hex(base))
                 with open(self._p(XRAM)) as f:
@@ -105,10 +112,22 @@ class EcPlugin(Plugin):
                 f.write("0x1900")
         return rows
 
+    def _table_rows(self):
+        """PCIE table rows, re-read at most once per TABLE_TTL_S; a failed re-read leaves them empty (None)."""
+        now = self.clock()
+        if self._tables_at is None or now - self._tables_at >= TABLE_TTL_S:
+            self._tables_at = now
+            try:
+                self._tables = self._xram_rows(TABLE_WINDOWS)
+            except OSError:
+                self._tables = {}
+        return self._tables
+
     def _ec_values(self):
         try:
             with _XRAM_LOCK:
-                rows = self._xram_rows()
+                rows = self._xram_rows(INPUT_WINDOWS)
+                rows = {**self._table_rows(), **rows}
         except OSError:
             rows = {}
         out = {}
@@ -139,8 +158,6 @@ class EcPlugin(Plugin):
             return False
 
     def _floors(self, readings):
-        if not self._ec_ok():
-            return None
         r = {k: readings.get(f"{self.name}/{k}") for k in EC_NAMES + ("temp_board", "temp_board2")}
         if any(v is None for v in r.values()):
             return None
@@ -175,8 +192,13 @@ class EcPlugin(Plugin):
         return list(ACTUATORS.values())
 
     def floor(self, actuator_id, readings):
-        floors = self._floors(readings)
-        self._publish(floors or {})  # an empty publish retracts every floor the live file held
+        ok = self._ec_ok()
+        memo = self._memo
+        if memo is None or memo[0] is not readings or memo[1] != readings or memo[2] != ok:
+            floors = self._floors(readings) if ok else None
+            self._memo = (readings, dict(readings), ok, floors)
+            self._publish(floors or {})  # an empty publish retracts every floor the live file held
+        floors = self._memo[3]
         return None if floors is None else floors.get(actuator_id)
 
     def _pwm(self, actuator_id, suffix=""):
