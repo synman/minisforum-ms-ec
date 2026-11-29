@@ -72,16 +72,18 @@ class XeB70Plugin(Plugin):
     def read(self):
         dev = _hwmon(self.root)
         if dev is None:
-            return {k: None for k in ("temp_pkg", "temp_vram", "fan_rpm", "pwm1_enable", "pwm1")}
+            return {k: None for k in ("temp_pkg", "temp_vram", "fan_rpm", "pwm1_enable", "pwm1", "fan")}
 
         def milli(name):
             v = _num(os.path.join(dev, name))
             return None if v is None else v / 1000
 
+        pwm = _num(os.path.join(dev, "pwm1"))
+        # "fan" is the actuator's own reading, so status and list show its value.
         return {"temp_pkg": milli("temp2_input"), "temp_vram": milli("temp3_input"),
                 "fan_rpm": _num(os.path.join(dev, "fan1_input")),
                 "pwm1_enable": _num(os.path.join(dev, "pwm1_enable")),
-                "pwm1": _num(os.path.join(dev, "pwm1"))}
+                "pwm1": pwm, "fan": pwm}
 
     def floor(self, aid, readings):
         temps = [readings.get(f"{self.name}/{k}") for k in ("temp_pkg", "temp_vram")]

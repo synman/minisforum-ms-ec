@@ -103,6 +103,7 @@ class XeB70Tests(unittest.TestCase):
                 plugin.write("fan", 120)
                 plugin.release("fan")
         self.assertEqual(readings["pwm1"], 100)
+        self.assertEqual(readings["fan"], 100)
         self.assertTrue(opened)
         self.assertFalse([p for p in opened if "auto_point" in p])
 
