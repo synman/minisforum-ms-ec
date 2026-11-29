@@ -1,48 +1,82 @@
-"""ecoflow plugin tests: fake ecoflow-mcp transport, fake token and fake clock only; no network, no vault, no device."""
-import contextlib
-import io
+"""ecoflow plugin tests: a fake app route (HTTPS and a fake MQTT broker, in process), a fake clock, and fake credentials.
+No network, no vault, no device."""
+import base64
 import json
 import os
 import shutil
+import socket
+import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+import uuid
+from unittest import mock
 
 from userspace.boardctl.core import Core
 from userspace.boardctl.plugin import OwnerActive
 from userspace.boardctl.plugins import ecoflow as eco
-from userspace.boardctl.plugins.ecoflow import SN, URL, EcoFlowPlugin, McpError
+from userspace.boardctl.plugins.ecoflow import SN, EcoFlowPlugin, mqtt
+from userspace.boardctl.plugins.ecoflow.appapi import (VAULT_CONFIG, AppApi, AppApiError, setting_command,
+                                                       vault_credentials)
 
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PREFIX = "ecoflow/"
+EMAIL = "owner@example.invalid"
+PASSWORD = "app-pw-" + uuid.uuid4().hex  # a fake made per run: never a real login, and unique for the leak checks
 TOKEN = "TOKEN-DO-NOT-LEAK-7731"
+BROKER_PASSWORD = "BROKER-DO-NOT-LEAK-8806"
+CREDS = {"email": EMAIL, "password": PASSWORD}
+UID = "4242"
+HOST = "mqtt.ecoflow.com"
 MAX, MIN_D, BACKUP = "max_charge_soc", "min_discharge_soc", "backup_reserve_soc"
-PROTOCOL_VERSION = "2025-06-18"
-# The mapping under test, written out from the live server rather than imported from the plugin.
-STATUS_FIELD = {MAX: "max_charge_soc_percent", MIN_D: "min_discharge_soc_percent", BACKUP: "backup_reserve_soc_percent",
-                "ac_output": "ac_output_enabled", "dc_output": "dc_output_enabled", "car_charger": "car_output_enabled"}
-QUOTA_KEY = {"xboost": "mppt.cfgAcXboost", "quiet_mode": "mppt.beepState", "ac_charge_watts": "mppt.cfgChgWatts",
-             "car_input_current_ma": "mppt.dcChgCurrent"}
 ENABLED = ("ac_output", "dc_output", "car_charger")
-# The live values: max 100, min 15, reserve 60, AC on, DC off, car off, xboost 1, beepMode 0, charge watts 1000, car 8000.
+# The device's live raw quota values (the DELTA 3 1500 state the fake answers latestQuotas with).
+STATE = {"bms_emsStatus.maxChargeSoc": 100, "bms_emsStatus.minDsgSoc": 15, "bms_emsStatus.lcdShowSoc": 64,
+         "bms_bmsStatus.soc": 64, "pd.bpPowerSoc": 60, "pd.watchIsConfig": 1, "mppt.cfgAcEnabled": 1,
+         "mppt.cfgAcXboost": 1, "mppt.cfgAcOutVol": 120, "mppt.cfgAcOutFreq": 60, "mppt.cfgChgWatts": 1000,
+         "mppt.chgPauseFlag": 0, "pd.carState": 0, "pd.dcOutState": 0, "mppt.beepState": 0,
+         "mppt.dcChgCurrent": 8000, "pd.wattsOutSum": 210, "inv.outputWatts": 200,
+         "pd.reserved.1": 0, "pd.acAutoOutConfig": 0, "pd.minAcoutSoc": 5, "pd.pvChgPrioSet": 0, "pd.lcdOffSec": 60,
+         "pd.brightLevel": 255, "mppt.acStandbyMins": 0, "mppt.carStandbyMin": 0, "pd.standbyMin": 0}
+# setting -> the raw key its readback reads (the readings of appapi.READINGS)
+STATE_OF = {MAX: "bms_emsStatus.maxChargeSoc", MIN_D: "bms_emsStatus.minDsgSoc", BACKUP: "pd.bpPowerSoc",
+            "ac_output": "mppt.cfgAcEnabled", "xboost": "mppt.cfgAcXboost", "ac_charge_watts": "mppt.cfgChgWatts",
+            "car_charger": "pd.carState", "dc_output": "pd.dcOutState", "quiet_mode": "mppt.beepState",
+            "car_input_current_ma": "mppt.dcChgCurrent"}
+# (operateType, param key) -> the raw key the device holds it in, and -> the setting a change of it is
+PARAM_STATE = {("upsConfig", "maxChgSoc"): "bms_emsStatus.maxChargeSoc",
+               ("dsgCfg", "minDsgSoc"): "bms_emsStatus.minDsgSoc",
+               ("watthConfig", "bpPowerSoc"): "pd.bpPowerSoc",
+               ("watthConfig", "minDsgSoc"): "bms_emsStatus.minDsgSoc",
+               ("watthConfig", "minChgSoc"): "bms_emsStatus.maxChargeSoc",
+               ("watthConfig", "isConfig"): "pd.watchIsConfig",
+               ("acOutCfg", "enabled"): "mppt.cfgAcEnabled", ("acOutCfg", "xboost"): "mppt.cfgAcXboost",
+               ("acChgCfg", "chgWatts"): "mppt.cfgChgWatts", ("acChgCfg", "chgPauseFlag"): "mppt.chgPauseFlag",
+               ("mpptCar", "enabled"): "pd.carState", ("dcOutCfg", "enabled"): "pd.dcOutState",
+               ("quietMode", "enabled"): "mppt.beepState", ("dcChgCfg", "dcChgCfg"): "mppt.dcChgCurrent",
+               ("bypassBan", "banBypassEn"): "pd.reserved.1", ("acAutoOutConfig", "acAutoOutConfig"): "pd.acAutoOutConfig",
+               ("pvChangePrio", "pvChangeSet"): "pd.pvChgPrioSet", ("lcdCfg", "delayOff"): "pd.lcdOffSec",
+               ("standbyTime", "standbyMins"): "mppt.acStandbyMins", ("carStandby", "standbyMins"): "mppt.carStandbyMin",
+               ("standbyTime", "standbyMin"): "pd.standbyMin"}
+SETTING_OF = {("upsConfig", "maxChgSoc"): MAX, ("dsgCfg", "minDsgSoc"): MIN_D,
+              ("watthConfig", "bpPowerSoc"): BACKUP, ("acOutCfg", "enabled"): "ac_output",
+              ("acOutCfg", "xboost"): "xboost", ("acChgCfg", "chgWatts"): "ac_charge_watts",
+              ("mpptCar", "enabled"): "car_charger", ("dcOutCfg", "enabled"): "dc_output",
+              ("quietMode", "enabled"): "quiet_mode", ("dcChgCfg", "dcChgCfg"): "car_input_current_ma",
+              ("bypassBan", "banBypassEn"): "grid_bypass_disabled", ("acAutoOutConfig", "acAutoOutConfig"): "ac_always_on",
+              ("pvChangePrio", "pvChangeSet"): "solar_charge_priority", ("watthConfig", "isConfig"): "backup_reserve_enabled",
+              ("lcdCfg", "delayOff"): "screen_timeout_seconds", ("standbyTime", "standbyMins"): "ac_timeout_minutes",
+              ("carStandby", "standbyMins"): "car_timeout_minutes", ("standbyTime", "standbyMin"): "unit_timeout_minutes"}
+# The live values the plugin must read back (the same names as before the transport change).
 LIVE_READING = {MAX: 100, MIN_D: 15, BACKUP: 60, "ac_output": 1, "dc_output": 0, "car_charger": 0, "xboost": 1,
                 "quiet_mode": 0, "ac_charge_watts": 1000, "car_input_current_ma": 8000}
 
 
-def device(**over):
-    dev = {"sn": SN, "name": "Core", "model": "DELTA 3 1500", "format": "json", "online": True,
-           "data_age_seconds": 3, "max_charge_soc_percent": 100, "min_discharge_soc_percent": 15,
-           "backup_reserve_soc_percent": 60, "backup_reserve_enabled": True, "ac_output_enabled": True,
-           "dc_output_enabled": False, "car_output_enabled": False, "soc_percent": 64, "main_battery_soc_percent": 64,
-           "input_watts": 0, "output_watts": 210, "ac_input_watts": 0, "ac_output_watts": 200,
-           "solar_input_watts": 0, "car_output_watts": 0, "charge_remaining_minutes": None,
-           "discharge_remaining_minutes": None, "remaining_minutes": None}
-    dev.update(over)
-    return dev
-
-
-QUOTAS = {"mppt.cfgAcXboost": 1, "mppt.beepState": 0, "mppt.cfgChgWatts": 1000, "mppt.dcChgCurrent": 8000}
+def _read_str(body, pos):
+    (n,) = mqtt.struct.unpack(">H", body[pos:pos + 2])
+    return body[pos + 2:pos + 2 + n].decode("utf-8"), pos + 2 + n
 
 
 class FakeClock:
@@ -56,72 +90,168 @@ class FakeClock:
         self.now += seconds
 
 
-class FakeEcoFlow:
-    """Stands in for the ecoflow-mcp server: records every request and answers from one device and its quotas."""
+class FakeSocket:
+    """The broker end of one TLS socket: each packet the client sends is answered as it arrives."""
+
+    def __init__(self, cloud):
+        self.cloud = cloud
+        self.out = b""
+
+    def settimeout(self, seconds):
+        pass
+
+    def sendall(self, data):
+        if self.cloud.drop_publish and data[0] >> 4 == mqtt.PUBLISH:
+            raise OSError("connection reset")
+        packets, _ = mqtt.split_packets(data)
+        for first, body in packets:
+            self._handle(first, body)
+
+    def recv(self, n):
+        if not self.out:
+            raise socket.timeout("timed out")  # nothing arrived: the client's wait runs out at once
+        chunk, self.out = self.out[:n], self.out[n:]
+        return chunk
+
+    def close(self):
+        pass
+
+    def _handle(self, first, body):
+        kind, cloud = first >> 4, self.cloud
+        if kind == mqtt.CONNECT:
+            client_id, pos = _read_str(body, 10)
+            username, pos = _read_str(body, pos)
+            password, _ = _read_str(body, pos)
+            cloud.connects.append((client_id, username, password))
+            self.out += bytes([0x20, 0x02, 0x00, 5 if cloud.fail_connect else 0])  # 5 = not authorised
+        elif kind == mqtt.SUBSCRIBE:
+            self.out += mqtt._packet(0x90, body[:2] + b"\x01")
+        elif kind == mqtt.PUBLISH:
+            topic, payload, pid = mqtt.publish_fields(first, body)
+            doc = json.loads(payload.decode())
+            cloud.published.append((topic, doc))
+            self.out += mqtt.puback_packet(pid)
+            for reply_topic, reply in cloud.answer(topic, doc):
+                self.out += mqtt._packet(0x30, mqtt._str(reply_topic) + json.dumps(reply).encode())
+
+
+class FakeCloud:
+    """The app route in process: HTTPS sign-in and certification, and an MQTT broker that answers latestQuotas and
+    set requests from one device's state. Records every request so the tests can read the payloads."""
 
     def __init__(self):
-        self.device = device()
-        self.quotas = dict(QUOTAS)
-        self.requests = []
-        self.tool_calls = []
-        self.sessions = 0
-        self.session_id = None
-        self.always_404 = False  # every tools/call answers 404, as a server that never accepts the session
-        self.status_code = None  # every tools/call answers this HTTP status
-        self.sse = False         # answer with an SSE body instead of a JSON body
-        self.confirm = True      # the device reports the new value
-        self.set_calls = []
+        self.quotas = dict(STATE)
+        self.device_online = True
+        self.token = None
+        self.logins = 0
+        self.login_bodies = []
+        self.login_status = None
+        self.http_calls = []
+        self.http_error = None
+        self.broker_port = 8883
+        self.connects = []
+        self.fail_connect = False
+        self.published = []  # (topic, decoded payload) of every MQTT publish
+        self.set_calls = []  # {"sn", "setting", "value", "confirmed"} for every set the device received
+        self.confirm = True  # the device applies a set
+        self.mute = False    # no reply to anything, nothing applied: an unreachable device
+        self.silent_sets = False  # sets are applied but their set_reply never comes
+        self.drop_publish = False
+        self.gate_reads = None
+        self.gate_sets = None
+        self.throttle = []     # statuses of the next HTTPS answers, when they are throttled
+        self.retry_after = None
+        self.opens = 0         # MQTT connections opened
+        self.set_requests = 0  # set publishes the device has answered (counted under set_cond)
+        self.set_cond = threading.Condition()
+        self.set_entered = threading.Event()  # a set has reached the device and may be held there
 
-    def count(self, method):
-        return sum(1 for r in self.requests if r["method"] == method)
+    def expire(self):
+        self.token = None
 
     def value(self, setting):
-        """What the device holds for a setting, booleans as 1 or 0."""
-        raw = self.device[STATUS_FIELD[setting]] if setting in STATUS_FIELD else self.quotas[QUOTA_KEY[setting]]
-        return int(raw) if isinstance(raw, bool) else raw
+        return self.quotas[STATE_OF[setting]]
 
     def put(self, setting, value):
-        if setting in STATUS_FIELD:
-            self.device[STATUS_FIELD[setting]] = bool(value) if setting in ENABLED else value
-        else:
-            self.quotas[QUOTA_KEY[setting]] = value
+        self.quotas[STATE_OF[setting]] = bool(value) if setting in ENABLED else value
 
-    def _encode(self, reply):
-        return f"event: message\ndata: {json.dumps(reply)}\n\n" if self.sse else json.dumps(reply)
+    def last_set(self):
+        return [doc for topic, doc in self.published if topic.endswith("/set")][-1]
 
-    def __call__(self, url, headers, body, timeout):
-        payload = json.loads(body.decode())
-        method = payload["method"]
-        session = headers.get("Mcp-Session-Id")
-        self.requests.append({"url": url, "method": method, "session": session, "accept": headers.get("Accept"),
-                              "params": payload.get("params"), "timeout": timeout})
-        if method == "initialize":
-            self.sessions += 1
-            self.session_id = f"sess-{self.sessions}"
-            reply = {"jsonrpc": "2.0", "id": payload["id"], "result": {"protocolVersion": PROTOCOL_VERSION}}
-            return 200, {"Mcp-Session-Id": self.session_id}, self._encode(reply)
-        if method == "notifications/initialized":
-            return 202, {}, ""
-        if self.always_404 or session != self.session_id:
-            return 404, {}, ""
-        if self.status_code:
-            return self.status_code, {}, "internal error"
-        params = payload["params"]
-        self.tool_calls.append(params["name"])
-        if params["name"] == "ecoflow_get_status":
-            result = {"devices": [dict(self.device)]}
-        elif params["name"] == "ecoflow_get_quotas":
-            result = {"sn": SN, "quotas": dict(self.quotas)}
-        else:
-            args = params["arguments"]
-            self.set_calls.append(dict(args))
-            if self.confirm:
-                self.put(args["setting"], args["value"])
-            result = {"sn": args["sn"], "command": args["setting"], "sent": True, "acknowledged": self.confirm,
-                      "reply": {}, "observed": args["value"], "confirmed": self.confirm, "note": ""}
-        reply = {"jsonrpc": "2.0", "id": payload["id"],
-                 "result": {"content": [{"type": "text", "text": json.dumps(result)}], "isError": False}}
-        return 200, {"Mcp-Session-Id": self.session_id}, self._encode(reply)
+    def http(self, method, url, headers, body, timeout):
+        if self.throttle:  # the next answers are 429 or 503 with the Retry-After header
+            self.http_calls.append(url.split("?")[0].rsplit("/", 1)[-1])
+            return self.throttle.pop(0), "", self.retry_after
+        status, text = self._http_raw(method, url, headers, body, timeout)
+        return status, text, None
+
+    def _http_raw(self, method, url, headers, body, timeout):
+        self.http_calls.append(url.split("?")[0].rsplit("/", 1)[-1])
+        if self.http_error is not None:
+            raise self.http_error
+        if url.endswith("/auth/login"):
+            self.logins += 1
+            doc = json.loads(body.decode())
+            self.login_bodies.append(doc)
+            if self.login_status is not None:
+                return self.login_status, ""
+            if doc["password"] != base64.b64encode(PASSWORD.encode()).decode():
+                return 401, ""
+            self.token = f"{TOKEN}-{self.logins}"
+            return 200, json.dumps({"code": "0", "message": "Success",
+                                    "data": {"token": self.token, "user": {"userId": int(UID)}}})
+        if self.token is None or headers.get("Authorization") != f"Bearer {self.token}":
+            return 401, ""
+        return 200, json.dumps({"code": "0", "message": "Success", "data": {
+            "url": HOST, "port": self.broker_port, "certificateAccount": "ACC-1",
+            "certificatePassword": BROKER_PASSWORD}})
+
+    def open(self, host, port, timeout):
+        self.opens += 1
+        return FakeSocket(self)
+
+    def answer(self, topic, doc):
+        leaf = topic.rsplit("/", 1)[-1]
+        base = topic[:-len(leaf)]
+        if leaf == "get":
+            if self.gate_reads is not None:
+                self.gate_reads.wait(10)
+            if self.mute:
+                return []
+            data = {"online": 1 if self.device_online else 0,
+                    "quotaMap": dict(self.quotas) if self.device_online else {}}
+            return [(base + "get_reply", {"id": doc["id"], "operateType": "latestQuotas", "data": data})]
+        if leaf == "set":
+            self.set_entered.set()
+            if self.gate_sets is not None:
+                self.gate_sets.wait(10)
+            if self.mute:
+                return []
+            self._apply(doc)
+            with self.set_cond:
+                self.set_requests += 1
+                self.set_cond.notify_all()
+            if self.silent_sets:
+                return []
+            return [(base + "set_reply", {"id": doc["id"], "operateType": doc["operateType"], "data": {"ack": 0}})]
+        return []
+
+    def wait_for_sets(self, count):
+        """Blocks until the device has answered count set publishes: an event, not a clock (the 10 s is a bound only)."""
+        with self.set_cond:
+            return self.set_cond.wait_for(lambda: self.set_requests >= count, timeout=10)
+
+    def _apply(self, doc):
+        op = doc["operateType"]
+        changes = [(k, v) for k, v in doc["params"].items()
+                   if (op, k) in PARAM_STATE and self.quotas[PARAM_STATE[(op, k)]] != v]
+        for key, value in changes:
+            if (op, key) in SETTING_OF:
+                self.set_calls.append({"sn": SN, "setting": SETTING_OF[(op, key)], "value": value,
+                                       "confirmed": self.confirm})
+        if self.confirm:
+            for key, value in changes:
+                self.quotas[PARAM_STATE[(op, key)]] = value
 
 
 def private_plugins(parent):
@@ -147,35 +277,51 @@ def journal_entries(tmp):
         return [json.loads(line) for line in f]
 
 
+def topic(leaf):
+    return f"/app/{UID}/{SN}/thing/property/{leaf}"
+
+
 class EcoFlowTests(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="ecoflow")
         self.addCleanup(shutil.rmtree, self.root, True)
-        self.fake = FakeEcoFlow()
+        # The tests never read the operator's vault: vault_secrets.core is replaced by a stub for each test.
+        stub = types.ModuleType("vault_secrets.core")
+        stub.get_secret_value = lambda name: None
+        previous = sys.modules.get("vault_secrets.core")
+        sys.modules["vault_secrets.core"] = stub
+
+        def restore():
+            if previous is None:
+                sys.modules.pop("vault_secrets.core", None)
+            else:
+                sys.modules["vault_secrets.core"] = previous
+        self.addCleanup(restore)
+        # vault_credentials may set NVAULT_CONFIG: each test gets its own environment, restored afterwards, so no
+        # other module sees a variable this one set.
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        self.fake = FakeCloud()
         self.clock = FakeClock()
+        self.sleeps = []
         self.plugin = self.make(self.root)
 
-    def make(self, root, token=TOKEN, transport=None):
-        return EcoFlowPlugin(root=root, token=lambda: token, transport=transport or self.fake, clock=self.clock,
-                             threaded=False)
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)  # the limiter and Retry-After waits: recorded, and they move the fake clock
+        self.clock.advance(seconds)
 
-    def wait_for(self, predicate):
-        deadline = time.monotonic() + 10
-        while not predicate() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertTrue(predicate())
+    def cloud(self, login=True, readback_poll=0):
+        creds = CREDS if login else None
+        return AppApi(credentials=lambda: creds, http=self.fake.http, opener=self.fake.open,
+                      readback_poll=readback_poll, clock=self.clock, sleep=self.sleep)
+
+    def make(self, root, login=True, cloud=None, threaded=False):
+        return EcoFlowPlugin(root=root, cloud=cloud or self.cloud(login), clock=self.clock, threaded=threaded)
 
     def refresh_read(self):
         self.plugin.refresh()
         return self.plugin.read()
-
-    def test_the_fetch_thread_starts_on_the_first_read_not_on_the_table(self):
-        p = EcoFlowPlugin(root=self.root, token=lambda: TOKEN, transport=self.fake, clock=self.clock, threaded=True)
-        self.addCleanup(p.stop)
-        p.actuators()  # the core reads every plugin's table, an off plugin's too
-        self.assertIsNone(p._thread)  # so an off plugin never polls the server
-        p.read()
-        self.assertIsNotNone(p._thread)
 
     def tick(self, core):
         self.plugin.refresh()
@@ -199,77 +345,113 @@ class EcoFlowTests(unittest.TestCase):
         with open(path) as f:
             return json.load(f)
 
-    # ----- MCP client ------------------------------------------------------
+    # ----- sign-in, token reuse, certification -----------------------------
 
-    def test_handshake_order_and_session_reuse(self):
+    def test_sign_in_sends_the_base64_password_with_scene_and_user_type(self):
+        """api.go:333-338: the password travels base64-encoded, with scene IOT_APP and userType ECOFLOW."""
+        self.refresh_read()
+        body = self.fake.login_bodies[0]
+        self.assertEqual(body, {"email": EMAIL, "password": base64.b64encode(PASSWORD.encode()).decode(),
+                                "scene": "IOT_APP", "userType": "ECOFLOW"})
+
+    def test_token_and_broker_are_reused_across_refreshes(self):
+        """api.go token reuse: one sign-in and one certification serve every later read."""
         self.refresh_read()
         self.clock.advance(20)
         self.refresh_read()
-        self.assertEqual([r["method"] for r in self.fake.requests],
-                         ["initialize", "notifications/initialized", "tools/call", "tools/call",
-                          "tools/call", "tools/call"])
-        self.assertIsNone(self.fake.requests[0]["session"])
-        self.assertEqual({r["session"] for r in self.fake.requests[1:]}, {"sess-1"})
-        self.assertEqual(self.fake.requests[0]["accept"], "application/json, text/event-stream")
-        self.assertEqual(self.fake.requests[0]["url"], URL)
-        init = self.fake.requests[0]["params"]
-        self.assertEqual(init["protocolVersion"], "2025-06-18")
-        self.assertEqual(init["clientInfo"]["name"], "boardctl-ecoflow")
-        self.assertEqual(self.fake.requests[2]["params"]["name"], "ecoflow_get_status")
-        self.assertEqual(self.fake.requests[2]["params"]["arguments"], {"sn": SN})
+        self.assertEqual(self.fake.logins, 1)
+        self.assertEqual(self.fake.http_calls, ["login", "certification"])
 
-    def test_sse_and_json_bodies_both_parse(self):
-        self.fake.sse = True
-        self.assertEqual(self.refresh_read()[MAX], 100)
-        self.fake.sse = False
-        self.clock.advance(20)
-        self.assertEqual(self.refresh_read()[MAX], 100)
-
-    def test_stale_session_reinitializes_once_and_retries(self):
+    def test_stale_token_signs_in_once_and_retries(self):
         self.refresh_read()
-        self.fake.session_id = None  # the server forgets sess-1: its next answer is 404
+        self.fake.mute = True  # the broker goes silent: the held session fails, is dropped and backs off
+        self.assertFalse(self.plugin.refresh())
+        self.fake.mute = False
+        self.fake.expire()  # the token is now stale: the next certification is refused once
         self.clock.advance(20)
-        self.assertEqual(self.refresh_read()[MAX], 100)
-        self.assertEqual(self.fake.count("initialize"), 2)
-        self.assertEqual(self.fake.requests[-1]["session"], "sess-2")
+        self.assertTrue(self.plugin.refresh())
+        self.assertEqual(self.fake.logins, 2)
 
-    def test_second_stale_answer_raises_after_one_reinitialize(self):
-        self.fake.always_404 = True
-        with self.assertRaises(McpError):
-            self.plugin.reader.call("ecoflow_get_status", {"sn": SN})
-        self.assertEqual(self.fake.count("initialize"), 2)
+    def test_login_refusal_is_not_retried(self):
+        self.fake.login_status = 401
+        with self.assertRaises(AppApiError):
+            self.cloud().read_quotas(SN)
+        self.assertEqual(self.fake.logins, 1)  # a rejected sign-in is never retried in a loop
 
-    def test_token_never_reaches_an_exception_or_a_log(self):
-        out = io.StringIO()
-        self.fake.status_code = 500
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            with self.assertRaises(McpError) as refused:
-                self.plugin.reader.call("ecoflow_get_status", {"sn": SN})
+    def test_secrets_never_reach_an_exception(self):
+        self.fake.http_error = OSError(f"connect refused, request carried {PASSWORD} {TOKEN}")
+        with self.assertRaises(AppApiError) as refused:
+            self.cloud().read_quotas(SN)
+        self.assertNotIn(PASSWORD, str(refused.exception))
         self.assertNotIn(TOKEN, str(refused.exception))
-        self.assertNotIn(TOKEN, out.getvalue())
+        self.fake.http_error = None
+        self.fake.fail_connect = True
+        with self.assertRaises(AppApiError) as broker:
+            self.cloud().read_quotas(SN)
+        self.assertNotIn(BROKER_PASSWORD, str(broker.exception))
+        self.assertNotIn(PASSWORD, str(broker.exception))
 
-        def broken(url, headers, body, timeout):
-            raise OSError(f"connect failed with {headers['Authorization']}")
+    def test_claim_without_login_raises_owner_active_and_sends_nothing(self):
+        plugin = self.make(self.root, login=False)
+        with self.assertRaises(OwnerActive) as refused:
+            plugin.claim(MAX)
+        self.assertIn("no EcoFlow app login in the board-center vault", str(refused.exception))
+        self.assertEqual((self.fake.http_calls, self.fake.published), ([], []))
 
-        plugin = self.make(self.root, transport=broken)
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            with self.assertRaises(McpError) as unreachable:
-                plugin.writer.call("ecoflow_get_status", {"sn": SN}, timeout=5)
-        self.assertNotIn(TOKEN, str(unreachable.exception))
-        self.assertNotIn(TOKEN, out.getvalue())
+    def test_certification_must_name_an_ecoflow_broker_on_port_8883(self):
+        """api.go:115-120: only a host under ecoflow.com on port 8883 is accepted."""
+        self.fake.broker_port = 1883
+        with self.assertRaises(AppApiError) as refused:
+            self.cloud().read_quotas(SN)
+        self.assertIn("unexpected broker", str(refused.exception))
+
+    # ----- MQTT client -------------------------------------------------------
+
+    def test_mqtt_session_connects_subscribes_publishes_and_reads_the_reply(self):
+        session = mqtt.Session(self.fake.open(HOST, 8883, 15), 15)
+        session.connect(f"ANDROID_TEST_{UID}", "ACC-1", BROKER_PASSWORD)
+        session.subscribe(topic("get_reply"))
+        session.publish(topic("get"), json.dumps({"from": "HomeAssistant", "id": "9", "version": "1.1",
+                                                  "moduleType": 0, "operateType": "latestQuotas",
+                                                  "params": {}}).encode())
+        reply = session.wait_for(topic("get_reply"), lambda doc: doc.get("operateType") == "latestQuotas", 10)
+        session.close()
+        self.assertEqual(self.fake.connects, [(f"ANDROID_TEST_{UID}", "ACC-1", BROKER_PASSWORD)])
+        self.assertEqual(reply["data"]["online"], 1)
+        self.assertEqual(self.fake.published[0][0], topic("get"))
+
+    def test_mqtt_connect_refusal_names_the_code_and_no_password(self):
+        self.fake.fail_connect = True
+        session = mqtt.Session(self.fake.open(HOST, 8883, 15), 15)
+        with self.assertRaises(mqtt.MqttError) as refused:
+            session.connect("ANDROID_TEST", "ACC-1", BROKER_PASSWORD)
+        self.assertIn("code 5", str(refused.exception))
+        self.assertNotIn(BROKER_PASSWORD, str(refused.exception))
+
+    def test_mqtt_reply_wait_times_out_as_a_transport_error(self):
+        self.fake.mute = True
+        session = mqtt.Session(self.fake.open(HOST, 8883, 15), 15)
+        session.connect("ANDROID_TEST", "ACC-1", BROKER_PASSWORD)
+        with self.assertRaises(mqtt.MqttError) as timed_out:
+            session.wait_for(topic("get_reply"), lambda doc: True, 1)
+        self.assertIsInstance(timed_out.exception, mqtt.MqttTimeout)
+
+    def test_mqtt_packets_carry_long_lengths_and_publish_fields(self):
+        packet = mqtt.publish_packet(7, "/app/t", b"x" * 300)
+        packets, rest = mqtt.split_packets(packet)
+        self.assertEqual((len(packets), rest), (1, b""))
+        first, body = packets[0]
+        self.assertEqual(mqtt.publish_fields(first, body), ("/app/t", b"x" * 300, 7))
+        self.assertEqual(mqtt.connect_packet("c", "u", "p")[0], 0x10)
 
     # ----- reads -----------------------------------------------------------
 
     def test_status_and_quotas_share_one_refresh_and_read_makes_no_call(self):
         self.plugin.refresh()
-        self.assertEqual(self.fake.tool_calls, ["ecoflow_get_status", "ecoflow_get_quotas"])
-        quota_args = [r["params"]["arguments"] for r in self.fake.requests
-                      if r["method"] == "tools/call" and r["params"]["name"] == "ecoflow_get_quotas"]
-        self.assertEqual(quota_args, [{"sn": SN, "keys": ["mppt.cfgAcXboost", "mppt.beepState", "mppt.cfgChgWatts",
-                                                          "mppt.dcChgCurrent"]}])
+        self.assertEqual([t for t, _ in self.fake.published].count(topic("get")), 1)
         self.clock.advance(10)
         reading = self.plugin.read()
-        self.assertEqual(len(self.fake.tool_calls), 2)  # read() makes no call of its own
+        self.assertEqual(len(self.fake.published), 1)  # read() makes no call of its own
         self.assertEqual(reading["age_s"], 10.0)
         self.clock.advance(120)
         self.assertIsNone(self.plugin.read()[MAX])  # past STALE_S the last good result reads None
@@ -285,29 +467,30 @@ class EcoFlowTests(unittest.TestCase):
         reading = self.refresh_read()
         self.assertEqual((reading["car_charger"], reading["dc_output"]), (0, 1))
 
-    def test_fresh_device_reads_named_fields_with_booleans_as_one_or_zero(self):
+    def test_named_fields_read_from_the_family_keys_as_one_or_zero(self):
         reading = self.refresh_read()
         self.assertEqual(reading["online"], 1)
-        self.assertEqual(reading["soc_percent"], 64)
-        self.assertEqual(reading["data_age_seconds"], 3)
+        self.assertEqual(reading["soc_percent"], 64)  # bms_emsStatus.lcdShowSoc
+        self.assertEqual(reading["data_age_seconds"], 0)
         self.assertIs(type(reading["backup_reserve_enabled"]), int)
-        self.assertEqual(reading["backup_reserve_enabled"], 1)
+        self.assertEqual(reading["backup_reserve_enabled"], 1)  # pd.watchIsConfig
         self.assertEqual(reading["dc_output_enabled"], 0)
-        self.assertIsNone(reading.get("remaining_minutes"))  # a null status field is no reading at all
+        self.assertIsNone(reading.get("remaining_minutes"))  # a key the device did not report is no reading
 
-    def test_offline_or_stale_device_reads_none_for_every_value(self):
-        self.fake.device["online"] = False
+    def test_array_keys_flatten_to_element_names(self):
+        """sanitize.go:70-93: element 1 of pd.reserved is the grid bypass state."""
+        self.fake.quotas["pd.reserved"] = [0, 1]
+        self.assertEqual(self.refresh_read()["grid_bypass_disabled"], 1)
+
+    def test_offline_device_reads_none_for_every_value(self):
+        self.fake.device_online = False
         reading = self.refresh_read()
         self.assertEqual(reading["online"], 0)
         self.assertIsNone(reading[MAX])
         self.assertIsNone(reading["soc_percent"])
-        self.fake.device["online"] = True
-        self.fake.device["data_age_seconds"] = 200
-        self.clock.advance(20)
+        self.fake.device_online = True
         reading = self.refresh_read()
-        self.assertEqual(reading["online"], 1)
-        self.assertIsNone(reading[MAX])
-        self.assertIsNone(reading["soc_percent"])
+        self.assertEqual((reading["online"], reading[MAX]), (1, 100))
 
     def test_floors_are_setting_minimums_and_ac_output_is_one(self):
         readings = {f"ecoflow/{k}": v for k, v in self.refresh_read().items()}  # the core prefixes reading keys
@@ -317,7 +500,39 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.plugin.floor("car_input_current_ma", readings), 4000)
         self.assertIsNone(self.plugin.floor("xboost", {"ecoflow/xboost": None}))
 
-    # ----- writes ----------------------------------------------------------
+    # ----- writes: the MQTT payload of each setting -------------------------
+
+    def last_set(self):
+        return self.fake.last_set()
+
+    def test_each_setting_sends_the_ecoflow_mcp_payload(self):
+        """The expected payloads are written from ecoflow-mcp's rows; the Go line is cited beside each case."""
+        self.refresh_read()
+        cases = [
+            (BACKUP, 50, 1, "watthConfig", {"isConfig": 1, "bpPowerSoc": 50, "minDsgSoc": 15, "minChgSoc": 100}),
+            (MIN_D, 10, 2, "dsgCfg", {"minDsgSoc": 10}),  # riversettings.go:88-93
+            (MAX, 90, 2, "upsConfig", {"maxChgSoc": 90}),  # riversettings.go:79-86
+            ("xboost", 0, 5, "acOutCfg", {"xboost": 0, "enabled": 1, "out_voltage": -1, "out_freq": 255}),  # :122-130
+            ("ac_charge_watts", 1200, 5, "acChgCfg", {"chgWatts": 1200, "chgPauseFlag": 0}),  # :131-142
+            ("car_charger", 1, 5, "mpptCar", {"enabled": 1}),  # riversettings.go:143-144
+            ("dc_output", 1, 1, "dcOutCfg", {"enabled": 1}),  # riversettings.go:145-146
+            ("quiet_mode", 1, 5, "quietMode", {"enabled": 1}),  # riversettings.go:147-148, delta3settings.go:132
+            ("car_input_current_ma", 6000, 5, "dcChgCfg", {"dcChgCfg": 6000}),  # riversettings.go:151-152
+        ]
+        for setting, value, module, op, params in cases:
+            self.plugin.write(setting, value)
+            doc = self.last_set()
+            self.assertEqual((doc["moduleType"], doc["operateType"], doc["params"]), (module, op, params), setting)
+            self.assertEqual((doc["from"], doc["version"]), ("HomeAssistant", "1.0"), setting)  # hub.go:37
+
+    def test_ac_output_is_never_sent_as_zero(self):
+        """delta3settings.go:154-163 and riversettings.go:109-121: ac_output 0 is floored to 1, with the markers."""
+        self.fake.put("ac_output", 0)
+        self.refresh_read()
+        self.plugin.write("ac_output", 0)
+        self.assertEqual(self.sets("ac_output")[-1]["value"], 1)
+        self.assertEqual(self.last_set()["params"], {"enabled": 1, "xboost": 1, "out_voltage": -1, "out_freq": 255})
+        self.assertTrue(all(c["value"] != 0 for c in self.sets("ac_output")))
 
     def test_each_setter_writes_its_own_setting_and_value(self):
         self.refresh_read()
@@ -338,7 +553,7 @@ class EcoFlowTests(unittest.TestCase):
     def test_unconfirmed_reply_is_retried_as_owner_active_not_a_fault(self):
         self.refresh_read()
         self.fake.confirm = False
-        self.plugin.write("xboost", 0)  # sent, not confirmed: the write does not raise
+        self.plugin.write("xboost", 0)  # sent, not confirmed by the readback: the write does not raise
         with self.assertRaises(OwnerActive) as refused:
             self.plugin.write("xboost", 0)
         self.assertIn("did not confirm", str(refused.exception))
@@ -352,55 +567,107 @@ class EcoFlowTests(unittest.TestCase):
             self.plugin.write("car_input_current_ma", value)
             self.assertEqual(self.sets("car_input_current_ma")[-1]["value"], want)
 
-    def test_ac_output_is_never_sent_as_zero(self):
-        self.fake.put("ac_output", 0)
-        self.refresh_read()
-        self.plugin.write("ac_output", 0)
-        self.assertEqual(self.sets("ac_output")[-1]["value"], 1)
-        self.assertTrue(all(c["value"] != 0 for c in self.sets("ac_output")))
+    # ----- pair planner ----------------------------------------------------
 
     def test_lowering_max_charge_under_reserve_moves_reserve_first(self):
-        self.fake.device.update({"max_charge_soc_percent": 90, "backup_reserve_soc_percent": 80,
-                                 "min_discharge_soc_percent": 10})
+        self.fake.put(MAX, 90)
+        self.fake.put(BACKUP, 80)
+        self.fake.put(MIN_D, 10)
         self.refresh_read()
         self.hold(BACKUP)
         self.plugin.write(MAX, 60)
         self.assertEqual(self.set_log(), [(BACKUP, 60), (MAX, 60)])
 
     def test_reserve_above_max_charge_is_clamped_to_max_charge(self):
-        self.fake.device.update({"max_charge_soc_percent": 90, "backup_reserve_soc_percent": 80})
+        self.fake.put(MAX, 90)
+        self.fake.put(BACKUP, 80)
         self.refresh_read()
         self.plugin.write(BACKUP, 95)
         self.assertEqual(self.set_log(), [(BACKUP, 90)])
 
     def test_discharge_above_reserve_minus_five_is_clamped_and_never_pushes_reserve(self):
-        self.fake.device.update({"min_discharge_soc_percent": 10, "backup_reserve_soc_percent": 20})
+        self.fake.put(MIN_D, 10)
+        self.fake.put(BACKUP, 20)
         self.refresh_read()
         self.plugin.write(MIN_D, 30)
         self.assertEqual(self.set_log(), [(MIN_D, 15)])
         self.assertEqual(self.fake.value(BACKUP), 20)
 
     def test_lowering_reserve_below_discharge_plus_five_moves_discharge_down_first(self):
-        self.fake.device.update({"min_discharge_soc_percent": 25, "backup_reserve_soc_percent": 60})
+        self.fake.put(MIN_D, 25)
+        self.fake.put(BACKUP, 60)
         self.refresh_read()
         self.hold(MIN_D)
         self.plugin.write(BACKUP, 20)
         self.assertEqual(self.set_log(), [(MIN_D, 15), (BACKUP, 20)])
 
-    # ----- unreachable or offline device is an owner's absence -------------
+    def test_discharge_and_reserve_targets_settle_without_oscillating(self):
+        core_dir = os.path.join(self.root, "pair")
+        os.makedirs(core_dir)
+        keys = [PREFIX + MIN_D, PREFIX + BACKUP]
+        config = write_config(core_dir, keys, {PREFIX + MIN_D: 30, PREFIX + BACKUP: 20}, {"refresh_s": 1.0})
+        core = Core(config)
+        core.clock = self.clock
+        core.plugins["ecoflow"] = self.plugin
+        core.plugin_enable("ecoflow", True, "test")
+        self.tick(core)
+        self.clock.advance(20)
+        self.tick(core)
+        settled = len(self.fake.set_calls)
+        for _ in range(3):
+            self.clock.advance(20)
+            self.tick(core)
+        self.assertEqual(self.fake.value(MIN_D), 15)
+        self.assertEqual(self.fake.value(BACKUP), 20)
+        self.assertEqual(len(self.fake.set_calls), settled)  # no writes after the first settled tick
+        journal = [e for e in journal_entries(core_dir) if e["event"] == "write" and e["key"] in keys]
+        core.shutdown()  # after the checks: shutdown releases both keys back to their priors
+        self.assertTrue(journal)
+        for key in keys:
+            self.assertEqual({e["new"] for e in journal if e["key"] == key}, {20})
+            self.assertTrue(all(e["reason"] == "ok" for e in journal if e["key"] == key))
+
+    def test_claimed_key_written_past_an_unclaimed_partner_never_moves_it(self):
+        self.fake.put(MAX, 90)
+        self.refresh_read()
+        self.hold(BACKUP)
+        self.plugin.write(BACKUP, 95)
+        self.assertEqual(self.set_log(), [(BACKUP, 90)])  # the reserve yields to the unclaimed max charge
+        self.assertEqual(self.fake.value(MAX), 90)
+
+    def test_release_never_moves_an_unclaimed_partner(self):
+        self.fake.put(MAX, 55)
+        self.refresh_read()
+        self.hold(BACKUP)  # the max charge stays unclaimed
+        self.plugin.write(BACKUP, 50)
+        self.plugin.release(BACKUP)  # its prior 60 is above the unclaimed max 55: the reserve yields to 55
+        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (55, 55))
+        self.assertFalse(self.sets(MAX))
+
+    def test_release_in_sorted_order_restores_every_prior_through_a_claimed_partner(self):
+        self.refresh_read()
+        self.hold(MAX, BACKUP, MIN_D)
+        self.plugin.write(MAX, 55)  # the claimed reserve moves down with it
+        self.assertEqual(self.set_log(), [(BACKUP, 55), (MAX, 55)])
+        for key in sorted([MAX, BACKUP, MIN_D]):  # the core releases in sorted key order
+            self.plugin.release(key)
+        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX), self.fake.value(MIN_D)), (60, 100, 15))
+        self.assertEqual(self.plugin._claimed, set())
+
+    # ----- failures: an unreachable or offline device is an owner's absence --
 
     def test_write_with_unreachable_device_fails_on_the_send_and_surfaces_on_the_next_write(self):
         self.refresh_read()
-        self.fake.status_code = 500
+        self.fake.mute = True
         self.plugin.write("xboost", 0)  # sent and failed: the write does not wait for the send
         with self.assertRaises(OwnerActive) as refused:
             self.plugin.write("xboost", 0)  # the failure surfaces here and the set is queued again
-        self.assertIn("refused (HTTP 500)", str(refused.exception))
+        self.assertIn("timed out", str(refused.exception))
         self.assertEqual(self.fake.set_calls, [])
 
     def test_write_with_offline_device_raises_owner_active_and_sends_nothing(self):
         self.refresh_read()
-        self.fake.device["online"] = False
+        self.fake.device_online = False
         self.clock.advance(20)
         self.plugin.refresh()  # writes judge the device from the last refresh: the offline state must reach it
         with self.assertRaises(OwnerActive) as refused:
@@ -408,32 +675,34 @@ class EcoFlowTests(unittest.TestCase):
         self.assertIn(SN, str(refused.exception))
         self.assertEqual(self.fake.set_calls, [])
 
+    def test_write_with_a_dropped_send_surfaces_the_failure_on_the_next_write(self):
+        self.refresh_read()
+        self.fake.drop_publish = True
+        self.plugin.write("xboost", 0)
+        with self.assertRaises(OwnerActive) as refused:
+            self.plugin.write("xboost", 0)
+        self.assertIn("send failed", str(refused.exception))
+
     def test_release_with_unreachable_device_keeps_the_entry_until_confirmed(self):
         self.refresh_read()
         self.plugin.claim(MAX)
         self.plugin.write(MAX, 90)
-        self.fake.status_code = 500
+        self.fake.mute = True
         self.plugin.release(MAX)  # queued; the send fails, so nothing is removed
         self.assertEqual(self.load_saved(), {MAX: 100})
         self.assertIn(MAX, self.plugin._claimed)
-        self.fake.status_code = None
+        self.fake.mute = False
+        self.clock.advance(400)  # the dropped session's backoff has passed
+        self.plugin.refresh()    # a reconnect; without it the cached device record is older than STALE_S
         with self.assertRaises(OwnerActive):
             self.plugin.release(MAX)  # the failure surfaces and the set is queued again
         self.plugin.release(MAX)
         self.assertEqual(self.load_saved(), {})
         self.assertEqual(self.fake.value(MAX), 100)
 
-    def test_claim_without_token_raises_owner_active_and_sends_nothing(self):
-        """Held redundantly: claim's own no-token check refuses, and McpClient.call's no-bearer check refuses the same
-        way if claim's check is removed. Removing only one leaves this test green; both must go to turn it red."""
-        plugin = self.make(self.root, token=None)
-        with self.assertRaises(OwnerActive) as refused:
-            plugin.claim(MAX)
-        self.assertIn("no ecoflow-mcp bearer", str(refused.exception))
-        self.assertEqual(self.fake.requests, [])
-
     def test_claim_with_offline_device_raises_owner_active_naming_it(self):
-        self.fake.device["online"] = False
+        self.fake.device_online = False
+        self.plugin.refresh()
         with self.assertRaises(OwnerActive) as refused:
             self.plugin.claim(MAX)
         self.assertIn(SN, str(refused.exception))
@@ -479,32 +748,6 @@ class EcoFlowTests(unittest.TestCase):
         self.assertTrue(all(c["value"] != 0 for c in self.sets("ac_output")))
         self.assertEqual(self.load_saved(), {})
 
-    def test_discharge_and_reserve_targets_settle_without_oscillating(self):
-        core_dir = os.path.join(self.root, "pair")
-        os.makedirs(core_dir)
-        keys = [PREFIX + MIN_D, PREFIX + BACKUP]
-        config = write_config(core_dir, keys, {PREFIX + MIN_D: 30, PREFIX + BACKUP: 20}, {"refresh_s": 1.0})
-        core = Core(config)
-        core.clock = self.clock
-        core.plugins["ecoflow"] = self.plugin
-        core.plugin_enable("ecoflow", True, "test")
-        self.tick(core)
-        self.clock.advance(20)
-        self.tick(core)
-        settled = len(self.fake.set_calls)
-        for _ in range(3):
-            self.clock.advance(20)
-            self.tick(core)
-        self.assertEqual(self.fake.value(MIN_D), 15)
-        self.assertEqual(self.fake.value(BACKUP), 20)
-        self.assertEqual(len(self.fake.set_calls), settled)  # no writes after the first settled tick
-        journal = [e for e in journal_entries(core_dir) if e["event"] == "write" and e["key"] in keys]
-        core.shutdown()  # after the checks: shutdown releases both keys back to their priors
-        self.assertTrue(journal)
-        for key in keys:
-            self.assertEqual({e["new"] for e in journal if e["key"] == key}, {20})
-            self.assertTrue(all(e["reason"] == "ok" for e in journal if e["key"] == key))
-
     def test_core_keeps_plugin_running_when_the_device_is_unreachable(self):
         core_dir = os.path.join(self.root, "retry")
         os.makedirs(core_dir)
@@ -515,7 +758,7 @@ class EcoFlowTests(unittest.TestCase):
         core.plugin_enable("ecoflow", True, "test")
         self.tick(core)
         self.assertEqual(self.fake.value("xboost"), 0)
-        self.fake.status_code = 500
+        self.fake.mute = True
         self.clock.advance(130)  # the cache goes stale: the release meets OwnerActive, not a fault
         self.tick(core)
         self.tick(core)
@@ -524,87 +767,50 @@ class EcoFlowTests(unittest.TestCase):
 
     def test_read_returns_at_once_while_the_refresh_thread_is_blocked(self):
         gate = threading.Event()
-        fake = self.fake
-
-        def blocking(url, headers, body, timeout):
-            if json.loads(body.decode()).get("method") == "tools/call":
-                gate.wait(10)
-            return fake(url, headers, body, timeout)
-
-        plugin = EcoFlowPlugin(root=self.root, token=lambda: TOKEN, transport=blocking, clock=self.clock)
+        self.fake.gate_reads = gate
+        plugin = EcoFlowPlugin(root=self.root, cloud=self.cloud(), clock=self.clock)
         self.addCleanup(plugin.stop)
         self.addCleanup(gate.set)
-        plugin.actuators()  # starts the refresh thread
-        started = time.monotonic()
-        self.assertIsNone(plugin.read()[MAX])
-        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIsNone(plugin.read()[MAX])  # starts the refresh thread, whose read is held at the gate
         gate.set()
-        deadline = time.monotonic() + 10
-        while plugin.read()[MAX] is None and time.monotonic() < deadline:
-            time.sleep(0.01)
+        self.assertTrue(plugin.refresh())
         self.assertEqual(plugin.read()[MAX], 100)
 
-    def test_refresh_requests_carry_ten_seconds_and_writes_five(self):
-        self.refresh_read()
-        self.plugin.write("xboost", 0)
-        reads = [r["timeout"] for r in self.fake.requests
-                 if r["method"] == "tools/call" and r["params"]["name"].startswith("ecoflow_get_")]
-        writes = [r["timeout"] for r in self.fake.requests
-                  if r["method"] == "tools/call" and r["params"]["name"] == "ecoflow_set_delta3_setting"]
-        self.assertEqual(set(reads), {10})
-        self.assertEqual(set(writes), {15})
+    def test_refresh_waits_ten_seconds_and_writes_wait_fifteen(self):
+        seen = []
+        real = mqtt.Session.wait_for
 
-    def test_release_in_sorted_order_restores_every_prior_through_a_claimed_partner(self):
-        self.refresh_read()
-        self.hold(MAX, BACKUP, MIN_D)
-        self.plugin.write(MAX, 55)  # the claimed reserve moves down with it
-        self.assertEqual(self.set_log(), [(BACKUP, 55), (MAX, 55)])
-        for key in sorted([MAX, BACKUP, MIN_D]):  # the core releases in sorted key order
-            self.plugin.release(key)
-        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX), self.fake.value(MIN_D)), (60, 100, 15))
-        self.assertEqual(self.plugin._claimed, set())
+        def spy(session, wait_topic, predicate, timeout):
+            seen.append((wait_topic.rsplit("/", 1)[-1], timeout))
+            return real(session, wait_topic, predicate, timeout)
 
-    def test_claimed_key_written_past_an_unclaimed_partner_never_moves_it(self):
-        self.fake.device["max_charge_soc_percent"] = 90
-        self.refresh_read()
-        self.hold(BACKUP)
-        self.plugin.write(BACKUP, 95)
-        self.assertEqual(self.set_log(), [(BACKUP, 90)])  # the reserve yields to the unclaimed max charge
-        self.assertEqual(self.fake.value(MAX), 90)
-
-    def test_release_never_moves_an_unclaimed_partner(self):
-        self.fake.device["max_charge_soc_percent"] = 55
-        self.refresh_read()
-        self.hold(BACKUP)  # the max charge stays unclaimed
-        self.plugin.write(BACKUP, 50)
-        self.plugin.release(BACKUP)  # its prior 60 is above the unclaimed max 55: the reserve yields to 55
-        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (55, 55))
-        self.assertFalse(self.sets(MAX))
+        with mock.patch.object(mqtt.Session, "wait_for", spy):
+            self.refresh_read()
+            refresh_waits = list(seen)
+            self.plugin.write("xboost", 0)
+        self.assertEqual(refresh_waits, [("get_reply", eco.READ_TIMEOUT_S)])  # the refresh's one reply wait
+        self.assertIn(("set_reply", eco.WRITE_TIMEOUT_S), seen)
+        self.assertEqual((eco.READ_TIMEOUT_S, eco.WRITE_TIMEOUT_S), (10, 15))
 
     def gated_plugin(self):
         """A plugin whose set calls block on a gate: the first set holds the send thread until the gate opens."""
         gate = threading.Event()
-        fake = self.fake
-
-        def slow_set(url, headers, body, timeout):
-            if json.loads(body.decode()).get("params", {}).get("name") == "ecoflow_set_delta3_setting":
-                gate.wait(10)
-            return fake(url, headers, body, timeout)
-
-        plugin = EcoFlowPlugin(root=self.root, token=lambda: TOKEN, transport=slow_set, clock=self.clock)
+        self.fake.gate_sets = gate
+        plugin = EcoFlowPlugin(root=self.root, cloud=self.cloud(), clock=self.clock)
         self.addCleanup(plugin.stop)
         self.addCleanup(gate.set)
-        self.wait_for(lambda: plugin.read()[MAX] is not None)  # the first read starts the threads
+        plugin.read()  # starts the threads
+        self.assertTrue(plugin.refresh())
         return plugin, gate
 
     def test_write_queues_and_returns_while_the_send_is_blocked(self):
         plugin, gate = self.gated_plugin()
-        started = time.monotonic()
         plugin.write("xboost", 0)  # its send blocks on the gate
-        plugin.write(MAX, 90)      # queued behind it
-        self.assertLess(time.monotonic() - started, 1.0)
+        plugin.write(MAX, 90)      # queued behind it: both writes returned while the send is held
+        self.assertEqual(self.fake.set_requests, 0)
         gate.set()
-        self.wait_for(lambda: self.fake.value(MAX) == 90)
+        self.assertTrue(self.fake.wait_for_sets(2))
+        self.assertEqual(self.fake.value(MAX), 90)
 
     def test_a_queued_write_replaced_by_a_later_write_of_its_key_is_dropped(self):
         plugin, gate = self.gated_plugin()
@@ -612,21 +818,190 @@ class EcoFlowTests(unittest.TestCase):
         plugin.write(MAX, 90)
         plugin.write(MAX, 80)  # replaces the queued 90, which is never sent
         gate.set()
-        self.wait_for(lambda: self.fake.value(MAX) == 80)
+        self.assertTrue(self.fake.wait_for_sets(2))  # the xboost set and the 80: the 90 is never sent
         self.assertEqual([c["value"] for c in self.sets(MAX)], [80])
 
     def test_a_timed_out_set_is_retried_as_owner_active(self):
-        def timing_out(url, headers, body, timeout):
-            if json.loads(body.decode()).get("params", {}).get("name") == "ecoflow_set_delta3_setting":
-                raise TimeoutError("timed out")
-            return self.fake(url, headers, body, timeout)
-
-        plugin = self.make(self.root, transport=timing_out)
-        plugin.refresh()
-        plugin.write("xboost", 0)
+        self.refresh_read()
+        self.fake.confirm = False
+        self.fake.silent_sets = True  # sent, no set_reply, and the readback shows nothing changed
+        self.plugin.write("xboost", 0)
         with self.assertRaises(OwnerActive) as refused:
-            plugin.write("xboost", 0)
-        self.assertIn("timed out", str(refused.exception))
+            self.plugin.write("xboost", 0)
+        self.assertIn("did not confirm", str(refused.exception))
+
+    # ----- the eight DELTA 3 setters from delta3settings.go:97-128 -----------
+
+    def test_new_setters_send_the_go_payloads(self):
+        self.fake.quotas.update({"pd.reserved.1": 0, "pd.acAutoOutConfig": 0, "pd.pvChgPrioSet": 0,
+                                 "pd.lcdOffSec": 60, "mppt.acStandbyMins": 720, "mppt.carStandbyMin": 0,
+                                 "pd.standbyMin": 720})
+        self.refresh_read()
+        cases = [  # (setting, value, module, operateType, params): the rows of delta3settings.go, lines cited
+            ("ac_always_on", 1, 1, "acAutoOutConfig", {"acAutoOutConfig": 1, "minAcOutSoc": 5}),  # :102-104
+            ("solar_charge_priority", 1, 1, "pvChangePrio", {"pvChangeSet": 1}),  # :105-106
+            ("backup_reserve_enabled", 0, 1, "watthConfig",  # :107-115
+             {"isConfig": 0, "bpPowerSoc": 60, "minDsgSoc": 15, "minChgSoc": 100}),
+            ("screen_timeout_seconds", 300, 1, "lcdCfg", {"delayOff": 300, "brighLevel": 255}),  # :116-122
+            ("ac_timeout_minutes", 0, 5, "standbyTime", {"standbyMins": 0}),  # :123-124
+            ("car_timeout_minutes", 720, 5, "carStandby", {"standbyMins": 720}),  # :125-126
+            ("unit_timeout_minutes", 0, 1, "standbyTime", {"standbyMin": 0}),  # :127-128
+        ]
+        for setting, value, module, op, params in cases:
+            self.plugin.write(setting, value)
+            doc = self.last_set()
+            self.assertEqual((doc["moduleType"], doc["operateType"], doc["params"]), (module, op, params), setting)
+            state_key = {"grid_bypass_disabled": "pd.reserved.1", "ac_always_on": "pd.acAutoOutConfig",
+                         "solar_charge_priority": "pd.pvChgPrioSet", "backup_reserve_enabled": "pd.watchIsConfig",
+                         "screen_timeout_seconds": "pd.lcdOffSec", "ac_timeout_minutes": "mppt.acStandbyMins",
+                         "car_timeout_minutes": "mppt.carStandbyMin", "unit_timeout_minutes": "pd.standbyMin"}[setting]
+            self.assertEqual(self.fake.quotas[state_key], value, setting)  # the readback the device applied
+
+    def test_timeouts_that_would_switch_the_ultra_off_are_refused_naming_it(self):
+        """Two mechanisms hold the power-cut values: the actuator range (SPEC, which the core clamps to) and the
+        plugin's POWER_SAFE refusal. This test checks the second, so mutating only one of them leaves it green. A
+        refusal is OwnerActive, never a fault. Nothing is sent."""
+        self.refresh_read()
+        for aid in ("ac_timeout_minutes", "unit_timeout_minutes"):
+            with self.assertRaises(OwnerActive) as refused:
+                self.plugin.write(aid, 720)
+            self.assertIn("Ultra", str(refused.exception))
+        with self.assertRaises(OwnerActive) as allowed:
+            self.plugin.write("car_timeout_minutes", 800)
+        self.assertIn("not an allowed value", str(allowed.exception))
+        self.assertEqual(self.fake.set_calls, [])
+
+    def test_plugin_refuses_grid_bypass_one_directly_and_the_payload_is_the_go_row(self):
+        """delta3settings.go:97-100: grid bypass disabled sends bypassBan banBypassEn 1, which drains the battery.
+        The command builder still produces that row (so the Go mapping is tested), and the plugin refuses to send it.
+        Two mechanisms hold it: the actuator range 0..0 and the plugin's POWER_SAFE check."""
+        self.refresh_read()
+        command = setting_command("grid_bypass_disabled", 1, self.fake.quotas)
+        self.assertEqual((command["moduleType"], command["operateType"], command["params"]),
+                         (1, "bypassBan", {"banBypassEn": 1}))
+        with self.assertRaises(OwnerActive):
+            self.plugin.write("grid_bypass_disabled", 1)
+        self.assertEqual(self.fake.set_calls, [])
+
+    def test_core_clamps_power_cut_targets_and_the_plugin_keeps_running(self):
+        """Two mechanisms hold this: the actuator range (SPEC, grid 0..0 and ac timeout 0..0) makes the core clamp the
+        targets 1 and 30 to 0, and the plugin's POWER_SAFE refusal refuses any power-cutting value that reaches it.
+        Mutating one of them alone leaves this test green; both must go for it to fail."""
+        self.fake.quotas.update({"mppt.acStandbyMins": 720, "pd.reserved.1": 0})
+        core_dir = os.path.join(self.root, "clamp")
+        os.makedirs(core_dir)
+        keys = [PREFIX + "grid_bypass_disabled", PREFIX + "ac_timeout_minutes"]
+        config = write_config(core_dir, keys, {PREFIX + "grid_bypass_disabled": 1, PREFIX + "ac_timeout_minutes": 30})
+        core = Core(config)
+        core.clock = self.clock
+        core.plugins["ecoflow"] = self.plugin
+        core.plugin_enable("ecoflow", True, "test")
+        self.tick(core)
+        self.tick(core)
+        sent = [c["value"] for c in self.fake.set_calls if c["setting"] in ("grid_bypass_disabled", "ac_timeout_minutes")]
+        self.assertTrue(sent)  # the clamped ac timeout was sent...
+        self.assertTrue(all(value == 0 for value in sent))  # ...and only as 0: nothing nonzero reached the device
+        self.assertEqual(self.fake.quotas["mppt.acStandbyMins"], 0)
+        self.assertEqual(core.state["ecoflow"], "running")
+        self.assertNotIn("ecoflow", core.errors)
+
+    def test_floors_keep_the_ultra_powered_and_bypass_allowed(self):
+        self.fake.quotas["pd.acAutoOutConfig"] = 1
+        readings = {f"ecoflow/{k}": v for k, v in self.refresh_read().items()}
+        self.assertEqual(self.plugin.floor("ac_always_on", readings), 1)
+        self.assertEqual(self.plugin.floor("ac_timeout_minutes", readings), 0)
+        self.assertEqual(self.plugin.floor("unit_timeout_minutes", readings), 0)
+        self.assertEqual(self.plugin.floor("grid_bypass_disabled", readings), 0)
+        self.plugin.write("ac_always_on", 0)  # floored to 1, which the device already holds: nothing is sent
+        self.assertEqual(self.fake.set_calls, [])
+
+    def test_release_waits_for_its_drain_and_reports_sends_still_unconfirmed(self):
+        plugin, gate = self.gated_plugin()
+        plugin.claim(MAX)
+        plugin.write(MAX, 90)  # its send blocks on the gate
+        self.assertTrue(self.fake.set_entered.wait(10))  # the set is inside the device, past its staleness check
+        # The gate is shut, so the drain cannot finish: the wait ends on its bound and the send is still unconfirmed.
+        with mock.patch.object(eco, "RELEASE_WAIT_S", 0.01):
+            unconfirmed = plugin.release(MAX)
+        self.assertEqual(unconfirmed, [MAX])
+        gate.set()
+        self.assertTrue(self.fake.wait_for_sets(2))  # the write's set and the release's set
+        self.assertEqual(self.fake.value(MAX), 100)
+
+    def test_unthreaded_release_reports_nothing_unconfirmed(self):
+        self.refresh_read()
+        self.plugin.claim(MAX)
+        self.assertEqual(self.plugin.release(MAX), [])
+
+    # ----- pacing and the held session (api.go:244, api.go:298-309, hub.go:315-352) -----
+
+    def test_limiter_spaces_a_burst_one_request_a_second(self):
+        api = self.cloud()
+        for _ in range(5):
+            api._pace()
+        self.assertEqual(self.sleeps, [1.0, 1.0])  # three free in the burst, then one a second
+
+    def test_a_429_with_retry_after_waits_once_then_succeeds(self):
+        self.fake.throttle = [429]
+        self.fake.retry_after = "3"
+        self.assertTrue(self.plugin.refresh())
+        self.assertEqual(self.sleeps, [3])
+        self.assertEqual(self.fake.logins, 1)
+
+    def test_a_second_429_fails_after_one_bounded_wait(self):
+        self.fake.throttle = [429, 429]
+        self.fake.retry_after = None  # no header: the default 2 s
+        with self.assertRaises(AppApiError) as refused:
+            self.cloud().read_quotas(SN)
+        self.assertIn("HTTP 429", str(refused.exception))
+        self.assertEqual(self.sleeps, [2])
+
+    def test_two_reads_reuse_one_mqtt_session(self):
+        self.refresh_read()
+        self.clock.advance(20)
+        self.refresh_read()
+        self.assertEqual(self.fake.opens, 1)
+
+    def test_a_dropped_session_reconnects_only_after_its_backoff(self):
+        self.refresh_read()
+        self.fake.mute = True
+        self.assertFalse(self.plugin.refresh())  # the session drops: the backoff starts at 5 s
+        self.fake.mute = False
+        self.assertFalse(self.plugin.refresh())  # still backing off: no connect is attempted
+        self.assertEqual(self.fake.opens, 1)
+        self.clock.advance(5)
+        self.assertTrue(self.plugin.refresh())
+        self.assertEqual(self.fake.opens, 2)
+
+    def test_repeated_failures_double_the_backoff_to_its_cap(self):
+        api = self.cloud()
+        delays = []
+        for _ in range(8):
+            api._fail()
+            delays.append(api._retry_at - self.clock.now)
+        self.assertEqual(delays, [5, 10, 20, 40, 80, 160, 300, 300])
+
+    # ----- the vault store the core reads: NVAULT_CONFIG is never overwritten --------
+
+    def test_vault_config_env_is_set_only_when_absent(self):
+        with mock.patch.dict(os.environ):  # restored by setUp too; this keeps the test's own intent visible
+            os.environ.pop("NVAULT_CONFIG", None)
+            vault_credentials()
+            self.assertEqual(os.environ["NVAULT_CONFIG"], VAULT_CONFIG)
+
+    def test_vault_config_env_already_naming_our_path_is_left_alone(self):
+        with mock.patch.dict(os.environ, {"NVAULT_CONFIG": VAULT_CONFIG}):
+            vault_credentials()
+            self.assertEqual(os.environ["NVAULT_CONFIG"], VAULT_CONFIG)
+
+    def test_vault_config_env_naming_another_path_raises_owner_active(self):
+        other = "/tmp/other-vault-config.json"
+        with mock.patch.dict(os.environ, {"NVAULT_CONFIG": other}):
+            with self.assertRaises(OwnerActive) as refused:
+                vault_credentials()
+            self.assertIn(other, str(refused.exception))
+            self.assertEqual(os.environ["NVAULT_CONFIG"], other)
+
 
 if __name__ == "__main__":
     unittest.main()

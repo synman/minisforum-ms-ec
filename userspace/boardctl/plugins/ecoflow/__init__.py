@@ -1,16 +1,20 @@
-"""boardctl ecoflow plugin: the DELTA 3 1500 power station's charge, discharge and output settings through the operator's ecoflow-mcp server.
+"""boardctl ecoflow plugin: the DELTA 3 1500 power station's charge, discharge and output settings, over EcoFlow's app route.
+
+The plugin speaks EcoFlow's app API itself, the route the EcoFlow app and ecoflow-mcp use, so it no longer hops through
+the NAS: appapi.py signs in with the app account (the board-center vault entry "ecoflow-app", read in-process), reads
+the device's quotas over MQTT, and sends each set in ecoflow-mcp's command format with a readback. mqtt.py is the TLS
+MQTT client it uses. The source is ecoflow-mcp (Go, src/ecoflow-mcp); each ported rule cites its file and line in
+appapi.py. The official open API refuses this model (code 1006).
 
 Actuators: max_charge_soc, min_discharge_soc and backup_reserve_soc, which keep min_discharge_soc + 5 <= backup_reserve_soc
 <= max_charge_soc; ac_charge_watts; the 0/1 switches ac_output, xboost, car_charger, dc_output and quiet_mode; and
-car_input_current_ma. Each setting reads its own readback key: ecoflow_get_status for the SOC limits and the three output
-switches, ecoflow_get_quotas for xboost (mppt.cfgAcXboost), quiet_mode (mppt.beepState, 1 = quiet), ac_charge_watts
-(mppt.cfgChgWatts) and car_input_current_ma (mppt.dcChgCurrent). Mapping read from the server's riversettings.go and
-delta3settings.go: the DELTA 3 uses the RIVER 2 rows.
+car_input_current_ma. The AC output switch is floored on: ac_output never sends 0, because its AC sockets power the
+MS-02 Ultra.
 
-Threading: a daemon thread refreshes both calls every POLL_S seconds with a READ_TIMEOUT_S timeout per request, and a
-second daemon thread sends the set calls. read() only returns the last good result and makes no call; it goes None after
+Threading: a daemon thread refreshes the device every POLL_S seconds with a READ_TIMEOUT_S reply wait, and a second
+daemon thread sends the set calls. read() only returns the last good result and makes no call; it goes None after
 STALE_S. write and release plan their set calls, queue them for the send thread and return at once; each set has a
-WRITE_TIMEOUT_S timeout. A failed or timed-out set leaves its key unconfirmed: the next write of that key raises
+WRITE_TIMEOUT_S reply wait. A failed or timed-out set leaves its key unconfirmed: the next write of that key raises
 OwnerActive naming the failure and queues the set again. An unreachable or offline device is OwnerActive, never a fault.
 
 Saved priors persist across boots, unlike the other plugins: the DELTA 3 keeps its settings through a reboot, so an
@@ -19,175 +23,54 @@ entry is never dropped on a boot.
 import json
 import os
 import queue
-import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 
 from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
 
+from userspace.boardctl.plugins.ecoflow.appapi import AppApi, AppApiError, device_readings, vault_credentials
+
 SN = "D361ZAH59GCE1104"
-URL = "https://ecoflow.shellware.com/mcp"
-PROTOCOL = "2025-06-18"
-READ_TIMEOUT_S = 10   # the refresh thread: up to four requests a refresh
+READ_TIMEOUT_S = 10   # the refresh thread: one latestQuotas reply wait per refresh
 WRITE_TIMEOUT_S = 15  # a live release measured 4.6 s; a timeout is retried as OwnerActive
 POLL_S = 15           # the cloud is slow and rate-limited: one refresh at most this often
 STALE_S = 120         # a last good result older than this reads None
-VAULT_PATH = "/opt/node-vault-mcp/services"
-BEARER_KEY = "ecoflow-mcp-bearer"
 SAVED = os.path.join("var", "lib", "boardctl", "ecoflow-saved.json")  # StateDirectory: a restart keeps the first prior
 SPEC = {  # setting: (min, max, unit)
     "max_charge_soc": (50, 100, "%"),
     "min_discharge_soc": (0, 30, "%"),
     "backup_reserve_soc": (5, 100, "%"),
     "ac_charge_watts": (200, 1500, "W"),
-    "ac_output": (0, 1, ""),
+    "ac_output": (1, 1, ""),
     "xboost": (0, 1, ""),
     "car_charger": (0, 1, ""),
     "dc_output": (0, 1, ""),
     "quiet_mode": (0, 1, ""),
     "car_input_current_ma": (4000, 8000, "mA"),
+    "grid_bypass_disabled": (0, 0, ""),          # delta3settings.go:98-100: 1 drains the battery, so the range is 0..0
+    "ac_always_on": (1, 1, ""),                  # delta3settings.go:102-104: 0 would cut the AC sockets, so 1..1
+    "solar_charge_priority": (0, 1, ""),         # delta3settings.go:105-106
+    "backup_reserve_enabled": (0, 0, ""),        # delta3settings.go:107-115: off only; on is backup_reserve_soc
+    "screen_timeout_seconds": (0, 1800, "s"),    # delta3settings.go:116-122, values in ALLOWED
+    "ac_timeout_minutes": (0, 0, "min"),         # delta3settings.go:123-124: only never, see POWER_SAFE
+    "car_timeout_minutes": (0, 1440, "min"),     # delta3settings.go:125-126, values in ALLOWED
+    "unit_timeout_minutes": (0, 0, "min"),       # delta3settings.go:127-128: only never, see POWER_SAFE
 }
 CAR_CHOICES = (4000, 6000, 8000)
+# allowed values from ecoflow-mcp: screen (dp3settings.go:63 screenTimeoutValues), car (dp3settings.go:70 acTimeoutValues
+# minus the values below 720, delta3settings.go:82 d3CarTimeoutValues)
+ALLOWED = {"screen_timeout_seconds": (0, 10, 30, 60, 300, 1800), "car_timeout_minutes": (0, 720, 1440)}
+# the AC sockets power the Ultra: these are floored on (the value is raised to the floor, never lowered below it)
+FLOOR = {"ac_output": 1, "ac_always_on": 1}
+# a timeout that is not never switches the AC sockets (or the whole unit) off: only 0 is allowed
+# the second guard for the power-cut values: the actuator's own range (SPEC) makes the core clamp to these, and this
+# refuses any other value that reaches the plugin (OwnerActive, never a fault). Two mechanisms hold it on purpose.
+POWER_SAFE = {"grid_bypass_disabled": 0, "ac_timeout_minutes": 0, "unit_timeout_minutes": 0,
+              "ac_always_on": 1, "ac_output": 1}
+RELEASE_WAIT_S = 15  # release waits this long for its queue to drain; the core's shutdown allows 20 s after SIGTERM
 MAX_CHARGE, MIN_DISCHARGE, BACKUP = "max_charge_soc", "min_discharge_soc", "backup_reserve_soc"
 PAIR = (MIN_DISCHARGE, BACKUP, MAX_CHARGE)  # the order downs are written in; ups go in reverse
 BELOW = {MIN_DISCHARGE: BACKUP, BACKUP: MAX_CHARGE}
-# setting -> the status field that holds its current value (booleans read as 1 or 0)
-STATUS_FIELD = {MAX_CHARGE: "max_charge_soc_percent", MIN_DISCHARGE: "min_discharge_soc_percent",
-                BACKUP: "backup_reserve_soc_percent", "ac_output": "ac_output_enabled",
-                "dc_output": "dc_output_enabled", "car_charger": "car_output_enabled"}
-# setting -> the quota key that holds its current value, read by ecoflow_get_quotas
-QUOTA_KEY = {"xboost": "mppt.cfgAcXboost", "quiet_mode": "mppt.beepState", "ac_charge_watts": "mppt.cfgChgWatts",
-             "car_input_current_ma": "mppt.dcChgCurrent"}
-
-
-class McpError(RuntimeError):
-    """An ecoflow-mcp call that returned no result. Its message never carries the bearer."""
-
-
-def _vault_token():
-    """The bearer from the vault, or None when the vault or the entry is unavailable."""
-    try:
-        if VAULT_PATH not in sys.path:
-            sys.path.insert(0, VAULT_PATH)
-        from vault_secrets.core import get_secret_value
-        return get_secret_value(BEARER_KEY) or None
-    except Exception:  # no vault on this host: claim is refused by name; nothing is logged
-        return None
-
-
-def _http(url, headers, body, timeout):
-    """POST one JSON-RPC body. Returns (status, headers, text) for every HTTP status, including errors."""
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.headers, resp.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.headers, exc.read().decode("utf-8", "replace")
-
-
-def _header(headers, name):
-    for key, value in headers.items():
-        if key.lower() == name.lower():
-            return value
-    return None
-
-
-def _rpc_reply(text, req_id):
-    """The JSON-RPC reply with req_id, from a JSON body or an SSE body of data: lines."""
-    text = text.strip()
-    docs = [text] if text.startswith("{") else [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
-    for raw in docs:
-        try:
-            doc = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(doc, dict) and doc.get("id") == req_id and ("result" in doc or "error" in doc):
-            return doc
-    raise McpError("ecoflow-mcp sent no reply to the request")
-
-
-def _payload(result, tool):
-    """The tool's JSON object: structuredContent when present, else the first text item that parses as JSON."""
-    content = result.get("structuredContent")
-    if isinstance(content, dict):
-        return content
-    for item in result.get("content") or []:
-        if isinstance(item, dict) and item.get("type") == "text":
-            try:
-                value = json.loads(item.get("text", ""))
-            except ValueError:
-                break
-            if isinstance(value, dict):
-                return value
-    raise McpError(f"{tool} returned no JSON object")
-
-
-class McpClient:
-    """Streamable-HTTP MCP client: initialize once and reuse the session; re-initialize once on a stale session.
-    One client is used by one thread: the refresh thread and the tick path each own a client and so a session."""
-
-    def __init__(self, token, transport=_http):
-        self.token = token
-        self.transport = transport
-        self.session = None
-        self._ids = 0
-
-    def _next_id(self):
-        self._ids += 1
-        return self._ids
-
-    def _post(self, payload, bearer, timeout):
-        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                   "Authorization": f"Bearer {bearer}"}
-        if self.session is not None:
-            headers["Mcp-Session-Id"] = self.session
-        try:
-            return self.transport(URL, headers, json.dumps(payload).encode(), timeout)
-        except Exception as exc:  # the exception text is not repeated: it may hold request details
-            reason = "timed out" if "timed out" in str(exc) else type(exc).__name__
-            raise McpError(f"ecoflow-mcp unreachable ({reason})") from None
-
-    def _initialize(self, bearer, timeout):
-        self.session = None
-        req_id = self._next_id()
-        status, headers, text = self._post({"jsonrpc": "2.0", "id": req_id, "method": "initialize", "params": {
-            "protocolVersion": PROTOCOL, "capabilities": {},
-            "clientInfo": {"name": "boardctl-ecoflow", "version": "1"}}}, bearer, timeout)
-        if status >= 300:
-            raise McpError(f"ecoflow-mcp initialize refused (HTTP {status})")
-        if "error" in _rpc_reply(text, req_id):
-            raise McpError("ecoflow-mcp initialize failed")
-        self.session = _header(headers, "Mcp-Session-Id")
-        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"}, bearer, timeout)
-
-    def call(self, tool, arguments, timeout=READ_TIMEOUT_S):
-        """Call one tool and return its JSON object. Raises McpError on transport, HTTP, RPC or isError failure."""
-        bearer = self.token()
-        if not bearer:
-            raise McpError("no ecoflow-mcp bearer on this host")
-        if self.session is None:
-            self._initialize(bearer, timeout)
-        reinitialized = False
-        while True:
-            req_id = self._next_id()
-            status, _, text = self._post({"jsonrpc": "2.0", "id": req_id, "method": "tools/call",
-                                          "params": {"name": tool, "arguments": arguments}}, bearer, timeout)
-            if status in (400, 404) and not reinitialized:  # a stale session: one fresh handshake, one retry
-                reinitialized = True
-                self._initialize(bearer, timeout)
-                continue
-            if status >= 300:
-                raise McpError(f"{tool} refused (HTTP {status})")
-            break
-        reply = _rpc_reply(text, req_id)
-        if "error" in reply:
-            raise McpError(f"{tool} failed (JSON-RPC error)")
-        result = reply.get("result") or {}
-        if result.get("isError"):
-            raise McpError(f"{tool} returned an error")
-        return _payload(result, tool)
 
 
 def _num(value):
@@ -211,11 +94,15 @@ def _coerce(aid, value):
         value = (value + 50) // 100 * 100  # nearest 100 W, halves up
     elif aid == "car_input_current_ma":
         value = min(CAR_CHOICES, key=lambda c: (abs(c - value), c))  # nearest allowed, ties to the lower
-    elif aid == "ac_output":
-        value = max(value, 1)  # never 0: the AC sockets power the Ultra
+    elif aid in FLOOR:
+        value = max(value, FLOOR[aid])  # never below the floor: the AC sockets power the Ultra
+    if aid in POWER_SAFE and value != POWER_SAFE[aid]:
+        raise OwnerActive(f"{aid} {value} would cut the MS-02 Ultra's power, which the AC sockets feed; only {POWER_SAFE[aid]} is allowed")
+    if aid in ALLOWED and value not in ALLOWED[aid]:
+        raise OwnerActive(f"{aid} {value} is not an allowed value {ALLOWED[aid]}")
     lo, hi, _ = SPEC[aid]
     if not lo <= value <= hi:
-        raise ValueError(f"{aid} {value} is outside {lo}-{hi}")
+        raise OwnerActive(f"{aid} {value} is outside {lo}-{hi}")
     return value
 
 
@@ -223,12 +110,10 @@ class EcoFlowPlugin(Plugin):
     name = "ecoflow"
     default_enabled = False
 
-    def __init__(self, root="/", token=_vault_token, transport=_http, clock=time.monotonic, threaded=True):
+    def __init__(self, root="/", credentials=vault_credentials, cloud=None, clock=time.monotonic, threaded=True):
         self.root = root
-        self.token = token
         self.clock = clock
-        self.reader = McpClient(token, transport)  # the refresh thread's own session
-        self.writer = McpClient(token, transport)  # the tick path's own session: write and release
+        self.cloud = cloud if cloud is not None else AppApi(credentials)  # one login: reads and sets share its token
         self._threaded = threaded
         self._lock = threading.RLock()
         self._stop = threading.Event()
@@ -267,21 +152,12 @@ class EcoFlowPlugin(Plugin):
         self._sends.put(None)
 
     def refresh(self):
-        """One status and one quota fetch, both or neither. A failure keeps the last good result, which goes stale."""
+        """One latestQuotas read over MQTT. A failure keeps the last good result, which goes stale."""
         try:
-            status = self.reader.call("ecoflow_get_status", {"sn": SN})
-            quotas = self.reader.call("ecoflow_get_quotas", {"sn": SN, "keys": list(QUOTA_KEY.values())})
-        except McpError:
+            online, quotas = self.cloud.read_quotas(SN, READ_TIMEOUT_S)
+        except (AppApiError, OwnerActive):  # OwnerActive: the vault store is not ours to change (vault_credentials)
             return False
-        mine = next((d for d in status.get("devices") or [] if isinstance(d, dict) and d.get("sn") == SN), None)
-        if mine is None:
-            return False
-        dev = dict(mine)
-        for aid, field in STATUS_FIELD.items():
-            dev[aid] = mine.get(field)
-        values = quotas.get("quotas") or {}
-        for aid, key in QUOTA_KEY.items():
-            dev[aid] = values.get(key)
+        dev = device_readings(online, quotas)
         with self._lock:
             self._dev = dev
             self._fetched = self.clock()
@@ -306,7 +182,7 @@ class EcoFlowPlugin(Plugin):
         fresh = _fresh(dev)
         out["online"] = 1 if _num(dev.get("online")) == 1 else 0
         for key, value in dev.items():
-            if key != "online" and _num(value) is not None:
+            if key != "online":
                 out[key] = _num(value) if fresh else None
         for aid in SPEC:
             out[aid] = _num(dev.get(aid)) if fresh else None
@@ -316,11 +192,11 @@ class EcoFlowPlugin(Plugin):
         if readings.get(f"{self.name}/{aid}") is None:
             return None
         # ac_output: the AC sockets power the Ultra, so boardctl never switches them off (1, not the setting's 0)
-        return 1 if aid == "ac_output" else SPEC[aid][0]
+        return FLOOR.get(aid, SPEC[aid][0])
 
     def claim(self, aid):
-        if not self.token():
-            raise OwnerActive("no ecoflow-mcp bearer on this host")
+        if not self.cloud.has_login():
+            raise OwnerActive("no EcoFlow app login in the board-center vault")
         dev, _ = self._cached()
         if dev is None or not _fresh(dev):
             raise OwnerActive(f"ecoflow device {SN} is offline or its data is stale")
@@ -356,13 +232,20 @@ class EcoFlowPlugin(Plugin):
         self._queue(self._plan(aid, _coerce(aid, value), False, dev), dev)
 
     def release(self, aid):
-        """Queue the prior's writes; the entry and the claim go only once every write is confirmed."""
+        """Queue the prior's writes; the entry and the claim go only once every write is confirmed. Waits up to
+        RELEASE_WAIT_S for the queue to drain (threaded), then returns the keys whose sends are still unconfirmed."""
         saved = self._load()
         if aid not in saved:
             raise RuntimeError(f"no saved value for {aid}")
         dev = self._fresh_cache()
         plan = self._plan(aid, _coerce(aid, saved[aid]), True, dev)
-        self._queue(plan, dev, done=(aid, [k for k, _ in plan]))
+        keys = [k for k, _ in plan]
+        drained = threading.Event()
+        self._queue(plan, dev, done=(aid, keys, drained))
+        if self._threaded:
+            drained.wait(RELEASE_WAIT_S)
+        with self._lock:
+            return [k for k in keys if k in self._intent or k in self._failed]
 
     def _queue(self, plan, dev, done=None):
         """Queue the writes that differ from the view. A key whose last set failed is queued again and the call raises
@@ -379,7 +262,7 @@ class EcoFlowPlugin(Plugin):
             if self._view(dev, key) != target:
                 self._enqueue(key, target)
         if done is not None:
-            self._sends.put(("done", done[0], done[1]))
+            self._sends.put(("done", done[0], done[1], done[2]))
         self._kick()
 
     def _kick(self):
@@ -416,18 +299,17 @@ class EcoFlowPlugin(Plugin):
     def _run(self, item):
         if item[0] == "done":
             self._finish(item[1], item[2])
+            item[3].set()
             return
         _, key, target, token = item
         with self._lock:
             if self._latest.get(key) is not token:
                 return  # a later write of this key replaced it before it was sent
         try:
-            result = self.writer.call("ecoflow_set_delta3_setting",
-                                      {"sn": SN, "setting": key, "value": target, "confirmed": True},
-                                      timeout=WRITE_TIMEOUT_S)
+            result = self.cloud.set_setting(SN, key, target, WRITE_TIMEOUT_S)
             if result.get("confirmed") is not True:
-                raise McpError("the device did not confirm the value")
-        except McpError as exc:
+                raise AppApiError("the device did not confirm the value")
+        except (AppApiError, OwnerActive) as exc:
             with self._lock:
                 if self._latest.get(key) is token:
                     self._intent.pop(key, None)
