@@ -16,6 +16,7 @@ from . import plugin as plugin_mod
 
 _FAIL = object()   # a plugin call raised; that plugin is now faulted
 _UNSET = object()  # config not read yet
+_WAIT = object()   # a plugin call met OwnerActive: not a fault, retried next tick
 TABLE_RETRY_S = 30.0  # a running plugin whose table is short of a managed key is re-read at most this often
 GROUP = budget_mod.KEYS  # the packet power budget: managed, claimed and released as one group
 
@@ -123,6 +124,20 @@ class Core:
             if self._load_acts(name) and set(self.acts[name]) != before:
                 self._journal("plugin", name=name, new=sorted(self.acts[name]), reason="actuator table changed",
                               source="core")
+
+    def _run_wait(self, name, fn, tag):
+        """Run a plugin write or release. OwnerActive (a remote or owner not reachable now) is journaled once per change
+        and returns _WAIT, never a fault; any other exception faults the plugin as _run does."""
+        try:
+            out = fn()
+        except plugin_mod.OwnerActive as exc:
+            self._note(tag, str(exc))
+            return _WAIT
+        except Exception as exc:
+            self._fault(name, exc)
+            return _FAIL
+        self._note(tag, None)
+        return out
 
     def _claim_one(self, name, aid):
         """Claim one key. An owner that is still active is not a fault: the claim waits and is retried next tick."""
@@ -478,7 +493,10 @@ class Core:
     def _write(self, key, value, source):
         name, aid = _split(key)
         old = self.written.get(key, (None, 0))[0]
-        ok = self._run(name, lambda: self.plugins[name].write(aid, value)) is not _FAIL
+        res = self._run_wait(name, lambda: self.plugins[name].write(aid, value), f"wait {key}")
+        if res is _WAIT:  # retried next tick, since written still differs from the target
+            return False
+        ok = res is not _FAIL
         self._journal("write", key=key, old=old, new=value, source=source,
                       reason="ok" if ok else f"failed: {self.errors[name]}")
         if ok:
@@ -506,7 +524,10 @@ class Core:
         """Release one key; True when the plugin released it. A failed budget release keeps the claim and freezes."""
         name, aid = _split(key)
         old = self.written.get(key, (None, 0))[0]
-        if self._run(name, lambda: self.plugins[name].release(aid)) is not _FAIL:
+        res = self._run_wait(name, lambda: self.plugins[name].release(aid), f"wait {key}")
+        if res is _WAIT:  # the claim stays; the next tick retries the release
+            return False
+        if res is not _FAIL:
             self.claims.pop(key, None)
             self.holds.pop(key, None)
             self.written.pop(key, None)

@@ -1388,6 +1388,8 @@ class Late(Plugin):
         self.calls = 0
         self.attempts = {"read": 0}
         self.wait = False
+        self.wwait = False  # write and release meet an unreachable remote
+        self.writes = []
         self.temp = 40
 
     def actuators(self):
@@ -1408,10 +1410,13 @@ class Late(Plugin):
             raise OwnerActive("ms_ec allow_write is off: a precondition that can come true later")
 
     def write(self, aid, value):
-        pass
+        if self.wwait:
+            raise OwnerActive("remote not reachable now")
+        self.writes.append(value)
 
     def release(self, aid):
-        pass
+        if self.wwait:
+            raise OwnerActive("remote not reachable now")
 
 
 PLUGIN = Late()
@@ -1463,6 +1468,33 @@ class BootReadinessTests(unittest.TestCase):
         with open(os.path.join(self.tmp, "journal.jsonl")) as handle:
             rows = [json.loads(line) for line in handle]
         self.assertEqual(len([r for r in rows if "actuator table changed" in r.get("reason", "")]), 1)
+
+    def test_an_unreachable_remote_on_write_or_release_waits_without_a_fault(self):
+        self.core.tick()  # t=0: the table is still empty
+        self.now[0] = 31.0
+        self.core.tick()  # the keys appear and the key is claimed and written at the floor
+        self.assertEqual(set(self.core.claims), {"late/x"})
+        self.plug.wwait = True
+        self.core.set("late/x", 50, "test")
+        self.now[0] = 32.0
+        self.core.tick()
+        self.assertEqual(self.core.status()["plugins"]["late"]["state"], "running")  # no fault
+        self.plug.wwait = False
+        self.now[0] = 33.0
+        self.core.tick()
+        self.assertEqual(self.plug.writes[-1], 50)  # retried once the remote answers
+        self.plug.wwait = True
+        cfg = json.loads(open(self.path).read())
+        cfg["manage"] = []
+        put(self.path, json.dumps(cfg, indent=1))
+        self.now[0] = 34.0
+        self.core.tick()
+        self.assertEqual(set(self.core.claims), {"late/x"})  # the release waits; the claim stays
+        self.assertEqual(self.core.status()["plugins"]["late"]["state"], "running")
+        self.plug.wwait = False
+        self.now[0] = 35.0
+        self.core.tick()
+        self.assertEqual(self.core.claims, {})
 
     def test_tick_s_above_five_seconds_is_refused_naming_the_cap(self):
         path = os.path.join(self.tmp, "cap.json")
