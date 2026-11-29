@@ -517,6 +517,8 @@ class Core:
             held = readings.get(key)
             if held is None:
                 return  # nothing to hold at: do not take the key
+            if held > act.max and key not in self.cfg["targets"] and key not in self.overrides:
+                return  # above the range is a setting boardctl may not write: leave it untaken until a target names it
         if not self._claim_one(name, aid):
             return
         self.claims[key] = name

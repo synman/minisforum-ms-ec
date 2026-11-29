@@ -520,6 +520,17 @@ class BoardctlTests(unittest.TestCase):
         core = hold_core(self.tmp, hw=10)  # the reading 10 is below the floor 15
         self.assertEqual(core.plugins["hold"].hw["hld"], 15)
 
+    def test_hold_never_takes_a_reading_above_the_range(self):
+        core = hold_core(self.tmp, hw=200)  # above max 125: the operator's own setting, written by nobody
+        core.tick()
+        self.assertNotIn("hold/hld", core.claims)
+        self.assertEqual(core.plugins["hold"].hw["hld"], 200)
+
+    def test_a_target_takes_a_key_whose_reading_is_above_the_range(self):
+        core = hold_core(self.tmp, hw=200, targets={"hold/hld": 90})
+        self.assertIn("hold/hld", core.claims)
+        self.assertEqual(core.plugins["hold"].hw["hld"], 90)
+
     def test_hold_yields_to_a_target(self):
         core = hold_core(self.tmp, hw=60, targets={"hold/hld": 90})
         self.assertEqual(core.holds, {"hold/hld": 60})
