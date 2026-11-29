@@ -102,10 +102,10 @@ class Core:
     def _fault(self, name, exc):
         self.errors[name] = f"{type(exc).__name__}: {exc}"
         self._faulted_now.add(name)
-        streak = self._streak.get(name, 0) + 1
-        self._streak[name] = streak
-        self._retry_at[name] = self.clock() + self._backoff(streak)
-        if self.state.get(name) != "faulted":
+        if self.state.get(name) != "faulted":  # one fault per outage: further failed calls while faulted add no backoff
+            streak = self._streak.get(name, 0) + 1
+            self._streak[name] = streak
+            self._retry_at[name] = self.clock() + self._backoff(streak)
             self.state[name] = "faulted"
             self._journal("plugin", name=name, new="faulted", reason=self.errors[name], source="core")
 

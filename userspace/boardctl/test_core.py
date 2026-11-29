@@ -1496,6 +1496,16 @@ class BootReadinessTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(self.core.claims, {})
 
+    def test_a_table_with_no_managed_key_missing_is_never_reread(self):
+        cfg = json.loads(open(self.path).read())
+        cfg["manage"] = []
+        put(self.path, json.dumps(cfg, indent=1))
+        calls = self.plug.calls
+        for t in (0.0, 31.0, 62.0, 93.0):
+            self.now[0] = t
+            self.core.tick()
+        self.assertEqual(self.plug.calls - calls, 1)  # only the config apply re-reads it; an empty table alone does not
+
     def test_tick_s_above_five_seconds_is_refused_naming_the_cap(self):
         path = os.path.join(self.tmp, "cap.json")
         put(path, json.dumps({"tick_s": 6}))
@@ -1587,6 +1597,16 @@ class FaultRetryTests(unittest.TestCase):
         with open(self.journal) as handle:
             rows = [json.loads(line) for line in handle]
         self.assertEqual(len([r for r in rows if r.get("reason") == "retry after fault"]), 1)
+
+    def test_more_failed_calls_while_faulted_add_no_backoff(self):
+        self.plug.fail_reads = 1
+        self.core.tick()  # faulted at t=0, retry due at 5 s
+        for _ in range(4):  # a frozen release or any other call failing again during the same outage
+            self.core._fault("flaky", RuntimeError("still down"))
+        self.assertEqual(self.status()["retry_in_s"], 5.0)
+        self.now[0] = 5.0
+        self.core.tick()
+        self.assertEqual(self.status()["state"], "running")
 
     def test_three_faults_in_a_row_back_off_five_ten_and_twenty_seconds(self):
         self.plug.fail_reads = 3
