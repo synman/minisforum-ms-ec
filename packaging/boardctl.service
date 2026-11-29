@@ -1,0 +1,17 @@
+# boardctl board management center. Installed DISABLED: enabling it at boot
+# (systemctl enable boardctl) needs the operator's word.
+[Unit]
+Description=boardctl board management center
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/boardctl
+ExecStart=/usr/bin/python3 -m userspace.boardctl.core --config /etc/boardctl/config.json
+Restart=on-failure
+KillSignal=SIGTERM
+TimeoutStopSec=20
+RuntimeDirectory=boardctl
+StateDirectory=boardctl
+
+[Install]
+WantedBy=multi-user.target
