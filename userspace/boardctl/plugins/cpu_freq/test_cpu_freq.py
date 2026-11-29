@@ -8,10 +8,12 @@ import unittest
 from unittest import mock
 
 from userspace.boardctl.core import Core
+from userspace.boardctl.plugins import cpu_freq as cpu_freq_mod
 from userspace.boardctl.plugins.cpu_freq import CpuFreqPlugin
 
 NAME = "cpu-freq"
 MODULE = "userspace.boardctl.plugins.cpu_freq"
+REAL_PUT = cpu_freq_mod._put
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PSTATE = "sys/devices/system/cpu/intel_pstate"
 POLICIES = "sys/devices/system/cpu/cpufreq"
@@ -22,6 +24,26 @@ def put(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(f"{text}\n")
+
+
+def read_int(path):
+    with open(path) as f:
+        return int(f.read())
+
+
+def kernel_pair(real):
+    """cpufreq and intel_pstate refuse a min above max and a max below min; this fake does the same."""
+    def put(path, text):
+        name = os.path.basename(path)
+        if "max" in name or "min" in name:
+            low = "min" in name
+            partner = name.replace("min", "max") if low else name.replace("max", "min")
+            other = read_int(os.path.join(os.path.dirname(path), partner))
+            new = int(text)
+            if (low and new > other) or (not low and new < other):
+                raise OSError(22, "EINVAL: min and max cross")
+        real(path, text)
+    return put
 
 
 def make_tree(root):
@@ -52,6 +74,20 @@ def scaling(root, n, kind):
 def saved(root):
     with open(os.path.join(root, SAVED)) as f:
         return json.load(f)
+
+
+def set_start(root, values):
+    """Overwrite the tree with (pstate max, pstate min, policy0 max MHz, policy0 min MHz)."""
+    pmax, pmin, smax, smin = values
+    put(os.path.join(root, PSTATE, "max_perf_pct"), pmax)
+    put(os.path.join(root, PSTATE, "min_perf_pct"), pmin)
+    put(os.path.join(root, POLICIES, "policy0", "scaling_max_freq"), smax * 1000)
+    put(os.path.join(root, POLICIES, "policy0", "scaling_min_freq"), smin * 1000)
+
+
+def hardware(root):
+    return (pstate(root, "max_perf_pct"), pstate(root, "min_perf_pct"),
+            scaling(root, 0, "max") // 1000, scaling(root, 0, "min") // 1000)
 
 
 def fake(root):
@@ -144,18 +180,39 @@ class CpuFreqTests(unittest.TestCase):
         p.write("policy0_max_mhz", 3000)
         self.assertEqual(scaling(self.root, 0, "max"), 3000000)
 
-    def test_min_never_above_max_for_pstate_and_policy(self):
-        p = fake(self.root)
-        p.write("max_perf_pct", 50)
-        with self.assertRaisesRegex(RuntimeError, "would cross min_perf_pct"):
-            p.write("max_perf_pct", 10)  # min is 14
-        with self.assertRaisesRegex(RuntimeError, "would cross max_perf_pct"):
-            p.write("min_perf_pct", 60)  # max is 50
-        p.write("min_perf_pct", 50)  # equal is allowed
+    def test_pair_write_moves_partner_instead_of_refusing(self):
+        p = fake(self.root)  # pstate 100/14, policy0 800-5500
+        p.write("max_perf_pct", 10)  # below min 14: min moves to 10 first
+        self.assertEqual((pstate(self.root, "max_perf_pct"), pstate(self.root, "min_perf_pct")), (10, 10))
+        p.write("min_perf_pct", 60)  # above max 10: max moves to 60 first
+        self.assertEqual((pstate(self.root, "max_perf_pct"), pstate(self.root, "min_perf_pct")), (60, 60))
         p.write("policy0_max_mhz", 1500)
-        with self.assertRaisesRegex(RuntimeError, "would cross policy0_max_mhz"):
-            p.write("policy0_min_mhz", 2000)
-        p.write("policy0_max_mhz", 800)  # equal to the min is allowed
+        p.write("policy0_min_mhz", 2000)  # above max 1500: max moves to 2000 first
+        self.assertEqual((scaling(self.root, 0, "max"), scaling(self.root, 0, "min")), (2000000, 2000000))
+
+    def test_pair_lowered_and_raised_from_either_start_ends_on_hardware(self):
+        patch = mock.patch(f"{MODULE}._put", side_effect=kernel_pair(REAL_PUT))
+        patch.start()
+        self.addCleanup(patch.stop)
+        keys = ["cpu-freq/max_perf_pct", "cpu-freq/min_perf_pct",
+                "cpu-freq/policy0_max_mhz", "cpu-freq/policy0_min_mhz"]
+        # start and target, each (pstate max, pstate min, policy0 max MHz, policy0 min MHz)
+        cases = [((100, 14, 4000, 3000), (10, 5, 1500, 1000)),  # lower both: max goes first and crosses min
+                 ((10, 5, 1500, 1000), (90, 80, 4000, 3000))]  # raise both
+        for start, target in cases:
+            with self.subTest(start=start, target=target):
+                tmp = tempfile.mkdtemp(prefix="cpufreq-pair")
+                self.addCleanup(shutil.rmtree, tmp, True)
+                root = make_tree(tmp)
+                set_start(root, start)
+                core = Core(write_config(tmp, keys, dict(zip(keys, target))))
+                core.plugins[NAME] = fake(root)
+                core.plugin_enable(NAME, True, "test")
+                core.tick()
+                self.assertEqual(core.status()["plugins"][NAME]["state"], "running")
+                self.assertEqual(hardware(root), target)
+                core.shutdown()
+                self.assertEqual(hardware(root), start)
 
     def test_write_bounds_are_enforced(self):
         p = fake(self.root)

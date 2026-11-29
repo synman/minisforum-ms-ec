@@ -16,7 +16,7 @@ SAVED = "run/boardctl/cpu-power-saved.json"
 MIN_W, MAX_W = 15, 125
 LIMIT = {"pl1_w": "constraint_0_power_limit_uw", "pl2_w": "constraint_1_power_limit_uw"}
 WINDOW = {"pl1_window_s": "constraint_0_time_window_us", "pl2_window_s": "constraint_1_time_window_us"}
-ACTUATORS = [Actuator(aid, "W", MIN_W, MAX_W, "handback") for aid in LIMIT]
+ACTUATORS = [Actuator(aid, "W", MIN_W, MAX_W, "handback", untargeted="hold") for aid in LIMIT]
 
 
 def _service_active(unit):
@@ -97,25 +97,30 @@ class CpuPowerPlugin(Plugin):
     def write(self, aid, value):
         if not MIN_W <= value <= MAX_W:
             raise RuntimeError(f"{value} W is outside {MIN_W}-{MAX_W} for {aid}")
-        pl1, pl2 = self._watts("pl1_w"), self._watts("pl2_w")
-        if pl1 is None or pl2 is None:
-            raise RuntimeError("cannot read PL1 and PL2; refusing to write")
-        if aid == "pl1_w" and value > pl2:
-            raise RuntimeError(f"PL1 {value} W is above the current PL2 {pl2} W")
-        if aid == "pl2_w" and value < pl1:
-            raise RuntimeError(f"PL2 {value} W is below the current PL1 {pl1} W")
+        self._ordered(aid, value)
+
+    def _set(self, aid, value):
         _put(self._limit_path(aid), str(value * 1_000_000))
         back = self._watts(aid)
         if back is None or abs(back - value) > 1:
             raise RuntimeError(f"{aid} reads back {back} W after writing {value} W")
 
+    def _ordered(self, aid, value):
+        """Write aid. When value would cross the partner's current watts, first move the partner to value,
+        so PL1 and PL2 lowered or raised in either order never fault."""
+        pl1, pl2 = self._watts("pl1_w"), self._watts("pl2_w")
+        if pl1 is None or pl2 is None:
+            raise RuntimeError("cannot read PL1 and PL2; refusing to write")
+        if aid == "pl1_w" and value > pl2:
+            self._set("pl2_w", value)
+        if aid == "pl2_w" and value < pl1:
+            self._set("pl1_w", value)
+        self._set(aid, value)
+
     def release(self, aid):
         if aid not in self._prior:
             raise RuntimeError(f"no saved prior value for {aid}")
-        prior = self._prior[aid]
-        _put(self._limit_path(aid), str(prior * 1_000_000))  # restores the saved pair; no order check here
-        if self._watts(aid) != prior:
-            raise RuntimeError(f"{aid} did not restore to {prior} W")
+        self._ordered(aid, self._prior[aid])
         saved = self._load()
         saved.pop(aid, None)
         self._store(saved)

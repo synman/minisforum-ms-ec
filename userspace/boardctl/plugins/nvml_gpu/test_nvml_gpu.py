@@ -1,0 +1,248 @@
+"""nvml_gpu tests: a fake NVML only; no libnvidia-ml and no systemd."""
+import json
+import os
+import random
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+from userspace.boardctl.core import Core
+from userspace.boardctl.plugins.nvml_gpu import NvmlGpuPlugin
+
+PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+BLACKWELL = "GPU-3e3d4d5f-96df-5440-d10d-92e8d160445c"
+ADA = "GPU-f7d122fd-87e6-685d-cc1a-0bea2b70b169"
+PREFIX = "nvml-gpu/"
+KEYS = ["power_limit_w", "locked_gfx_max_mhz", "gfx_offset_mhz", "mem_offset_mhz"]
+MANAGED = [PREFIX + p + k for p in ("blackwell_", "ada_") for k in KEYS]
+# Bounds the fake NVML states; the fuzz checks every journaled write against these.
+BOUNDS = {"blackwell_power_limit_w": (60, 100), "ada_power_limit_w": (30, 70),
+          "blackwell_locked_gfx_max_mhz": (210, 3000), "ada_locked_gfx_max_mhz": (210, 3000),
+          "blackwell_gfx_offset_mhz": (-300, 200), "ada_gfx_offset_mhz": (-300, 200),
+          "blackwell_mem_offset_mhz": (-500, 1000), "ada_mem_offset_mhz": (-500, 1000)}
+OFFSET = {"GpcClk": "gpc", "MemClk": "mem_off"}
+
+
+def card(power, bounds):
+    return {"power": power, "bounds": bounds, "draw": 180000, "gfx": 1500, "mem": 6001,
+            "mem_clocks": [405, 6001], "gfx_clocks": [210, 1500, 3000], "locked": None,
+            "gpc": 0, "gpc_bounds": (-300, 200), "mem_off": 0, "mem_off_bounds": (-500, 1000)}
+
+
+def fake_cards():
+    return {BLACKWELL: card(100, (60, 100)), ADA: card(70, (30, 70))}
+
+
+class FakeNvml:
+    """Stands in for the NVML wrapper: per-card state, a log of calls, a skewed power readback,
+    and missing offset-bounds functions."""
+
+    def __init__(self, cards, skew=0, missing=(), offset_skew=0):
+        self.cards, self.skew, self.missing, self.calls = cards, skew, set(missing), []
+        self.offset_skew = offset_skew  # the live card reads an offset back a little off what was set
+
+    def power_limit_bounds_w(self, uuid):
+        return self.cards[uuid]["bounds"]
+
+    def power_limit_w(self, uuid):
+        return self.cards[uuid]["power"]
+
+    def set_power_limit_w(self, uuid, watts):
+        self.calls.append(("power", uuid, watts))
+        self.cards[uuid]["power"] = watts + self.skew
+
+    def power_draw_w(self, uuid):
+        return self.cards[uuid]["draw"] / 1000
+
+    def clock_mhz(self, uuid, kind):
+        return self.cards[uuid]["gfx" if kind == 0 else "mem"]
+
+    def supported_clocks(self, uuid, fn, *args):
+        c = self.cards[uuid]
+        return c["mem_clocks"] if fn == "nvmlDeviceGetSupportedMemoryClocks" else c["gfx_clocks"]
+
+    def set_locked_clocks(self, uuid, lo, hi):
+        self.calls.append(("lock", uuid, lo, hi))
+        self.cards[uuid]["locked"] = (lo, hi)
+
+    def reset_locked_clocks(self, uuid):
+        self.calls.append(("reset", uuid))
+        self.cards[uuid]["locked"] = None
+
+    def vf_offset(self, uuid, domain):
+        return self.cards[uuid][OFFSET[domain]]
+
+    def vf_offset_bounds(self, uuid, domain):
+        if domain in self.missing:
+            raise AttributeError(f"nvmlDeviceGet{domain}MinMaxVfOffset")
+        return self.cards[uuid][OFFSET[domain] + "_bounds"]
+
+    def set_vf_offset(self, uuid, domain, mhz):
+        self.calls.append(("offset", uuid, domain, mhz))
+        self.cards[uuid][OFFSET[domain]] = mhz + self.offset_skew
+
+
+def private_plugins(parent, name):
+    """A plugins_dir holding a copy of only the named plugin directory, never the real one."""
+    dest = os.path.join(parent, "plugins")
+    shutil.copytree(os.path.join(PLUGINS_DIR, name), os.path.join(dest, name),
+                    ignore=shutil.ignore_patterns("test_*.py", "__pycache__"))
+    return dest
+
+
+def write_config(tmp, manage, targets=None):
+    doc = {"plugins_dir": private_plugins(tmp, "nvml_gpu"), "journal": os.path.join(tmp, "journal.jsonl"),
+           "manage": manage, "targets": targets or {}}
+    path = os.path.join(tmp, "config.json")
+    with open(path, "w") as f:
+        json.dump(doc, f)
+    return path
+
+
+def journal_writes(tmp):
+    with open(os.path.join(tmp, "journal.jsonl")) as f:
+        entries = [json.loads(line) for line in f]
+    return [e for e in entries if e["event"] == "write" and e["reason"] == "ok"]
+
+
+class NvmlGpuTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="nvmlgpu")
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def plugin(self, fake, active=()):
+        return NvmlGpuPlugin(nvml=fake, service_active=lambda unit: unit in active, root=self.root)
+
+    def saved(self):
+        with open(os.path.join(self.root, "run", "boardctl", "nvml-gpu-saved.json")) as f:
+            return json.load(f)
+
+    def test_bounds_come_from_nvml_not_constants(self):
+        fake = FakeNvml({BLACKWELL: card(90, (55, 95)), ADA: card(40, (25, 65))})
+        acts = {a.id: (a.min, a.max) for a in self.plugin(fake).actuators()}
+        self.assertEqual(acts["blackwell_power_limit_w"], (55, 95))
+        self.assertEqual(acts["ada_power_limit_w"], (25, 65))
+        self.assertEqual(acts["blackwell_locked_gfx_max_mhz"], (210, 3000))
+        self.assertEqual(acts["ada_gfx_offset_mhz"], (-300, 200))
+        self.assertEqual(acts["blackwell_mem_offset_mhz"], (-500, 1000))
+
+    def test_floor_is_hardware_minimum_and_none_when_unreadable(self):
+        plugin = self.plugin(FakeNvml(fake_cards()))
+        self.assertEqual(plugin.floor("ada_power_limit_w", {"nvml-gpu/ada_power_limit_w": 70}), 30)
+        self.assertIsNone(plugin.floor("ada_power_limit_w", {"nvml-gpu/ada_power_limit_w": None}))
+        self.assertIsNone(plugin.floor("ada_power_limit_w", {}))
+        gone = self.plugin(FakeNvml(fake_cards(), missing=("GpcClk",)))
+        self.assertIsNone(gone.floor("ada_gfx_offset_mhz", {"nvml-gpu/ada_gfx_offset_mhz": 0}))
+
+    def test_offset_not_listed_when_bounds_function_missing(self):
+        keys = {a.id for a in self.plugin(FakeNvml(fake_cards(), missing=("GpcClk",))).actuators()}
+        self.assertNotIn("blackwell_gfx_offset_mhz", keys)
+        self.assertIn("blackwell_mem_offset_mhz", keys)
+
+    def test_claim_saves_prior_and_release_restores(self):
+        fake = FakeNvml(fake_cards())
+        plugin = self.plugin(fake)
+        plugin.claim("blackwell_power_limit_w")
+        self.assertEqual(self.saved(), {"blackwell_power_limit_w": 100})
+        plugin.write("blackwell_power_limit_w", 75)
+        self.assertEqual(fake.cards[BLACKWELL]["power"], 75)
+        plugin.release("blackwell_power_limit_w")
+        self.assertEqual(fake.cards[BLACKWELL]["power"], 100)
+        self.assertEqual(self.saved(), {})
+
+    def test_write_readback_mismatch_raises(self):
+        plugin = self.plugin(FakeNvml(fake_cards(), skew=-2))
+        with self.assertRaisesRegex(RuntimeError, "read back 73"):
+            plugin.write("blackwell_power_limit_w", 75)
+
+    def test_locked_clock_min_is_lowest_supported_and_release_resets(self):
+        fake = FakeNvml(fake_cards())
+        plugin = self.plugin(fake)
+        plugin.claim("ada_locked_gfx_max_mhz")
+        plugin.write("ada_locked_gfx_max_mhz", 1500)
+        self.assertEqual(fake.calls[-1], ("lock", ADA, 210, 1500))
+        plugin.release("ada_locked_gfx_max_mhz")
+        self.assertEqual(fake.calls[-1], ("reset", ADA))
+
+    def test_offset_readback_tolerance_is_10_mhz(self):
+        self.plugin(FakeNvml(fake_cards(), offset_skew=-8)).write("blackwell_mem_offset_mhz", 500)  # reads 492: ok
+        with self.assertRaisesRegex(RuntimeError, "read back 489"):
+            self.plugin(FakeNvml(fake_cards(), offset_skew=-11)).write("blackwell_mem_offset_mhz", 500)
+
+    def test_claim_keeps_prior_across_a_restart(self):
+        fake = FakeNvml(fake_cards())
+        self.plugin(fake).claim("blackwell_power_limit_w")  # prior 100
+        self.plugin(fake).write("blackwell_power_limit_w", 75)
+        restarted = self.plugin(fake)
+        restarted.claim("blackwell_power_limit_w")  # must keep 100, not save 75
+        restarted.release("blackwell_power_limit_w")
+        self.assertEqual(fake.cards[BLACKWELL]["power"], 100)
+
+    def test_locked_reading_is_last_write_else_unlocked_max(self):
+        plugin = self.plugin(FakeNvml(fake_cards()))  # the card's graphics clock is 1500; the max is 3000
+        self.assertEqual(plugin.read()["ada_locked_gfx_max_mhz"], 3000)
+        plugin.claim("ada_locked_gfx_max_mhz")
+        plugin.write("ada_locked_gfx_max_mhz", 1500)
+        self.assertEqual(plugin.read()["ada_locked_gfx_max_mhz"], 1500)
+        plugin.release("ada_locked_gfx_max_mhz")
+        self.assertEqual(plugin.read()["ada_locked_gfx_max_mhz"], 3000)
+
+    def test_untargeted_locked_clock_holds_the_unlocked_max(self):
+        fake = FakeNvml(fake_cards())
+        core = Core(write_config(self.root, ["nvml-gpu/ada_locked_gfx_max_mhz"]))
+        core.plugins["nvml-gpu"] = self.plugin(fake)
+        core.plugin_enable("nvml-gpu", True, "test")
+        core.tick()
+        self.assertEqual(fake.calls, [("lock", ADA, 210, 3000)])  # never locked at the idle clock
+
+    def test_claim_refused_while_powerguard_active(self):
+        plugin = self.plugin(FakeNvml(fake_cards()), active=("ultra-powerguard.service",))
+        with self.assertRaisesRegex(RuntimeError, "ultra-powerguard.service"):
+            plugin.claim("ada_power_limit_w")
+        plugin.claim("ada_gfx_offset_mhz")  # no owning service
+
+    def test_missing_library_reads_none_without_raising(self):
+        with mock.patch("ctypes.CDLL", side_effect=OSError("libnvidia-ml.so.1: cannot open")):
+            plugin = NvmlGpuPlugin(root=self.root)
+            values = plugin.read()
+            acts = plugin.actuators()
+        self.assertTrue(values and all(v is None for v in values.values()))
+        self.assertEqual(acts, [])
+
+    def test_core_run_lists_floors_and_claims_nothing(self):
+        fake = FakeNvml(fake_cards())
+        core = Core(write_config(self.root, []))
+        core.plugins["nvml-gpu"] = self.plugin(fake)
+        core.plugin_enable("nvml-gpu", True, "test")
+        core.tick()
+        listed = core.listing()["actuators"]
+        self.assertEqual(listed["nvml-gpu/ada_power_limit_w"]["floor"], 30)
+        self.assertEqual(listed["nvml-gpu/blackwell_locked_gfx_max_mhz"]["floor"], 210)
+        self.assertEqual(core.status()["claims"], {})
+        self.assertEqual(fake.calls, [])
+
+    def test_core_writes_stay_inside_nvml_bounds(self):
+        writes = 0
+        for seed in range(100):
+            rng = random.Random(seed)
+            tmp = os.path.join(self.root, f"seed{seed}")
+            fake = FakeNvml(fake_cards())
+            targets = {key: rng.randint(-2000, 5000) for key in MANAGED}
+            core = Core(write_config(tmp, MANAGED, targets))
+            core.plugins["nvml-gpu"] = NvmlGpuPlugin(nvml=fake, service_active=lambda unit: False, root=tmp)
+            core.plugin_enable("nvml-gpu", True, "fuzz")
+            for _ in range(6):
+                core.tick()
+            self.assertEqual(len(core.claims), len(MANAGED))
+            core.shutdown()
+            self.assertEqual(fake.cards[BLACKWELL]["power"], 100)  # release wrote the prior limit back
+            for entry in journal_writes(tmp):
+                lo, hi = BOUNDS[entry["key"].split("/", 1)[1]]
+                self.assertTrue(lo <= entry["new"] <= hi, entry)
+                writes += 1
+        self.assertGreater(writes, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -102,14 +102,14 @@ class CpuFreqPlugin(Plugin):
         return out
 
     def actuators(self):
-        table = [Actuator("max_perf_pct", "pct", 1, 100, "handback"),
-                 Actuator("min_perf_pct", "pct", 1, 100, "handback"),
-                 Actuator("no_turbo", "flag", 0, 1, "handback")]
+        table = [Actuator("max_perf_pct", "pct", 1, 100, "handback", untargeted="hold"),
+                 Actuator("min_perf_pct", "pct", 1, 100, "handback", untargeted="hold"),
+                 Actuator("no_turbo", "flag", 0, 1, "handback", untargeted="hold")]
         for n in self._policies():
             bounds = self._policy_bounds(n)
             if bounds is None:
                 continue
-            table += [Actuator(f"policy{n}_{kind}_mhz", "MHz", bounds[0], bounds[1], "handback")
+            table += [Actuator(f"policy{n}_{kind}_mhz", "MHz", bounds[0], bounds[1], "handback", untargeted="hold")
                       for kind in ("max", "min")]
         return table
 
@@ -150,27 +150,31 @@ class CpuFreqPlugin(Plugin):
             raise RuntimeError(f"cannot read the bounds of {aid}")
         if not bounds[0] <= value <= bounds[1]:
             raise RuntimeError(f"{value} is outside {bounds[0]}-{bounds[1]} for {aid}")
-        partner, is_low = _partner(aid)
-        if partner is not None:
-            other = self._get(partner)
-            if other is None:
-                raise RuntimeError(f"cannot read {partner}; refusing to write {aid}")
-            if (is_low and value > other) or (not is_low and value < other):
-                raise RuntimeError(f"{aid} {value} would cross {partner} {other}")
+        self._ordered(aid, value)
+
+    def _set(self, aid, value):
         path, per_unit = self._file(aid)
         _put(path, str(value * per_unit))
         back = self._get(aid)
         if back is None or abs(back - value) > 1:
             raise RuntimeError(f"{aid} reads back {back} after writing {value}")
 
+    def _ordered(self, aid, value):
+        """Write aid. When value would cross its partner's current value, first move the partner to value,
+        so a pair lowered or raised in either order never faults."""
+        partner, is_low = _partner(aid)
+        if partner is not None:
+            other = self._get(partner)
+            if other is None:
+                raise RuntimeError(f"cannot read {partner}; refusing to write {aid}")
+            if (is_low and value > other) or (not is_low and value < other):
+                self._set(partner, value)
+        self._set(aid, value)
+
     def release(self, aid):
         if aid not in self._prior:
             raise RuntimeError(f"no saved prior value for {aid}")
-        prior = self._prior[aid]
-        path, per_unit = self._file(aid)
-        _put(path, str(prior * per_unit))
-        if self._get(aid) != prior:
-            raise RuntimeError(f"{aid} did not restore to {prior}")
+        self._ordered(aid, self._prior[aid])
         saved = self._load()
         saved.pop(aid, None)
         self._store(saved)

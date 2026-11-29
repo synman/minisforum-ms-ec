@@ -1,0 +1,248 @@
+"""boardctl nvml_gpu plugin: the RTX cards' power limit, locked graphics clock and clock offsets through NVML (ctypes, no pynvml).
+
+Per card (prefix blackwell_ or ada_): power_limit_w, locked_gfx_max_mhz, gfx_offset_mhz, mem_offset_mhz.
+Each actuator is listed only when NVML states its bounds, and its floor is that minimum. power_limit_w is owned by
+ultra-powerguard.service, so claim refuses while it runs. NVML has no getter for a locked clock, so
+locked_gfx_max_mhz reads the current graphics clock, and release resets the lock. Saved prior values live in
+memory and in run/boardctl/nvml-gpu-saved.json under root.
+"""
+import ctypes
+import json
+import os
+import subprocess
+
+from userspace.boardctl.plugin import Actuator, Plugin
+
+CARDS = {"blackwell_": "GPU-3e3d4d5f-96df-5440-d10d-92e8d160445c",
+         "ada_": "GPU-f7d122fd-87e6-685d-cc1a-0bea2b70b169"}
+# kind: (unit, owning service or None)
+KINDS = {"power_limit_w": ("W", "ultra-powerguard.service"), "locked_gfx_max_mhz": ("MHz", None),
+         "gfx_offset_mhz": ("MHz", None), "mem_offset_mhz": ("MHz", None)}
+OFFSET_DOMAIN = {"gfx_offset_mhz": "GpcClk", "mem_offset_mhz": "MemClk"}
+CLOCK_GRAPHICS, CLOCK_MEM = 0, 2
+CLOCK_LIST_MAX = 512
+POWER_STEP_W = 1
+OFFSET_STEP_MHZ = 10  # the live card does not round-trip an offset exactly (3599 reads back 3598)
+SAVED = os.path.join("run", "boardctl", "nvml-gpu-saved.json")
+
+
+def _split(aid):
+    for prefix, uuid in CARDS.items():
+        if aid.startswith(prefix):
+            return uuid, aid[len(prefix):]
+    raise KeyError(f"no nvml_gpu card for {aid}")
+
+
+def _try(fn, *args):
+    try:
+        return fn(*args)
+    except Exception:
+        return None
+
+
+def _service_active(unit):
+    return subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+
+
+class _CtypesNvml:
+    """NVML over ctypes. The library loads on first use, so importing this module never fails.
+    Every call raises RuntimeError on a nonzero return code."""
+
+    def __init__(self):
+        self._lib = None
+
+    def _library(self):
+        if self._lib is None:
+            lib = ctypes.CDLL("libnvidia-ml.so.1")
+            rc = lib.nvmlInit_v2()
+            if rc != 0:
+                raise OSError(f"nvmlInit_v2 rc={rc}")
+            self._lib = lib
+        return self._lib
+
+    def _call(self, fn, *args):
+        rc = getattr(self._library(), fn)(*args)
+        if rc != 0:
+            raise RuntimeError(f"{fn} rc={rc}")
+
+    def _handle(self, uuid):
+        handle = ctypes.c_void_p()
+        self._call("nvmlDeviceGetHandleByUUID", uuid.encode(), ctypes.byref(handle))
+        return handle
+
+    def _out(self, fn, uuid, ctype, *args):
+        value = ctype()
+        self._call(fn, self._handle(uuid), *args, ctypes.byref(value))
+        return value.value
+
+    def _pair(self, fn, uuid, ctype):
+        lo, hi = ctype(), ctype()
+        self._call(fn, self._handle(uuid), ctypes.byref(lo), ctypes.byref(hi))
+        return lo.value, hi.value
+
+    def power_limit_bounds_w(self, uuid):
+        lo, hi = self._pair("nvmlDeviceGetPowerManagementLimitConstraints", uuid, ctypes.c_uint)
+        return lo // 1000, hi // 1000
+
+    def power_limit_w(self, uuid):
+        return self._out("nvmlDeviceGetPowerManagementLimit", uuid, ctypes.c_uint) // 1000
+
+    def set_power_limit_w(self, uuid, watts):
+        self._call("nvmlDeviceSetPowerManagementLimit", self._handle(uuid), ctypes.c_uint(watts * 1000))
+
+    def power_draw_w(self, uuid):
+        return self._out("nvmlDeviceGetPowerUsage", uuid, ctypes.c_uint) / 1000
+
+    def clock_mhz(self, uuid, kind):
+        return self._out("nvmlDeviceGetClockInfo", uuid, ctypes.c_uint, ctypes.c_uint(kind))
+
+    def supported_clocks(self, uuid, fn, *args):
+        count = ctypes.c_uint(CLOCK_LIST_MAX)
+        clocks = (ctypes.c_uint * CLOCK_LIST_MAX)()
+        self._call(fn, self._handle(uuid), *args, ctypes.byref(count), clocks)
+        return list(clocks[:count.value])
+
+    def set_locked_clocks(self, uuid, lo, hi):
+        self._call("nvmlDeviceSetGpuLockedClocks", self._handle(uuid), ctypes.c_uint(lo), ctypes.c_uint(hi))
+
+    def reset_locked_clocks(self, uuid):
+        self._call("nvmlDeviceResetGpuLockedClocks", self._handle(uuid))
+
+    def vf_offset(self, uuid, domain):
+        return self._out(f"nvmlDeviceGet{domain}VfOffset", uuid, ctypes.c_int)
+
+    def vf_offset_bounds(self, uuid, domain):
+        return self._pair(f"nvmlDeviceGet{domain}MinMaxVfOffset", uuid, ctypes.c_int)
+
+    def set_vf_offset(self, uuid, domain, mhz):
+        self._call(f"nvmlDeviceSet{domain}VfOffset", self._handle(uuid), ctypes.c_int(mhz))
+
+
+class NvmlGpuPlugin(Plugin):
+    name = "nvml-gpu"
+    default_enabled = False
+
+    def __init__(self, nvml=None, service_active=_service_active, root="/"):
+        self._nvml = nvml
+        self._service_active = service_active
+        self._root = root
+        self._saved = {}  # prior values, by actuator id: the saved file's content while claimed
+        self._locked = {}  # the last locked_gfx_max_mhz this plugin wrote, by actuator id
+
+    def _api(self):
+        if self._nvml is None:
+            self._nvml = _CtypesNvml()
+        return self._nvml
+
+    def _ask(self, method, *args):
+        return _try(lambda: getattr(self._api(), method)(*args))
+
+    def _limits(self, aid):
+        """(min, max) that NVML states for aid, read now."""
+        uuid, kind = _split(aid)
+        api = self._api()
+        if kind == "power_limit_w":
+            return api.power_limit_bounds_w(uuid)
+        if kind == "locked_gfx_max_mhz":
+            mem = max(api.supported_clocks(uuid, "nvmlDeviceGetSupportedMemoryClocks"))
+            gfx = api.supported_clocks(uuid, "nvmlDeviceGetSupportedGraphicsClocks", mem)
+            return min(gfx), max(gfx)
+        return api.vf_offset_bounds(uuid, OFFSET_DOMAIN[kind])
+
+    def _current(self, aid):
+        uuid, kind = _split(aid)
+        api = self._api()
+        if kind == "power_limit_w":
+            return api.power_limit_w(uuid)
+        if kind == "locked_gfx_max_mhz":  # NVML has no lock getter: the last lock written, else the unlocked max
+            return self._locked.get(aid, self._limits(aid)[1])
+        return api.vf_offset(uuid, OFFSET_DOMAIN[kind])
+
+    def actuators(self):
+        out = []
+        for prefix in CARDS:
+            for kind, (unit, _owner) in KINDS.items():
+                aid = prefix + kind
+                bounds = _try(self._limits, aid)
+                if bounds is not None:
+                    out.append(Actuator(aid, unit, bounds[0], bounds[1], "handback", untargeted="hold"))
+        return out
+
+    def read(self):
+        out = {}
+        for prefix, uuid in CARDS.items():
+            out[prefix + "power_draw_w"] = self._ask("power_draw_w", uuid)
+            out[prefix + "gfx_clock_mhz"] = self._ask("clock_mhz", uuid, CLOCK_GRAPHICS)
+            out[prefix + "mem_clock_mhz"] = self._ask("clock_mhz", uuid, CLOCK_MEM)
+            for kind in KINDS:
+                out[prefix + kind] = _try(self._current, prefix + kind)
+        return out
+
+    def floor(self, aid, readings):
+        if readings.get(f"{self.name}/{aid}") is None:
+            return None
+        bounds = _try(self._limits, aid)
+        return None if bounds is None else bounds[0]
+
+    def claim(self, aid):
+        owner = KINDS[_split(aid)[1]][1]
+        if owner and self._service_active(owner):
+            raise RuntimeError(f"{owner} is active and owns {aid}; stop it before boardctl claims {aid}")
+        saved = self._load()  # a value left by an earlier run is the true prior owner's value: keep it
+        if aid not in saved:
+            prior = self._current(aid)
+            if prior is None:
+                raise RuntimeError(f"cannot read the current value of {aid}")
+            saved[aid] = prior
+        self._saved = saved
+        self._store(saved)
+
+    def write(self, aid, value):
+        uuid, kind = _split(aid)
+        api = self._api()
+        if kind == "locked_gfx_max_mhz":
+            api.set_locked_clocks(uuid, self._limits(aid)[0], value)
+            self._locked[aid] = value
+            return
+        if kind == "power_limit_w":
+            api.set_power_limit_w(uuid, value)
+            got, step = api.power_limit_w(uuid), POWER_STEP_W
+        else:
+            domain = OFFSET_DOMAIN[kind]
+            api.set_vf_offset(uuid, domain, value)
+            got, step = api.vf_offset(uuid, domain), OFFSET_STEP_MHZ
+        if abs(got - value) > step:
+            raise RuntimeError(f"{aid} read back {got} after writing {value}")
+
+    def release(self, aid):
+        uuid, kind = _split(aid)
+        if kind == "locked_gfx_max_mhz":
+            self._api().reset_locked_clocks(uuid)
+            self._locked.pop(aid, None)
+        else:
+            if aid not in self._saved:
+                raise RuntimeError(f"no saved value for {aid}")
+            self.write(aid, self._saved[aid])
+        self._saved.pop(aid, None)
+        self._store(self._saved)
+
+    def _path(self):
+        return os.path.join(self._root, SAVED)
+
+    def _load(self):
+        try:
+            with open(self._path()) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {}
+
+    def _store(self, saved):
+        path = self._path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(saved, f, sort_keys=True)
+        os.replace(tmp, path)
+
+
+PLUGIN = NvmlGpuPlugin()

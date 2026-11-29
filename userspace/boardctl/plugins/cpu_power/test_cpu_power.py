@@ -8,10 +8,12 @@ import unittest
 from unittest import mock
 
 from userspace.boardctl.core import Core
+from userspace.boardctl.plugins import cpu_power as cpu_power_mod
 from userspace.boardctl.plugins.cpu_power import OWNER, CpuPowerPlugin
 
 NAME = "cpu-power"
 MODULE = "userspace.boardctl.plugins.cpu_power"
+REAL_PUT = cpu_power_mod._put
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 RAPL = "sys/class/powercap/intel-rapl:0"
 SAVED = "run/boardctl/cpu-power-saved.json"
@@ -28,6 +30,25 @@ def make_tree(root, pl1=90, pl2=110, rapl_max=55):
         with open(os.path.join(rapl, name), "w") as f:
             f.write(f"{value}\n")
     return root
+
+
+def kernel_pair(real):
+    """RAPL has no order check of its own; this fake refuses PL1 above PL2 and PL2 below PL1, as the pair requires."""
+    def put(path, text):
+        name = os.path.basename(path)
+        if name in ("constraint_0_power_limit_uw", "constraint_1_power_limit_uw"):
+            pl1 = read_w(os.path.join(os.path.dirname(path), "constraint_0_power_limit_uw"))
+            pl2 = read_w(os.path.join(os.path.dirname(path), "constraint_1_power_limit_uw"))
+            new = int(text) // 1_000_000
+            if (name.startswith("constraint_0") and new > pl2) or (name.startswith("constraint_1") and new < pl1):
+                raise OSError(22, "EINVAL: PL1 and PL2 cross")
+        real(path, text)
+    return put
+
+
+def read_w(path):
+    with open(path) as f:
+        return int(f.read()) // 1_000_000
 
 
 def limit(root, aid):
@@ -123,15 +144,33 @@ class CpuPowerTests(unittest.TestCase):
         p.write("pl1_w", 60)
         self.assertEqual(limit(self.root, "pl1_w"), 60)
 
-    def test_pl1_never_above_pl2(self):
+    def test_pair_write_moves_partner_instead_of_refusing(self):
         p = fake(self.root)  # PL1 90, PL2 110
-        with self.assertRaisesRegex(RuntimeError, "above the current PL2"):
-            p.write("pl1_w", 120)
-        with self.assertRaisesRegex(RuntimeError, "below the current PL1"):
-            p.write("pl2_w", 80)
-        p.write("pl1_w", 110)
-        p.write("pl2_w", 110)  # equal is allowed
-        self.assertEqual((limit(self.root, "pl1_w"), limit(self.root, "pl2_w")), (110, 110))
+        p.write("pl1_w", 120)  # above PL2: PL2 moves to 120 first
+        self.assertEqual((limit(self.root, "pl1_w"), limit(self.root, "pl2_w")), (120, 120))
+        p.write("pl2_w", 80)  # below PL1 120: PL1 moves to 80 first
+        self.assertEqual((limit(self.root, "pl1_w"), limit(self.root, "pl2_w")), (80, 80))
+
+    def test_pair_lowered_and_raised_from_either_start_ends_on_hardware(self):
+        patch = mock.patch(f"{MODULE}._put", side_effect=kernel_pair(REAL_PUT))
+        patch.start()
+        self.addCleanup(patch.stop)
+        keys = ["cpu-power/pl1_w", "cpu-power/pl2_w"]
+        cases = [((40, 60), (100, 120)),  # raise both: PL1 goes first and crosses PL2
+                 ((100, 120), (40, 60))]  # lower both
+        for start, target in cases:
+            with self.subTest(start=start, target=target):
+                tmp = tempfile.mkdtemp(prefix="cpupower-pair")
+                self.addCleanup(shutil.rmtree, tmp, True)
+                root = make_tree(tmp, pl1=start[0], pl2=start[1])
+                core = Core(write_config(tmp, keys, {keys[0]: target[0], keys[1]: target[1]}))
+                core.plugins[NAME] = fake(root)
+                core.plugin_enable(NAME, True, "test")
+                core.tick()
+                self.assertEqual(core.status()["plugins"][NAME]["state"], "running")
+                self.assertEqual((limit(root, "pl1_w"), limit(root, "pl2_w")), target)
+                core.shutdown()
+                self.assertEqual((limit(root, "pl1_w"), limit(root, "pl2_w")), start)
 
     def test_write_bounds_and_unreadable_pair_refuse(self):
         p = fake(self.root)

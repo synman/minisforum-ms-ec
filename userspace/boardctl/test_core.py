@@ -132,6 +132,24 @@ def _try_ask(path, req):
         return None
 
 
+HOLD = {"name": "hold", "acts": [["hld", "W", 15, 125, "handback", "hold"]], "sensors": ["load"],
+        "floor_sensor": None, "const": 15}
+
+
+def hold_core(tmp, hw, targets=None):
+    """A Core managing one hold-mode actuator whose hardware reads hw at the claim."""
+    pdir = os.path.join(tmp, "plugins")
+    install(pdir, HOLD)
+    path = os.path.join(tmp, "config.json")
+    put(path, json.dumps({"plugins_dir": pdir, "journal": os.path.join(tmp, "journal.jsonl"),
+                          "socket": os.path.join(tmp, "b.sock"), "tick_s": 0.05, "refresh_s": 5.0,
+                          "manage": ["hold/hld"], "targets": targets or {}}))
+    core = Core(path)
+    core.plugins["hold"].hw["hld"] = hw
+    core.tick()
+    return core
+
+
 class Rig:
     """A temp plugins dir with the fan and gpu fakes, a config file and a Core."""
 
@@ -477,6 +495,35 @@ class BoardctlTests(unittest.TestCase):
         self.assertNotIn("fan/pwm1", rig.core.claims)
         self.assertEqual(rig.fan().hw["pwm1"], 0)
         self.assertEqual(rig.fan().attempts.get("write", 0), 0)
+
+    def test_hold_untargeted_takes_the_reading_at_claim(self):
+        core = hold_core(self.tmp, hw=60)
+        self.assertEqual(core.holds, {"hold/hld": 60})
+        self.assertEqual(core.plugins["hold"].hw["hld"], 60)
+
+    def test_hold_never_drives_below_the_floor(self):
+        core = hold_core(self.tmp, hw=10)  # the reading 10 is below the floor 15
+        self.assertEqual(core.plugins["hold"].hw["hld"], 15)
+
+    def test_hold_yields_to_a_target(self):
+        core = hold_core(self.tmp, hw=60, targets={"hold/hld": 90})
+        self.assertEqual(core.holds, {"hold/hld": 60})
+        self.assertEqual(core.plugins["hold"].hw["hld"], 90)
+
+    def test_hold_returns_to_the_claim_reading_when_a_target_is_removed(self):
+        core = hold_core(self.tmp, hw=60, targets={"hold/hld": 90})
+        path = os.path.join(self.tmp, "config.json")
+        cfg = json.loads(open(path).read())
+        cfg["targets"] = {}
+        put(path, json.dumps(cfg, indent=1))  # a different size, so the reload sees the change
+        core.tick()
+        self.assertEqual(core.plugins["hold"].hw["hld"], 60)  # the claim reading, not the floor 15
+
+    def test_untargeted_fan_still_follows_the_floor(self):
+        rig = Rig(self.tmp, manage=["fan/pwm1"])
+        rig.core.tick()  # hardware reads 0; the fan's floor is 40 from temp_a
+        self.assertEqual(rig.fan().hw["pwm1"], 40)
+        self.assertEqual(rig.core.holds, {})
 
     def test_refresh_rewrites_only_after_refresh_s(self):
         rig = Rig(self.tmp, manage=["fan/pwm1"], refresh_s=5.0)

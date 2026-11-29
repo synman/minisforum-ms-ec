@@ -45,6 +45,7 @@ class Core:
         self._discovered = None
         self.state, self.errors = {}, {}
         self.claims, self.written, self.floors, self.overrides = {}, {}, {}, {}
+        self.holds = {}  # hold-mode actuators: the reading taken at claim time, the request until a target or override
         self.readings = {}
         self.tripped, self.clear_ticks, self.stop = False, 0, False
         self.clock = time.monotonic  # injectable for tests
@@ -220,9 +221,16 @@ class Core:
             return
         if act.safe == "handback" and self._unsafe(key, readings):
             return  # do not take over a key that must hand back this tick
+        held = None
+        if act.untargeted == "hold":  # always kept, so a target removed later falls back to it, never to the floor
+            held = readings.get(key)
+            if held is None:
+                return  # nothing to hold at: do not take the key
         if self._run(name, lambda: self.plugins[name].claim(aid)) is _FAIL:
             return
         self.claims[key] = name
+        if held is not None:
+            self.holds[key] = held
         self._journal("claim", key=key, reason="floor proven", source="core")
 
     def _drive(self, key, readings):
@@ -238,11 +246,21 @@ class Core:
                 return self._release(key, "safe handback")
             target, source = act.max, "safe fallback"
         else:
-            request, source = self.overrides.get(key, (self.cfg["targets"].get(key, floor), "tick"))
+            request, source = self._request(key, floor)
             target = min(max(max(floor, request), act.min), act.max)
         last = self.written.get(key)
         if last is None or last[0] != target or self.clock() - last[1] >= self.cfg["refresh_s"]:
             self._write(key, target, source)
+
+    def _request(self, key, floor):
+        """The requested value and its source: an override, else a target, else a hold, else the floor."""
+        if key in self.overrides:
+            return self.overrides[key]
+        if key in self.cfg["targets"]:
+            return self.cfg["targets"][key], "tick"
+        if key in self.holds:
+            return self.holds[key], "hold"
+        return floor, "tick"
 
     def _release_unrunnable(self):
         managed = set(self.cfg["manage"])
@@ -265,6 +283,7 @@ class Core:
         name, aid = _split(key)
         old = self.written.get(key, (None, 0))[0]
         self.claims.pop(key, None)
+        self.holds.pop(key, None)
         if self._run(name, lambda: self.plugins[name].release(aid)) is not _FAIL:
             self.written.pop(key, None)
             return self._journal("release", key=key, old=old, reason=reason, source="core")
