@@ -47,6 +47,11 @@ class Plugin:
     def release(self, actuator_id):
         pass
 
+    def stop(self):
+        """Called once at daemon shutdown, after every key is released; a plugin with queued work may wait for it here,
+        within its own bound."""
+        pass
+
     def prior(self, actuator_id):
         """The prior a release restores when the plugin keeps one across restarts; None when it keeps none."""
         return None

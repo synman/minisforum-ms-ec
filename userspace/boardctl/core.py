@@ -62,6 +62,7 @@ class Core:
         self.split = {}          # this tick's budget split: the request for each budget key, {} when not managed
         self.group_prior = {}    # budget key -> the reading taken at claim: the prior its release returns to
         self._notes = {}         # standing condition -> the reason last journaled (journaled once per change)
+        self._untaken = {}       # managed key -> why it is not taken, journaled once per change
         self._reloaded = False   # the config changed since the budget confs were last read
         self._frozen = set()     # budget keys whose release failed: the group is frozen until they release
         self._handed_back = False  # a trip released the group; cleared when the group is claimed again
@@ -518,10 +519,17 @@ class Core:
             if held is not None and not act.min <= held <= act.max:
                 held = None  # a reading outside the range is a setting boardctl may not hold at
             if held is None and key not in self.cfg["targets"] and key not in self.overrides:
+                reading = readings.get(key)
+                why = "no reading to hold at" if reading is None else \
+                    f"reading {reading} is outside {act.min}..{act.max}; set a target to take it"
+                if self._untaken.get(key) != why:
+                    self._untaken[key] = why
+                    self._journal("skip", key=key, reason=why, source="core")
                 return  # nothing to hold at and nothing asked: boardctl writes nothing it was not asked for
         if not self._claim_one(name, aid):
             return
         self.claims[key] = name
+        self._untaken.pop(key, None)
         if held is not None:
             self.holds[key] = held
         self._journal("claim", key=key, reason="floor proven", source="core")
@@ -773,7 +781,7 @@ class Core:
                             for n, s in self.state.items()})
             return {"plugins": plugins, "tripped": self.tripped, "claims": dict(self.claims),
                     "config_error": self.config_error, "journal_error": self.journal_error,
-                    "budget": self._budget_status()}
+                    "budget": self._budget_status(), "untaken": dict(self._untaken)}
 
     def listing(self):
         with self.lock:
@@ -792,8 +800,12 @@ class Core:
                     "owner": self.claims.get(key)}
 
     def shutdown(self):
+        """Release every key, then let each plugin finish its queued work in stop(); a failing stop is journaled."""
         with self.lock:
             self._release_all("shutdown")
+            for name in sorted(self.plugins):
+                if self._run(name, lambda: self.plugins[name].stop()) is _FAIL:
+                    self._journal("stop", reason=f"{name} stop failed: {self.errors.get(name)}", source="core")
 
 
 def store_for(config_path):

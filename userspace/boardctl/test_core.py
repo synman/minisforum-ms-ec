@@ -149,6 +149,11 @@ HOLD = {"name": "hold", "acts": [["hld", "W", 15, 125, "handback", "hold"]], "se
         "floor_sensor": None, "const": 15}
 
 
+def json_lines(path):
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
 def hold_core(tmp, hw, targets=None):
     """A Core managing one hold-mode actuator whose hardware reads hw at the claim."""
     pdir = os.path.join(tmp, "plugins")
@@ -544,6 +549,24 @@ class BoardctlTests(unittest.TestCase):
         core = hold_core(self.tmp, hw=200, targets={"hold/hld": 90})
         self.assertIn("hold/hld", core.claims)
         self.assertEqual(core.plugins["hold"].hw["hld"], 90)
+
+    def test_an_untaken_hold_key_is_journaled_once_and_shown_in_status(self):
+        core = hold_core(self.tmp, hw=200)
+        core.tick()
+        core.tick()
+        self.assertIn("outside 15..125", core.status()["untaken"]["hold/hld"])
+        skips = [e for e in json_lines(os.path.join(self.tmp, "journal.jsonl")) if e.get("event") == "skip" and e.get("key") == "hold/hld"]
+        self.assertEqual(len(skips), 1)
+
+    def test_shutdown_calls_every_plugin_stop_after_releasing(self):
+        core = hold_core(self.tmp, hw=60)
+        order = []
+        plugin = core.plugins["hold"]
+        real_release = plugin.release
+        plugin.release = lambda aid: (order.append("release"), real_release(aid))[1]
+        plugin.stop = lambda: order.append("stop")
+        core.shutdown()
+        self.assertEqual(order, ["release", "stop"])
 
     def test_hold_yields_to_a_target(self):
         core = hold_core(self.tmp, hw=60, targets={"hold/hld": 90})
@@ -1760,9 +1783,12 @@ class VaultConfigTests(unittest.TestCase):
     def test_a_path_is_file_backed_and_no_path_is_the_vault_entry(self):
         rig = Rig(self.tmp)
         self.assertIsNone(rig.core.store)  # a path given: the file is the config, as before
-        with mock.patch.object(config_mod, "VaultStore", FakeStore), \
+        seeded = FakeStore()  # never the defaults: those name the live journal, socket and plugins under /var and /run
+        seeded.doc = {"plugins_dir": os.path.join(self.tmp, "noplugins"), "journal": os.path.join(self.tmp, "j.jsonl"),
+                      "socket": os.path.join(self.tmp, "v.sock")}
+        with mock.patch.object(config_mod, "VaultStore", lambda *a, **k: seeded), \
                 mock.patch.object(config_mod, "DEFAULT_PATH", os.path.join(self.tmp, "absent.json")):
-            self.assertIsInstance(Core().store, FakeStore)
+            self.assertIs(Core().store, seeded)
 
     def test_config_put_checks_the_signature_and_the_document(self):
         store = FakeStore()
