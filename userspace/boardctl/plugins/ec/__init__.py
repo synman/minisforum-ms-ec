@@ -35,8 +35,8 @@ SYS2_LO = [(25, 0, 0), (46, 22, 30), (56, 42, 34), (62, 53, 40), (72, 59, 48), (
 SYS1 = [(25, 0, 0), (51, 20, 22), (55, 48, 34), (91, 52, 50), (100, 90, 66), (255, 90, 200)]
 
 ACTUATORS = {
-    # pwm1-pwm4 0-255: the 8-bit register width of the hwmon pwmN ABI (Linux Documentation/hwmon/sysfs-interface:
-    # "pwm[1-*] ... Integer value in the range 0 to 255"). The device's width, not a tuning choice.
+    # pwm1-pwm4 0-255: the 8-bit register width of the hwmon pwmN ABI (Linux Documentation/ABI/testing/sysfs-class-hwmon:
+    # "pwmY ... Pulse width modulation fan control. Integer value in the range 0 to 255"). The device's width, not a tuning choice.
     "pwm1": Actuator("pwm1", "pwm", 0, 255, "full"),
     "pwm2": Actuator("pwm2", "pwm", 0, 255, "full"),
     "pwm3": Actuator("pwm3", "pwm", 0, 255, "full"),

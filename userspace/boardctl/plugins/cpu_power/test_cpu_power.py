@@ -21,8 +21,8 @@ SAVED = "var/lib/boardctl/cpu-power-saved.json"
 
 
 def make_tree(root, pl1=90, pl2=110, rapl_max=55, range_w=125):
-    """A fake intel-rapl:0 under root. rapl_max is the constraint_0_max_power_uw file: 55 W sits below the live PL1,
-    so the bound falls back to the zone's max_power_range_uw, which is range_w."""
+    """A fake intel-rapl:0 under root. rapl_max is the constraint_0_max_power_uw file: 55 W sits below the live PL1.
+    range_w is max_power_range_uw, the range of the zone's power reading: it bounds nothing."""
     rapl = os.path.join(root, RAPL)
     os.makedirs(rapl, exist_ok=True)
     files = {"constraint_0_power_limit_uw": pl1 * 1_000_000, "constraint_1_power_limit_uw": pl2 * 1_000_000,
@@ -102,19 +102,27 @@ class CpuPowerTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.root = make_tree(self.tmp)
 
-    def test_bounds_are_the_zone_range_and_the_constraint_max_file_is_only_shown(self):
+    def test_bounds_are_zero_to_unbounded_and_neither_range_nor_max_file_bounds(self):
         acts = {a.id: a for a in fake(self.root).actuators()}
         self.assertEqual(set(acts), {"pl1_w", "pl2_w"})
         self.assertEqual({a.id: a.below for a in acts.values()}, {"pl1_w": "pl2_w", "pl2_w": ""})
-        for a in acts.values():  # the max file reads 55 W under the live 90 W: the zone range 125 W is the bound
-            self.assertEqual((a.unit, a.min, a.max, a.safe), ("W", 0, 125, "handback"))
-        put_uw(self.root, "constraint_0_max_power_uw", 150_000_000)  # a max file above the range does not raise the bound
+        for a in acts.values():  # the range file reads 125 W and the max file 55 W: neither is the bound
+            self.assertEqual((a.unit, a.min, a.max, a.safe), ("W", 0, UNBOUNDED_W, "handback"))
+        put_uw(self.root, "constraint_0_max_power_uw", 150_000_000)
         put_uw(self.root, "constraint_0_min_power_uw", 20_000_000)
-        put_uw(self.root, "max_power_range_uw", 140_000_000)  # the bound follows the zone range
+        put_uw(self.root, "max_power_range_uw", 140_000_000)
         acts = {a.id: (a.min, a.max) for a in fake(self.root).actuators()}
-        self.assertEqual(acts, {"pl1_w": (20, 140), "pl2_w": (0, 140)})
+        self.assertEqual(acts, {"pl1_w": (20, UNBOUNDED_W), "pl2_w": (0, UNBOUNDED_W)})
         os.remove(os.path.join(self.root, RAPL, "max_power_range_uw"))
         self.assertEqual({a.max for a in fake(self.root).actuators()}, {UNBOUNDED_W})
+
+    def test_a_present_max_power_range_does_not_bound_a_write(self):
+        p = fake(self.root)  # max_power_range_uw reads 125 W: a reading's range, not a limit's
+        p.claim("pl1_w")
+        p.claim("pl2_w")
+        p.write("pl1_w", 130)  # above the range file
+        p.write("pl2_w", 500)
+        self.assertEqual((limit(self.root, "pl1_w"), limit(self.root, "pl2_w")), (130, 500))
 
     def test_a_value_above_the_constraint_file_is_accepted_and_the_file_is_a_reading(self):
         p = fake(self.root)  # constraint_0_max_power_uw reads 55 W under the live 90 W PL1
@@ -129,13 +137,13 @@ class CpuPowerTests(unittest.TestCase):
         self.assertEqual(limit(self.root, "pl1_w"), 120)
         self.assertEqual(p.read()["pl1_w_constraint_max_w"], 55)  # a reading, unchanged by the write
 
-    def test_setter_takes_10_and_200_W_when_the_device_allows_them(self):
-        root = make_tree(tempfile.mkdtemp(prefix="cpupower-wide"), range_w=200)
+    def test_setter_takes_10_and_200_W_whatever_the_range_file_says(self):
+        root = make_tree(tempfile.mkdtemp(prefix="cpupower-wide"), range_w=100)
         self.addCleanup(shutil.rmtree, root, True)
         p = fake(root)
         p.write("pl1_w", 10)  # the old fixed 15 W floor refused this
         self.assertEqual(limit(root, "pl1_w"), 10)
-        p.write("pl2_w", 200)  # the old fixed 125 W ceiling refused this
+        p.write("pl2_w", 200)  # above the 100 W range file
         self.assertEqual(limit(root, "pl2_w"), 200)
 
     def test_readings(self):
@@ -214,9 +222,9 @@ class CpuPowerTests(unittest.TestCase):
 
     def test_write_bounds_and_unreadable_pair_refuse(self):
         p = fake(self.root)
-        with self.assertRaisesRegex(RuntimeError, "outside 0-125"):
-            p.write("pl2_w", 130)
-        with self.assertRaisesRegex(RuntimeError, "outside 0-125"):
+        with self.assertRaisesRegex(RuntimeError, f"outside 0-{UNBOUNDED_W}"):
+            p.write("pl2_w", UNBOUNDED_W + 1)
+        with self.assertRaisesRegex(RuntimeError, f"outside 0-{UNBOUNDED_W}"):
             p.write("pl1_w", -1)
         os.remove(os.path.join(self.root, RAPL, "constraint_1_power_limit_uw"))
         with self.assertRaisesRegex(RuntimeError, "cannot read PL1 and PL2"):
@@ -249,15 +257,15 @@ class CpuPowerTests(unittest.TestCase):
                 p.claim("pl2_w")
                 for _ in range(4):
                     for aid in ("pl1_w", "pl2_w"):
-                        value = rng.randint(-50, 250)  # in and out of the device's 0-125 W range
-                        if 0 <= value <= 125:
+                        value = rng.choice((rng.randint(-50, 250), rng.randint(UNBOUNDED_W - 50, UNBOUNDED_W + 50)))  # in and out of 0-UNBOUNDED_W
+                        if 0 <= value <= UNBOUNDED_W:
                             p.write(aid, value)
                             writes += 1
                             self.assertEqual(limit(root, aid), value)
                         else:
-                            with self.assertRaisesRegex(RuntimeError, "outside 0-125"):
+                            with self.assertRaisesRegex(RuntimeError, f"outside 0-{UNBOUNDED_W}"):
                                 p.write(aid, value)
-                        self.assertTrue(all(0 <= limit(root, k) <= 125 for k in ("pl1_w", "pl2_w")))
+                        self.assertTrue(all(0 <= limit(root, k) <= UNBOUNDED_W for k in ("pl1_w", "pl2_w")))
         self.assertGreaterEqual(writes, 100)
 
     def test_owner_active_raises_owner_active_and_claims_nothing(self):

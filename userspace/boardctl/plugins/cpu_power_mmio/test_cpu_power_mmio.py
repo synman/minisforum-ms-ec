@@ -120,16 +120,23 @@ class MmioTests(unittest.TestCase):
         self.addCleanup(patch.stop)
         return calls
 
-    def test_bounds_are_the_zone_range_and_the_constraint_max_file_is_only_shown(self):
-        for a in self.acts().values():  # no zone range: only the sentinel is left
+    def test_bounds_are_zero_to_unbounded_and_neither_range_nor_max_file_bounds(self):
+        for a in self.acts().values():
             self.assertEqual((a.unit, a.min, a.max, a.safe, a.untargeted, a.below), ("W", 0, UNBOUNDED_W, "handback", "hold", ""))
-        put_uw(self.root, "max_power_range_uw", 200_000_000)  # the zone range appears: the bound follows the fake
-        self.assertEqual({k: (a.min, a.max) for k, a in self.acts().items()}, {k: (0, 200) for k in KEYS})
+        put_uw(self.root, "max_power_range_uw", 200_000_000)  # a range file appears: it ranges a reading and bounds nothing
+        self.assertEqual({k: (a.min, a.max) for k, a in self.acts().items()}, {k: (0, UNBOUNDED_W) for k in KEYS})
         put_uw(self.root, "constraint_0_max_power_uw", 180_000_000)  # a max file never raises or lowers the bound
         put_uw(self.root, "constraint_0_min_power_uw", 20_000_000)
         acts = self.acts()
-        self.assertEqual((acts["mmio_pl1_w"].min, acts["mmio_pl1_w"].max), (20, 200))
-        self.assertEqual((acts["mmio_pl2_w"].min, acts["mmio_pl2_w"].max), (0, 200))
+        self.assertEqual((acts["mmio_pl1_w"].min, acts["mmio_pl1_w"].max), (20, UNBOUNDED_W))
+        self.assertEqual((acts["mmio_pl2_w"].min, acts["mmio_pl2_w"].max), (0, UNBOUNDED_W))
+
+    def test_a_present_max_power_range_does_not_bound_a_write(self):
+        put_uw(self.root, "max_power_range_uw", 125_000_000)
+        p = fake(self.root)
+        p.write("mmio_pl4_w", 126)  # above the range file
+        p.write("mmio_pl1_w", 500)
+        self.assertEqual((mmio_limit(self.root, "mmio_pl4_w"), mmio_limit(self.root, "mmio_pl1_w")), (126, 500))
 
     def test_a_value_above_the_constraint_file_is_accepted_and_the_file_is_a_reading(self):
         p = fake(self.root)
@@ -231,22 +238,21 @@ class MmioTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
     def test_a_value_outside_the_live_bounds_raises_and_writes_nothing(self):
-        put_uw(self.root, "max_power_range_uw", 125_000_000)
         put_uw(self.root, "constraint_1_min_power_uw", 20_000_000)
         calls = self.count_puts()
         p = fake(self.root)
-        with self.assertRaisesRegex(RuntimeError, "outside 0-125"):
-            p.write("mmio_pl4_w", 126)
-        with self.assertRaisesRegex(RuntimeError, "outside 0-125"):
+        with self.assertRaisesRegex(RuntimeError, f"outside 0-{UNBOUNDED_W}"):
+            p.write("mmio_pl4_w", UNBOUNDED_W + 1)
+        with self.assertRaisesRegex(RuntimeError, f"outside 0-{UNBOUNDED_W}"):
             p.write("mmio_pl4_w", -1)
-        with self.assertRaisesRegex(RuntimeError, "outside 20-125"):
+        with self.assertRaisesRegex(RuntimeError, f"outside 20-{UNBOUNDED_W}"):
             p.write("mmio_pl2_w", 19)
-        p.write("mmio_pl4_w", 125)  # the bounds themselves are in range
+        p.write("mmio_pl4_w", UNBOUNDED_W)  # the bounds themselves are in range
         p.write("mmio_pl2_w", 20)
         self.assertEqual(len(calls), 2)
 
     def test_an_unbounded_device_takes_the_whole_write_range(self):
-        p = fake(self.root)  # no zone range: only the sentinel bounds it
+        p = fake(self.root)  # only the sentinel bounds it
         with self.assertRaisesRegex(RuntimeError, f"outside 0-{UNBOUNDED_W}"):
             p.write("mmio_pl4_w", UNBOUNDED_W + 1)
         p.write("mmio_pl4_w", 500)
@@ -295,9 +301,10 @@ class MmioTests(unittest.TestCase):
         for seed in range(100):
             rng = random.Random(seed)
             with self.subTest(seed=seed), tempfile.TemporaryDirectory(prefix="cpupower-mmiofuzz") as tmp:
-                root = make_mmio(os.path.join(tmp, "root"), limits=tuple(rng.randint(1, 125) for _ in keys), range_w=125)
+                root = make_mmio(os.path.join(tmp, "root"), limits=tuple(rng.randint(1, 125) for _ in keys), range_w=125)  # a range file bounds nothing
                 start = [mmio_limit(root, a) for a in KEYS]
-                targets = {k: rng.randint(-50, 250) for k in keys if rng.random() < 0.7}  # in and out of 0-125 W
+                targets = {k: rng.choice((rng.randint(-50, 250), rng.randint(UNBOUNDED_W - 50, UNBOUNDED_W + 50)))
+                           for k in keys if rng.random() < 0.7}  # in and out of 0-UNBOUNDED_W
                 core = Core(write_config(tmp, manage=keys, targets=targets))
                 core.plugins[NAME] = fake(root)
                 now = [0.0]
@@ -305,7 +312,7 @@ class MmioTests(unittest.TestCase):
 
                 def checked(path, text):
                     new = int(text) // 1_000_000
-                    if not 0 <= new <= 125 or new == read_w(path):  # a write outside the live bounds, or repeating the value
+                    if not 0 <= new <= UNBOUNDED_W or new == read_w(path):  # a write outside the live bounds, or repeating the value
                         bad.append((seed, os.path.basename(path), new))
                     REAL_PUT(path, text)
                 with mock.patch(f"{MODULE}._put", checked):
@@ -314,7 +321,7 @@ class MmioTests(unittest.TestCase):
                         now[0] += 60
                 self.assertEqual(sorted(core.status()["claims"]), sorted(keys))
                 for i, key in enumerate(keys):
-                    want = min(max(targets[key], 0), 125) if key in targets else start[i]
+                    want = min(max(targets[key], 0), UNBOUNDED_W) if key in targets else start[i]
                     self.assertEqual(mmio_limit(root, KEYS[i]), want)
                     total += 1
         self.assertEqual(bad, [])

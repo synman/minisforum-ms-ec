@@ -12,9 +12,11 @@ journals it once and retries, never a fault. A claim that cannot read its prior 
 The keys have no `below` pairing and join no budget group. Assumption, UNVERIFIED and to be checked live: the package
 enforces the lower of the MSR and MMIO limits, so an MMIO key cannot lift power above the MSR limits the budget guard holds.
 
-Bounds, read from the device on every call: min is constraint_N_min_power_uw, else 0; max is the zone's
-max_power_range_uw, else UNBOUNDED_W (this zone has none on the board). constraint_N_max_power_uw is SHOWN, never
-enforced (the board takes 90 W over a 55 W file): the readings <key>_constraint_max_w, None when absent or 0.
+Bounds: min is constraint_N_min_power_uw read from the device on every call, else 0; max is UNBOUNDED_W, since no
+powercap file states the limit field's range. max_power_range_uw does not bound a write: powercap.rst says
+"max_power_range_uw (ro) Range of the above power value in micro-watts", and the "above power value" is power_uw, the
+zone's power reading. constraint_N_max_power_uw ("Maximum allowed power in micro watts") is SHOWN, never enforced (the
+board takes 90 W over a 55 W file): the readings <key>_constraint_max_w, None when absent or 0.
 """
 import json
 import os
@@ -33,8 +35,10 @@ LIMIT = {aid: f"constraint_{i}_power_limit_uw" for aid, i in INDEX.items()}
 MIN_CONSTRAINT = {aid: f"constraint_{i}_min_power_uw" for aid, i in INDEX.items()}
 # constraint_N_max_power_uw: the device's stated maximum (kernel Documentation/power/powercap/powercap.rst); shown only
 MAX_CONSTRAINT = {aid: f"constraint_{i}_max_power_uw" for aid, i in INDEX.items()}
-ZONE_RANGE = "max_power_range_uw"  # the zone's limit-field width: the device's own ceiling
-UNBOUNDED_W = 10_000  # sentinel: the device exposes no zone range, so the write's own range is the only check
+# The max bound is UNBOUNDED_W: no powercap file states the range of the limit field. max_power_range_uw is not one: powercap.rst
+# says "max_power_range_uw (ro) Range of the above power value in micro-watts", and the "above power value" is power_uw,
+# the zone's power READING, so it bounds a measurement, never a limit. The write's own range is the only check.
+UNBOUNDED_W = 10_000
 
 
 def _service_active(unit):
@@ -76,8 +80,7 @@ class CpuPowerMmioPlugin(Plugin):
         return self._zone_w(LIMIT[aid])
 
     def _bounds(self, aid):
-        hi = self._zone_w(ZONE_RANGE)
-        return self._zone_w(MIN_CONSTRAINT[aid]) or 0, UNBOUNDED_W if hi is None else hi
+        return self._zone_w(MIN_CONSTRAINT[aid]) or 0, UNBOUNDED_W
 
     def read(self):
         out = {aid: self._watts(aid) for aid in LIMIT}

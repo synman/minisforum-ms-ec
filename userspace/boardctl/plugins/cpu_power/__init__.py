@@ -7,7 +7,8 @@ two budget keys.
 
 constraint_N_max_power_uw is SHOWN, never enforced: the board takes PL1 90 W over a 55 W constraint_0_max_power_uw, so that
 file is not the device's ceiling. It is reported as the readings pl1_w_constraint_max_w and pl2_w_constraint_max_w (None
-when the file is absent or reads 0).
+when the file is absent or reads 0). powercap.rst: "constraint_X_max_power_uw(ro) Maximum allowed power in micro watts."
+The max bound is UNBOUNDED_W, and max_power_range_uw does not bound a write (it ranges the zone's power reading).
 """
 import json
 import os
@@ -25,8 +26,10 @@ WINDOW = {"pl1_window_s": "constraint_0_time_window_us", "pl2_window_s": "constr
 MIN_CONSTRAINT = {aid: f"constraint_{INDEX[aid]}_min_power_uw" for aid in INDEX}
 # constraint_N_max_power_uw: the device's stated maximum for the constraint (kernel Documentation/power/powercap/powercap.rst); shown only
 MAX_CONSTRAINT = {aid: f"constraint_{INDEX[aid]}_max_power_uw" for aid in INDEX}
-ZONE_RANGE = "max_power_range_uw"  # the zone's limit-field width: the device's own ceiling
-UNBOUNDED_W = 10_000  # sentinel: the device exposes no zone range, so the write's own range is the only check
+# The max bound is UNBOUNDED_W: no powercap file states the range of the limit field. max_power_range_uw is not one: powercap.rst
+# says "max_power_range_uw (ro) Range of the above power value in micro-watts", and the "above power value" is power_uw,
+# the zone's power READING, so it bounds a measurement, never a limit. The write's own range is the only check.
+UNBOUNDED_W = 10_000
 
 
 def _service_active(unit):
@@ -72,10 +75,8 @@ class CpuPowerPlugin(Plugin):
     def _bounds(self, aid):
         """(min, max) watts for aid, read from the device each call.
         min: constraint_N_min_power_uw when present, else 0.
-        max: the zone's max_power_range_uw (the limit field's width: Intel RAPL PKG_POWER_LIMIT is a 15-bit power field
-        in units of MSR_RAPL_POWER_UNIT, which powercap does not expose); else UNBOUNDED_W."""
-        hi = self._zone_w(ZONE_RANGE)
-        return self._zone_w(MIN_CONSTRAINT[aid]) or 0, UNBOUNDED_W if hi is None else hi
+        max: UNBOUNDED_W always; max_power_range_uw ranges the power reading, and constraint_N_max_power_uw is shown only."""
+        return self._zone_w(MIN_CONSTRAINT[aid]) or 0, UNBOUNDED_W
 
     def read(self):
         out = {aid: self._watts(aid) for aid in LIMIT}
