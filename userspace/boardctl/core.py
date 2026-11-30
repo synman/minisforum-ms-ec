@@ -71,6 +71,8 @@ class Core:
         self._untaken_tick = {}
         self._reloaded = False   # the config changed since the budget confs were last read
         self._frozen = set()     # budget keys whose release failed: the group is frozen until they release
+        self._held = {}          # budget key -> (release reason, message): an increase a release withheld, retried
+        self._freed = {}         # budget key -> the prior it holds since its release, until the group is claimed again
         self._handed_back = False  # a trip released the group; cleared when the group is claimed again
         self._table_read = {}  # plugin name -> when its actuator table was last re-read
         self._streak = {}  # plugin name -> faults in a row, reset by a clean tick
@@ -215,10 +217,14 @@ class Core:
         """The budget guard's state, its reason and the current split, for status and the CLI."""
         off = sorted({_split(k)[0] for k in GROUP if self.state.get(_split(k)[0]) != "running"})
         waiting = [v for tag, v in self._notes.items() if tag in ("split", "claim") or tag.startswith("owner")]
-        if not self._group_on():
-            state, reason = "inactive", "manage does not list all four budget keys"
+        if self._held:  # a release in progress reads as such, whatever the manage says
+            state, reason = "release held", "; ".join(msg for _, msg in self._held.values()) + "; retried each tick"
         elif self._frozen:
             state, reason = "frozen", f"a budget release failed; retrying {', '.join(sorted(self._frozen))}"
+        elif not self._group_on():
+            state, reason = "inactive", "manage does not list all four budget keys"
+        elif self.budget.infeasible:
+            state, reason = "infeasible", self._notes.get("split", "no split reaches the budget")
         elif all(k in self.claims for k in GROUP):
             state, reason = "enforcing", "all four keys claimed"
         elif self._handed_back:
@@ -271,8 +277,7 @@ class Core:
                 if self.config_error == self._vault_stat_error:
                     self.config_error = None
                 self._vault_stat_error = None
-            due = (stat_sig != self._vault_stat or self._vault_checked is None
-                   or now - self._vault_checked >= self.cfg["vault_check_s"])
+            due = stat_sig != self._vault_stat or now - self._vault_checked >= self.cfg["vault_check_s"]
             if not due:
                 return
         try:
@@ -473,9 +478,9 @@ class Core:
         split, refusal = self.budget.refresh(bounds, self._reloaded, limits)
         self._reloaded = False
         self._note("split", refusal)
-        if split is None:  # no split ever passed: nothing is claimed, and a held group is released
+        if split is None:  # no split ever passed: nothing is claimed yet
             if any(k in self.claims for k in GROUP):
-                self._release(GROUP[0], "no budget split in force")
+                self._release(GROUP[0], f"no budget split in force: {refusal}")
             return
         self.split = split
         watts = {k: self.overrides[k][0] if k in self.overrides else self.split[k] for k in GROUP}
@@ -615,8 +620,8 @@ class Core:
         for key in sorted(self.claims):
             if key not in self.claims:
                 continue  # a release earlier in this loop took it: budget keys release together
-            if key in GROUP and self._frozen:
-                continue  # a failed budget release froze the group: nothing moves until it is retried clean
+            if key in GROUP and (self._frozen or self._held):
+                continue  # a failed or withheld budget release: nothing moves until the release retries clean
             name = _split(key)[0]
             act = self._act(key)
             if self.state.get(name) != "running" or act is None:
@@ -704,6 +709,8 @@ class Core:
                 self._release(key, "key not managed")
             elif key in self._frozen:
                 self._release(key, "retry: a budget release failed")
+            elif key in self._held:
+                self._release(key, self._held[key][0])  # retried each tick until the increase fits
 
     def _write(self, key, value, source):
         name, aid = _split(key)
@@ -719,19 +726,33 @@ class Core:
         return ok
 
     def _release(self, key, reason):
-        """Release one key. A budget key releases the whole group in one pass: decreases first, then increases,
-        each judged from the current written value to the prior read at claim time. A failed budget release stops
-        the pass and freezes the group until that key releases."""
+        """Release one key. A budget key releases the whole group in one pass: decreases first, then increases. An
+        increase to its prior is withheld when the budget in force would not hold with it: the key stays claimed at
+        its written value, the release is retried each tick, and the withheld hold is journaled once. A failed budget
+        release stops the pass and freezes the group until that key releases."""
         if key not in GROUP:
             return self._release_one(key, reason)
         keys = [k for k in GROUP if k in self.claims]
         if reason == "safe handback":
             self._handed_back = True
 
+        def now(k):  # what the key holds at this moment: its written value while claimed, its prior once released
+            return self.written.get(k, (self.group_prior[k],))[0] if k in self.claims else self._freed[k]
+
         def decrease(k):
-            return self.written.get(k, (self.group_prior[k],))[0] > self.group_prior[k]
+            return now(k) > self.group_prior[k]
 
         for k in sorted(keys, key=lambda k: (not decrease(k), k)):
+            prior = self.group_prior[k]
+            if now(k) < prior:  # an increase: withheld unless the budget in force holds with the other keys as they are
+                watts = {j: now(j) for j in GROUP}
+                watts[k] = prior
+                if not budget_mod.budget_ok(watts, self.cfg["budget_w"]):
+                    msg = f"release held: prior {prior} W of {k} would break the {self.cfg['budget_w']} W budget"
+                    if k not in self._held:  # journaled once per hold, not on every retry
+                        self._journal("release", key=k, reason=msg, source="core")
+                    self._held[k] = (reason, msg)
+                    continue
             if not self._release_one(k, reason):
                 return
 
@@ -749,7 +770,10 @@ class Core:
             self.claims.pop(key, None)
             self.holds.pop(key, None)
             self.written.pop(key, None)
+            if key in GROUP:
+                self._freed[key] = self.group_prior[key]  # the prior it now holds: what a later release judges
             self.group_prior.pop(key, None)  # a failed release keeps it: the plugin still holds that prior
+            self._held.pop(key, None)
             self._frozen.discard(key)
             self._journal("release", key=key, old=old, reason=reason, source="core")
             return True

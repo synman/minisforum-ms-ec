@@ -1196,6 +1196,33 @@ class VaultStatGateTests(unittest.TestCase):
         self.assertEqual(store.signs - base, 3)
 
 
+class VaultDataFileErrorTests(unittest.TestCase):
+    """A vault data file that cannot be stat'ed keeps the last good config, journals once and sets config_error."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ve")  # short path: AF_UNIX sockets have a length cap
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.store = FileStore(os.path.join(self.tmp, "vault.json"))
+        self.rig = BudgetRig(self.tmp, store=self.store)
+        self.now = [time.monotonic()]
+        self.rig.core.clock = lambda: self.now[0]
+
+    def test_missing_data_file_keeps_the_config_journals_once_and_clears_when_back(self):
+        rig = self.rig
+        rig.core.tick()
+        cfg = dict(rig.core.cfg)
+        os.remove(self.store.path)
+        for _ in range(3):
+            self.now[0] += 1.0
+            rig.core.tick()
+        self.assertEqual(rig.core.cfg, cfg)
+        self.assertIn("cannot stat the vault data file", rig.core.config_error)
+        self.assertEqual(len([r for r in rig.events("config") if "cannot stat" in r["reason"]]), 1)
+        self.store._flush()  # the file is back
+        rig.core.tick()
+        self.assertIsNone(rig.core.config_error)
+
+
 class BudgetGroupTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="bg")  # short path: AF_UNIX sockets have a length cap
@@ -1308,7 +1335,8 @@ class BudgetGroupTests(unittest.TestCase):
         rig.core.tick()
         self.assertEqual(rig.core.claims, {})
         self.assertEqual(rig.core.split, {})
-        self.assertEqual(rig.core.status()["budget"]["state"], "inactive")
+        # 150 + 60 + the PL2 floor 90 = 300 W is over 285 W: no split reaches the budget, so the guard reads infeasible
+        self.assertEqual(rig.core.status()["budget"]["state"], "infeasible")
         self.assertEqual(len(rig.notes("breaks the 285 W budget")), 1)
 
     def test_external_write_is_put_back_within_one_tick_lowering_first(self):
@@ -1361,6 +1389,143 @@ class BudgetGroupTests(unittest.TestCase):
         self.assertEqual(set(rig.core.claims), set(MANAGE))
         self.assertEqual(rig.violations, [])
 
+    def lower_budget_w(self, rig, budget_w):
+        """A live budget_w change and its one grace tick: the decreases pass through states over the new budget, so the
+        per-call checks wait for the tick's end, which the caller then checks."""
+        rig.grace = True
+        rig.write(budget_w=budget_w)
+        rig.core.tick()
+        rig.grace = False
+
+    def test_lowering_budget_w_keeps_the_group_claimed_with_only_decreases(self):
+        rig = BudgetRig(self.tmp, b=70, a=70)
+        rig.core.tick()
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        mark = len(rig.events("write"))
+        self.lower_budget_w(rig, 220)  # the split in force lowers to 65, 65, PL2 90, PL1 90
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        writes = rig.events("write")[mark:]
+        self.assertTrue(writes)
+        self.assertTrue(all(w["new"] < w["old"] for w in writes))
+        self.assertEqual(rig.watts(), {B: 65, A: 65, P1: 90, P2: 90})
+        self.assertTrue(budget_mod.budget_ok(rig.watts(), 220))
+        rig.write(budget_w=285)
+        rig.core.tick()
+        self.assertEqual(rig.watts(), {B: 70, A: 70, P1: 90, P2: 110})
+        self.assertEqual(rig.violations, [])
+
+    def test_budget_w_under_the_card_minimums_and_pl2_floor_is_infeasible_and_never_released(self):
+        rig = BudgetRig(self.tmp, b=70, a=70)  # card minimums 60 + 60 and PL2 floor 90 need 210 W
+        rig.core.tick()
+        mark = len(rig.events("write"))
+        self.lower_budget_w(rig, 150)
+        self.assertEqual(rig.core._budget_status()["state"], "infeasible")
+        self.assertEqual(set(rig.core.claims), set(MANAGE))  # nothing released
+        self.assertEqual(rig.watts(), {B: 60, A: 60, P1: 30, P2: 30})  # the lowest reached without raising a key
+        self.assertTrue(all(w["new"] < w["old"] for w in rig.events("write")[mark:]))
+
+    def release_setup(self):
+        """Confs 70 and 99, claimed at 285 with priors B 70, A 99, PL1 60, PL2 77; the split in force is 70, 99, 90, 110."""
+        nvml = dict(NVML_SPEC, hw={"blackwell_power_limit_w": 70, "ada_power_limit_w": 99})
+        cpu = dict(CPU_SPEC, hw={"pl1_w": 60, "pl2_w": 77})
+        rig = BudgetRig(self.tmp, nvml=nvml, cpu=cpu, b=70, a=99)
+        rig.core.tick()
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        self.lower_budget_w(rig, 220)  # the split in force lowers to B 60, A 70, PL2 90
+        self.assertEqual((rig.watts()[B], rig.watts()[A], rig.watts()[P2]), (60, 70, 90))
+        return rig
+
+    def test_release_holds_an_increase_the_lowered_budget_cannot_take(self):
+        rig = self.release_setup()
+        rig.core.plugin_enable("cpu-power", False, "test")  # PL1 and PL2 return to their priors first
+        ada, blackwell = A, B
+        # B rises to 70 (70 + 70 + 77 = 217 W, within 220 W) and is released; A's rise to 99 is withheld
+        self.assertEqual(set(rig.core.claims), {ada})
+        self.assertEqual((rig.watts()[blackwell], rig.watts()[ada], rig.watts()[P1], rig.watts()[P2]), (70, 70, 60, 77))
+        held = [r for r in rig.events("release") if r["key"] == ada and "release held" in r["reason"]]
+        self.assertEqual(len(held), 1)
+        self.assertIn("prior 99 W", held[0]["reason"])
+        self.assertIn("220 W budget", held[0]["reason"])
+        self.assertEqual(rig.core._budget_status()["state"], "release held")
+        rig.write(budget_w=285)  # 70 + 99 + 77 = 246 W fits: the next tick releases A
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(rig.watts()[ada], 99)
+
+    def test_shutdown_leaves_a_withheld_increase_claimed_and_journals_it(self):
+        rig = self.release_setup()
+        rig.core.shutdown()
+        self.assertEqual(set(rig.core.claims), {A})  # not released: the plugin keeps its saved prior
+        self.assertEqual(rig.watts()[A], 70)
+        held = [r for r in rig.events("release") if r["key"] == A and "release held" in r["reason"]]
+        self.assertEqual(len(held), 1)
+
+    def test_pl1_override_above_pl1_w_accepted_by_set_stands_after_the_next_tick(self):
+        rig = BudgetRig(self.tmp, b=70, a=70)
+        rig.core.tick()
+        rig.core.set(P1, 100, "test")  # above pl1_w 90: the budget rule does not bound PL1 by pl1_w
+        rig.core.tick()
+        self.assertEqual(rig.core.overrides[P1][0], 100)
+        self.assertEqual(rig.watts()[P1], 100)
+        self.assertEqual(rig.violations, [])
+
+    def test_override_is_dropped_at_a_lowered_budget_w_of_260(self):  # the _set_split site
+        rig = BudgetRig(self.tmp, b=70, a=70)
+        rig.core.tick()
+        rig.core.set(B, 100, "test")  # 100 + 70 + 110 = 280 W fits 285 W
+        self.lower_budget_w(rig, 260)
+        self.assertNotIn(B, rig.core.overrides)
+        self.assertEqual(len([r for r in rig.events("clear") if r["key"] == B]), 1)
+        self.assertEqual(rig.watts()[B], 70)
+
+    def test_claim_is_refused_at_a_budget_w_of_240(self):  # the _plan_group site
+        rig = BudgetRig(self.tmp, b=70, a=70, budget_w=240)
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(len(rig.notes("break the packet budget")), 1)
+
+    def test_set_is_refused_at_a_lowered_budget_w_of_260(self):  # the _budget_check site, called by set()
+        rig = BudgetRig(self.tmp, b=70, a=70)
+        rig.core.tick()
+        self.lower_budget_w(rig, 260)
+        with self.assertRaises(Refused):
+            rig.core.set(B, 100, "test")  # 100 + 70 + 110 = 280 W breaks 260 W
+
+    def test_a_completed_held_release_clears_its_hold_so_the_group_claims_and_drives_again(self):
+        rig = self.release_setup()  # split in force: B 60, A 70, PL2 90 at 220 W
+        rig.write(manage=list(MANAGE[:2]))  # a partial manage releases the group: the Ada rise is held again
+        rig.core.tick()
+        self.assertEqual(set(rig.core.claims), {A})
+        self.assertEqual(rig.core._budget_status()["state"], "release held")  # a held release reads held, not inactive
+        rig.write(budget_w=285, manage=list(MANAGE))  # 70 + 99 + 77 = 246 W fits: the hold completes
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        rig.core.tick()  # the group claims from the readings and drives to the split in force
+        self.assertEqual(rig.core.status()["budget"]["state"], "enforcing")
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        self.assertEqual(rig.watts(), {B: 70, A: 99, P1: 90, P2: 110})
+
+    def test_an_unchanged_key_releases_without_a_budget_check_over_an_infeasible_floor(self):
+        nvml = dict(NVML_SPEC, hw={"blackwell_power_limit_w": 60, "ada_power_limit_w": 60})
+        rig = BudgetRig(self.tmp, nvml=nvml, b=60, a=60)  # claimed with priors 60, 60, 90, 110
+        rig.core.tick()
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        rig.grace = True
+        rig.write(budget_w=130)  # the floor is 60 + 60 + PL2 15 = 135 W: over 130 W; B and A stay at their priors
+        rig.core.tick()
+        rig.grace = False
+        self.assertEqual(rig.core._budget_status()["state"], "infeasible")
+        self.assertFalse(budget_mod.budget_ok(rig.watts(), 130))  # the state in force is over the budget
+        self.assertEqual((rig.watts()[B], rig.watts()[A]), (60, 60))
+        rig.core.plugin_enable("cpu-power", False, "test")
+        # B and A are unchanged: released without a check. PL1 and PL2 must rise to their priors, which 135 W cannot hold
+        self.assertEqual(set(rig.core.claims), {P1, P2})
+
+    def test_pl2_min_w_of_100_shapes_the_split_refusal(self):
+        rig = BudgetRig(self.tmp, b=100, a=100, pl2_min_w=100)
+        rig.core.tick()
+        self.assertEqual(len(rig.notes("leave PL2 85 W under 100 W")), 1)
+
     def test_pl2_max_from_the_config_shapes_the_split(self):
         rig = BudgetRig(self.tmp, pl2_max_w=100)
         rig.core.tick()
@@ -1388,6 +1553,12 @@ class BudgetGroupTests(unittest.TestCase):
         self.assertEqual(rig.core.status()["budget"]["state"], "frozen")
         self.assertEqual(set(rig.core.claims), set(MANAGE))  # the failed key goes first, so nothing else moved
         self.assertEqual(rig.violations, [])
+        rig.write(manage=list(MANAGE[:2]))  # a partial manage still reads frozen while the release keeps failing
+        rig.core.tick()
+        self.assertEqual(rig.core._frozen, {P1})
+        self.assertEqual(rig.core.status()["budget"]["state"], "frozen")
+        rig.write(manage=list(MANAGE))  # back to all four keys for the retry below
+        rig.core.tick()
         cpu.faults.discard("release")
         rig.core.tick()
         self.assertEqual(rig.core.claims, {})

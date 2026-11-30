@@ -4,8 +4,9 @@ Rule: B + A + P2 <= budget_w, and P1 <= P2, at every step. B and A are the Black
 the package PL1 and PL2. The four keys are one group: the core manages all four or none, claims them together and
 releases them together. The split below is the request for each key. The limits (budget_w, pl2_min_w, pl2_max_w) and
 the GPU split (split_w) come from the config; when split_w is absent the GPU watts come from /etc/rtx-power.conf and
-/etc/rtx-power-ada.conf, which stay the single source of truth for ultra-powerguard. A refused split keeps the last good
-one.
+/etc/rtx-power-ada.conf, which stay the single source of truth for ultra-powerguard. A candidate that breaks a lowered limit is lowered
+from the split in force, never raised; when no split fits, the lowest the keys reach is driven and reported as
+infeasible (`status()` reads `infeasible`).
 
 This guard has no off switch: no pref, config key or flag disables the rule while the group is managed. It is inactive
 only when the plugins are disabled, when `manage` lacks one of the four keys, when a missing input of a budget key hands
@@ -32,6 +33,24 @@ def budget_ok(watts, budget_w):
     return watts[B_KEY] + watts[A_KEY] + watts[P2_KEY] <= budget_w and watts[P1_KEY] <= watts[P2_KEY]
 
 
+def fits(split, limits):
+    """True when the split keeps the packet rule under limits: the budget, PL2 within pl2_min_w..pl2_max_w, PL1 at or
+    under min(pl1_w, PL2). limits is the config's budget_w, pl1_w, pl2_min_w and pl2_max_w."""
+    p2 = split[P2_KEY]
+    return (budget_ok(split, limits["budget_w"]) and limits["pl2_min_w"] <= p2 <= limits["pl2_max_w"]
+            and split[P1_KEY] <= min(limits["pl1_w"], p2))
+
+
+def _misfit(split, limits):
+    """Why a split does not fit limits: the budget first, then PL2's range, then PL1."""
+    budget_w, p2 = limits["budget_w"], split[P2_KEY]
+    if split[B_KEY] + split[A_KEY] + p2 > budget_w:
+        return f"the split {split} breaks the {budget_w} W budget under the current config"
+    if not limits["pl2_min_w"] <= p2 <= limits["pl2_max_w"]:
+        return f"PL2 {p2} W is outside {limits['pl2_min_w']}..{limits['pl2_max_w']} W under the current config"
+    return f"PL1 {split[P1_KEY]} W breaks min(pl1_w {limits['pl1_w']} W, PL2 {p2} W) under the current config"
+
+
 def _clamp(key, watts, bounds):
     lo, hi = bounds.get(key, (0, 1 << 30))
     return min(max(watts, lo), hi)
@@ -48,12 +67,40 @@ def _parse(path):
     return int(found[0]), None
 
 
+def _lower(held, bounds, limits):
+    """Rule 1 of the fallback: the split in force, lowered to the budget and never raised. B and A give up the excess
+    (B the rounded-up half), each not below its card minimum, the rest from the other key; PL2 and PL1 follow."""
+    budget_w = limits["budget_w"]
+    b_min = bounds.get(B_KEY, (held[B_KEY],))[0]
+    a_min = bounds.get(A_KEY, (held[A_KEY],))[0]
+    p2_floor = max(limits["pl2_min_w"], bounds.get(P2_KEY, (0,))[0])
+    excess = held[B_KEY] + held[A_KEY] - (budget_w - p2_floor)
+    b, a = held[B_KEY], held[A_KEY]
+    if excess > 0:
+        from_b = min(-(-excess // 2), max(0, b - b_min))
+        from_a = min(excess - from_b, max(0, a - a_min))
+        from_b += min(excess - from_b - from_a, max(0, b - b_min - from_b))
+        b, a = b - from_b, a - from_a
+    p2 = min(held[P2_KEY], limits["pl2_max_w"], budget_w - b - a)
+    return {B_KEY: b, A_KEY: a, P1_KEY: min(held[P1_KEY], limits["pl1_w"], p2), P2_KEY: p2}
+
+
+def _floor(held, bounds, limits):
+    """Rule 2 of the fallback: when no split fits, the lowest the keys reach without raising: B and A at their card
+    minimums (or the split in force when lower), PL2 at the budget's room under them, never above the split in force."""
+    b = min(held[B_KEY], bounds.get(B_KEY, (held[B_KEY],))[0])
+    a = min(held[A_KEY], bounds.get(A_KEY, (held[A_KEY],))[0])
+    p2 = min(held[P2_KEY], max(bounds.get(P2_KEY, (0,))[0], limits["budget_w"] - b - a))
+    return {B_KEY: b, A_KEY: a, P1_KEY: min(held[P1_KEY], limits["pl1_w"], p2), P2_KEY: p2}
+
+
 class Budget:
     def __init__(self, root="/"):
         self.root = root
         self._conf = {}   # conf key -> (file signature, watts or None, reason or None), reread on a signature change
         self.good = None  # the last good split, key -> watts
-        self.passed = None  # the last split that passed the budget after the card minimums were applied
+        self.passed = None  # the last split that fit the limits in force when it was set: the split in force
+        self.infeasible = False  # the last read found no split that fits: the lowest reachable one is returned
 
     def _read(self, key, reload):
         path = os.path.join(self.root, CONF[key])
@@ -91,8 +138,21 @@ class Budget:
             else:
                 refusal = f"B {b} W + A {a} W leave PL2 {p2} W under {pl2_lo} W of the {budget_w} W budget"
         clamped = {k: _clamp(k, v, bounds) for k, v in (self.good or dict(zip(KEYS, FALLBACK))).items()}
-        if budget_ok(clamped, budget_w):
+        self.infeasible = False
+        if fits(clamped, limits):
             self.passed = clamped
             return dict(clamped), refusal
-        refusal = f"the split {clamped} breaks the {budget_w} W budget once the card minimums are applied"
-        return (dict(self.passed) if self.passed else None), refusal
+        why = "; ".join(x for x in (refusal, _misfit(clamped, limits)) if x)
+        held = self.passed or clamped  # the split in force: the lowering starts here and never raises a key
+        lowered = _lower(held, bounds, limits)
+        if fits(lowered, limits):
+            self.passed = lowered
+            return dict(lowered), f"{why}; lowered to fit the {budget_w} W budget"
+        floor = _floor(held, bounds, limits)
+        self.infeasible = True
+        total = floor[B_KEY] + floor[A_KEY] + floor[P2_KEY]
+        note = (f"budget_w {budget_w} W is under the lowest split reachable without raising a key: "
+                f"B {floor[B_KEY]} W + A {floor[A_KEY]} W + PL2 {floor[P2_KEY]} W = {total} W; {why}")
+        if self.passed is None:  # no split ever passed: nothing is claimed, so nothing is driven
+            return None, note
+        return dict(floor), note

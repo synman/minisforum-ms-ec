@@ -49,6 +49,13 @@ class VaultStoreTests(unittest.TestCase):
         self.assertIn("--notes", argv)
         self.assertEqual(kwargs["env"]["NVAULT_CONFIG"], self.path)
 
+    def test_data_path_expands_a_home_relative_vault_path(self):
+        store = config_mod.VaultStore(vault_config=self.path, lib=self.tmp, runner=self.runner)
+        with open(self.path, "w") as handle:
+            json.dump({"vault_path": "~/vault-test/secrets.vault"}, handle)
+        self.assertEqual(store.data_path(), os.path.expanduser("~/vault-test/secrets.vault"))
+        self.assertFalse(store.data_path().startswith("~"))
+
     def test_data_path_is_the_vault_configs_vault_path(self):
         """The stat gate watches the file the vault config names; the Ultra's /etc/boardctl/vault/config.json carries
         exactly the keys master_key_file and vault_path. No config, bad JSON or no vault_path gives None."""
