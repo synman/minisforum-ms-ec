@@ -406,7 +406,10 @@ class Core:
             self._note("group", "budget needs all four keys" if self._partial() else None)
             self._set_split()
             self._plan_group(readings)
-            for key in sorted(self._managed()):
+            managed = self._managed()
+            self._untaken = {k: v for k, v in self._untaken.items()  # a key no longer managed, or whose plugin is
+                             if k in managed and self.state.get(_split(k)[0]) == "running"}  # not running, is not untaken
+            for key in sorted(managed):
                 if key not in GROUP:
                     self._plan_key(key, readings)
             self._release_unrunnable()
@@ -804,8 +807,11 @@ class Core:
         with self.lock:
             self._release_all("shutdown")
             for name in sorted(self.plugins):
-                if self._run(name, lambda: self.plugins[name].stop()) is _FAIL:
+                left = self._run(name, lambda: self.plugins[name].stop())
+                if left is _FAIL:
                     self._journal("stop", reason=f"{name} stop failed: {self.errors.get(name)}", source="core")
+                elif left:
+                    self._journal("stop", reason=f"{name} stopped with sends unconfirmed: {sorted(left)}", source="core")
 
 
 def store_for(config_path):

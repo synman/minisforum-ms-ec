@@ -154,7 +154,7 @@ def json_lines(path):
         return [json.loads(line) for line in f if line.strip()]
 
 
-def hold_core(tmp, hw, targets=None):
+def hold_core(tmp, hw, targets=None, floor=None):
     """A Core managing one hold-mode actuator whose hardware reads hw at the claim."""
     pdir = os.path.join(tmp, "plugins")
     install(pdir, HOLD)
@@ -164,6 +164,8 @@ def hold_core(tmp, hw, targets=None):
                           "manage": ["hold/hld"], "targets": targets or {}}))
     core = Core(path)
     core.plugins["hold"].hw["hld"] = hw
+    if floor is not None:
+        core.plugins["hold"].floor_value = floor
     core.tick()
     return core
 
@@ -567,6 +569,28 @@ class BoardctlTests(unittest.TestCase):
         plugin.stop = lambda: order.append("stop")
         core.shutdown()
         self.assertEqual(order, ["release", "stop"])
+
+    def test_an_in_range_hold_below_the_floor_rises_to_the_floor(self):
+        core = hold_core(self.tmp, hw=30, floor=40)  # 30 is inside 15..125 but below the floor 40
+        self.assertEqual(core.holds, {"hold/hld": 30})
+        self.assertEqual(core.plugins["hold"].hw["hld"], 40)
+
+    def test_an_untaken_key_leaves_status_when_it_is_no_longer_managed(self):
+        core = hold_core(self.tmp, hw=200)
+        self.assertIn("hold/hld", core.status()["untaken"])
+        path = os.path.join(self.tmp, "config.json")
+        cfg = json.loads(open(path).read())
+        cfg["manage"] = []
+        put(path, json.dumps(cfg, indent=1))
+        core.tick()
+        self.assertNotIn("hold/hld", core.status()["untaken"])
+
+    def test_shutdown_journals_sends_a_plugin_left_unconfirmed(self):
+        core = hold_core(self.tmp, hw=60)
+        core.plugins["hold"].stop = lambda: ["hld"]
+        core.shutdown()
+        lines = [e for e in json_lines(os.path.join(self.tmp, "journal.jsonl")) if e.get("event") == "stop"]
+        self.assertTrue(any("unconfirmed: ['hld']" in e["reason"] for e in lines))
 
     def test_hold_yields_to_a_target(self):
         core = hold_core(self.tmp, hw=60, targets={"hold/hld": 90})
