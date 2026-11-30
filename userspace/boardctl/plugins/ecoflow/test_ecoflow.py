@@ -960,6 +960,26 @@ class EcoFlowTests(unittest.TestCase):
                              (command["moduleType"], command["operateType"], command["params"]), aid)
             self.assertEqual(self.fake.quotas[state_key], value, aid)
 
+    def test_go_payloads_for_zero_and_marker_fields_match_their_literals(self):
+        """Literal payloads, checked against what the fake received, never against setting_command's own output.
+        ac_output 0: delta3settings.go:154-163 and riversettings.go:109-121 (out_voltage -1, out_freq 255 markers,
+        X-Boost resent as reported). grid_bypass_disabled 1: delta3settings.go:97-100. ac_always_on 0:
+        delta3settings.go:102-104 (minAcOutSoc resent as reported)."""
+        self.fake.quotas.update({"mppt.cfgAcEnabled": 1, "pd.acAutoOutConfig": 1, "pd.reserved.1": 0})
+        self.refresh_read()
+        xboost, min_ac_out_soc = self.fake.quotas["mppt.cfgAcXboost"], self.fake.quotas["pd.minAcoutSoc"]
+        cases = [
+            ("ac_output", 0, 5, "acOutCfg", {"enabled": 0, "xboost": xboost, "out_voltage": -1, "out_freq": 255}),
+            ("grid_bypass_disabled", 1, 1, "bypassBan", {"banBypassEn": 1}),
+            ("ac_always_on", 0, 1, "acAutoOutConfig", {"acAutoOutConfig": 0, "minAcOutSoc": min_ac_out_soc}),
+        ]
+        self.hold(*(case[0] for case in cases))
+        for setting, value, module, op, params in cases:
+            self.plugin.write(setting, value)
+            doc = self.last_set()
+            self.assertEqual((doc["moduleType"], doc["operateType"], doc["params"]), (module, op, params), setting)
+            self.assertEqual(self.sets(setting)[-1]["value"], value, setting)
+
     def test_release_waits_for_its_drain_and_reports_sends_still_unconfirmed(self):
         plugin, gate = self.gated_plugin()
         plugin.claim(MAX)
@@ -1316,6 +1336,28 @@ class EcoFlowTests(unittest.TestCase):
         self.assertIn(0, [c["value"] for c in self.fake.set_calls if c["setting"] == "ac_timeout_minutes"])
         self.assertEqual(self.fake.quotas["mppt.acStandbyMins"], 0)
         self.assertEqual(core.state["ecoflow"], "running")
+
+    def test_core_power_cut_targets_send_as_written_and_the_plugin_keeps_running(self):
+        """Modelled on the deleted test_core_clamps_power_cut_targets_and_the_plugin_keeps_running (git 96c88c0): the
+        device holds 720 on ac_timeout_minutes. The core takes the config target 30, which is an allowed value, so it
+        sends exactly 30; the device then reads 30. An ac_output target 0 sends 0. The plugin stays running."""
+        self.fake.quotas["mppt.acStandbyMins"] = 720
+        self.refresh_read()
+        core_dir = os.path.join(self.root, "power-cut")
+        os.makedirs(core_dir)
+        keys = [PREFIX + "ac_timeout_minutes", PREFIX + "ac_output"]
+        config = write_config(core_dir, keys, {PREFIX + "ac_timeout_minutes": 30, PREFIX + "ac_output": 0})
+        core = Core(config)
+        core.clock = self.clock
+        core.plugins["ecoflow"] = self.plugin
+        core.plugin_enable("ecoflow", True, "test")
+        self.tick(core)
+        self.tick(core)
+        self.assertEqual([c["value"] for c in self.fake.set_calls if c["setting"] == "ac_timeout_minutes"], [30])
+        self.assertEqual([c["value"] for c in self.fake.set_calls if c["setting"] == "ac_output"], [0])
+        self.assertEqual(self.fake.quotas["mppt.acStandbyMins"], 30)
+        self.assertEqual(core.state["ecoflow"], "running")
+        self.assertNotIn("ecoflow", core.errors)
 
     def test_three_queued_releases_return_at_once_and_stop_reports_them_within_one_deadline(self):
         """A dead cloud holds every send. Each release queues and returns at once; stop() waits one deadline shared by

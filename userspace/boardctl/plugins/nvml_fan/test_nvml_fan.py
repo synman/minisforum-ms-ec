@@ -196,9 +196,12 @@ class NvmlFanTests(unittest.TestCase):
                     nvml.temps = {BLACKWELL: temps["blackwell_fan"], ADA: temps["ada_fan"]}
                     before = len(nvml.sets)
                     core.tick()
+                    for aid in UUID:  # the stock curve computed for this tick's temperatures
+                        self.assertEqual(core.floors[f"nvml-fan/{aid}"], curve_floor(CURVES[aid], temps[aid]))
                     for uuid, pct in nvml.sets[before:]:
-                        # the target 0 is clamped to the actuator range 30..100 and never raised to the curve floor
-                        self.assertEqual(pct, min(max(0, 30), 100))
+                        # the target 0 is clamped to the actuator range the fake states, never raised to the curve floor
+                        lo, hi = nvml.bounds[uuid]
+                        self.assertEqual(pct, min(max(0, lo), hi))
                 self.assertTrue(nvml.sets)
 
     def test_core_tests_use_private_plugins_dir(self):

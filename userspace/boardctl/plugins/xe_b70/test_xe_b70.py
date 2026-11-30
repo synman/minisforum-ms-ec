@@ -164,6 +164,7 @@ class XeB70Tests(unittest.TestCase):
                     write_file(dev, "temp2_input", pkg * 1000)
                     write_file(dev, "temp3_input", vram * 1000)
                     core.tick()
+                    self.assertEqual(core.floors["xe-b70/fan"], factory_floor(max(pkg, vram)))
                     self.assertEqual(read_file(dev, "pwm1_enable"), "1")
                     # the target 0 is clamped to the actuator range 0..255 and never raised to the factory floor
                     self.assertEqual(int(read_file(dev, "pwm1")), min(max(0, 0), 255))
