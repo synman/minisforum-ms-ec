@@ -21,7 +21,7 @@ read() returns the cached values, and a write equal to the cache does nothing. E
 transaction on a card that may be running inference, so the refresh_s rewrite of a claimed key must not become a read.
 Load retry: boardctl may start before b70-preferred.service inserts the patched xe, so the oc directory can be absent at
 first use. While it is absent actuators() lists no OC key and the load runs again on the next call; it is marked loaded
-only once the directory exists and the curve read has succeeded. A failed curve read is retried no sooner than LOAD_RETRY_S
+only once the directory exists and the curve read has succeeded (a curve that parses no point is a failed read). A failed curve read is retried no sooner than LOAD_RETRY_S
 (30 s, the core's retry spacing for an empty actuator table) on the plugin's clock, so a curve that never answers costs one read
 per 30 s, not one per tick; a file already cached is not read again.
 Cost of a vf point. One store of one point is one driver call that reads the whole curve (one PCODE read per point), then
@@ -125,13 +125,17 @@ class XeB70OcPlugin(Plugin):
         text = _read(os.path.join(oc, "vf_curve"))
         if text is None:
             return False
+        points = {}
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and all(p.isdigit() for p in parts):
+                points[f"vf{int(parts[0])}_mv"] = int(parts[1])
+        if not points:
+            return False  # an empty or unparsable curve is a failed read: the cache stays as it was
         self._curve_at = now
         for key in [k for k in self._oc if VF_KEY.fullmatch(k)]:
             self._oc[key] = None  # a point the re-read does not list is unreadable now
-        for line in (text or "").splitlines():
-            parts = line.split()
-            if len(parts) == 2 and all(p.isdigit() for p in parts):
-                self._oc[f"vf{int(parts[0])}_mv"] = int(parts[1])
+        self._oc.update(points)
         return True
 
     def _oc_load(self):

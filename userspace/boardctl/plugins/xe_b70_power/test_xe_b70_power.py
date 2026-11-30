@@ -127,7 +127,7 @@ class XeB70PowerTests(unittest.TestCase):
     def test_floor_is_hardware_minimum_and_none_when_unreadable(self):
         readings = {"xe-b70-power/gt_max_mhz": 900, "xe-b70-power/power_cap_w": 275}
         self.assertEqual(self.plugin.floor("gt_max_mhz", readings), 400)
-        self.assertEqual(self.plugin.floor("power_cap_w", readings), 0)
+        self.assertIsNone(self.plugin.floor("power_cap_w", readings))  # a minimum of 0 means cap off: no known floor
         self.assertIsNone(self.plugin.floor("gt_max_mhz", {"xe-b70-power/gt_max_mhz": None}))
 
     def test_claim_saves_and_release_restores(self):
@@ -238,6 +238,24 @@ class XeB70PowerTests(unittest.TestCase):
                 self.plugin.write("power_cap_w", 600)
         self.assertEqual(len(puts), 1)  # the write only: there is no prior to put back
 
+    def test_a_lowering_never_goes_back_up_whatever_the_bad_readback(self):
+        for stored in (150 * 1000000, "x"):  # 150 W, and an unreadable file
+            with self.subTest(stored=stored):
+                put(os.path.join(self.hw, "power1_cap"), 275 * 1000000)
+                puts = []
+                with mock.patch.object(xe, "_write_file", lambda path, value: (puts.append(value), REAL_WRITE(path, stored if value == 200 * 1000000 else value))):
+                    with self.assertRaisesRegex(RuntimeError, "read back"):
+                        self.plugin.write("power_cap_w", 200)
+                self.assertEqual(puts, [200 * 1000000])  # the 275 W prior is not written back
+
+    def test_the_power_cap_floor_is_the_device_minimum_and_none_when_that_is_0(self):
+        self.plugin.claim("power_cap_w")
+        readings = {"xe-b70-power/power_cap_w": 275}
+        self.assertIsNone(self.plugin.floor("power_cap_w", readings))  # no power1_cap_min or power1_min: 0 means cap off
+        put(os.path.join(self.hw, "power1_cap_min"), 50 * 1000000)
+        self.assertEqual(self.plugin.floor("power_cap_w", readings), 50)
+        self.assertEqual(self.plugin.floor("gt_max_mhz", {"xe-b70-power/gt_max_mhz": 2800}), 400)  # the other keys keep theirs
+
     def test_power_cap_written_in_microwatts(self):
         self.plugin.write("power_cap_w", 300)
         self.assertEqual(self.value(os.path.join(self.hw, "power1_cap")), 300 * 1000000)
@@ -260,7 +278,7 @@ class XeB70PowerTests(unittest.TestCase):
         core.tick()
         listed = core.listing()["actuators"]
         self.assertEqual(listed["xe-b70-power/gt_min_mhz"]["floor"], 400)
-        self.assertEqual(listed["xe-b70-power/power_cap_w"]["floor"], 0)
+        self.assertIsNone(listed["xe-b70-power/power_cap_w"]["floor"])  # no cap minimum on the fake: no known floor
         self.assertEqual(core.status()["claims"], {})
         self.assertFalse(os.path.exists(os.path.join(self.root, "var")))
 

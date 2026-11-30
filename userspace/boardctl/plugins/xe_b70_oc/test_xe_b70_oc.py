@@ -307,6 +307,18 @@ class XeB70OcTests(unittest.TestCase):
         self.assertEqual([a.id for a in self.plugin.actuators()], ["mem_speed_mbps", "temp_limit_c", "vf0_mv", "vf1_mv", "vf2_mv"])
         self.assertTrue(self.plugin._oc_loaded)
 
+    def test_an_empty_or_unparsable_curve_is_a_failed_read_retried_after_30_s(self):
+        curve = os.path.join(self.oc, "vf_curve")
+        for now, text in ((100.0, ""), (130.0, "junk\n")):
+            put(curve, text)
+            self.now[0] = now
+            self.assertEqual([a.id for a in self.plugin.actuators()], ["mem_speed_mbps", "temp_limit_c"])
+            self.assertFalse(self.plugin._oc_loaded)
+        put(curve, "0 601\n1 700\n2 1035\n")
+        self.now[0] = 160.0
+        self.assertEqual([a.id for a in self.plugin.actuators()], ["mem_speed_mbps", "temp_limit_c", "vf0_mv", "vf1_mv", "vf2_mv"])
+        self.assertTrue(self.plugin._oc_loaded)
+
     def test_a_retry_does_not_read_the_cached_mem_speed_and_temp_limit_again(self):
         self.fail_curve()
         seen = self.count_reads()

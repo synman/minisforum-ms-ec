@@ -35,6 +35,18 @@ def outside_interval(prior, value, back):
     return back is None or not min(prior, value) <= back <= max(prior, value)
 
 
+def prior_goes_back(prior, value, back, clamps):
+    """Whether, after a write that read back wrongly, the prior is written back. Never when the prior is unknown. A
+    lowering (the prior above the request) never raises any key, so it goes back only when the readback is known and
+    above the prior. A raise goes back when the readback is unreadable or, on a device that clamps (clamps=True), outside
+    the interval between prior and value; on one that does not clamp (clamps=False, RAPL masks) on any bad readback."""
+    if prior is None:
+        return False
+    if prior > value:
+        return back is not None and back > prior
+    return not clamps or outside_interval(prior, value, back)
+
+
 class Plugin:
     """Override what the plugin owns. Every method may raise; the core then faults the plugin."""
 

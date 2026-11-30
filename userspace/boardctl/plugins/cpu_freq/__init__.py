@@ -13,7 +13,7 @@ import os
 import re
 import time
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, outside_interval
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, prior_goes_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 PSTATE = "sys/devices/system/cpu/intel_pstate"
@@ -349,7 +349,7 @@ class CpuFreqPlugin(Plugin):
             self._sleep(READBACK_WAIT_S)
         if back is None or abs(back - value) > tol:
             note = ""
-            if prior is not None and outside_interval(prior, value, back):  # no third value: the prior goes back
+            if prior_goes_back(prior, value, back, clamps=True):  # no third value: the prior goes back, a lowering never raises a key
                 try:
                     self._dev_put(aid, path, str(prior * per_unit))
                 except Refused as exc:

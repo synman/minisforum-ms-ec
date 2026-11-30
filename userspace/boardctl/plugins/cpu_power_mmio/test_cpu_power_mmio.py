@@ -205,20 +205,31 @@ class MmioTests(unittest.TestCase):
     def test_a_masked_write_puts_the_prior_back_instead_of_leaving_the_masked_value(self):
         def masked(path, text):  # rapl_write_data_raw at 1/8 W: bits = value / unit & 0x7FFF
             REAL_PUT(path, str((int(text) // 125000 & 0x7FFF) * 125000))
-        p = fake(self.root)  # PL1 90, PL2 110
-        with mock.patch(f"{MODULE}._put", masked):
-            with self.assertRaisesRegex(Refused, "reads back 0 W after writing 4096 W"):
-                p.write("mmio_pl2_w", 4096)
-        self.assertEqual(mmio_limit(self.root, "mmio_pl2_w"), 110)  # the prior, not the 0 W the mask stored
+        for request, stored in ((4096, 0), (4300, 204), (9000, 808)):  # the wrap can land between prior and request
+            with self.subTest(request=request):
+                make_mmio(self.root)
+                with mock.patch(f"{MODULE}._put", masked):
+                    with self.assertRaisesRegex(Refused, f"reads back {stored} W after writing {request} W"):
+                        fake(self.root).write("mmio_pl2_w", request)
+                self.assertEqual(mmio_limit(self.root, "mmio_pl2_w"), 110)  # the prior, not the third value the mask stored
 
-    def test_a_readback_clamped_toward_the_request_is_left_in_place_and_raises(self):
-        def clamped(path, text):  # the device stores at most 150 W
+    def test_a_readback_other_than_the_request_is_a_third_value_and_the_prior_goes_back(self):
+        def stores_150(path, text):  # RAPL masks and never clamps: 150 W is nobody's request
             REAL_PUT(path, str(min(int(text), 150_000_000)))
-        p = fake(self.root)
-        with mock.patch(f"{MODULE}._put", clamped):
+        with mock.patch(f"{MODULE}._put", stores_150):
             with self.assertRaisesRegex(Refused, "reads back 150 W after writing 200 W"):
-                p.write("mmio_pl2_w", 200)
-        self.assertEqual(mmio_limit(self.root, "mmio_pl2_w"), 150)  # between the prior 110 and the 200 written: a clamp, kept
+                fake(self.root).write("mmio_pl2_w", 200)
+        self.assertEqual(mmio_limit(self.root, "mmio_pl2_w"), 110)
+
+    def test_a_lowering_never_goes_back_up_whatever_the_bad_readback(self):
+        for stored in ("80_000_000", "x"):  # 80 W, and an unreadable file
+            with self.subTest(stored=stored):
+                make_mmio(self.root)
+                puts = []
+                with mock.patch(f"{MODULE}._put", lambda path, text: (puts.append(text), REAL_PUT(path, stored.replace("_", "") if text == "90000000" else text))):
+                    with self.assertRaisesRegex(Refused, "reads back"):
+                        fake(self.root).write("mmio_pl2_w", 90)
+                self.assertEqual(puts, ["90000000"])  # the 110 W prior is not written back
 
     def test_an_unreadable_prior_is_never_written_back(self):
         os.remove(os.path.join(self.root, MMIO, "constraint_1_power_limit_uw"))

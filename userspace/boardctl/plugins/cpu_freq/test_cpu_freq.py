@@ -669,11 +669,29 @@ class RefusalTests(unittest.TestCase):
                     p.write(aid, value)
 
     def test_a_write_the_device_stores_as_something_else_puts_the_prior_back(self):
-        p = quick(self.root)  # max_perf_pct reads 100
+        put(os.path.join(self.root, PSTATE, "max_perf_pct"), 50)
+        p = quick(self.root)  # a raise from 50 to 60
         with mock.patch(f"{MODULE}._put", lambda path, text: REAL_PUT(path, "0" if text == "60" else text)):
             with self.assertRaisesRegex(Refused, "reads back 0 after writing 60"):
                 p.write("max_perf_pct", 60)
-        self.assertEqual(pstate(self.root, "max_perf_pct"), 100)  # the prior, not the 0 the device stored
+        self.assertEqual(pstate(self.root, "max_perf_pct"), 50)  # the prior, not the 0 the device stored
+
+    def test_a_raise_clamped_toward_the_request_is_left_in_place_and_raises(self):
+        put(os.path.join(self.root, POLICIES, "policy0", "scaling_max_freq"), 3000000)
+        with mock.patch(f"{MODULE}._put", lambda path, text: REAL_PUT(path, "4000000" if text == "5000000" else text)):
+            with self.assertRaisesRegex(Refused, "reads back 4000 after writing 5000"):
+                quick(self.root).write("policy0_max_mhz", 5000)
+        self.assertEqual(scaling(self.root, 0, "max"), 4000000)  # between the prior 3000 and the 5000 written: kept
+
+    def test_a_lowering_never_goes_back_up_whatever_the_bad_readback(self):
+        for stored in ("2000000", "x"):  # 2000 MHz, and an unreadable file
+            with self.subTest(stored=stored):
+                put(os.path.join(self.root, POLICIES, "policy0", "scaling_max_freq"), 4000000)
+                puts = []
+                with mock.patch(f"{MODULE}._put", lambda path, text: (puts.append(text), REAL_PUT(path, stored if text == "3000000" else text))):
+                    with self.assertRaisesRegex(Refused, "reads back"):
+                        quick(self.root).write("policy0_max_mhz", 3000)
+                self.assertEqual(puts, ["3000000"])  # the 4000 MHz prior is not written back
 
     def test_a_percent_clamped_toward_the_request_is_left_in_place_and_raises(self):
         # store_min_perf_pct stores clamp(input, min_perf_pct_min(), max_perf_pct); min_perf_pct_min() is 14 on the Ultra

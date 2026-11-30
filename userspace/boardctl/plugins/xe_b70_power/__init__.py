@@ -1,7 +1,8 @@
 """boardctl xe_b70_power plugin: the Arc B70 GT clock window and power cap through the patched xe driver's sysfs and hwmon files.
 
 Actuators: gt_min_mhz and gt_max_mhz (bounds rpn_freq to rp0_freq, read live; min never above max) and power_cap_w
-(the device's minimum cap to power1_crit, both read live). Floor is the hardware minimum. No service owns these, so claim never refuses.
+(the device's minimum cap to power1_crit, both read live). The floor is the lowest limit: the hardware minimum, except that power_cap_w has none (None) while its minimum is 0, which means
+"cap off". No service owns these, so claim never refuses.
 Claim saves the prior values in memory and in var/lib/boardctl/xe-b70-power-saved.json (StateDirectory, so a restart
 keeps the first prior); release writes them back. A pair partner is moved only when it is claimed; an unclaimed partner
 is never moved, and the written key yields to it.
@@ -24,7 +25,7 @@ import json
 import os
 import re
 
-from userspace.boardctl.plugin import Actuator, Plugin, Refused, outside_interval
+from userspace.boardctl.plugin import Actuator, Plugin, Refused, prior_goes_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 PCI_NAME = "0000:89:00.0"
@@ -183,7 +184,9 @@ class XeB70PowerPlugin(Plugin):
         if readings.get(f"{self.name}/{aid}") is None:
             return None
         bounds = self._bounds(aid)
-        return None if bounds is None else bounds[0]
+        if bounds is None or (aid == "power_cap_w" and bounds[0] == 0):  # a cap of 0 is "off", not a limit
+            return None
+        return bounds[0]
 
     def claim(self, aid):
         saved = self._load()  # a value left by an earlier run is the true prior owner's value: keep it
@@ -248,7 +251,7 @@ class XeB70PowerPlugin(Plugin):
         step = POWER_STEP_W if aid == "power_cap_w" else GT_STEP_MHZ
         if got is None or abs(got - value) > step:
             note = ""
-            if prior is not None and outside_interval(prior, value, got):  # no third value: the prior goes back
+            if prior_goes_back(prior, value, got, clamps=True):  # no third value: the prior goes back, a lowering never raises a key
                 try:
                     _write_file(path, prior * unit)
                 except OSError as exc:

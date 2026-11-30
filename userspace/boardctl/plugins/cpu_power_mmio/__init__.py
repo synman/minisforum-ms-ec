@@ -22,7 +22,7 @@ import json
 import os
 import subprocess
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, outside_interval
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, prior_goes_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 ZONE = "sys/class/powercap/intel-rapl-mmio:0"
@@ -39,7 +39,7 @@ MAX_CONSTRAINT = {aid: f"constraint_{i}_max_power_uw" for aid, i in INDEX.items(
 # says "max_power_range_uw (ro) Range of the above power value in micro-watts", and the "above power value" is power_uw,
 # the zone's power READING, so it bounds a measurement, never a limit. The write's own range is the only check.
 # The field does have a width: drivers/powercap/intel_rapl_common.c rapl_write_data_raw does
-# "bits = value / power_unit; bits <<= shift; bits &= mask;", so a limit past the field is silently masked: at the usual
+# "bits = value / power_unit; bits <<= shift; bits &= mask;", so a limit past the field is silently masked (never clamped: a wrapped value can land between the prior and the request): at the usual
 # 1/8 W unit the 15-bit PL1/PL2 field holds up to about 4095 W, and 4096 W is stored as 0 W. The unit lives in MSR 0x606,
 # unreadable here (no msr module), so the max bound stays UNBOUNDED_W and _set puts the prior back after a bad readback.
 UNBOUNDED_W = 10_000
@@ -153,7 +153,7 @@ class CpuPowerMmioPlugin(Plugin):
         back = self._watts(aid)
         if back != value:  # the device changed or clamped the value
             note = ""
-            if prior is not None and outside_interval(prior, value, back):  # no third value: the prior goes back
+            if prior_goes_back(prior, value, back, clamps=False):  # no third value: the prior goes back, a lowering never raises a key
                 try:
                     _put(self._limit_path(aid), str(prior * 1_000_000))
                 except OSError as exc:
