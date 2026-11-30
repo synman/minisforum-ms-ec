@@ -301,5 +301,280 @@ class XeB70PowerTests(unittest.TestCase):
         self.assertEqual(self.saved()["gt_max_mhz"], 1500)
 
 
+def dev_of(root):
+    return os.path.join(root, "sys", "bus", "pci", "devices", PCI_NAME)
+
+
+def profile_text(options, current):
+    return "    ".join(f"[{o}]" if o == current else o for o in options)
+
+
+def build_oc(root, options=("base", "power_saving"), curve=((0, 601), (1, 700), (2, 1035))):
+    """Fake OC files under tile0/gt0/oc and a power_profile file for gt0 and gt1."""
+    dev = dev_of(root)
+    for n in (0, 1):
+        put(os.path.join(dev, "tile0", f"gt{n}", "freq0", "power_profile"), profile_text(options, options[0]))
+    oc = os.path.join(dev, "tile0", "gt0", "oc")
+    put(os.path.join(oc, "mem_speed"), 21000)
+    put(os.path.join(oc, "temp_limit"), 100)
+    put(os.path.join(oc, "vf_curve"), "".join(f"{i} {v}\n" for i, v in curve))
+    return dev, oc
+
+
+class Kernel:
+    """xe_gt_oc.c store semantics on fake files: refuse out of range, clamp a vf point and keep the unlisted ones,
+    bracket the written profile name. skew makes the device store something else, so a readback must fail."""
+
+    def __init__(self, skew=False):
+        self.log, self.dups, self.skew = [], [], skew
+
+    def __call__(self, path, value):
+        name, text = os.path.basename(path), str(value)
+        if name in ("mem_speed", "temp_limit"):
+            lo, hi = {"mem_speed": (14000, 21500), "temp_limit": (60, 100)}[name]
+            if not lo <= int(text) <= hi:
+                raise OSError(22, "EINVAL")
+            if int(text) == read_int(path):
+                self.dups.append((name, text))
+            put(path, int(text) + (1 if self.skew else 0))
+        elif name == "vf_curve":
+            idx, mv = (int(p) for p in text.split())
+            with open(path) as f:
+                points = dict(tuple(int(p) for p in line.split()) for line in f.read().splitlines())
+            if points.get(idx) == mv:
+                self.dups.append((name, text))
+            points[idx] = min(max(mv, 400), 1200) + (1 if self.skew else 0)
+            put(path, "".join(f"{i} {v}\n" for i, v in sorted(points.items())))
+        elif name == "power_profile":
+            with open(path) as f:
+                tokens = f.read().split()
+            options = [t.strip("[]") for t in tokens]
+            if text not in options:
+                raise OSError(22, "EINVAL")
+            if f"[{text}]" in tokens:
+                self.dups.append((name, text))
+            if not self.skew:
+                put(path, profile_text(options, text))
+        else:
+            REAL_WRITE(path, value)
+        self.log.append((name, text))
+
+
+class XeB70SetterTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="xeset")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        build_tree(self.root)
+        self.dev, self.oc = build_oc(self.root)
+        self.plugin = XeB70PowerPlugin(root=self.root)
+        self.use(Kernel())
+
+    def use(self, kernel):
+        self.kernel = kernel
+        patch = mock.patch.object(xe, "_write_file", side_effect=kernel)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def act(self, aid):
+        return {a.id: a for a in self.plugin.actuators()}.get(aid)
+
+    def profile(self, n=0):
+        return os.path.join(self.dev, "tile0", f"gt{n}", "freq0", "power_profile")
+
+    def text(self, path):
+        with open(path) as f:
+            return f.read()
+
+    def saved(self):
+        with open(os.path.join(self.root, "var", "lib", "boardctl", "xe-b70-power-saved.json")) as f:
+            return json.load(f)
+
+    def test_profile_is_an_enum_listed_per_gt_with_the_bound_read_live(self):
+        a = self.act("gt1_power_profile")
+        self.assertEqual((a.unit, a.min, a.max, a.safe, a.untargeted), ("enum:base,power_saving", 0, 1, "handback", "hold"))
+        put(self.profile(1), profile_text(["a", "b", "c"], "b"))  # change the fake: unit and bound follow
+        a = self.act("gt1_power_profile")
+        self.assertEqual((a.unit, a.min, a.max), ("enum:a,b,c", 0, 2))
+        self.assertEqual(self.plugin.read()["gt1_power_profile"], 1)
+        os.remove(self.profile(1))
+        self.assertIsNone(self.act("gt1_power_profile"))
+        self.assertIsNotNone(self.act("gt0_power_profile"))
+        shutil.move(os.path.dirname(os.path.dirname(self.profile(0))), os.path.join(self.dev, "tile0", "gt7"))
+        self.assertEqual(sorted(k for k in self.plugin.read() if k.endswith("_power_profile")), ["gt7_power_profile"])
+
+    def test_profile_claim_saves_the_name_write_maps_the_index_and_release_restores(self):
+        put(self.profile(0), profile_text(["base", "power_saving", "perf"], "power_saving"))
+        self.plugin.claim("gt0_power_profile")
+        self.assertEqual(self.saved()["gt0_power_profile"], "power_saving")  # the name, not index 1
+        self.plugin.write("gt0_power_profile", 2)
+        self.assertEqual(self.text(self.profile(0)).split(), ["base", "power_saving", "[perf]"])
+        self.assertEqual(self.plugin.read()["gt0_power_profile"], 2)
+        put(self.profile(0), profile_text(["perf", "base", "power_saving"], "perf"))  # the list was reordered
+        self.plugin.release("gt0_power_profile")
+        self.assertEqual(self.text(self.profile(0)).split(), ["perf", "base", "[power_saving]"])
+        self.assertEqual(self.saved(), {})
+
+    def test_profile_write_equal_to_current_makes_no_device_write_and_out_of_range_raises(self):
+        self.plugin.claim("gt0_power_profile")
+        self.plugin.write("gt0_power_profile", 0)  # base is current
+        self.assertEqual(self.kernel.log, [])
+        for bad in (-1, 2, 0.5):
+            with self.assertRaises(ValueError):
+                self.plugin.write("gt0_power_profile", bad)
+        self.assertEqual(self.kernel.log, [])
+        self.plugin.write("gt0_power_profile", 1)
+        self.assertEqual(self.kernel.log, [("power_profile", "power_saving")])
+
+    def test_profile_readback_mismatch_raises(self):
+        self.use(Kernel(skew=True))  # the device keeps the old name
+        with self.assertRaisesRegex(RuntimeError, "read back base after writing power_saving"):
+            self.plugin.write("gt0_power_profile", 1)
+
+    def test_oc_actuators_are_listed_only_with_their_files_and_vf_keys_come_from_the_curve(self):
+        accepted = {a: (self.act(a).unit, self.act(a).min, self.act(a).max) for a in ("mem_speed_mbps", "temp_limit_c")}
+        self.assertEqual(accepted, {"mem_speed_mbps": ("Mbps", 14000, 21500), "temp_limit_c": ("C", 60, 100)})
+        self.assertEqual([a.id for a in self.plugin.actuators() if a.id.startswith("vf")], ["vf0_mv", "vf1_mv", "vf2_mv"])
+        self.assertEqual((self.act("vf1_mv").unit, self.act("vf1_mv").min, self.act("vf1_mv").max), ("mV", 400, 1200))
+        bare = tempfile.mkdtemp(prefix="xebare")
+        self.addCleanup(shutil.rmtree, bare, True)
+        build_tree(bare)
+        ids = [a.id for a in XeB70PowerPlugin(root=bare).actuators()]
+        self.assertEqual([i for i in ids if i.startswith(("vf", "mem", "temp", "gt0_power", "gt1_power"))], [])
+        sparse = tempfile.mkdtemp(prefix="xesparse")
+        self.addCleanup(shutil.rmtree, sparse, True)
+        build_tree(sparse)
+        build_oc(sparse, curve=((5, 800), (9, 900)))
+        os.remove(os.path.join(dev_of(sparse), "tile0", "gt0", "oc", "temp_limit"))
+        ids = [a.id for a in XeB70PowerPlugin(root=sparse).actuators()]
+        self.assertEqual([i for i in ids if i.startswith(("vf", "temp"))], ["vf5_mv", "vf9_mv"])
+
+    def test_oc_claim_saves_then_takes_and_release_restores_the_prior(self):
+        for aid, path, new, old in (("mem_speed_mbps", "mem_speed", 14000, 21000), ("temp_limit_c", "temp_limit", 60, 100)):
+            self.plugin.claim(aid)
+            self.assertEqual(self.saved()[aid], old)
+            self.plugin.write(aid, new)
+            self.assertEqual(int(self.text(os.path.join(self.oc, path))), new)
+            self.plugin.release(aid)
+            self.assertEqual(int(self.text(os.path.join(self.oc, path))), old)
+        self.plugin.claim("vf1_mv")
+        self.plugin.write("vf1_mv", 1200)
+        self.assertEqual(self.text(os.path.join(self.oc, "vf_curve")), "0 601\n1 1200\n2 1035\n")  # the others stay
+        self.assertEqual(self.kernel.log[-1], ("vf_curve", "1 1200\n"))  # one line only
+        self.plugin.release("vf1_mv")
+        self.assertEqual(self.text(os.path.join(self.oc, "vf_curve")), "0 601\n1 700\n2 1035\n")
+        self.assertEqual(self.saved(), {})
+
+    def test_oc_write_takes_the_full_range_and_raises_outside_it(self):
+        for aid, lo, hi in (("mem_speed_mbps", 14000, 21500), ("temp_limit_c", 60, 100), ("vf2_mv", 400, 1200)):
+            self.plugin.claim(aid)
+            for good in (lo, hi):
+                self.plugin.write(aid, good)
+                self.assertEqual(self.plugin.read()[aid], good)
+            before = len(self.kernel.log)
+            for bad in (lo - 1, hi + 1, 0, -5, True, 1.5):
+                with self.assertRaises(ValueError, msg=(aid, bad)):
+                    self.plugin.write(aid, bad)
+            self.assertEqual(len(self.kernel.log), before)
+
+    def test_oc_write_equal_to_the_current_value_makes_no_device_write(self):
+        for aid, same in (("mem_speed_mbps", 21000), ("temp_limit_c", 100), ("vf0_mv", 601)):
+            self.plugin.claim(aid)
+            self.plugin.write(aid, same)
+            self.plugin.write(aid, same)
+        self.assertEqual(self.kernel.log, [])
+
+    def test_oc_readback_mismatch_raises(self):
+        self.use(Kernel(skew=True))
+        self.plugin.actuators()  # the curve is read at first use, as the core does when it enables the plugin
+        for aid, value in (("mem_speed_mbps", 20000), ("temp_limit_c", 80), ("vf0_mv", 650)):
+            with self.assertRaisesRegex(RuntimeError, f"{aid} read back"):
+                self.plugin.write(aid, value)
+
+    def test_oc_files_are_read_only_at_first_use_claim_write_and_release(self):
+        seen = []
+        real = xe._read
+
+        def spy(path):
+            if os.sep + "oc" + os.sep in path:
+                seen.append(os.path.basename(path))
+            return real(path)
+        with mock.patch.object(xe, "_read", side_effect=spy):
+            self.plugin.read()
+            self.assertEqual(sorted(seen), ["mem_speed", "temp_limit", "vf_curve"])  # once, at first use
+            del seen[:]
+            for _ in range(3):
+                self.plugin.read()
+            self.plugin.actuators()
+            self.assertEqual(seen, [])
+            self.plugin.claim("temp_limit_c")
+            self.assertEqual(seen, ["temp_limit"])  # the claim
+            self.plugin.write("temp_limit_c", 90)
+            self.assertEqual(seen, ["temp_limit"] * 2)  # the readback
+            self.plugin.release("temp_limit_c")
+            self.assertEqual(seen, ["temp_limit"] * 4)  # the release read, then its readback
+            del seen[:]
+            self.plugin.read()
+        self.assertEqual(seen, [])
+
+    def test_an_unreadable_mem_speed_reads_none_and_a_claim_of_it_raises(self):
+        os.remove(os.path.join(self.oc, "mem_speed"))
+        os.mkdir(os.path.join(self.oc, "mem_speed"))  # reading a directory fails like the EPROTO of an unstaged read
+        self.assertIsNone(self.plugin.read()["mem_speed_mbps"])
+        with self.assertRaisesRegex(RuntimeError, "cannot read"):
+            self.plugin.claim("mem_speed_mbps")
+
+    def test_core_run_lists_the_new_keys_and_claims_nothing(self):
+        core = Core(write_config(self.root, []))
+        core.plugins["xe-b70-power"] = self.plugin
+        core.plugin_enable("xe-b70-power", True, "test")
+        core.tick()
+        listed = core.listing()["actuators"]
+        for key in ("gt0_power_profile", "gt1_power_profile", "mem_speed_mbps", "temp_limit_c", "vf0_mv", "vf2_mv"):
+            self.assertIn(PREFIX + key, listed)
+        self.assertEqual(core.status()["claims"], {})
+        self.assertEqual(self.kernel.log, [])
+        self.assertFalse(os.path.exists(os.path.join(self.root, "var")))
+
+    def test_core_fuzz_every_device_write_lies_within_the_live_bounds_and_none_repeats_a_value(self):
+        writes = 0
+        for seed in range(100):
+            rng = random.Random(seed)
+            tmp = os.path.join(self.root, f"seed{seed}")
+            build_tree(tmp)
+            options = ["base", "power_saving", "perf", "x"][:rng.randint(2, 4)]
+            dev, oc = build_oc(tmp, options=options)
+            kernel = Kernel()
+            patch = mock.patch.object(xe, "_write_file", side_effect=kernel)
+            patch.start()
+            self.addCleanup(patch.stop)
+            ranges = {"gt0_power_profile": (0, len(options) - 1), "gt1_power_profile": (0, len(options) - 1),
+                      "mem_speed_mbps": (14000, 21500), "temp_limit_c": (60, 100),
+                      "vf0_mv": (400, 1200), "vf1_mv": (400, 1200), "vf2_mv": (400, 1200)}
+            targets = {PREFIX + k: (rng.randint(-5000, 30000) if rng.random() < 0.25 else rng.randint(lo - 3, hi + 3))
+                       for k, (lo, hi) in ranges.items()}
+            now = [100.0]
+            core = Core(write_config(tmp, list(targets), targets))
+            core.plugins["xe-b70-power"] = XeB70PowerPlugin(root=tmp)
+            core.plugin_enable("xe-b70-power", True, "fuzz")
+            core.clock = lambda: now[0]
+            for _ in range(6):
+                now[0] += 6.0  # past refresh_s: every tick rewrites each claimed key
+                core.tick()
+            core.shutdown()
+            patch.stop()
+            self.assertEqual(kernel.dups, [], seed)
+            for name, text in kernel.log:
+                if name == "power_profile":
+                    self.assertIn(text, options)
+                else:
+                    lo, hi = {"mem_speed": (14000, 21500), "temp_limit": (60, 100), "vf_curve": (400, 1200)}[name]
+                    value = int(text.split()[-1])
+                    self.assertTrue(lo <= value <= hi, (seed, name, text))
+                writes += 1
+            self.assertEqual((read_int(os.path.join(oc, "mem_speed")), read_int(os.path.join(oc, "temp_limit"))),
+                             (21000, 100), seed)  # shutdown released every key to its prior
+        self.assertGreater(writes, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
