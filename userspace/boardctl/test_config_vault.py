@@ -518,3 +518,32 @@ class VaultIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VaultPathShadowTests(unittest.TestCase):
+    """The vault services dir carries a secrets.py CLI. Adding it to sys.path must never shadow the stdlib secrets module
+    for a module imported afterwards (live 2026-11-30: the EcoFlow broker login failed on secrets.token_hex)."""
+
+    def test_a_vault_dir_with_a_secrets_cli_never_shadows_the_stdlib_for_later_imports(self):
+        lib = tempfile.mkdtemp(prefix="vl")
+        self.addCleanup(shutil.rmtree, lib, True)
+        with open(os.path.join(lib, "secrets.py"), "w") as handle:
+            handle.write("SHADOW = True\n")
+        os.makedirs(os.path.join(lib, "vault_secrets"))
+        with open(os.path.join(lib, "vault_secrets", "__init__.py"), "w") as handle:
+            handle.write("")
+        with open(os.path.join(lib, "vault_secrets", "core.py"), "w") as handle:
+            handle.write("def get_secret_value(name):\n    return None\n")
+        code = ("import sys\n"
+                "'secrets' in sys.modules and sys.exit('stdlib secrets already imported: the test proves nothing')\n"
+                "from userspace.boardctl import config\n"
+                f"store = config.VaultStore(vault_config={os.path.join(lib, 'config.json')!r}, lib={lib!r})\n"
+                "try:\n    store._entry_text()\nexcept Exception:\n    pass\n"
+                "store.lib in sys.path or sys.exit('lib not on the path')\n"
+                "from userspace.boardctl.plugins.ecoflow import appapi\n"
+                "import secrets\n"
+                "print(hasattr(secrets, 'token_hex'), hasattr(appapi.secrets, 'token_hex'), getattr(secrets, 'SHADOW', False))\n")
+        env = dict(os.environ, NVAULT_CONFIG=os.path.join(lib, "config.json"), PYTHONDONTWRITEBYTECODE="1")
+        repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        out = subprocess.run([sys.executable, "-c", code], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.stdout.split(), ["True", "True", "False"], out.stderr[-800:])

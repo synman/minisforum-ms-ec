@@ -171,8 +171,8 @@ class VaultStore:
         self._bind()
         if self._reader is not None and self._reader.is_alive():
             raise ConfigError("the vault read is still blocked on its lock; keeping the last good config")
-        if self.lib not in sys.path:
-            sys.path.insert(0, self.lib)
+        if self.lib not in sys.path:  # appended, never first: the vault's services dir holds a secrets.py CLI that would
+            sys.path.append(self.lib)   # shadow the stdlib secrets module for every later import in the daemon
         result = {}
 
         def read():

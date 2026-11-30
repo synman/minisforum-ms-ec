@@ -274,7 +274,10 @@ class EcoFlowPlugin(Plugin):
 
     def _loop(self):
         while True:
-            self.refresh()
+            try:
+                self.refresh()
+            except Exception:  # a refresh that raises keeps the thread: the next poll reads again
+                pass
             if self._stop.wait(POLL_S):
                 return
 

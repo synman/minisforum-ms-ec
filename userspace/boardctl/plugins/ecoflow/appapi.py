@@ -76,8 +76,8 @@ def _read_vault_raw():
     elif current != VAULT_CONFIG:
         raise OwnerActive(f"NVAULT_CONFIG names {current}, not {VAULT_CONFIG}: refusing to change the process's vault store")
     try:
-        if VAULT_PATH not in sys.path:
-            sys.path.insert(0, VAULT_PATH)
+        if VAULT_PATH not in sys.path:  # appended, never first: its secrets.py CLI would shadow the stdlib secrets module
+            sys.path.append(VAULT_PATH)
         from vault_secrets.core import get_secret_value
         doc = json.loads(get_secret_value(VAULT_ENTRY) or "")
         email, password = doc.get("email"), doc.get("password")
