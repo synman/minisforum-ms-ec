@@ -23,6 +23,12 @@ class OwnerActive(RuntimeError):
     """A claim refused because the service that owns the key is active. Not a fault: the core retries the claim."""
 
 
+class Refused(OwnerActive):
+    """The device refused or changed a write or a release for a reason of its own state (busy, nothing staged, a value
+    it clamped). Not a fault: like OwnerActive, the core journals it once per change and retries next tick, and the
+    plugin's other keys keep running."""
+
+
 class Plugin:
     """Override what the plugin owns. Every method may raise; the core then faults the plugin."""
 
