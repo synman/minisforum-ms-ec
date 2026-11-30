@@ -35,6 +35,8 @@ READ_TIMEOUT_S = 10   # the refresh thread: one latestQuotas reply wait per refr
 WRITE_TIMEOUT_S = 15  # a live release measured 4.6 s; a timeout is retried as OwnerActive
 POLL_S = 15           # the cloud is slow and rate-limited: one refresh at most this often
 STALE_S = 120         # a last good result older than this reads None
+RELEASE_RETRY_START_S = 5   # a failed release send is queued again after 5 s, doubling while it stays due...
+RELEASE_RETRY_MAX_S = 300   # ...to at most 300 s, and its entry stays saved until every send lands
 SAVED = os.path.join("var", "lib", "boardctl", "ecoflow-saved.json")  # StateDirectory: a restart keeps the first prior
 SPEC = {  # setting: (min, max, unit)
     "max_charge_soc": (50, 100, "%"),
@@ -106,6 +108,14 @@ def _coerce(aid, value):
     return value
 
 
+def retry_backoff(delay, due):
+    """The next wait between release retries: 5 s, doubling while sends stay due, capped at 300 s; back to 5 s once none
+    is due."""
+    if not due:
+        return RELEASE_RETRY_START_S
+    return min(max(delay * 2, RELEASE_RETRY_START_S), RELEASE_RETRY_MAX_S)
+
+
 def _within(aid, value):
     """True when the plugin would send value for aid as it is, with no clamp: inside the actuator range, the
     power-safe value where one is set, and in the allowed set where one is. This is the second of the two guards;
@@ -141,6 +151,8 @@ class EcoFlowPlugin(Plugin):
         self._intent = {}  # key -> the target queued or sent but not yet confirmed
         self._failed = {}  # key -> (target, failure) of a set that did not land
         self._drains = []  # the done events of queued releases: stop() waits for them, once, under one deadline
+        self._release_due = {}  # aid -> plan of a release whose sends failed: queued again until they land
+        self._retry = None      # the thread that queues those again, with backoff
 
     def actuators(self):
         return [Actuator(aid, unit, lo, hi, "handback", untargeted="hold", below=BELOW.get(aid, ""))
@@ -270,7 +282,7 @@ class EcoFlowPlugin(Plugin):
         drained = threading.Event()
         with self._lock:
             self._drains.append(drained)
-        self._queue(plan, dev, done=(aid, keys, drained))  # queued: returns at once; stop() waits for the drain
+        self._queue(plan, dev, done=(aid, plan, drained))  # queued: returns at once; stop() waits for the drain
         with self._lock:
             return [k for k in keys if k in self._intent or k in self._failed]
 
@@ -291,6 +303,36 @@ class EcoFlowPlugin(Plugin):
         if done is not None:
             self._sends.put(("done", done[0], done[1], done[2]))
         self._kick()
+
+    def _ensure_retry(self):
+        if not self._threaded:
+            return
+        if self._retry is None:  # the lock is re-entrant: the caller may hold it
+            self._retry = threading.Thread(target=self._retry_loop, name="ecoflow-release-retry", daemon=True)
+            self._retry.start()
+
+    def _retry_loop(self):
+        delay = RELEASE_RETRY_START_S
+        while not self._stop.wait(delay):
+            delay = retry_backoff(delay, self.retry_releases() > 0)
+
+    def retry_releases(self):
+        """Queues again every release whose sends failed; each entry stays saved until its sends land. Returns how many
+        releases were queued again. The retry thread calls this, and a test may call it directly."""
+        with self._lock:
+            due, self._release_due = self._release_due, {}
+        for aid, plan in due.items():
+            drained = threading.Event()
+            with self._lock:
+                self._drains.append(drained)
+                for key, _ in plan:
+                    self._failed.pop(key, None)
+            for key, target in plan:
+                self._enqueue(key, target)
+            self._sends.put(("done", aid, plan, drained))
+        if due:
+            self._kick()
+        return len(due)
 
     def _kick(self):
         if self._threaded:
@@ -348,11 +390,16 @@ class EcoFlowPlugin(Plugin):
                 if self._dev is not None:
                     self._dev[key] = target
 
-    def _finish(self, aid, keys):
-        """Every write of a release is confirmed: remove its entry and its claim. A failed write leaves both."""
+    def _finish(self, aid, plan):
+        """Every write of a release is confirmed: remove its entry and its claim. A failed write leaves both, and its
+        sends are queued again by the retry thread until they land (or stop() ends the plugin)."""
+        keys = [k for k, _ in plan]
         with self._lock:
             if any(k in self._failed for k in keys):
+                self._release_due[aid] = plan
+                self._ensure_retry()
                 return
+            self._release_due.pop(aid, None)
         saved = self._load()
         saved.pop(aid, None)
         self._store(saved)

@@ -15,7 +15,7 @@ import uuid
 from unittest import mock
 
 from userspace.boardctl.core import Core
-from userspace.boardctl.plugin import OwnerActive
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
 from userspace.boardctl.plugins import ecoflow as eco
 from userspace.boardctl.plugins.ecoflow import appapi
 from userspace.boardctl.plugins.ecoflow import SN, EcoFlowPlugin, mqtt
@@ -290,6 +290,37 @@ def journal_entries(tmp):
 
 def topic(leaf):
     return f"/app/{UID}/{SN}/thing/property/{leaf}"
+
+
+class ProbePlugin(Plugin):
+    """A second plugin in the same core: it records its claim, write, release and stop calls, nothing else."""
+
+    name = "probe"
+    default_enabled = False
+
+    def __init__(self):
+        self.calls = []
+
+    def actuators(self):
+        return [Actuator("x", "", 0, 10, "handback", untargeted="hold")]
+
+    def read(self):
+        return {"x": 5, "online": 1}
+
+    def floor(self, aid, readings):
+        return 0
+
+    def claim(self, aid):
+        self.calls.append(("claim", aid))
+
+    def write(self, aid, value):
+        self.calls.append(("write", aid, value))
+
+    def release(self, aid):
+        self.calls.append(("release", aid))
+
+    def stop(self):
+        self.calls.append(("stop",))
 
 
 class EcoFlowTests(unittest.TestCase):
@@ -1175,6 +1206,58 @@ class EcoFlowTests(unittest.TestCase):
             self.assertIn("vault", str(refused.exception))
         blocker.set()
         appapi._VAULT_READ._thread.join(5)
+
+    # ----- round 6: retries that land, shutdown through the core, the backoff -------
+
+    def test_a_failed_release_is_retried_until_it_lands(self):
+        """Unmanage with a dead cloud: the release's send fails and its entry stays. When the cloud returns, the retry
+        queues the send again and the prior lands, with the entry removed."""
+        self.refresh_read()
+        self.plugin.claim(MAX)
+        self.plugin.write(MAX, 90)
+        self.fake.mute = True
+        self.plugin.release(MAX)
+        self.assertEqual(self.load_saved(), {MAX: 100})  # not dropped while the cloud is dead
+        self.fake.mute = False
+        self.clock.advance(400)  # the session's own backoff has passed
+        self.assertEqual(self.plugin.retry_releases(), 1)
+        self.assertEqual(self.load_saved(), {})
+        self.assertEqual(self.fake.value(MAX), 100)
+
+    def test_release_retry_backs_off_5_seconds_doubling_to_300(self):
+        delay, seen = eco.RELEASE_RETRY_START_S, []
+        for _ in range(7):
+            delay = eco.retry_backoff(delay, due=True)
+            seen.append(delay)
+        self.assertEqual(seen, [10, 20, 40, 80, 160, 300, 300])
+        self.assertEqual(eco.retry_backoff(delay, due=False), 5)
+
+    def test_core_shutdown_releases_every_key_and_stop_returns_within_the_deadline(self):
+        """Through the real core, with a second plugin: three claimed ecoflow keys and one probe key; the cloud is dead
+        at shutdown. The probe's release runs, ecoflow's stop() returns, the whole shutdown stays under 20 s, and the
+        entries stay saved because the releases did not land."""
+        core_dir = os.path.join(self.root, "shutdown")
+        os.makedirs(core_dir)
+        keys = [PREFIX + MAX, PREFIX + "xboost", PREFIX + "car_charger", "probe/x"]
+        targets = {PREFIX + MAX: 90, PREFIX + "xboost": 0, PREFIX + "car_charger": 1, "probe/x": 5}
+        core = Core(write_config(core_dir, keys, targets))
+        core.clock = self.clock
+        core.plugins["ecoflow"] = self.plugin
+        probe = ProbePlugin()
+        core.plugins["probe"] = probe
+        core.plugin_enable("ecoflow", True, "test")
+        core.plugin_enable("probe", True, "test")
+        self.tick(core)
+        self.tick(core)
+        self.assertEqual((self.fake.value(MAX), self.fake.value("xboost"), self.fake.value("car_charger")), (90, 0, 1))
+        self.fake.mute = True  # the dead cloud
+        started = time.monotonic()
+        core.shutdown()
+        self.assertLess(time.monotonic() - started, 20.0)
+        self.assertIn(("release", "x"), probe.calls)
+        self.assertEqual(probe.calls[-1], ("stop",))
+        self.assertEqual(self.load_saved().keys(), {MAX, "xboost", "car_charger"})  # the releases did not land
+        self.assertEqual(self.fake.value(MAX), 90)  # nothing restored while the cloud is dead
 
     # ----- the vault store the core reads: NVAULT_CONFIG is never overwritten --------
 
