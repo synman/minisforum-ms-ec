@@ -157,6 +157,17 @@ def run_seed(seed):
 
         cloud.on_send = on_send
         cloud.after_set = after_set
+        owed = set()  # aids a release returned as not yet restored, or a restart found DUE: restored() owes each one report
+
+        def collect():
+            """The core's tick: each aid restored() returns was owed a report, is returned once, and reads FREE now."""
+            for aid in plugin.restored():
+                if aid not in owed:
+                    violations.append(f"restored() returned {aid} with no report owed")
+                elif state(aid) != "FREE":
+                    violations.append(f"restored() returned {aid} while {state(aid)}")
+                owed.discard(aid)
+
         aids = sorted(SPEC)
         script = []  # a macro event's steps run on the next steps, in order, with no send between them
         for _ in range(STEPS):
@@ -222,6 +233,7 @@ def run_seed(seed):
                 except (OwnerActive, RuntimeError):
                     pass
                 else:
+                    owed.discard(aid)  # a claim drops the aid from the record: its restore is no longer owed a report
                     if not was_claimed:
                         last_target.pop(aid, None)
                         last_request.pop(aid, None)
@@ -249,10 +261,12 @@ def run_seed(seed):
                 aid = event[1]
                 prior = plugin._load().get(aid)
                 try:
-                    plugin.release(aid)
+                    released = plugin.release(aid)
                 except RuntimeError:
                     pass
                 else:
+                    if aid in released and aid in plugin._due:  # reported not yet restored: its finish is owed
+                        owed.add(aid)
                     if aid not in plugin._claimed and prior is not None and _within(aid, prior):
                         expect[aid] = prior
             elif kind == "down":
@@ -270,6 +284,7 @@ def run_seed(seed):
             elif kind == "restart":  # a new plugin on the same saved file: its unclaimed entries are DUE
                 plugin = new_plugin()
                 plugin.read()  # the daemon's first read starts the threads, which loads the saved file: its entries are DUE
+                owed |= set(plugin._due)  # no release reported a restart's DUE entries, so the core owes them a report
                 last_target.clear()
                 last_request.clear()
                 for aid, prior in plugin._load().items():
@@ -292,6 +307,7 @@ def run_seed(seed):
                                              or device[aid] != pair_expected(device, aid, prior)):
                     violations.append(f"finished {aid} at {device[aid]}, prior {prior}, bounded by {limiter} "
                                       f"which is {state(limiter) if limiter else None} at that moment")
+            collect()
         # quiescence: cloud up, queue drained, the restore passes run, then the core's re-assert, then drained
         cloud.up = True
         cloud.fail_next = False
@@ -320,6 +336,7 @@ def run_seed(seed):
                 pass
             if cloud.applied == before:
                 break
+        collect()
         events.append(("quiescence",))
         saved = plugin._load()
         # invariant 2: a CLAIMED key reads its last write target, or the value the pair rule leaves it at

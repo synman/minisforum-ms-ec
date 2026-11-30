@@ -1554,6 +1554,67 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (60, 100))
         self.assertEqual(self.load_saved(), {})
 
+    def test_a_release_reported_not_yet_restored_is_listed_once_when_a_later_pass_finishes_it(self):
+        self.fake.put("xboost", 1)
+        self.refresh_read()
+        self.plugin.claim("xboost")
+        self.fake.put("xboost", 0)
+        self.plugin.refresh()
+        self.fake.mute = True
+        self.assertEqual(self.plugin.release("xboost"), ["xboost"])
+        self.fake.mute = False
+        self.clock.advance(400)
+        self.plugin.refresh()
+        self.assertEqual(self.plugin.retry_releases(), 1)
+        self.assertEqual(self.fake.value("xboost"), 1)
+        self.assertEqual(self.plugin.restored(), ["xboost"])
+        self.assertEqual(self.plugin.restored(), [])
+
+    def test_a_release_that_restores_at_once_is_never_listed(self):
+        self.fake.put("xboost", 1)
+        self.refresh_read()
+        self.plugin.claim("xboost")
+        self.fake.put("xboost", 0)
+        self.plugin.refresh()
+        self.assertEqual(self.plugin.release("xboost"), [])
+        self.assertEqual(self.fake.value("xboost"), 1)
+        self.assertEqual(self.plugin.restored(), [])
+
+    def test_a_claim_before_the_restore_finishes_is_never_listed(self):
+        self.fake.put("xboost", 1)
+        self.refresh_read()
+        self.plugin.claim("xboost")
+        self.fake.put("xboost", 0)
+        self.plugin.refresh()
+        self.fake.mute = True
+        self.assertEqual(self.plugin.release("xboost"), ["xboost"])
+        self.fake.mute = False
+        self.clock.advance(400)  # the failed send put the MQTT hub in backoff: the next send waits for it to pass
+        self.plugin.refresh()
+        self.plugin.claim("xboost")  # cancels the restore and drops the aid from the record
+        self.assertEqual(self.plugin.restored(), [])
+        self.assertEqual(self.plugin.release("xboost"), [])  # this release restores at once: nothing is reported for it
+        self.assertEqual(self.plugin.restored(), [])
+
+    def test_a_restart_due_entry_that_finishes_is_listed_once(self):
+        self.fake.put("xboost", 1)
+        self.refresh_read()
+        self.plugin.claim("xboost")
+        self.fake.put("xboost", 0)
+        self.plugin.refresh()
+        self.fake.mute = True
+        self.assertEqual(self.plugin.release("xboost"), ["xboost"])
+        self.fake.mute = False
+        restarted = self.make(self.root)  # no claim holds the saved entry, so the restart finds it DUE
+        restarted.read()
+        self.assertIn("xboost", restarted._due)
+        self.clock.advance(400)
+        restarted.refresh()
+        self.assertEqual(restarted.retry_releases(), 1)
+        self.assertEqual(self.fake.value("xboost"), 1)
+        self.assertEqual(restarted.restored(), ["xboost"])
+        self.assertEqual(restarted.restored(), [])
+
     def test_stop_with_three_due_aids_and_the_cloud_down_returns_within_the_deadline(self):
         keys = ["xboost", "car_charger", "dc_output"]
         self.fake.put("xboost", 1)

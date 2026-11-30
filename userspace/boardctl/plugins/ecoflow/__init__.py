@@ -29,10 +29,11 @@ Events:
 - Done: an aid becomes FREE only when no send for it is pending and its own key reads its saved prior, or the pair rule
   bounds that prior by a FREE partner and its own key reads that bound (next bullet). A restore bounded by a CLAIMED
   partner reads the bound, so it stays DUE, and is restored when that partner is released and becomes DUE too.
-- Ruling, made alone: a restore bounded by a FREE partner finishes at the bound. Nobody will release a FREE partner, so
+- Ruling, confirmed by the operator's vote 1796006765545: a restore bounded by a FREE partner finishes at the bound. Nobody will release a FREE partner, so
   waiting would retry forever and keep the entry; the FREE partner's value is the operator's own setting and it wins. The
   aid becomes FREE and its entry goes, and release() reports it restored (an empty list), so the core journals it. A
-  restore that finishes on a retry thread pass has no return path to the core, which is an open item.
+  restore that finishes on a retry thread pass is reported by restored(): an aid a release returned as not yet restored
+  is listed there once it becomes FREE, and the core journals it once per tick.
 - Plans are chains. A plan is computed on top of the pending sends of its keys, so it is valid only while they hold. When
   a pending send is replaced by a newer plan's send for its key, or fails, every pair-key send queued after that send and
   not yet run is void, since each was planned on its value (a send of a key outside the pair stands): the planner cuts and plans again, and a failure cuts at once. A
@@ -46,7 +47,7 @@ Events:
 - Failures: a write's failure is recorded against its key and reported by that key's next write; a restore's failure
   records nothing. _forget drops the failures recorded for the aid it forgets.
 - Restart: an entry in the saved file that no claim holds is DUE. The restore pass restores it once the threads start
-  (or on the first pass of an unthreaded plugin). Ruling, made alone: a restart restores what the previous run left,
+  (or on the first pass of an unthreaded plugin). Ruling, confirmed by the operator's vote 1796006765545: a restart restores what the previous run left,
   rather than holding it until someone claims it.
 - The core re-asserts every claimed key's last target through write() (core _drive_all, each refresh_s), so a write lost
   to a cut send comes back on the core's next re-assert. This plugin does not replan writes itself.
@@ -234,6 +235,8 @@ class EcoFlowPlugin(Plugin):
         self._seq = 0          # the count of queued sends
         self._inflight = None  # the token the cloud is applying now: a cut never drops its intent
         self._restored_at_bound = 0  # restores finished at a FREE partner's bound since start (a status reading)
+        self._unrestored = set()  # aids a release returned as not yet restored, or a restart found DUE: owed a restored() report
+        self._restored = []  # owed aids whose restore finished, in order, until restored() returns them
 
     def actuators(self):
         return [Actuator(aid, unit, lo, hi, "handback", untargeted="hold", below=BELOW.get(aid, ""))
@@ -265,7 +268,9 @@ class EcoFlowPlugin(Plugin):
         with self._lock:
             if not self._booted:
                 self._booted = True
-                self._due |= set(self._load()) - self._claimed
+                restart = set(self._load()) - self._claimed
+                self._due |= restart
+                self._unrestored |= restart  # no release reported these, so the core never saw them restored
 
     def _loop(self):
         while True:
@@ -380,6 +385,7 @@ class EcoFlowPlugin(Plugin):
                 self._gen[aid] = self._gen.get(aid, 0) + 1
             self._claimed.add(aid)
             self._due.discard(aid)  # a claim during a queued restore cancels it
+            self._unrestored.discard(aid)  # ...and its restore is no longer owed a report
 
     def _forget(self, aid):
         """Removes aid's saved entry, its claim and its DUE mark. Called with the lock held."""
@@ -425,7 +431,17 @@ class EcoFlowPlugin(Plugin):
             self._ensure_retry()
         self._restore()  # plans now from the current view; a stale view waits for the retry
         with self._lock:
-            return [aid] if aid in self._due else []  # only this aid's keys still unrestored
+            if aid not in self._due:
+                return []  # only this aid's keys still unrestored
+            self._unrestored.add(aid)  # the core is told it is not yet restored, so its finish is owed a restored() report
+            return [aid]
+
+    def restored(self):
+        """The aids a release returned as not yet restored that have since finished restoring, in order; each is returned
+        once, and the list is emptied under the lock."""
+        with self._lock:
+            out, self._restored = self._restored, []
+        return out
 
     def retry_releases(self):
         """One restore pass, refreshing the device first when its view is stale (one read, as the refresh thread makes).
@@ -490,6 +506,8 @@ class EcoFlowPlugin(Plugin):
                 if reads != prior:
                     self._restored_at_bound += 1  # finished at a FREE partner's bound: counted, whichever pass finished it
                 self._forget(aid)
+                if aid in self._unrestored:  # the release reported it not yet restored: its finish is reported once
+                    self._restored.append(aid)  # not discarded here: only claim() ends an owed report, before any new release
 
     def _state(self, key):
         return "CLAIMED" if key in self._claimed else "DUE" if key in self._due else "FREE"

@@ -447,6 +447,7 @@ class Core:
             self._retry_faulted()
             readings = self._read_all()
             self.readings = readings
+            self._collect_restored()
             self._refresh_tables()
             self._update_trip(readings)
             self.floors = {}
@@ -502,6 +503,21 @@ class Core:
                 continue
             readings.update({f"{name}/{k}": v for k, v in values.items()})
         return readings
+
+    def _collect_restored(self):
+        """Journal each key a running plugin reports restored after a release that returned it as not yet restored. A
+        result that is not a list of strings faults the plugin, as a bad read() result does."""
+        for name in sorted(self.plugins):
+            if self.state.get(name) != "running":
+                continue
+            keys = self._run(name, lambda: self.plugins[name].restored())
+            if keys is _FAIL:
+                continue
+            if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+                self._fault(name, TypeError("restored() must return a list of strings"))
+                continue
+            for aid in keys:
+                self._journal("release", key=f"{name}/{aid}", reason="restored after release", source=name)
 
     def _update_trip(self, readings):
         hyst = self.cfg["trip_hysteresis"]

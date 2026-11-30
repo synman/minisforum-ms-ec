@@ -47,6 +47,11 @@ class Plugin:
     def release(self, actuator_id):
         pass
 
+    def restored(self):
+        """Keys whose release returned them as not yet restored and that have since finished restoring; each key is
+        returned once."""
+        return []
+
     def stop(self):
         """Called once at daemon shutdown, after every key is released; a plugin with queued work may wait for it here,
         within its own bound."""

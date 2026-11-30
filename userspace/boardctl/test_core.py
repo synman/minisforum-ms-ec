@@ -673,6 +673,42 @@ class BoardctlTests(unittest.TestCase):
         lines = [e for e in json_lines(os.path.join(self.tmp, "journal.jsonl")) if e.get("event") == "stop"]
         self.assertTrue(any("unconfirmed: ['hld']" in e["reason"] for e in lines))
 
+    def test_a_restored_key_is_journaled_once_as_a_release_with_the_plugin_as_source(self):
+        core = hold_core(self.tmp, hw=60)
+        answers = [["x"]]
+        core.plugins["hold"].restored = lambda: answers.pop(0) if answers else []
+        core.tick()
+        core.tick()
+        rows = [e for e in json_lines(os.path.join(self.tmp, "journal.jsonl")) if e.get("reason") == "restored after release"]
+        self.assertEqual([(e["event"], e["key"], e["source"]) for e in rows], [("release", "hold/x", "hold")])
+
+    def test_a_restored_call_that_raises_faults_the_plugin(self):
+        core = hold_core(self.tmp, hw=60)
+
+        def boom():
+            raise RuntimeError("restored broke")
+        core.plugins["hold"].restored = boom
+        core.tick()
+        self.assertEqual(core.state["hold"], "faulted")
+
+    def test_a_restored_result_that_is_not_a_list_faults_the_plugin(self):
+        core = hold_core(self.tmp, hw=60)
+        core.plugins["hold"].restored = lambda: "x"
+        core.tick()
+        self.assertEqual(core.state["hold"], "faulted")
+        self.assertIn("restored() must return a list of strings", core.errors["hold"])
+
+    def test_a_faulted_or_off_plugin_is_not_asked_for_restored(self):
+        core = hold_core(self.tmp, hw=60)
+        calls = []
+        core.plugins["hold"].restored = lambda: calls.append(1) or ["x"]
+        core.state["hold"] = "faulted"
+        core.tick()
+        self.assertEqual((calls, core.state["hold"]), ([], "faulted"))
+        core.state["hold"] = "off"
+        core.tick()
+        self.assertEqual((calls, core.state["hold"]), ([], "off"))
+
     def test_hold_yields_to_a_target(self):
         core = hold_core(self.tmp, hw=60, targets={"hold/hld": 90})
         self.assertEqual(core.holds, {"hold/hld": 60})
