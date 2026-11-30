@@ -51,6 +51,8 @@ def make_tree(root):
     put(os.path.join(root, PSTATE, "max_perf_pct"), 100)
     put(os.path.join(root, PSTATE, "min_perf_pct"), 14)
     put(os.path.join(root, PSTATE, "no_turbo"), 0)
+    put(os.path.join(root, PSTATE, "hwp_dynamic_boost"), 0)
+    put(os.path.join(root, PSTATE, "status"), "active")
     for n, hi in ((0, 5500000), (16, 4700000)):
         d = os.path.join(root, POLICIES, f"policy{n}")
         put(os.path.join(d, "cpuinfo_min_freq"), 800000)
@@ -58,6 +60,11 @@ def make_tree(root):
         put(os.path.join(d, "scaling_min_freq"), 800000)
         put(os.path.join(d, "scaling_max_freq"), hi)
         put(os.path.join(d, "scaling_cur_freq"), 4000000)
+        put(os.path.join(d, "scaling_governor"), "powersave")
+        put(os.path.join(d, "scaling_available_governors"), "performance powersave")
+        put(os.path.join(d, "energy_performance_preference"), "balance_performance")
+        put(os.path.join(d, "energy_performance_available_preferences"),
+            "default performance balance_performance balance_power power")
     return root
 
 
@@ -141,8 +148,10 @@ class CpuFreqTests(unittest.TestCase):
 
     def test_readings(self):
         self.assertEqual(fake(self.root).read(), {
-            "max_perf_pct": 100, "min_perf_pct": 14, "no_turbo": 0,
+            "max_perf_pct": 100, "min_perf_pct": 14, "no_turbo": 0, "hwp_dynamic_boost": 0,
+            "policy0_governor": 1, "policy0_epp": 2,
             "policy0_max_mhz": 5500, "policy0_min_mhz": 800, "policy0_cur_mhz": 4000,
+            "policy16_governor": 1, "policy16_epp": 2,
             "policy16_max_mhz": 4700, "policy16_min_mhz": 800, "policy16_cur_mhz": 4000})
 
     def test_floor_is_min_and_none_when_unreadable(self):
@@ -363,6 +372,225 @@ class CpuFreqTests(unittest.TestCase):
         p = fake(self.root)
         p.claim("max_perf_pct")
         self.assertEqual(saved(self.root)["max_perf_pct"], 70)
+
+
+HWP = os.path.join(PSTATE, "hwp_dynamic_boost")
+ENUM_KEYS = ["policy0_governor", "policy0_epp", "policy16_governor", "policy16_epp"]
+ENUM_FILES = {"governor": ("scaling_governor", "scaling_available_governors"),
+              "epp": ("energy_performance_preference", "energy_performance_available_preferences")}
+
+
+def enum_paths(root, n, kind):
+    cur, avail = ENUM_FILES[kind]
+    return (os.path.join(root, POLICIES, f"policy{n}", cur), os.path.join(root, POLICIES, f"policy{n}", avail))
+
+
+def text_of(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+class CountedPuts:
+    """Patch the plugin's _put: record every device write with the file's content just before it."""
+
+    def __init__(self, case):
+        self.writes = []
+        self.case = case
+
+    def __enter__(self):
+        def counted(path, text):
+            before = text_of(path) if os.path.exists(path) else None
+            self.writes.append((path, text, before))
+            REAL_PUT(path, text)
+        patch = mock.patch(f"{MODULE}._put", side_effect=counted)
+        patch.start()
+        self.case.addCleanup(patch.stop)
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class SetterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="cpufreq-set")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = make_tree(self.tmp)
+
+    def acts(self):
+        return {a.id: a for a in fake(self.root).actuators()}
+
+    def test_hwp_dynamic_boost_is_listed_only_when_its_file_exists(self):
+        a = self.acts()["hwp_dynamic_boost"]
+        self.assertEqual((a.unit, a.min, a.max, a.safe, a.untargeted), ("flag", 0, 1, "handback", "hold"))
+        os.remove(os.path.join(self.root, HWP))
+        self.assertNotIn("hwp_dynamic_boost", self.acts())
+        self.assertNotIn("hwp_dynamic_boost", fake(self.root).read())
+
+    def test_hwp_dynamic_boost_claim_write_release_and_bounds(self):
+        p = fake(self.root)
+        p.claim("hwp_dynamic_boost")
+        self.assertEqual(saved(self.root), {"hwp_dynamic_boost": 0})
+        self.assertEqual(pstate(self.root, "hwp_dynamic_boost"), 0)  # claim takes nothing itself
+        p.write("hwp_dynamic_boost", 1)
+        self.assertEqual(pstate(self.root, "hwp_dynamic_boost"), 1)
+        self.assertEqual(p.read()["hwp_dynamic_boost"], 1)
+        for bad in (2, -1):
+            with self.assertRaisesRegex(RuntimeError, "outside 0-1"):
+                p.write("hwp_dynamic_boost", bad)
+        p.release("hwp_dynamic_boost")
+        self.assertEqual(pstate(self.root, "hwp_dynamic_boost"), 0)
+
+    def test_hwp_dynamic_boost_readback_mismatch_raises(self):
+        p = fake(self.root)
+        with mock.patch(f"{MODULE}._put", lambda path, text: None):
+            with self.assertRaisesRegex(RuntimeError, "reads back 0"):
+                p.write("hwp_dynamic_boost", 1)
+
+    def test_hwp_dynamic_boost_write_equal_to_the_device_writes_nothing(self):
+        p = fake(self.root)
+        with CountedPuts(self) as puts:
+            p.write("hwp_dynamic_boost", 0)
+            self.assertEqual(puts.writes, [])
+            p.write("hwp_dynamic_boost", 1)
+            p.write("hwp_dynamic_boost", 1)
+            self.assertEqual(len(puts.writes), 1)
+
+    def test_enums_are_listed_only_when_both_files_exist_and_bounds_follow_the_fake(self):
+        acts = self.acts()
+        self.assertEqual(acts["policy0_governor"].unit, "enum:performance,powersave")
+        self.assertEqual((acts["policy0_governor"].min, acts["policy0_governor"].max), (0, 1))
+        self.assertEqual(acts["policy16_epp"].unit,
+                         "enum:default,performance,balance_performance,balance_power,power")
+        self.assertEqual((acts["policy16_epp"].min, acts["policy16_epp"].max), (0, 4))
+        for key in ENUM_KEYS:
+            self.assertEqual((acts[key].safe, acts[key].untargeted), ("handback", "hold"))
+        put(enum_paths(self.root, 0, "governor")[1], "performance powersave schedutil")
+        a = self.acts()["policy0_governor"]
+        self.assertEqual((a.unit, a.max), ("enum:performance,powersave,schedutil", 2))
+        os.remove(enum_paths(self.root, 16, "epp")[1])  # the list is missing: not listed, the current-name file alone is not enough
+        os.remove(enum_paths(self.root, 0, "governor")[0])  # the current-name file is missing
+        ids = set(self.acts())
+        self.assertFalse({"policy16_epp", "policy0_governor"} & ids)
+        self.assertTrue({"policy0_epp", "policy16_governor"} <= ids)
+        self.assertNotIn("policy16_epp", fake(self.root).read())
+
+    def test_enum_reading_is_the_index_or_none(self):
+        p = fake(self.root)
+        self.assertEqual((p.read()["policy0_governor"], p.read()["policy0_epp"]), (1, 2))
+        put(enum_paths(self.root, 0, "governor")[0], "schedutil")  # not in the list
+        self.assertIsNone(fake(self.root).read()["policy0_governor"])
+        put(enum_paths(self.root, 0, "epp")[0], "")  # unreadable
+        self.assertIsNone(fake(self.root).read()["policy0_epp"])
+
+    def test_enum_claim_saves_the_name_then_write_maps_index_to_name_and_release_restores(self):
+        p = fake(self.root)
+        p.claim("policy0_epp")
+        self.assertEqual(saved(self.root), {"policy0_epp": "balance_performance"})  # the name, not index 2
+        self.assertEqual(text_of(enum_paths(self.root, 0, "epp")[0]), "balance_performance")
+        p.write("policy0_epp", 4)
+        self.assertEqual(text_of(enum_paths(self.root, 0, "epp")[0]), "power")
+        p.write("policy0_epp", 0)  # the alias the device lists is written as stated
+        self.assertEqual(text_of(enum_paths(self.root, 0, "epp")[0]), "default")
+        p.release("policy0_epp")
+        self.assertEqual(text_of(enum_paths(self.root, 0, "epp")[0]), "balance_performance")
+        self.assertEqual(saved(self.root), {})
+
+    def test_enum_release_after_the_list_was_reordered_restores_the_right_name(self):
+        p = fake(self.root)
+        p.claim("policy0_governor")
+        self.assertEqual(saved(self.root), {"policy0_governor": "powersave"})
+        p.write("policy0_governor", 0)  # performance
+        put(enum_paths(self.root, 0, "governor")[1], "schedutil powersave performance")  # reordered, grown
+        p.release("policy0_governor")
+        self.assertEqual(text_of(enum_paths(self.root, 0, "governor")[0]), "powersave")
+        self.assertEqual(p._get("policy0_governor"), 1)  # powersave is now index 1 of the new list
+
+    def test_enum_write_uses_the_list_read_at_that_moment(self):
+        p = fake(self.root)
+        put(enum_paths(self.root, 0, "governor")[1], "schedutil performance powersave")
+        p.write("policy0_governor", 0)
+        self.assertEqual(text_of(enum_paths(self.root, 0, "governor")[0]), "schedutil")
+
+    def test_enum_readback_mismatch_raises(self):
+        p = fake(self.root)
+        with mock.patch(f"{MODULE}._put", lambda path, text: None):
+            with self.assertRaisesRegex(RuntimeError, "reads back 'powersave'"):
+                p.write("policy0_governor", 0)
+
+    def test_enum_write_equal_to_the_device_writes_nothing(self):
+        p = fake(self.root)
+        with CountedPuts(self) as puts:
+            p.write("policy0_governor", 1)  # powersave already
+            p.write("policy0_epp", 2)
+            self.assertEqual(puts.writes, [])
+            p.write("policy0_epp", 3)
+            p.write("policy0_epp", 3)
+            self.assertEqual(len(puts.writes), 1)
+
+    def test_enum_out_of_range_write_raises(self):
+        p = fake(self.root)
+        with self.assertRaisesRegex(RuntimeError, "outside 0-1"):
+            p.write("policy0_governor", 2)
+        with self.assertRaisesRegex(RuntimeError, "outside 0-4"):
+            p.write("policy0_epp", -1)
+        self.assertEqual(text_of(enum_paths(self.root, 0, "governor")[0]), "powersave")
+
+    def test_a_device_refusal_is_reported_never_pre_empted(self):
+        p = fake(self.root)
+
+        def refuse(path, text):
+            raise OSError(16, "EBUSY")
+        with mock.patch(f"{MODULE}._put", refuse):
+            with self.assertRaises(OSError):
+                p.write("policy0_epp", 4)
+
+    def test_floor_of_the_new_keys(self):
+        p = fake(self.root)
+        self.assertEqual(p.floor("policy0_epp", {"cpu-freq/policy0_epp": 2}), 0)
+        self.assertEqual(p.floor("hwp_dynamic_boost", {"cpu-freq/hwp_dynamic_boost": 0}), 0)
+        self.assertIsNone(p.floor("policy0_epp", {"cpu-freq/policy0_epp": None}))
+        self.assertEqual((p._bounds("policy0_epp"), p._bounds("policy0_governor")), ((0, 4), (0, 1)))
+        put(enum_paths(self.root, 0, "epp")[1], "performance power")
+        self.assertEqual(p._bounds("policy0_epp"), (0, 1))
+        os.remove(enum_paths(self.root, 0, "epp")[1])
+        self.assertIsNone(p._bounds("policy0_epp"))
+
+    def test_core_with_nothing_managed_claims_and_writes_nothing_of_the_new_keys(self):
+        core = Core(write_config(self.tmp, manage=[]))
+        core.plugins[NAME] = fake(self.root)
+        self.assertTrue(core._load_acts(NAME))
+        with CountedPuts(self) as puts:
+            core.tick()
+        self.assertEqual(core.status()["claims"], {})
+        self.assertEqual(puts.writes, [])
+        listing = core.listing()["actuators"]
+        for key in ENUM_KEYS + ["hwp_dynamic_boost"]:
+            self.assertIn(f"cpu-freq/{key}", listing)
+        self.assertEqual(text_of(enum_paths(self.root, 0, "governor")[0]), "powersave")
+
+    def test_core_fuzz_new_keys_write_within_live_bounds_and_never_repeat_a_value(self):
+        keys = ["cpu-freq/hwp_dynamic_boost"] + [f"cpu-freq/{k}" for k in ENUM_KEYS]
+        bounds = {a.id: (a.min, a.max) for a in fake(self.root).actuators()}
+        writes = 0
+        for seed in range(100):
+            rng = random.Random(seed)
+            with self.subTest(seed=seed), tempfile.TemporaryDirectory(prefix="cpufreq-fuzz-set") as tmp:
+                make_tree(tmp)
+                targets = {key: rng.randint(-3, 8) for key in keys}  # in and out of range
+                core = Core(write_config(tmp, keys, targets))
+                core.plugins[NAME] = fake(tmp)
+                with CountedPuts(self) as puts:
+                    for _ in range(4):
+                        core.tick()
+                for path, text, before in puts.writes:
+                    self.assertNotEqual(text, before, (path, text))  # a device write never repeats an unchanged value
+                for event in journal_events(tmp):
+                    if event["event"] == "write":
+                        writes += 1
+                        low, high = bounds[event["key"].split("/", 1)[1]]
+                        self.assertTrue(low <= event["new"] <= high, event)
+        self.assertGreaterEqual(writes, 100)
 
 
 if __name__ == "__main__":
