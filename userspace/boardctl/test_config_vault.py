@@ -20,7 +20,7 @@ from . import api as api_mod
 from . import cli as cli_mod
 from . import config as config_mod
 from .core import Core, Refused, store_for
-from .test_core import FakeStore, Rig
+from .test_core import FakeStore, Rig, advance_vault_check
 
 VAULT_LIB = os.environ.get("BOARDCTL_VAULT_LIB", "/opt/node-vault-mcp/services")
 
@@ -387,7 +387,7 @@ class VaultFailureTests(unittest.TestCase):
         core = Core(os.path.join(self.tmp, "absent.json"), root=self.tmp, store=self.store)
         self.assertEqual(core.cfg["tick_s"], 0.2)
         self.fake.mode = "exit"
-        core._vault_checked = None  # no data file: vault_check_s has passed since the last full check
+        advance_vault_check(core)  # no data file: due its full check once vault_check_s has passed on the clock
         core._reload()
         self.assertIn("cannot read", core.config_error)
         core.tick()

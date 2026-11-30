@@ -60,6 +60,7 @@ class Core:
         self.claims, self.written, self.floors, self.overrides = {}, {}, {}, {}
         self.holds = {}  # hold-mode actuators: the reading taken at claim time, the request until a target or override
         self.readings = {}
+        self._since_read = {}    # budget key -> the value it was written or restored to since this tick's read
         self.tripped, self.clear_ticks, self.stop = False, 0, False
         self.clock = time.monotonic  # injectable for tests
         self.journal_error = None
@@ -453,6 +454,7 @@ class Core:
             self._retry_faulted()
             readings = self._read_all()
             self.readings = readings
+            self._since_read = {}  # the hardware's reading is now the truth; no write has happened since it
             self._collect_restored()
             self._refresh_tables()
             self._update_trip(readings)
@@ -482,7 +484,8 @@ class Core:
             if act is not None:
                 bounds[key] = (act.min, act.max)
         limits = {k: self.cfg[k] for k in ("budget_w", "pl1_w", "pl2_min_w", "pl2_max_w", "split_w")}
-        split, refusal = self.budget.refresh(bounds, self._reloaded, limits)
+        readings = {k: self.readings.get(k) for k in GROUP}
+        split, refusal = self.budget.refresh(bounds, self._reloaded, limits, readings)
         self._reloaded = False
         self._note("split", refusal)
         if split is None:  # no split ever passed: nothing is claimed yet
@@ -608,7 +611,8 @@ class Core:
         self._journal("claim", key=key, reason="claimed", source="core")
 
     def _plan_group(self, readings):
-        """Claim the budget group all four or none, and only from readings that already keep the packet budget."""
+        """Claim the budget group all four or none, once all four are claimable: running, actuated, read, and safe.
+        No budget check gates the claim: an over-budget claim is driven down by the tick, decreases first."""
         if not self._group_on() or any(key in self.claims for key in GROUP) or not self.split:
             return
         for key in GROUP:
@@ -619,8 +623,6 @@ class Core:
         # a release returns each key to its prior: the plugin's own prior when it keeps one, else the reading at claim.
         # Priors are not checked here: a release withholds any raise the budget cannot take, so a prior over budget is safe.
         priors = {key: self._prior_of(key, readings[key]) for key in GROUP}
-        if not budget_mod.budget_ok({key: readings[key] for key in GROUP}, self.cfg["budget_w"]):
-            return self._note("claim", "budget group not claimed: the readings break the packet budget")
         for key in GROUP:
             name, aid = _split(key)
             if not self._claim_one(name, aid):
@@ -641,10 +643,15 @@ class Core:
         for key in sorted(self.claims):
             if key not in self.claims:
                 continue  # a release earlier in this loop took it: budget keys release together
-            if key in GROUP and (self._frozen or self._held):
-                continue  # a failed or withheld budget release: nothing moves until the release retries clean
             name = _split(key)[0]
             act = self._act(key)
+            if key in GROUP and (self._frozen or self._held):
+                # a failed or withheld budget release moves nothing but the put-back of a key read above its last write
+                last = self.written.get(key)
+                if (self.state.get(name) == "running" and act is not None and last is not None
+                        and readings.get(key) is not None and readings[key] - last[0] > 1):
+                    wanted[key] = (last[0], "drift put-back")
+                continue
             if self.state.get(name) != "running" or act is None:
                 continue  # released by _release_unrunnable
             floor = self.floors.get(key)
@@ -745,7 +752,7 @@ class Core:
         if ok:
             self.written[key] = (value, self.clock())
             if key in GROUP:
-                self.readings[key] = value  # the hardware now holds the value written: a release judges it so
+                self._since_read[key] = value  # the hardware now holds the value written: a release judges it so
         return ok
 
     def _release(self, key, reason):
@@ -760,16 +767,23 @@ class Core:
             self._handed_back = True
         # the judgement view: each key's hardware reading of this tick, else its written value. A key in neither is
         # absent from the view, and a raise that needs it is withheld (fail closed).
-        view = {k: self.readings[k] if self.readings.get(k) is not None else self.written[k][0]
-                for k in GROUP if self.readings.get(k) is not None or k in self.written}
+        judged = {k: v for k, v in self.readings.items() if v is not None and k in GROUP}
+        judged.update(self._since_read)  # a write or restore since the read is what the hardware holds now
+        view = {k: judged[k] if k in judged else self.written[k][0]
+                for k in GROUP if k in judged or k in self.written}
 
         def decrease(k):
             return k in view and view[k] > self.group_prior[k]
 
         for k in sorted(keys, key=lambda k: (not decrease(k), k)):
             prior = self.group_prior[k]
-            if view.get(k) is None or view[k] < prior:  # an increase: withheld unless the budget in force holds
-                watts = dict(view, **{k: prior})
+            act = self._act(k)
+            partner = f"{_split(k)[0]}/{act.below}" if act is not None and act.below else None
+            watts = dict(view, **{k: prior})
+            if partner in view:  # PL1 never sits above PL2: its release raises PL2 first where it must, so PL2 is judged too
+                watts[partner] = max(view[partner], prior)
+            if any(j not in view or watts[j] > view[j] for j in watts):  # an increase: withheld unless the budget in force holds
+
                 if len(watts) < len(GROUP) or not budget_mod.budget_ok(watts, self.cfg["budget_w"]):
                     msg = f"release held: prior {prior} W of {k} would break the {self.cfg['budget_w']} W budget"
                     if k not in self._held:  # journaled once per hold, not on every retry
@@ -795,7 +809,7 @@ class Core:
             self.holds.pop(key, None)
             self.written.pop(key, None)
             if key in GROUP:
-                self.readings[key] = self.group_prior[key]  # the plugin restored the prior: the hardware reads it now
+                self._since_read[key] = self.group_prior[key]  # the plugin restored the prior: the hardware holds it now
             self.group_prior.pop(key, None)  # a failed release keeps it: the plugin still holds that prior
             self._held.pop(key, None)
             self._frozen.discard(key)
