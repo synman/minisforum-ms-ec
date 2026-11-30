@@ -19,7 +19,7 @@ from unittest import mock
 from . import api as api_mod
 from . import cli as cli_mod
 from . import config as config_mod
-from .core import Core, Refused, store_for
+from .core import GROUP, Core, Refused, store_for
 from .test_core import FakeStore, Rig, advance_vault_check
 
 VAULT_LIB = os.environ.get("BOARDCTL_VAULT_LIB", "/opt/node-vault-mcp/services")
@@ -388,8 +388,8 @@ class VaultFailureTests(unittest.TestCase):
         self.fake.mode = "exit"
         core = Core(os.path.join(self.tmp, "absent.json"), root=self.tmp, store=self.store)
         self.assertIn("cannot read", core.status()["config_error"])
-        self.assertEqual(core.cfg["manage"], [])  # no config: nothing is managed, so the budget guard is inactive
-        core.tick()  # the daemon still ticks, on the defaults
+        self.assertEqual(core.cfg["manage"], list(GROUP))  # boot fallback: the budget defaults manage the budget group
+        core.tick()  # the daemon still ticks; no budget plugin is installed here, so nothing is claimed
         self.assertEqual(core.claims, {})
 
     def test_a_hard_stop_mid_run_keeps_the_last_good_config(self):

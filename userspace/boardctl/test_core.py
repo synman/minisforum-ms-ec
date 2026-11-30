@@ -33,6 +33,16 @@ from .plugins.nvml_gpu.test_nvml_gpu import ADA, BLACKWELL, FakeNvml, card
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 
+def setUpModule():
+    """A Core on root "/" never reads or writes the machine's own last good config file."""
+    for name in ("_save_last_good", "_read_last_good"):
+        def guarded(self, *args, _real=getattr(Core, name)):
+            return None if self.root == "/" else _real(self, *args)
+        patcher = mock.patch.object(Core, name, guarded)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
+
+
 def daemon_env():
     """The daemon's environment without NVAULT_CONFIG: a test daemon reads its own config file, never the vault."""
     return {k: v for k, v in os.environ.items() if k != "NVAULT_CONFIG"}
@@ -2711,6 +2721,149 @@ class PacketBudgetCardMinTests(unittest.TestCase):
         events = [e for e in json_lines(rig.core.cfg["journal"]) if e.get("event") == "release"]
         self.assertFalse([e for e in events if "held" in e.get("reason", "")])  # judged with PL2 raised: nothing withheld
         self.assertEqual([e["key"] for e in events if e["key"] in (P1, P2)], [P1, P2])  # PL1 goes first, PL2 follows
+
+
+class BootFallbackTests(unittest.TestCase):
+    """A bad or unreadable config at boot: the last good config on disk, else the budget defaults."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-boot-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.good = os.path.join(self.tmp, core_mod.LAST_GOOD)
+        self.journal = os.path.join(self.tmp, "journal.jsonl")
+
+    def boot(self, store=None, text="{not json"):
+        """A Core at boot over the fake budget plugins with the config file (or the vault) unreadable."""
+        pdir = os.path.join(self.tmp, "plugins")
+        install_budget(pdir, NVML_SPEC)
+        install_budget(pdir, CPU_SPEC)
+        put_conf(self.tmp, "rtx-power.conf", 80)
+        put_conf(self.tmp, "rtx-power-ada.conf", 80)
+        self.path = os.path.join(self.tmp, "config.json")
+        if text is not None:  # None: no config file at all
+            put(self.path, text)
+        over = {"plugins_dir": pdir, "journal": os.path.join(self.tmp, "journal.jsonl"),
+                "socket": os.path.join(self.tmp, "b.sock"), "refresh_s": 5.0}
+        with mock.patch.dict(config_mod.DEFAULTS, over):
+            core = Core(self.path, root=self.tmp, store=store)
+        return core
+
+    def assert_group_claimed(self, core):
+        core.tick()
+        self.assertEqual(sorted(core.claims), sorted(core_mod.GROUP))
+
+    def boot_rows(self):
+        return [r for r in journal_rows(self.journal, "config") if r.get("source") == "boot"]
+
+    def test_bad_file_config_boots_from_the_last_good_config(self):
+        rig = BudgetRig(self.tmp, tick_s=0.05)  # a good config applied: written as the last good one
+        put(rig.path, json.dumps({"tick_s": -1}))
+        rig.restart()
+        core = rig.core
+        self.assertEqual(core.cfg["trips"], {"cpu-power/temp": 90})  # the saved config, not the budget defaults
+        self.assertEqual(core.cfg["manage"], list(MANAGE))
+        self.assertIsNotNone(core.config_error)
+        self.assert_group_claimed(core)
+        self.assertEqual(len(self.boot_rows()), 1)
+        self.assertIn("last good config", self.boot_rows()[0]["reason"])
+
+    def test_bad_file_config_without_a_last_good_file_boots_from_the_budget_defaults(self):
+        core = self.boot()
+        self.assertFalse(os.path.exists(self.good))
+        self.assertEqual(core.cfg["manage"], list(core_mod.GROUP))
+        self.assertEqual(core.cfg["plugins"], {"nvml-gpu": {"enabled": True}, "cpu-power": {"enabled": True}})
+        self.assertIsNotNone(core.config_error)
+        self.assert_group_claimed(core)
+        self.assertEqual(len(self.boot_rows()), 1)
+        self.assertIn("budget defaults", self.boot_rows()[0]["reason"])
+        core.tick()
+        self.assertEqual(len(self.boot_rows()), 1)  # journaled once
+        self.assertFalse(os.path.exists(self.good))  # the fallback is never saved as a good config
+
+    def test_unreadable_vault_at_boot_starts_from_the_budget_defaults(self):
+        class Broken(FakeStore):
+            def signature(self):
+                raise config_mod.ConfigError("vault unreadable")
+        core = self.boot(store=Broken())
+        self.assertEqual(core.cfg["manage"], list(core_mod.GROUP))
+        self.assertEqual(core.config_error, "vault unreadable")
+        self.assert_group_claimed(core)
+        self.assertEqual(core.config_error, "vault unreadable")  # still reported after the retry tick
+        self.assertEqual(len(self.boot_rows()), 1)
+
+    def test_absent_file_config_at_boot_starts_from_the_budget_defaults(self):
+        core = self.boot(text=None)
+        self.assertEqual(core.cfg["manage"], list(core_mod.GROUP))
+        self.assertIsNone(core.config_error)
+        self.assert_group_claimed(core)
+        self.assertEqual(len(self.boot_rows()), 1)
+        self.assertIn("budget defaults", self.boot_rows()[0]["reason"])
+        self.assertFalse(os.path.exists(self.good))
+
+    def test_absent_vault_entry_at_boot_starts_from_the_budget_defaults(self):
+        store = FakeStore()  # no entry: signature and read both say absent
+        core = self.boot(store=store, text=None)
+        self.assertEqual(core.cfg["manage"], list(core_mod.GROUP))
+        self.assert_group_claimed(core)
+        self.assertEqual(len(self.boot_rows()), 1)
+        self.assertIn("budget defaults", self.boot_rows()[0]["reason"])
+        store.edit({"tick_s": 0.2})  # a good entry later replaces the fallback
+        core.clock = lambda later=time.monotonic() + 1000: later  # past vault_check_s: the entry is read in full
+        core.tick()
+        self.assertEqual(core.cfg["manage"], [])
+        self.assertEqual(len(self.boot_rows()), 1)
+
+    def test_a_vault_entry_that_goes_absent_mid_run_keeps_the_config_in_force(self):
+        store = FakeStore()
+        store.edit({"manage": list(core_mod.GROUP), "trips": {"cpu-power/temp": 90}})
+        core = self.boot(store=store, text=None)
+        self.assertEqual(core.cfg["trips"], {"cpu-power/temp": 90})
+        store.doc = None  # the entry is deleted while the daemon runs
+        core.clock = lambda later=time.monotonic() + 1000: later  # past vault_check_s: the entry is read in full
+        core.tick()
+        self.assertEqual(core.cfg["manage"], list(core_mod.GROUP))  # the budget guard stays on
+        self.assertEqual(core.cfg["trips"], {"cpu-power/temp": 90})
+        self.assertIn("absent", core.config_error)
+        self.assert_group_claimed(core)
+
+    def test_absent_config_at_boot_prefers_a_valid_last_good_file(self):
+        rig = BudgetRig(self.tmp)
+        os.remove(rig.path)
+        rig.restart()
+        self.assertEqual(rig.core.cfg["trips"], {"cpu-power/temp": 90})
+        self.assertIn("last good config", self.boot_rows()[0]["reason"])
+        self.assert_group_claimed(rig.core)
+
+    def test_corrupt_last_good_file_falls_to_the_budget_defaults(self):
+        os.makedirs(os.path.dirname(self.good))
+        for text in ("{not json", json.dumps({"tick_s": -1}), "[]"):
+            with self.subTest(text=text):
+                put(self.good, text)
+                core = self.boot()
+                self.assertEqual(core.cfg["manage"], list(core_mod.GROUP))
+                self.assertEqual(core.cfg["trips"], {})
+                self.assert_group_claimed(core)
+
+    def test_a_good_config_is_written_as_the_last_good_one_and_a_bad_one_is_not(self):
+        rig = BudgetRig(self.tmp)
+        self.assertEqual(os.stat(self.good).st_mode & 0o777, 0o600)
+        with open(self.good) as handle:
+            saved = handle.read()
+        self.assertEqual(json.loads(saved), rig.core.cfg)
+        stamp = os.stat(self.good).st_mtime_ns
+        rig.write()  # the same config again: read as a change, written only when it differs
+        rig.core.tick()
+        self.assertEqual(os.stat(self.good).st_mtime_ns, stamp)
+        rig.write(tick_s=-1)
+        rig.core.tick()
+        self.assertIsNotNone(rig.core.config_error)
+        with open(self.good) as handle:
+            self.assertEqual(handle.read(), saved)
+        rig.write(tick_s=0.07)
+        rig.core.tick()
+        with open(self.good) as handle:
+            self.assertEqual(json.load(handle)["tick_s"], 0.07)
+        self.assertEqual(os.listdir(os.path.dirname(self.good)), ["last-good-config.json"])
 
 
 if __name__ == "__main__":

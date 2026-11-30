@@ -19,6 +19,15 @@ _UNSET = object()  # config not read yet
 _WAIT = object()   # a plugin call met OwnerActive: not a fault, retried next tick
 TABLE_RETRY_S = 30.0  # a running plugin whose table is short of a managed key is re-read at most this often
 GROUP = budget_mod.KEYS  # the packet power budget: managed, claimed and released as one group
+LAST_GOOD = "var/lib/boardctl/last-good-config.json"  # under root: the last config applied, the boot fallback
+
+
+def budget_defaults():
+    """The boot config when no last good config exists: the defaults, managing the budget group only."""
+    cfg = config.defaults()
+    cfg["manage"] = list(GROUP)
+    cfg["plugins"] = {_split(key)[0]: {"enabled": True} for key in GROUP}  # the plugins that own the keys
+    return cfg
 
 
 def _is_num(v):
@@ -51,7 +60,9 @@ class Core:
             store = config.VaultStore()  # no path given: the vault entry is the default
         self.store = store  # the boardctl-config vault entry; None reads the config file at config_path
         self.doc = {}  # the entry as stored (store mode): what a set or clear writes back
+        self.root = root
         self.cfg = config.defaults()
+        self._applied = False  # a config has been applied: the boot fallback is over
         self.sig = _UNSET
         self.config_error = None
         self.plugins, self.skipped, self.acts = {}, {}, {}
@@ -250,9 +261,13 @@ class Core:
             return
         startup = self.sig is _UNSET
         self.sig = sig
+        if startup and sig is None:  # no config file at boot is a failed first read too: the boot fallback
+            self._boot_fallback()
+            return
         try:
-            new = config.defaults() if startup and sig is None else config.load(self.config_path)
+            new = config.load(self.config_path)
         except config.ConfigError as exc:
+            self._boot_fallback()
             self.config_error = str(exc)
             self._journal("config", reason=f"kept previous config: {exc}", source="reload")
             return
@@ -268,6 +283,7 @@ class Core:
             try:
                 stat_sig = _stat_sig(path)
             except OSError as exc:  # keeps the last good config; journaled once per change, retried next tick
+                self._boot_fallback()
                 reason = f"cannot stat the vault data file {path}: {exc.strerror}"
                 if self._vault_stat_error != reason:
                     self._vault_stat_error = reason
@@ -286,6 +302,7 @@ class Core:
         try:
             sig = self.store.signature()
         except config.ConfigError as exc:
+            self._boot_fallback()
             if self.config_error != str(exc):  # journaled once per change, not every tick
                 self._journal("config", reason=f"kept previous config: {exc}", source="vault")
             self.config_error = str(exc)
@@ -298,10 +315,20 @@ class Core:
         self.sig = sig
         try:
             doc = self.store.read()
-            new = config.defaults() if doc is None else config.check(doc)
+            new = None if doc is None else config.check(doc)
         except config.ConfigError as exc:
+            self._boot_fallback()
             self.config_error = str(exc)
             self._journal("config", reason=f"kept previous config: {exc}", source="vault")
+            return
+        if new is None:  # no entry: the boot fallback at boot; once a config is applied, it stays in force (a missing
+            if not self._applied:  # entry never turns the budget guard off), and the absence is reported
+                self._boot_fallback()
+                return
+            reason = f"the {config.VAULT_ENTRY} vault entry is absent"
+            if self.config_error != reason:
+                self._journal("config", reason=f"kept previous config: {reason}", source="vault")
+            self.config_error = reason
             return
         self.doc = {} if doc is None else doc
         self._apply(new)
@@ -400,8 +427,55 @@ class Core:
             self._adopt_overrides(cfg)
             self._journal("config", reason=f"entry written by {source}", source=source)
 
-    def _apply(self, new):
+    def _last_good_path(self):
+        return os.path.join(self.root, LAST_GOOD)
+
+    def _read_last_good(self):
+        """The last good config on disk, checked again; None when absent, unreadable or invalid."""
+        path = self._last_good_path()
+        try:
+            with open(path) as handle:
+                return config.check(json.load(handle))
+        except (OSError, ValueError, config.ConfigError):
+            return None
+
+    def _save_last_good(self, cfg):
+        """Write the applied config atomically, mode 0600, only when it differs from the file. A failure is journaled."""
+        path = self._last_good_path()
+        text = json.dumps(cfg, sort_keys=True, indent=1) + "\n"
+        try:
+            try:
+                with open(path) as handle:
+                    if handle.read() == text:
+                        return
+            except OSError:
+                pass
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w") as handle:
+                handle.write(text)
+            os.replace(tmp, path)
+            self._note("last-good", None)
+        except OSError as exc:
+            self._note("last-good", f"last good config not saved: {exc.strerror}")
+
+    def _boot_fallback(self):
+        """The first config read failed or found no config, and nothing is applied yet: start from the last good config on disk, else the
+        budget defaults, so the budget guard is not off. Once; a good read later replaces it as any change does."""
+        if self._applied:
+            return
+        cfg = self._read_last_good()
+        source = "last good config"
+        if cfg is None:
+            cfg, source = budget_defaults(), "budget defaults"
+        self._apply(cfg, persist=False)
+        self._journal("config", reason=f"boot: started from the {source}", source="boot")
+
+    def _apply(self, new, persist=True):
         self.cfg = new
+        self._applied = True
         self.config_error = None
         self._reloaded = True
         if new["plugins_dir"] != self._discovered:
@@ -421,6 +495,8 @@ class Core:
         if self._group_on() and set(GROUP) & set(new["targets"]):
             self._journal("config", reason="budget targets ignored: the budget split is the request", source="reload")
         self._journal("config", reason="applied", source="reload")
+        if persist:
+            self._save_last_good(new)
 
     def _load_acts(self, name):
         """(Re)read a plugin's actuator table. A failure faults the plugin and keeps any older table."""
