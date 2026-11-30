@@ -331,6 +331,31 @@ class XeB70OcTests(unittest.TestCase):
         self.assertEqual(sorted(core.status()["claims"]), sorted([gt, mem]))
         self.assertEqual(read_int(os.path.join(oc, "mem_speed")), 20000)
 
+    def test_a_failed_read_keeps_the_cached_value_so_a_hold_only_key_is_claimed_once_the_device_answers(self):
+        # Hold-only (no target): the core claims a key only while it has a reading to hold at, and the OC files are
+        # read only at first use, claim, write and release. A failed claim read must leave the cached value, or the
+        # reading turns None and the key is never claimed again.
+        tmp = os.path.join(self.root, "holdonly")
+        build_tree(tmp)
+        _, oc = build_oc(tmp)
+        mem = PREFIX + "mem_speed_mbps"
+        now = [100.0]
+        core = Core(write_config(tmp, [mem], None, "xe_b70_oc"))
+        core.plugins["xe-b70-oc"] = XeB70OcPlugin(root=tmp)
+        core.clock = lambda: now[0]
+        core.plugin_enable("xe-b70-oc", True, "test")  # the first-use load caches the staged value
+        os.remove(os.path.join(oc, "mem_speed"))
+        os.mkdir(os.path.join(oc, "mem_speed"))  # the claim's own read now answers EPROTO
+        core.tick()
+        now[0] += 6.0
+        self.assertEqual(core.status()["claims"], {})
+        self.assertIsNotNone(core.readings.get(mem))  # the cached value still stands
+        os.rmdir(os.path.join(oc, "mem_speed"))
+        with open(os.path.join(oc, "mem_speed"), "w") as f:
+            f.write("21000")
+        core.tick()
+        self.assertEqual(sorted(core.status()["claims"]), [mem])
+
     def test_core_fuzz_every_device_write_lies_within_the_live_bounds_and_none_repeats_a_value(self):
         writes = 0
         ranges = {"mem_speed_mbps": (14000, 21500), "temp_limit_c": (60, 100),
