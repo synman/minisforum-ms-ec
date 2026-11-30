@@ -646,13 +646,19 @@ class Core:
             name = _split(key)[0]
             act = self._act(key)
             if key in GROUP and (self._frozen or self._held):
-                # a failed or withheld budget release moves nothing but the put-back of a key read above its last write
+                # a failed or withheld budget release raises nothing: it takes the put-back of a key read above its last
+                # write and any decrease the budget in force asks (a lowered budget_w lowers a held group too)
                 last = self.written.get(key)
                 if self.state.get(name) == "running" and act is not None and last is not None and readings.get(key) is not None:
                     # never asked below what a free key whose below names this one forces: the larger of the written value and that key's reading
-                    target = max(last[0], self._free_partner_reading(key, readings) or 0)
-                    if readings[key] - target > 1:
-                        wanted[key] = (target, "drift put-back")
+                    forced = self._free_partner_reading(key, readings) or 0
+                    target, source = max(last[0], forced), "drift put-back"
+                    if self.split:
+                        request = min(max(self._request(key, self.floors.get(key))[0], act.min), act.max)
+                        if request < target:
+                            target, source = max(request, forced), "budget"
+                    if readings[key] - target > 1 or (source == "budget" and last[0] != target):
+                        wanted[key] = (target, source)
                 continue
             if self.state.get(name) != "running" or act is None:
                 continue  # released by _release_unrunnable
@@ -856,7 +862,7 @@ class Core:
         self.claims.pop(key, None)
         self.holds.pop(key, None)
         act = self._act(key)
-        if act is not None:
+        if act is not None and act.safe == "full":  # full speed is safe only for a key whose max is safe; a handback key writes nothing
             self._write(key, act.max, "release failed")
         self.written.pop(key, None)
         return False

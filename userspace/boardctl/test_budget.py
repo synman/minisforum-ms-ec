@@ -478,7 +478,6 @@ def _fuzz_one(tmp, rng):
                 stuck_high = any(core.state.get(k.split("/", 1)[0]) != "running" and k in core.written
                                  and post[k] > core.written[k][0] for k in post)
                 # skip, traced seed 49: a card floor over budget_w (60+60+15 W on 133 W) with the split empty and a release held
-                # skip, open (traced seed 49, held group at 135 W over 133 W under an injected nvml release/claim fault): a held lowering is not driven
                 frozen_by_fault = bool(nv.faults or cp.faults or stuck_high)
                 if card_floor <= core.cfg["budget_w"] and not frozen_by_fault and not budget_mod.budget_ok(post, core.cfg["budget_w"]):
                     problems.append(f"step {step} hardware breaks the budget in force: {post}")

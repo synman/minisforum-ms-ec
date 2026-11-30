@@ -421,6 +421,29 @@ class BoardctlTests(unittest.TestCase):
         self.assertTrue(any("release failed" in e["reason"] for e in rig.events("release")))
         self.assertNotIn("fan/pwm1", rig.core.claims)
 
+    def test_release_failure_of_a_handback_key_writes_nothing(self):
+        rig = Rig(self.tmp, manage=["fan/pwm2"])
+        rig.core.tick()
+        self.assertIn("fan/pwm2", rig.core.claims)
+        before, writes = rig.fan().hw["pwm2"], rig.fan().attempts["write"]
+        rig.fan().faults.add("release")
+        rig.core.plugin_enable("fan", False, "test")
+        self.assertEqual(rig.fan().attempts["write"], writes)  # max is the worst value of a handback key: no write
+        self.assertEqual(rig.fan().hw["pwm2"], before)
+        self.assertNotIn("fan/pwm2", rig.core.claims)
+        failed = [e for e in rig.events("release") if e.get("key") == "fan/pwm2" and "release failed" in e["reason"]]
+        self.assertEqual(len(failed), 1)  # journaled once, with the error
+        self.assertIn("injected release fault", failed[0]["reason"])
+
+    def test_release_failure_of_a_full_key_writes_max_beside_a_handback_key(self):
+        rig = Rig(self.tmp, manage=["fan/pwm1", "fan/pwm2"])
+        rig.core.tick()
+        rig.fan().faults.add("release")
+        rig.core.plugin_enable("fan", False, "test")
+        self.assertEqual(rig.fan().hw["pwm1"], 255)
+        self.assertNotEqual(rig.fan().hw["pwm2"], 255)
+        self.assertEqual(rig.core.claims, {})
+
     def test_invalid_config_keeps_old(self):
         rig = Rig(self.tmp, manage=["fan/pwm1"])
         rig.core.tick()
@@ -1351,6 +1374,28 @@ class BudgetFindingTests(unittest.TestCase):
         rig.grace = False
         self.assertEqual(rig.watts()[A], 95)
         self.assertTrue(budget_mod.budget_ok(rig.watts(), 250))
+        self.assertEqual(rig.violations, [])
+
+    def test_a_lowered_budget_lowers_a_group_whose_release_is_held(self):
+        """Seed 49's shape: a release is held (A would break the budget at its prior), then budget_w drops. The held group
+        still takes the lowered split's decreases, and no key rises."""
+        nvml = dict(NVML_SPEC, hw={"blackwell_power_limit_w": 65, "ada_power_limit_w": 95})
+        cpu = dict(CPU_SPEC, hw={"pl1_w": 90, "pl2_w": 90})
+        rig = BudgetRig(self.tmp, nvml=nvml, cpu=cpu, b=65, a=95, budget_w=250, refresh_s=0.0)
+        rig.core.plugins["nvml-gpu"].saved = {"blackwell_power_limit_w": 100, "ada_power_limit_w": 125}
+        rig.core.plugins["cpu-power"].saved = {"pl1_w": 90, "pl2_w": 90}
+        rig.core.tick()
+        self.assertEqual(rig.watts(), {B: 65, A: 95, P1: 90, P2: 90})
+        for key in (A, B):  # a release withheld both raises, to the 125 W and 100 W priors
+            rig.core._held[key] = ("release held", "held")
+        before = rig.watts()
+        rig.write(budget_w=220)
+        rig.core.tick()
+        after = rig.watts()
+        self.assertTrue(A in rig.core._held and B in rig.core._held)  # still held: the increase stays withheld
+        self.assertTrue(budget_mod.budget_ok(after, 220), after)
+        self.assertTrue(all(after[k] <= before[k] for k in after), (before, after))  # decreases only
+        self.assertLess(after[B] + after[A] + after[P2], before[B] + before[A] + before[P2])
         self.assertEqual(rig.violations, [])
 
     def test_a_later_release_pass_judges_a_key_released_earlier_at_its_prior(self):
