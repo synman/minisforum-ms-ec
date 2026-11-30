@@ -3,6 +3,7 @@
 Run: python3 -m userspace.boardctl.core --config /etc/boardctl/config.json
 """
 import argparse
+import copy
 import json
 import os
 import signal
@@ -89,6 +90,9 @@ class Core:
         self._streak = {}  # plugin name -> faults in a row, reset by a clean tick
         self._retry_at = {}  # plugin name -> clock time of its next retry after a fault
         self._faulted_now = set()  # plugins that faulted during this tick
+        self._wait = {}  # slot (a key for its write, (key, "release") for its release) -> (target, waits in a row, retry time)
+        self._last_read = {}  # budget key -> its last reading, for a key whose plugin is off and cannot be read now
+        self._held_infeasible = None  # a held group's overrun the claimed keys cannot lower away: the reason, else None
         self._vault_stat = None  # store mode: the vault data file's stat at the last full check
         self._vault_checked = None  # store mode: the clock time of the last full check of the entry
         self._vault_stat_error = None  # store mode: why the vault data file cannot be stat'ed, while it cannot
@@ -127,6 +131,25 @@ class Core:
     def _backoff(streak):
         """Seconds before the retry after the streak-th fault in a row: 5 s, doubled per fault, at most 300 s."""
         return min(5.0 * 2 ** (streak - 1), 300.0)
+
+    def _wait_state(self, slot, value):
+        """The wait on slot for this target; a wait set for another target ends at once."""
+        wait = self._wait.get(slot)
+        if wait is not None and wait[0] != value:
+            del self._wait[slot]
+            return None
+        return wait
+
+    def _wait_more(self, slot, value, wait):
+        streak = 1 if wait is None else wait[1] + 1
+        self._wait[slot] = (value, streak, self.clock() + self._backoff(streak))
+
+    def _clear_waits(self, key=None, name=None):
+        """End the waits of one key, or of every key of one plugin: a new claim starts clean."""
+        for slot in list(self._wait):
+            k = slot[0] if isinstance(slot, tuple) else slot
+            if k == key or (name is not None and _split(k)[0] == name):
+                del self._wait[slot]
 
     def _fault(self, name, exc):
         self.errors[name] = f"{type(exc).__name__}: {exc}"
@@ -229,7 +252,9 @@ class Core:
         off = sorted({_split(k)[0] for k in GROUP if self.state.get(_split(k)[0]) != "running"})
         refused = self._notes.get("claim")  # a claim refusal is the reason, ahead of any split note
         waiting = [refused] if refused else [v for tag, v in self._notes.items() if tag == "split" or tag.startswith("owner")]
-        if self._held:  # a release in progress reads as such, whatever the manage says
+        if self._held and self._held_infeasible:  # the claimed keys cannot lower the held group to the budget in force
+            state, reason = "infeasible", self._held_infeasible
+        elif self._held:  # a release in progress reads as such, whatever the manage says
             state, reason = "release held", "; ".join(msg for _, msg in self._held.values()) + "; retried each tick"
         elif self._frozen:
             state, reason = "frozen", f"a budget release failed; retrying {', '.join(sorted(self._frozen))}"
@@ -471,6 +496,9 @@ class Core:
         if cfg is None:
             cfg, source = budget_defaults(), "budget defaults"
         self._apply(cfg, persist=False)
+        self.doc = copy.deepcopy(cfg)  # the config in force is the base a persisted set or clear writes from
+        if self.store is not None:
+            self._adopt_overrides(cfg)  # and what the budget enforces, as a good load does
         self._journal("config", reason=f"boot: started from the {source}", source="boot")
 
     def _apply(self, new, persist=True):
@@ -483,6 +511,7 @@ class Core:
             self._discovered = new["plugins_dir"]
             self.plugins, self.skipped = plugin_mod.discover(self._discovered)
             self.acts, self.state, self.errors = {}, {}, {}
+            self._wait = {}
         for name in self.plugins:  # each applied config change decides every switch again
             self.errors.pop(name, None)
             self.state[name] = "off"
@@ -492,6 +521,9 @@ class Core:
             if on is _FAIL:
                 continue
             self.state[name] = "running" if on else "off"
+        for name in self.plugins:
+            if self.state.get(name) == "off":
+                self._clear_waits(name=name)  # a plugin that is off holds no wait
         if self._group_on() and set(GROUP) & set(new["targets"]):
             self._journal("config", reason="budget targets ignored: the budget split is the request", source="reload")
         self._journal("config", reason="applied", source="reload")
@@ -530,6 +562,7 @@ class Core:
             self._retry_faulted()
             readings = self._read_all()
             self.readings = readings
+            self._last_read.update({k: v for k, v in readings.items() if k in GROUP and v is not None})
             self._since_read = {}  # the hardware's reading is now the truth; no write has happened since it
             self._collect_restored()
             self._refresh_tables()
@@ -547,6 +580,7 @@ class Core:
             self._release_unrunnable()
             self._drive_all(readings)
             self._release_unrunnable()
+            self._lower_held()  # a release held by the passes above is judged on the hardware as it is now
             self._settle_streaks()
 
     def _set_split(self):
@@ -798,6 +832,63 @@ class Core:
                 continue
             self._write(key, target, source)
 
+    def _held_lowering(self, readings):
+        """A held group (not frozen) whose hardware breaks the budget in force: the keys still claimed on running plugins
+        are lowered toward their floors, PL2 first (the CPU gives first), then B and A with B taking the rounded-up half.
+        Decreases only. Returns key -> target; an overrun they cannot reach is kept in _held_infeasible."""
+        self._held_infeasible = None
+        if not self._held or self._frozen:
+            return {}
+        watts = {k: readings.get(k) if readings.get(k) is not None else self._last_read.get(k)
+                 for k in (budget_mod.B_KEY, budget_mod.A_KEY, budget_mod.P2_KEY)}
+        if any(v is None for v in watts.values()):
+            return {}
+        budget_w = self.cfg["budget_w"]
+        over = sum(watts.values()) - budget_w
+        if over <= 0:
+            return {}
+
+        def room(key):
+            act = self._act(key)
+            if key not in self.claims or act is None or self.state.get(_split(key)[0]) != "running":
+                return 0
+            floor = act.min
+            if key == budget_mod.P2_KEY:
+                p1 = self._act(budget_mod.P1_KEY)
+                floor = max(floor, self.cfg["pl2_min_w"], p1.min if p1 is not None else 0)
+            return max(0, watts[key] - floor)
+
+        out, rest = {}, over
+        cut = min(rest, room(budget_mod.P2_KEY))
+        if cut:
+            out[budget_mod.P2_KEY] = watts[budget_mod.P2_KEY] - cut
+            rest -= cut
+        cut_b = min(room(budget_mod.B_KEY), (rest + 1) // 2)
+        cut_a = min(room(budget_mod.A_KEY), rest - cut_b)
+        cut_b = min(room(budget_mod.B_KEY), rest - cut_a)
+        for key, amount in ((budget_mod.B_KEY, cut_b), (budget_mod.A_KEY, cut_a)):
+            if amount:
+                out[key] = watts[key] - amount
+        rest -= cut_b + cut_a
+        p1_reading = readings.get(budget_mod.P1_KEY)
+        if budget_mod.P2_KEY in out and budget_mod.P1_KEY in self.claims and p1_reading is not None \
+                and self.state.get(_split(budget_mod.P1_KEY)[0]) == "running":
+            p1 = self._act(budget_mod.P1_KEY)
+            if p1 is not None and p1_reading > out[budget_mod.P2_KEY]:  # PL1 never sits above PL2
+                out[budget_mod.P1_KEY] = max(p1.min, out[budget_mod.P2_KEY])
+        if rest > 0:
+            self._held_infeasible = (f"a release is held and the claimed keys cannot lower the hardware to the "
+                                     f"{budget_w} W budget: {rest} W over after lowering to their floors")
+        return out
+
+    def _lower_held(self):
+        """The held lowering for a group that became held, or stayed over the budget, during this tick."""
+        if not self._held or self._frozen:
+            return
+        for key, target in sorted(self._held_lowering(self._fresh_readings()).items()):
+            if self.state.get(_split(key)[0]) == "running":
+                self._write(key, target, "budget")
+
     def _request(self, key, floor):
         """The requested value and its source: an override, else the budget split, else a target, else a hold, else the floor."""
         if key in self.overrides:
@@ -827,9 +918,15 @@ class Core:
     def _write(self, key, value, source):
         name, aid = _split(key)
         old = self.written.get(key, (None, 0))[0]
+        wait = self._wait_state(key, value)  # a new target ends the backoff at once
+        if wait is not None and self.clock() < wait[2]:
+            return False  # still backing off: the device is not written again yet
         res = self._run_wait(name, lambda: self.plugins[name].write(aid, value), f"wait {key}")
-        if res is _WAIT:  # retried next tick, since written still differs from the target
+        if res is _WAIT:  # retried once the backoff has passed (a budget key is retried next tick: its put-back never waits)
+            if key not in GROUP:
+                self._wait_more(key, value, wait)
             return False
+        self._wait.pop(key, None)  # a write that landed or faulted ends the run of waits
         ok = res is not _FAIL
         self._journal("write", key=key, old=old, new=value, source=source,
                       reason="ok" if ok else f"failed: {self.errors[name]}")
@@ -913,10 +1010,18 @@ class Core:
         """Release one key; True when the plugin released it. A failed budget release keeps the claim and freezes."""
         name, aid = _split(key)
         old = self.written.get(key, (None, 0))[0]
+        slot = (key, "release")
+        wait = self._wait_state(slot, None)
+        if wait is not None and self.clock() < wait[2]:
+            return False  # a refused release backs off like a refused write; a budget key's is retried every tick
         res = self._run_wait(name, lambda: self.plugins[name].release(aid), f"wait {key}")
-        if res is _WAIT:  # the claim stays; the next tick retries the release
+        if res is _WAIT:  # the claim stays; retried once the backoff has passed
+            if key not in GROUP:
+                self._wait_more(slot, None, wait)
             return False
+        self._wait.pop(slot, None)
         if res is not _FAIL:
+            self._clear_waits(key=key)  # the key is free: a new claim starts clean
             if isinstance(res, (list, tuple, set)) and res:  # the plugin says these keys are not restored yet
                 self._journal("release", key=key, reason=f"{reason}; not yet restored: {sorted(map(str, res))}",
                               source="core")
@@ -992,6 +1097,7 @@ class Core:
                 raise self._refuse(f"no plugin named {name} is loaded", source, name=name)
             self.state[name] = "off"
             self.errors.pop(name, None)
+            self._clear_waits(name=name)
             self._journal("plugin", name=name, new=on, reason="runtime switch", source=source)
             if on and self._load_acts(name):  # turning on re-reads the table; failure leaves it faulted
                 self.state[name] = "running"

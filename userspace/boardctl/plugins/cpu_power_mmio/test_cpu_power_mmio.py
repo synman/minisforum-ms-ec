@@ -396,6 +396,7 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(mmio_limit(hw, "mmio_pl2_w"), 110)  # the device kept its value
         self.assertEqual(sorted(k for k in saved(hw) if not k.startswith("_")), ["mmio_pl2_w"])
         self.assertEqual(core.plugins["cpu-power"]._claimed, {"pl1_w", "pl2_w"})
+        now[0] += 300.0  # past the longest refused-write backoff
         core.tick()  # the device accepts again: the write is retried, never lost
         now[0] += 6.0
         core.tick()

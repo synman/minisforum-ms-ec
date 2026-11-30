@@ -24,6 +24,7 @@ from . import api as api_mod
 from . import budget as budget_mod
 from . import config as config_mod
 from . import core as core_mod
+from . import plugin as plugin_mod
 from .core import Core, Refused
 from .plugins.cpu_power import CpuPowerPlugin
 from .plugins.cpu_power.test_cpu_power import limit, make_tree
@@ -41,6 +42,27 @@ def setUpModule():
         patcher = mock.patch.object(Core, name, guarded)
         patcher.start()
         unittest.addModuleCleanup(patcher.stop)
+    # No Core in this module journals outside a temp dir: such a write is refused here (never reaching a real path such as
+    # /var/lib/boardctl) and recorded, and the module fails at its end naming each path.
+    tmp_root = os.path.realpath(tempfile.gettempdir())
+    stray = []
+    real_journal = Core._journal
+
+    def guarded_journal(self, event, **fields):
+        path = os.path.realpath(os.path.abspath(self.cfg["journal"]))
+        if os.path.commonpath([path, tmp_root]) != tmp_root:
+            stray.append(path)
+            return None
+        return real_journal(self, event, **fields)
+
+    def assert_no_stray_journal():
+        if stray:
+            raise AssertionError(f"a Core journaled outside a temp dir: {sorted(set(stray))}")
+
+    patcher = mock.patch.object(Core, "_journal", guarded_journal)
+    patcher.start()
+    unittest.addModuleCleanup(assert_no_stray_journal)
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def daemon_env():
@@ -1340,7 +1362,10 @@ class BudgetFindingTests(unittest.TestCase):
         rig.core.tick()
         rig.grace = False
         self.assertEqual(rig.watts()[B], 70)  # a decrease from the reading 120 W to its prior: released first
-        self.assertEqual(rig.watts()[A], 95)  # A's raise to 99 W is judged against B's prior: 70 + 99 + 90 > 250
+        # A's raise to 99 W is judged against B's prior: 70 + 99 + 90 > 250, so A stays claimed; and the held group is
+        # lowered to the budget in force, since B, A and PL2 now sum to 255 W: A gives the 5 W
+        self.assertEqual(rig.watts()[A], 90)
+        self.assertTrue(budget_mod.budget_ok(rig.watts(), 250))
         self.assertIn(A, rig.core.claims)
 
     def test_a_held_release_then_restart_claims_the_group_under_a_lowered_budget(self):
@@ -2319,19 +2344,25 @@ class BootReadinessTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(self.core.status()["plugins"]["late"]["state"], "running")  # no fault
         self.plug.wwait = False
-        self.now[0] = 33.0
+        self.now[0] = 36.0
         self.core.tick()
-        self.assertEqual(self.plug.writes[-1], 50)  # retried once the remote answers
+        self.assertEqual(self.plug.writes[-1], 10)  # still within the 5 s backoff after the wait at 32 s: not written again
+        self.now[0] = 37.0
+        self.core.tick()
+        self.assertEqual(self.plug.writes[-1], 50)  # retried once the backoff passed and the remote answers
         self.plug.wwait = True
         cfg = json.loads(open(self.path).read())
         cfg["manage"] = []
         put(self.path, json.dumps(cfg, indent=1))
-        self.now[0] = 34.0
+        self.now[0] = 38.0
         self.core.tick()
         self.assertEqual(set(self.core.claims), {"late/x"})  # the release waits; the claim stays
         self.assertEqual(self.core.status()["plugins"]["late"]["state"], "running")
         self.plug.wwait = False
-        self.now[0] = 35.0
+        self.now[0] = 39.0
+        self.core.tick()
+        self.assertEqual(set(self.core.claims), {"late/x"})  # the release waits 5 s after the refusal at 38 s
+        self.now[0] = 43.0
         self.core.tick()
         self.assertEqual(self.core.claims, {})
 
@@ -2820,11 +2851,46 @@ class BootFallbackTests(unittest.TestCase):
         self.assert_group_claimed(core)
         self.assertEqual(len(self.boot_rows()), 1)
         self.assertIn("budget defaults", self.boot_rows()[0]["reason"])
-        store.edit({"tick_s": 0.2})  # a good entry later replaces the fallback
+        store.edit({"tick_s": 0.2, "journal": self.journal})  # a good entry later replaces the fallback
         core.clock = lambda later=time.monotonic() + 1000: later  # past vault_check_s: the entry is read in full
         core.tick()
         self.assertEqual(core.cfg["manage"], [])
         self.assertEqual(len(self.boot_rows()), 1)
+
+    def test_a_persisted_set_or_clear_after_a_fallback_boot_writes_the_fallback_config_plus_that_change(self):
+        for label, entry in (("bad entry", {"tick_s": -1}), ("absent entry", None)):
+            with self.subTest(label):
+                store = FakeStore()
+                if entry is not None:
+                    store.edit(entry)
+                core = self.boot(store=store, text=None)
+                self.assert_group_claimed(core)
+                core.set(B, 70, "test")
+                written = config_mod.check(store.writes[-1])  # what the next start reloads
+                self.assertEqual(written["manage"], list(core_mod.GROUP))
+                self.assertEqual(written["plugins"], core.cfg["plugins"])
+                self.assertEqual(written["overrides"], {B: 70})
+                core.tick()
+                self.assertEqual(sorted(core.claims), sorted(core_mod.GROUP))  # the guard stays on in memory too
+                core.clear(B, "test")
+                cleared = config_mod.check(store.writes[-1])
+                self.assertEqual(cleared["manage"], list(core_mod.GROUP))
+                self.assertEqual(cleared["overrides"], {})
+
+    def test_a_fallback_boot_adopts_the_last_good_configs_overrides(self):
+        pdir = os.path.join(self.tmp, "plugins")
+        good = {"plugins_dir": pdir, "journal": self.journal, "socket": os.path.join(self.tmp, "b.sock"),
+                "manage": list(core_mod.GROUP), "plugins": {"nvml-gpu": {"enabled": True}, "cpu-power": {"enabled": True}},
+                "overrides": {B: 70}}
+        os.makedirs(os.path.dirname(self.good))
+        put(self.good, json.dumps(config_mod.check(good)))
+        store = FakeStore()
+        store.edit({"tick_s": -1})  # a bad entry at boot: the last good config is what is in force
+        core = self.boot(store=store, text=None)
+        self.assertIn("last good config", self.boot_rows()[0]["reason"])
+        self.assertEqual(core.overrides[B], (70, "vault"))  # in force at once, as a good load adopts it
+        core.tick()
+        self.assertEqual(core.plugins["nvml-gpu"].hw["blackwell_power_limit_w"], 70)
 
     def test_a_vault_entry_that_goes_absent_mid_run_keeps_the_config_in_force(self):
         store = FakeStore()
@@ -2877,6 +2943,163 @@ class BootFallbackTests(unittest.TestCase):
         with open(self.good) as handle:
             self.assertEqual(json.load(handle)["tick_s"], 0.07)
         self.assertEqual(os.listdir(os.path.dirname(self.good)), ["last-good-config.json"])
+
+
+TAKER_SPEC = {"name": "taker"}
+TAKER_BODY = '''
+from userspace.boardctl.plugin import Refused
+
+
+class Taker(Plugin):
+    """Takes every write, then refuses on the readback while refuse is set."""
+    default_enabled = True
+
+    def __init__(self):
+        self.name = SPEC["name"]
+        self.attempts = {"read": 0}
+        self.refuse = True
+        self.refuse_release = False
+        self.writes = []
+        self.releases = []
+
+    def actuators(self):
+        return [Actuator("x", "pct", 0, 100, "full")]
+
+    def read(self):
+        self.attempts["read"] += 1
+        return {"temp": 40}
+
+    def floor(self, aid, readings):
+        return 10
+
+    def claim(self, aid):
+        pass
+
+    def write(self, aid, value):
+        self.writes.append(value)
+        if self.refuse:
+            raise Refused("readback differs from the value written")
+
+    def release(self, aid):
+        self.releases.append(aid)
+        if self.refuse_release:
+            raise Refused("the device is busy")
+
+
+PLUGIN = Taker()
+'''
+
+
+class RefusedBackoffTests(unittest.TestCase):
+    """A write the device refuses is not written again every tick: 5 s, doubled per wait in a row, at most 300 s."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="refb")  # short path: AF_UNIX sockets have a length cap
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        pdir = os.path.join(self.tmp, "plugins")
+        folder = os.path.join(pdir, "taker")
+        os.makedirs(folder)
+        put(os.path.join(folder, "__init__.py"), HEADER + "SPEC = " + repr(TAKER_SPEC) + "\n" + TAKER_BODY)
+        self.journal = os.path.join(self.tmp, "journal.jsonl")
+        self.path = os.path.join(self.tmp, "config.json")
+        self.doc = {"plugins_dir": pdir, "journal": self.journal, "socket": os.path.join(self.tmp, "b.sock"),
+                    "tick_s": 0.05, "refresh_s": 1.0, "manage": ["taker/x"]}
+        put(self.path, json.dumps(self.doc))
+        self.core = Core(self.path)
+        self.plug = self.core.plugins["taker"]
+        self.now = [0.0]
+        self.core.clock = lambda: self.now[0]
+
+    def manage(self, keys):
+        self.doc["manage"] = keys
+        put(self.path, json.dumps(self.doc))
+
+    def run_ticks(self, until):
+        """One tick a second up to and including time until; the times at which the device was written."""
+        tried = []
+        while self.now[0] <= until:
+            before = len(self.plug.writes)
+            self.core.tick()
+            if len(self.plug.writes) > before:
+                tried.append(self.now[0])
+            self.now[0] += 1.0
+        return tried
+
+    def test_the_writes_follow_the_backoff_schedule_not_one_per_tick(self):
+        tried = self.run_ticks(620)
+        self.assertEqual(tried, [0, 5, 15, 35, 75, 155, 315, 615])  # 5 s doubled each wait, the 320 s wait capped at 300 s
+        self.assertEqual(self.core.status()["plugins"]["taker"]["state"], "running")  # never a fault
+        with open(self.journal) as handle:
+            rows = [json.loads(line) for line in handle]
+        self.assertEqual(len([r for r in rows if "readback differs" in r.get("reason", "")]), 1)  # journaled once
+
+    def test_a_target_change_writes_at_once_and_restarts_the_backoff(self):
+        self.assertEqual(self.run_ticks(5), [0, 5])  # the second wait runs to 15 s
+        self.core.set("taker/x", 60, "test")
+        self.assertEqual(self.run_ticks(11), [6, 11])  # written at once; its first wait is 5 s, not 10 s
+
+    def test_a_write_that_lands_resets_the_backoff(self):
+        self.assertEqual(self.run_ticks(5), [0, 5])
+        self.plug.refuse = False
+        self.assertEqual(self.run_ticks(15), [15])  # tried again when the second backoff passed, and it landed
+        self.plug.refuse = True
+        self.assertEqual(self.run_ticks(31), [16, 21, 31])  # a first wait of 5 s again, then 10 s
+
+    def test_a_refused_release_waits_by_the_same_schedule(self):
+        self.run_ticks(0)
+        self.plug.refuse = False
+        self.plug.refuse_release = True
+        self.manage([])  # the key is no longer managed: its release is refused each time it is tried
+        tried = []
+        self.now[0] = 1.0
+        while self.now[0] <= 40:
+            before = len(self.plug.releases)
+            self.core.tick()
+            if len(self.plug.releases) > before:
+                tried.append(self.now[0])
+            self.now[0] += 1.0
+        self.assertEqual(tried, [1, 6, 16, 36])
+        self.assertEqual(set(self.core.claims), {"taker/x"})  # the claim stays while the release waits
+        self.plug.refuse_release = False
+        self.now[0] = 100.0
+        self.core.tick()
+        self.assertEqual(self.core.claims, {})
+
+    def test_a_released_key_claimed_again_starts_clean(self):
+        self.assertEqual(self.run_ticks(0), [0])  # refused: the next try is 5 s on
+        self.plug.refuse = False
+        self.manage([])
+        self.core.tick()  # the release lands
+        self.assertEqual(self.core.claims, {})
+        self.plug.refuse = True
+        self.manage(["taker/x"])
+        self.now[0] = 2.0
+        self.assertEqual(self.run_ticks(2), [2])  # claimed again with the same target: written at once, not at 5 s
+
+    def test_a_plugin_switched_off_and_on_starts_clean(self):
+        self.assertEqual(self.run_ticks(0), [0])
+        self.plug.refuse_release = True  # the claim stays across the switch
+        self.core.plugin_enable("taker", False, "test")
+        self.core.plugin_enable("taker", True, "test")
+        self.now[0] = 1.0
+        self.assertEqual(self.run_ticks(1), [1])  # written at once, not after the 5 s wait
+
+    def test_a_budget_key_is_never_delayed(self):
+        rig = BudgetRig(os.path.join(self.tmp, "budget"))
+        now = [0.0]
+        rig.core.clock = lambda: now[0]
+        rig.core.tick()
+        calls = []
+
+        def refusing(aid, value):
+            calls.append(value)
+            raise plugin_mod.Refused("busy")
+        rig.core.plugins["nvml-gpu"].write = refusing
+        rig.external(B, 100)  # drift: the put-back is written every tick
+        for _ in range(5):
+            now[0] += 1.0
+            rig.core.tick()
+        self.assertEqual(len(calls), 5)
 
 
 if __name__ == "__main__":

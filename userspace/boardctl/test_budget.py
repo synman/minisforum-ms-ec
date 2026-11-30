@@ -353,6 +353,23 @@ def _enforcing(core):
     return all(k in core.claims for k in MANAGE) and not core._frozen
 
 
+def _held_covered(core, post):
+    """A held, non-frozen group enforces the budget on the keys it still holds exactly when its claimed keys on running,
+    unfaulted plugins have room to their floors (B and A to their card minimums, PL2 to max(pl2_min_w, its card minimum,
+    PL1's card minimum)) to cover the overrun of the hardware over the budget in force."""
+    if not core._held or core._frozen:
+        return False
+    if any(core.state.get(k.split("/", 1)[0]) == "faulted" for k in (B_KEY, A_KEY, P2_KEY)):
+        return False  # a faulted plugin cannot be read: an overrun on its keys is one the core cannot see
+    mins = {k: core._act(k).min for k in MANAGE}
+    mins[P2_KEY] = max(mins[P2_KEY], core.cfg["pl2_min_w"], mins[P1_KEY])
+    over = post[B_KEY] + post[A_KEY] + post[P2_KEY] - core.cfg["budget_w"]
+    room = sum(max(0, post[k] - mins[k]) for k in (B_KEY, A_KEY, P2_KEY)
+               if k in core.claims and core.state.get(k.split("/", 1)[0]) == "running"
+               and not core.plugins[k.split("/", 1)[0]].faults)
+    return over > 0 and room >= over
+
+
 def _fuzz_one(tmp, rng):
     """One seed: random confs (some invalid), card maxes, a start with PL2 possibly under 90 W (so the claim pushes),
     overrides, write failures, faults, trips, config reloads, restarts and external writes that move a budget key
@@ -516,6 +533,9 @@ def _fuzz_one(tmp, rng):
                 # an empty split is a group the config no longer manages (a withheld release can outlive that)
                 if core.split and not budget_mod.fits(core.split, core.cfg, core._act(P1_KEY).min):
                     problems.append(f"step {step} split does not fit the config in force: {core.split}")
+        elif _held_covered(core, post) and not budget_mod.budget_ok(post, core.cfg["budget_w"]):
+            # a held group lowers the keys it still holds: the claimed keys could reach the budget, so it is not left over it
+            problems.append(f"step {step} held group left the hardware over the budget in force: {post}")
         held = [k for k in MANAGE if k in core.claims]
         # a frozen group keeps the failed key claimed; a withheld release keeps its increase claimed at the written value
         if len(held) not in (0, len(MANAGE)) and not core._frozen and not core._held:
@@ -531,6 +551,49 @@ def _fuzz_one(tmp, rng):
     post["card_min"], post["infeasible"], post["held_restart"] = card_mins, infeasible_ticks, held_restarts
     post["faulted_calls"] = faulted_calls
     return problems, post
+
+
+class HeldGroupTests(unittest.TestCase):
+    """Seed 111's shape: a held group still lowers the keys it holds when the hardware breaks the budget in force."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="bh")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        cpu = dict(CPU_SPEC, hw={"pl1_w": 80, "pl2_w": 91})
+        self.rig = BudgetRig(self.tmp, cpu=cpu, b=70, a=70)
+        self.core = self.rig.core
+        self.core.tick()  # B and A claimed at 70, PL1 90, PL2 91: 231 W under the 285 W budget
+        self.assertEqual(sorted(self.core.claims), sorted(MANAGE))
+
+    def hold(self, budget_w):
+        """PL2 released to its prior 91 W and a release of B withheld, under a lowered budget_w."""
+        self.core._release_one(P2_KEY, "test")
+        self.core.cfg = dict(self.core.cfg, budget_w=budget_w)
+        self.core._held[B_KEY] = ("test", "release held: test")
+
+    def test_the_claimed_keys_are_lowered_to_the_budget_in_force(self):
+        self.hold(211)  # 70 + 70 + 91 = 231 W, and B and A can reach 60 + 60 + 91 = 211 W
+        self.core.tick()
+        watts = self.rig.watts()
+        self.assertEqual((watts[B_KEY], watts[A_KEY], watts[P2_KEY]), (60, 60, 91))
+        self.assertTrue(budget_mod.budget_ok(watts, 211))
+        self.assertNotEqual(self.core.status()["budget"]["state"], "infeasible")
+
+    def test_the_cpu_gives_first_and_a_key_is_never_raised(self):
+        self.core.group_prior = {k: 120 for k in MANAGE}  # every release is an increase the budget in force withholds
+        self.core._held[B_KEY] = ("test", "release held: test")
+        self.core.cfg = dict(self.core.cfg, budget_w=225)  # 231 W, over by 6 W: PL2 (91 W, floor 90 W) gives 1 W, then B 3 W and A 2 W
+        self.core.tick()
+        self.assertEqual(sorted(self.core.claims), sorted(MANAGE))  # all four held
+        watts = self.rig.watts()
+        self.assertEqual((watts[P2_KEY], watts[B_KEY], watts[A_KEY], watts[P1_KEY]), (90, 67, 68, 90))  # PL1 stays at its claimed 90 W, never above PL2
+
+    def test_an_overrun_the_keys_cannot_reach_is_reported_as_infeasible(self):
+        self.hold(200)  # 60 + 60 + 91 = 211 W is the lowest the claimed keys reach
+        self.core.tick()
+        watts = self.rig.watts()
+        self.assertEqual((watts[B_KEY], watts[A_KEY]), (60, 60))
+        self.assertEqual(self.core.status()["budget"]["state"], "infeasible")
 
 
 class BudgetFuzzTests(unittest.TestCase):
