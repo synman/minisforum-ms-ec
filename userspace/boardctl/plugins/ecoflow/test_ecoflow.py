@@ -976,6 +976,39 @@ class EcoFlowTests(unittest.TestCase):
         self.assertTrue(self.fake.wait_for_sets(2))  # the write's set and the release's set
         self.assertEqual(self.fake.value(MAX), 100)
 
+    def test_a_voided_release_send_behind_a_blocked_send_is_never_sent(self):
+        """A release queued behind a blocked send, then a claim and a new write before the gate opens: the release's
+        prior is never sent, the new target lands, and the entry and the claim stay."""
+        plugin, gate = self.gated_plugin()
+        plugin.claim(MAX)
+        plugin.write(MAX, 90)  # its send blocks on the gate
+        self.assertTrue(self.fake.set_entered.wait(10))
+        plugin.release(MAX)  # queued behind the blocked send, with its done item
+        plugin.claim(MAX)  # voids that release's send and its done
+        plugin.write(MAX, 95)  # the newer request
+        gate.set()
+        plugin.stop()  # waits for the release's done item to reach the send loop
+        self.assertEqual([c["value"] for c in self.sets(MAX)], [90, 95])  # the release's 100 is never sent
+        self.assertEqual(self.fake.value(MAX), 95)
+        self.assertEqual(self.load_saved(), {MAX: 100})
+        self.assertIn(MAX, plugin._claimed)
+
+    def test_a_claim_alone_voids_a_queued_release_send_behind_a_blocked_send(self):
+        """No write after the claim: the voided release send is still the newest for its key, so only the generation
+        check in _run() keeps its prior from being sent, and the voided done must not drop the entry or the claim."""
+        plugin, gate = self.gated_plugin()
+        plugin.claim(MAX)
+        plugin.write(MAX, 90)
+        self.assertTrue(self.fake.set_entered.wait(10))
+        plugin.release(MAX)
+        plugin.claim(MAX)
+        gate.set()
+        plugin.stop()
+        self.assertEqual([c["value"] for c in self.sets(MAX)], [90])
+        self.assertEqual(self.fake.value(MAX), 90)
+        self.assertEqual(self.load_saved(), {MAX: 100})
+        self.assertIn(MAX, plugin._claimed)
+
     def test_unthreaded_release_reports_nothing_unconfirmed(self):
         self.refresh_read()
         self.plugin.claim(MAX)
@@ -1223,6 +1256,27 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.plugin.retry_releases(), 1)
         self.assertEqual(self.load_saved(), {})
         self.assertEqual(self.fake.value(MAX), 100)
+
+    def test_a_claim_cancels_the_pending_retry_and_keeps_the_first_prior(self):
+        """Release with a dead cloud leaves a pending retry. A re-claim cancels it and voids its queued sends. After the
+        cloud returns, the new target stands, the entry keeps the first prior, and the claim stays."""
+        self.refresh_read()
+        self.plugin.claim(MAX)
+        self.plugin.write(MAX, 90)
+        self.fake.mute = True
+        self.plugin.release(MAX)  # the send fails: the release is pending in the retry
+        self.assertIn(MAX, self.plugin._release_due)
+        self.plugin.claim(MAX)  # re-claimed while the cloud is still dead
+        self.assertNotIn(MAX, self.plugin._release_due)
+        self.fake.mute = False
+        self.clock.advance(400)
+        self.plugin.refresh()
+        self.plugin.write(MAX, 95)  # the newer request
+        self.assertEqual(self.plugin.retry_releases(), 0)  # the cancelled retry queues nothing
+        self.plugin._drain()  # the send loop runs
+        self.assertEqual(self.fake.value(MAX), 95)
+        self.assertEqual(self.load_saved(), {MAX: 100})
+        self.assertIn(MAX, self.plugin._claimed)
 
     def test_release_retry_backs_off_5_seconds_doubling_to_300(self):
         delay, seen = eco.RELEASE_RETRY_START_S, []

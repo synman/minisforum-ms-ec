@@ -130,6 +130,15 @@ def _within(aid, value):
     return lo <= value <= hi
 
 
+class _Send:
+    """The token of one queued send. origin is (aid, generation) for a release's send, None for a write's."""
+
+    __slots__ = ("origin",)
+
+    def __init__(self, origin=None):
+        self.origin = origin
+
+
 class EcoFlowPlugin(Plugin):
     name = "ecoflow"
     default_enabled = False
@@ -153,6 +162,7 @@ class EcoFlowPlugin(Plugin):
         self._drains = []  # the done events of queued releases: stop() waits for them, once, under one deadline
         self._release_due = {}  # aid -> plan of a release whose sends failed: queued again until they land
         self._retry = None      # the thread that queues those again, with backoff
+        self._release_gen = {}  # aid -> generation: a claim starts a new one, voiding the older release's sends
 
     def actuators(self):
         return [Actuator(aid, unit, lo, hi, "handback", untargeted="hold", below=BELOW.get(aid, ""))
@@ -246,6 +256,16 @@ class EcoFlowPlugin(Plugin):
         self._saved = saved
         self._store(saved)
         self._claimed.add(aid)
+        self._void_release(aid)
+
+    def _void_release(self, aid):
+        """A claim starts a new generation for aid: its pending retry is dropped, and any queued release send or done of
+        the older generation is voided when it reaches the send loop. The saved prior stays: the first one is kept."""
+        with self._lock:
+            self._release_gen[aid] = self._release_gen.get(aid, 0) + 1
+            plan = self._release_due.pop(aid, None)
+            for key, _ in plan or []:
+                self._failed.pop(key, None)
 
     def prior(self, aid):
         return self._saved.get(aid)
@@ -282,26 +302,27 @@ class EcoFlowPlugin(Plugin):
         drained = threading.Event()
         with self._lock:
             self._drains.append(drained)
-        self._queue(plan, dev, done=(aid, plan, drained))  # queued: returns at once; stop() waits for the drain
+            gen = self._release_gen.get(aid, 0)
+        self._queue(plan, dev, done=(aid, plan, drained, gen), origin=(aid, gen))  # queued: returns at once; stop() waits for the drain
         with self._lock:
             return [k for k in keys if k in self._intent or k in self._failed]
 
-    def _queue(self, plan, dev, done=None):
+    def _queue(self, plan, dev, done=None, origin=None):
         """Queue the writes that differ from the view. A key whose last set failed is queued again and the call raises
         OwnerActive naming that failure: the core retries, and the retry plans from the requeued value."""
         with self._lock:
             failed = [(k, *self._failed.pop(k)) for k, _ in plan if k in self._failed]
         if failed:
             for key, target, _ in failed:
-                self._enqueue(key, target)
+                self._enqueue(key, target, origin)
             self._kick()
             key, target, text = failed[0]
             raise OwnerActive(f"ecoflow set {key} = {target} failed ({text}); queued again")
         for key, target in plan:
             if self._view(dev, key) != target:
-                self._enqueue(key, target)
+                self._enqueue(key, target, origin)
         if done is not None:
-            self._sends.put(("done", done[0], done[1], done[2]))
+            self._sends.put(("done", done[0], done[1], done[2], done[3]))
         self._kick()
 
     def _ensure_retry(self):
@@ -319,17 +340,19 @@ class EcoFlowPlugin(Plugin):
     def retry_releases(self):
         """Queues again every release whose sends failed; each entry stays saved until its sends land. Returns how many
         releases were queued again. The retry thread calls this, and a test may call it directly."""
-        with self._lock:
+        with self._lock:  # the generation is read with the swap: a claim after it voids these sends
             due, self._release_due = self._release_due, {}
+            gens = {aid: self._release_gen.get(aid, 0) for aid in due}
         for aid, plan in due.items():
+            gen = gens[aid]
             drained = threading.Event()
             with self._lock:
                 self._drains.append(drained)
                 for key, _ in plan:
                     self._failed.pop(key, None)
             for key, target in plan:
-                self._enqueue(key, target)
-            self._sends.put(("done", aid, plan, drained))
+                self._enqueue(key, target, (aid, gen))
+            self._sends.put(("done", aid, plan, drained, gen))
         if due:
             self._kick()
         return len(due)
@@ -340,8 +363,8 @@ class EcoFlowPlugin(Plugin):
         else:
             self._drain()
 
-    def _enqueue(self, key, target):
-        token = object()
+    def _enqueue(self, key, target, origin=None):
+        token = _Send(origin)
         with self._lock:
             self._latest[key] = token
             self._intent[key] = target
@@ -367,10 +390,17 @@ class EcoFlowPlugin(Plugin):
 
     def _run(self, item):
         if item[0] == "done":
-            self._finish(item[1], item[2])
-            item[3].set()
+            aid, plan, drained, gen = item[1], item[2], item[3], item[4]
+            if self._release_gen.get(aid, 0) == gen:  # a voided release (a claim since) finishes nothing
+                self._finish(aid, plan)
+            drained.set()
             return
         _, key, target, token = item
+        if token.origin is not None and self._release_gen.get(token.origin[0], 0) != token.origin[1]:
+            with self._lock:  # a claim since the release voids its send: the intent it set is withdrawn
+                if self._latest.get(key) is token:
+                    self._intent.pop(key, None)
+            return
         with self._lock:
             if self._latest.get(key) is not token:
                 return  # a later write of this key replaced it before it was sent
