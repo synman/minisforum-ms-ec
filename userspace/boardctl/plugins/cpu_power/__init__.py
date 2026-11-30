@@ -1,8 +1,14 @@
-"""boardctl cpu-power plugin: the package power limits PL1 and PL2 through Intel RAPL sysfs.
+"""boardctl cpu-power plugin: the package power limits PL1 and PL2 through Intel RAPL sysfs, and the MMIO mirror.
 
-Actuators: pl1_w and pl2_w, watts, handed back to firmware on fallback. Each bound is read from the device on every
-call (see _bounds). ultra-powerguard.service owns both limits, so a claim is refused while it runs: there is never a
-second writer.
+Actuators: pl1_w and pl2_w (the MSR zone intel-rapl:0), and mmio_pl1_w, mmio_pl2_w and mmio_pl4_w (constraints 0, 1
+and 2 of the MMIO zone intel-rapl-mmio:0, named long_term, short_term and peak_power by the device), watts, handed
+back to firmware on fallback. Each bound is read from the device on every call (see _bounds). ultra-powerguard.service
+owns every limit here, so a claim is refused while it runs: there is never a second writer. An mmio key is listed only
+when its limit file exists.
+
+The mmio keys have no `below` pairing and join no budget group: the budget guard governs the MSR keys only. Assumption,
+UNVERIFIED and to be checked live: the package enforces the lower of the MSR and MMIO limits, so an MMIO key cannot lift
+power above the MSR limits the budget guard holds.
 """
 import json
 import os
@@ -12,12 +18,19 @@ from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 RAPL = "sys/class/powercap/intel-rapl:0"
+MMIO = "sys/class/powercap/intel-rapl-mmio:0"
 OWNER = "ultra-powerguard.service"
 SAVED = "var/lib/boardctl/cpu-power-saved.json"  # StateDirectory: a restart keeps the first prior
-LIMIT = {"pl1_w": "constraint_0_power_limit_uw", "pl2_w": "constraint_1_power_limit_uw"}
+# actuator -> its zone and constraint index. The mmio keys follow the constraint index, whose names the device states
+# (constraint_N_name: long_term, short_term, peak_power); the order is the powercap driver's, fixed across reboots.
+ZONE = {"pl1_w": RAPL, "pl2_w": RAPL, "mmio_pl1_w": MMIO, "mmio_pl2_w": MMIO, "mmio_pl4_w": MMIO}
+INDEX = {"pl1_w": 0, "pl2_w": 1, "mmio_pl1_w": 0, "mmio_pl2_w": 1, "mmio_pl4_w": 2}
+MMIO_KEYS = ("mmio_pl1_w", "mmio_pl2_w", "mmio_pl4_w")
+LIMIT = {aid: f"constraint_{INDEX[aid]}_power_limit_uw" for aid in ZONE}
 WINDOW = {"pl1_window_s": "constraint_0_time_window_us", "pl2_window_s": "constraint_1_time_window_us"}
-MIN_CONSTRAINT = {"pl1_w": "constraint_0_min_power_uw", "pl2_w": "constraint_1_min_power_uw"}
-MAX_CONSTRAINT = {"pl1_w": "constraint_0_max_power_uw", "pl2_w": "constraint_1_max_power_uw"}
+MIN_CONSTRAINT = {aid: f"constraint_{INDEX[aid]}_min_power_uw" for aid in ZONE}
+# constraint_N_max_power_uw: the device's maximum power for the constraint (kernel Documentation/power/powercap/powercap.rst)
+MAX_CONSTRAINT = {aid: f"constraint_{INDEX[aid]}_max_power_uw" for aid in ZONE}
 ZONE_RANGE = "max_power_range_uw"  # the zone's limit-field width: the device's own ceiling when no constraint max fits
 UNBOUNDED_W = 10_000  # sentinel: the device exposes no maximum at all, so the write's own range is the only check
 
@@ -52,32 +65,33 @@ class CpuPowerPlugin(Plugin):
         return os.path.join(self.root, rel)
 
     def _limit_path(self, aid):
-        return self._path(os.path.join(RAPL, LIMIT[aid]))
+        return self._path(os.path.join(ZONE[aid], LIMIT[aid]))
 
     def _watts(self, aid):
         uw = _num(self._limit_path(aid))
         return None if uw is None else uw // 1_000_000
 
-    def _rapl_w(self, rel):
-        uw = _num(self._path(os.path.join(RAPL, rel)))
+    def _rapl_w(self, zone, rel):
+        uw = _num(self._path(os.path.join(zone, rel)))
         return None if uw is None else uw // 1_000_000
 
     def _bounds(self, aid):
         """(min, max) watts for aid, read from the device each call.
         min: constraint_N_min_power_uw when present, else 0.
         max: constraint_N_max_power_uw when present and at or above the limit the device had before boardctl wrote
-        (the saved prior of a claim, else the live limit): the file reads 55 W on a live 90 W PL1, so it is used
+        (the saved prior of a claim, else the live limit; each zone reads its own files): the file reads 55 W on a live 90 W PL1, so it is used
         only when it does not sit below the limit it bounds. The reference is the prior, not the live limit, so a
         write below the file's value cannot make the file the ceiling mid-claim. Else the zone's max_power_range_uw
         (the limit field's width: Intel RAPL PKG_POWER_LIMIT is a 15-bit power field in units of
         MSR_RAPL_POWER_UNIT, which powercap does not expose); else UNBOUNDED_W."""
-        lo = self._rapl_w(MIN_CONSTRAINT[aid]) or 0
+        zone = ZONE[aid]
+        lo = self._rapl_w(zone, MIN_CONSTRAINT[aid]) or 0
         ref = self._load().get(aid)
         if ref is None:
             ref = self._watts(aid)
-        hi = self._rapl_w(MAX_CONSTRAINT[aid])
+        hi = self._rapl_w(zone, MAX_CONSTRAINT[aid])
         if hi is None or ref is None or hi < ref:
-            hi = self._rapl_w(ZONE_RANGE)
+            hi = self._rapl_w(zone, ZONE_RANGE)
         return lo, UNBOUNDED_W if hi is None else hi
 
     def read(self):
@@ -90,6 +104,8 @@ class CpuPowerPlugin(Plugin):
     def actuators(self):
         out = []
         for aid in LIMIT:
+            if aid in MMIO_KEYS and not os.path.exists(self._limit_path(aid)):
+                continue  # listed only when the device has the file
             lo, hi = self._bounds(aid)
             out.append(Actuator(aid, "W", lo, hi, "handback", untargeted="hold", below="pl2_w" if aid == "pl1_w" else ""))
         return out
@@ -136,12 +152,16 @@ class CpuPowerPlugin(Plugin):
         lo, hi = self._bounds(aid)
         if not lo <= value <= hi:
             raise RuntimeError(f"{value} W is outside {lo}-{hi} for {aid}")
+        if aid in MMIO_KEYS:
+            if self._watts(aid) != value:  # the core rewrites every claimed key each refresh_s: an unchanged value is no write
+                self._set(aid, value, 0)
+            return
         self._ordered(aid, value)
 
-    def _set(self, aid, value):
+    def _set(self, aid, value, tolerance=1):
         _put(self._limit_path(aid), str(value * 1_000_000))
         back = self._watts(aid)
-        if back is None or abs(back - value) > 1:
+        if back is None or abs(back - value) > tolerance:
             raise RuntimeError(f"{aid} reads back {back} W after writing {value} W")
 
     def _ordered(self, aid, value):
@@ -165,7 +185,10 @@ class CpuPowerPlugin(Plugin):
     def release(self, aid):
         if aid not in self._prior:
             raise RuntimeError(f"no saved prior value for {aid}")
-        self._ordered(aid, self._prior[aid])
+        if aid in MMIO_KEYS:
+            self._set(aid, self._prior[aid], 0)
+        else:
+            self._ordered(aid, self._prior[aid])
         self._claimed.discard(aid)
         saved = self._load()
         saved.pop(aid, None)
