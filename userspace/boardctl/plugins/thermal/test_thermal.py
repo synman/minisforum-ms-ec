@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from userspace.boardctl.core import Core
-from userspace.boardctl.plugin import OwnerActive
+from userspace.boardctl.plugin import OwnerActive, Refused
 from userspace.boardctl.plugins import thermal as thermal_mod
 from userspace.boardctl.plugins.thermal import ThermalPlugin
 
@@ -305,10 +305,10 @@ class ThermalTests(unittest.TestCase):
     def test_write_follows_a_changed_live_bound(self):
         p = fake(self.root)
         with self.assertRaisesRegex(RuntimeError, "outside 0-3"):
-            p.write("cdev_processor_0_state", 5)
-        put(os.path.join(self.root, SYS, "cooling_device1", "max_state"), 6)
-        p.write("cdev_processor_0_state", 5)
-        self.assertEqual(read_int(cdev_file(self.root, 1)), 5)
+            p.write("cdev_processor_1_state", 5)
+        put(os.path.join(self.root, SYS, "cooling_device2", "max_state"), 6)
+        p.write("cdev_processor_1_state", 5)
+        self.assertEqual(read_int(cdev_file(self.root, 2)), 5)
 
     def test_trip_takes_the_full_signed_32_bit_range(self):
         p = fake(self.root)
@@ -399,6 +399,148 @@ class ThermalTests(unittest.TestCase):
         self.assertGreaterEqual(writes, 100)
         print(f"fuzz thermal: 100 seeds, {writes} device writes, 0 failing seeds")
 
+
+def spy_puts(case):
+    writes = []
+    patch = mock.patch(f"{MODULE}._put", side_effect=lambda p, t: (writes.append((p, t)), REAL_PUT(p, t)))
+    patch.start()
+    case.addCleanup(patch.stop)
+    return writes
+
+
+def refuse(path, text):
+    raise OSError(22, "EINVAL")
+
+
+class WriteTimeOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="thermal-own")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = make_tree(self.tmp)
+
+    def mode(self, n, text):
+        put(os.path.join(self.root, SYS, f"thermal_zone{n}", "mode"), text)
+
+    def test_a_write_is_refused_when_the_zone_turned_enabled_after_the_claim(self):
+        p = fake(self.root)
+        p.claim("cdev_processor_1_state")  # bound to thermal_zone1, disabled
+        writes = spy_puts(self)
+        self.mode(1, "enabled")
+        with self.assertRaises(OwnerActive) as ctx:
+            p.write("cdev_processor_1_state", 2)
+        self.assertIs(type(ctx.exception), OwnerActive)
+        self.assertIn("thermal_zone1 (INT3400 Thermal)", str(ctx.exception))
+        self.assertEqual((writes, read_int(cdev_file(self.root, 2))), ([], 0))
+        self.mode(1, "disabled")
+        p.write("cdev_processor_1_state", 2)
+        self.assertEqual(read_int(cdev_file(self.root, 2)), 2)
+
+    def test_a_write_is_refused_when_the_binding_zone_mode_or_link_cannot_be_read(self):
+        p = fake(self.root)
+        p.claim("cdev_processor_1_state")
+        writes = spy_puts(self)
+        os.remove(os.path.join(self.root, SYS, "thermal_zone1", "mode"))
+        with self.assertRaisesRegex(OwnerActive, "mode cannot be read"):
+            p.write("cdev_processor_1_state", 2)
+        self.mode(1, "disabled")
+        put(os.path.join(self.root, SYS, "thermal_zone3", "cdev0"), "not a link")  # a binding that cannot be read
+        with self.assertRaisesRegex(OwnerActive, r"thermal_zone3 \(TCPU_PCI\): cdev0 cannot be read as a link"):
+            p.write("cdev_processor_1_state", 2)
+        self.assertEqual((writes, read_int(cdev_file(self.root, 2))), ([], 0))
+
+    def test_a_release_is_refused_while_a_zone_owns_the_device_and_lands_when_it_stops(self):
+        p = fake(self.root)
+        p.claim("cdev_processor_1_state")
+        p.write("cdev_processor_1_state", 2)
+        self.mode(1, "enabled")
+        writes = spy_puts(self)
+        with self.assertRaises(OwnerActive) as ctx:
+            p.release("cdev_processor_1_state")
+        self.assertIs(type(ctx.exception), OwnerActive)
+        self.assertIn("thermal_zone1", str(ctx.exception))
+        self.assertEqual((writes, read_int(cdev_file(self.root, 2))), ([], 2))
+        self.assertEqual(saved(self.root)["cdev_processor_1_state"], 0)  # the prior is kept for the retry
+        self.mode(1, "disabled")
+        p.release("cdev_processor_1_state")
+        self.assertEqual(read_int(cdev_file(self.root, 2)), 0)
+        self.assertNotIn("cdev_processor_1_state", saved(self.root))
+
+    def test_a_trip_point_has_no_owner_at_write_or_release(self):
+        p = fake(self.root)
+        p.claim("x86_pkg_temp_trip0_mc")  # its zone's mode is enabled
+        p.write("x86_pkg_temp_trip0_mc", 85000)
+        p.release("x86_pkg_temp_trip0_mc")
+        self.assertEqual(read_int(trip_file(self.root, 5, 0)), -274000)
+
+    def test_core_retries_a_write_a_zone_took_over_and_never_faults_the_plugin(self):
+        key = "thermal/cdev_processor_1_state"
+        core = Core(write_config(self.tmp, [key], {key: 2}))
+        core.plugins[NAME] = fake(self.root)
+        now = [100.0]
+        core.clock = lambda: now[0]
+        core.plugin_enable(NAME, True, "test")
+        core.tick()
+        self.assertEqual(read_int(cdev_file(self.root, 2)), 2)
+        self.mode(1, "enabled")
+        core.set(key, 3, "test")
+        now[0] += 6.0
+        core.tick()
+        self.assertEqual(core.status()["plugins"][NAME]["state"], "running")
+        self.assertEqual(read_int(cdev_file(self.root, 2)), 2)
+        self.mode(1, "disabled")
+        now[0] += 6.0
+        core.tick()
+        self.assertEqual(read_int(cdev_file(self.root, 2)), 3)
+        core.shutdown()
+        self.assertEqual(read_int(cdev_file(self.root, 2)), 0)
+
+
+class DeviceRefusalTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="thermal-ref")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = make_tree(self.tmp)
+
+    def test_an_oserror_from_a_write_is_refused(self):
+        for aid, path in (("cdev_processor_1_state", cdev_file(self.root, 2)),
+                          ("x86_pkg_temp_trip1_mc", trip_file(self.root, 5, 1))):
+            with self.subTest(aid=aid), mock.patch(f"{MODULE}._put", refuse):
+                with self.assertRaises(Refused) as ctx:
+                    fake(self.root).write(aid, 1)
+                self.assertIs(type(ctx.exception), Refused)
+                self.assertNotEqual(read_int(path), 1)
+
+    def test_a_readback_that_differs_is_refused(self):
+        for aid in ("cdev_processor_1_state", "x86_pkg_temp_trip1_mc"):
+            with self.subTest(aid=aid):
+                with mock.patch(f"{MODULE}._put", lambda p, text: None):
+                    with self.assertRaises(Refused):
+                        fake(self.root).write(aid, 1)
+                with mock.patch(f"{MODULE}._put", lambda p, text: REAL_PUT(p, "1" if aid.startswith("x") else "2")):
+                    if aid.startswith("x"):
+                        fake(self.root).write(aid, 1)  # a driver that stores what it is given is not refused
+                    else:
+                        with self.assertRaises(Refused):
+                            fake(self.root).write(aid, 3)
+
+    def test_an_oserror_from_a_release_is_refused_and_the_prior_is_kept(self):
+        p = fake(self.root)
+        p.claim("x86_pkg_temp_trip0_mc")
+        p.write("x86_pkg_temp_trip0_mc", 85000)
+        with mock.patch(f"{MODULE}._put", refuse):
+            with self.assertRaises(Refused):
+                p.release("x86_pkg_temp_trip0_mc")
+        self.assertEqual(saved(self.root)["x86_pkg_temp_trip0_mc"], -274000)
+
+    def test_a_prior_of_minus_274000_is_written_back_as_is(self):
+        p = fake(self.root)
+        p.claim("x86_pkg_temp_trip0_mc")  # the driver reads -274000 for a disabled threshold
+        self.assertEqual(saved(self.root)["x86_pkg_temp_trip0_mc"], -274000)
+        writes = spy_puts(self)
+        p.write("x86_pkg_temp_trip0_mc", 85000)
+        p.release("x86_pkg_temp_trip0_mc")
+        self.assertEqual(writes, [(trip_file(self.root, 5, 0), "85000"), (trip_file(self.root, 5, 0), "-274000")])
+        self.assertEqual(read_int(trip_file(self.root, 5, 0)), -274000)
 
 if __name__ == "__main__":
     unittest.main()

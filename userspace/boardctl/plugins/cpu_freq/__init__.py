@@ -4,15 +4,16 @@ limits, governor and energy performance preference.
 Actuators: max_perf_pct and min_perf_pct (pct 0-100), no_turbo and hwp_dynamic_boost (0-1), per policy
 policy<N>_max_mhz and policy<N>_min_mhz, bounded by that policy's cpuinfo limits (a policy without them is not
 listed), and per policy the enums policy<N>_governor and policy<N>_epp (an index into the device's own available
-list, read live; the saved prior is the name). No service owns these, so no claim is refused. All hand back to
-firmware on fallback.
+list, read live; the saved prior is the name), and per policy policy<N>_epp_raw (the EPP file's number, 0-255). No
+service owns these, so no claim is refused. A device refusal or a value the device changed raises Refused: the core
+journals it once and retries, and it is no fault. All hand back to firmware on fallback.
 """
 import json
 import os
 import re
 import time
 
-from userspace.boardctl.plugin import Actuator, Plugin
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 PSTATE = "sys/devices/system/cpu/intel_pstate"
@@ -26,6 +27,11 @@ ENUM_ID = re.compile(r"policy(\d+)_(governor|epp)$")
 # kind -> (file holding the current name, file listing the names the device accepts, in its own order)
 ENUM_FILES = {"governor": ("scaling_governor", "scaling_available_governors"),
               "epp": ("energy_performance_preference", "energy_performance_available_preferences")}
+EPP_FILE = "energy_performance_preference"
+EPP_RAW_ID = re.compile(r"policy(\d+)_epp_raw$")
+# policy<N>_epp_raw: "It is also possible to write a positive integer value between 0 to 255, if the EPP feature is
+# present" (Linux Documentation/admin-guide/pm/intel_pstate.rst, energy_performance_preference).
+EPP_RAW_MIN, EPP_RAW_MAX = 0, 255
 READBACK_TRIES, READBACK_WAIT_S = 50, 0.01  # cpufreq applies a scaling limit through a work item, not at once
 
 
@@ -68,6 +74,7 @@ class CpuFreqPlugin(Plugin):
         self._sleep = sleep
         self._prior = {}  # memory copy of the saved prior values, by actuator id
         self._claimed = set()  # the keys this plugin holds: only these partners may be moved
+        self._remembered = {}  # EPP keys: id -> (what was written, the text the file showed right after)
 
     def _path(self, rel):
         return os.path.join(self.root, rel)
@@ -105,7 +112,28 @@ class CpuFreqPlugin(Plugin):
         text = _text(self._enum_files(aid)[1])
         return None if text is None else text.split()
 
+    def _raw_n(self, aid):
+        """The policy number of a raw EPP actuator, or None when aid is not one."""
+        m = EPP_RAW_ID.match(aid)
+        return None if m is None else int(m.group(1))
+
+    def _twin(self, aid):
+        """The key that writes the same file as aid: policy<N>_epp and policy<N>_epp_raw both write the EPP file. No
+        other pair shares one (every other key has its own file); a max/min pair are two files."""
+        if self._raw_n(aid) is not None:
+            return f"policy{self._raw_n(aid)}_epp"
+        m = ENUM_ID.match(aid)
+        return f"policy{m.group(1)}_epp_raw" if m and m.group(2) == "epp" else None
+
+    def _epp_path(self, n):
+        return self._policy_file(n, EPP_FILE)
+
+    def _raw_listed(self, n):
+        return os.path.isfile(self._epp_path(n))
+
     def _bounds(self, aid):
+        if self._raw_n(aid) is not None:
+            return (EPP_RAW_MIN, EPP_RAW_MAX)  # see EPP_RAW_MAX
         if self._enum_files(aid) is not None:
             options = self._options(aid)
             return None if not options else (0, len(options) - 1)  # an index into the device's list
@@ -133,6 +161,8 @@ class CpuFreqPlugin(Plugin):
         return _text(self._enum_files(aid)[0])
 
     def _get(self, aid):
+        if self._raw_n(aid) is not None:
+            return _num(self._epp_path(self._raw_n(aid)))  # a name shown by the kernel reads as None
         if self._enum_files(aid) is not None:
             options, name = self._options(aid), self._name(aid)
             return options.index(name) if options and name in options else None
@@ -148,6 +178,8 @@ class CpuFreqPlugin(Plugin):
             for kind in ("governor", "epp"):
                 if self._enum_listed(f"policy{n}_{kind}"):
                     out[f"policy{n}_{kind}"] = self._get(f"policy{n}_{kind}")
+            if self._raw_listed(n):
+                out[f"policy{n}_epp_raw"] = self._get(f"policy{n}_epp_raw")
             for kind in ("max", "min"):
                 out[f"policy{n}_{kind}_mhz"] = self._get(f"policy{n}_{kind}_mhz")
             cur = _num(self._policy_file(n, "scaling_cur_freq"))
@@ -175,6 +207,9 @@ class CpuFreqPlugin(Plugin):
                     options = self._options(aid)
                     table.append(Actuator(aid, "enum:" + ",".join(options), 0, len(options) - 1, "handback",
                                           untargeted="hold"))
+            if self._raw_listed(n):  # the number form of the same EPP file, 0-255 (see EPP_RAW_MAX)
+                table.append(Actuator(f"policy{n}_epp_raw", "epp", EPP_RAW_MIN, EPP_RAW_MAX, "handback",
+                                      untargeted="hold"))
         for n in self._policies():
             bounds = self._policy_bounds(n)
             if bounds is None:
@@ -210,29 +245,80 @@ class CpuFreqPlugin(Plugin):
         os.replace(tmp, path)
 
     def claim(self, aid):
+        twin = self._twin(aid)
+        if twin in self._claimed:  # two writers on one file would fight, and one's release would undo the other's hold
+            raise OwnerActive(f"{aid} writes the file {twin} holds: it is claimed until {twin} is released")
         saved = self._load()  # an entry left by an earlier run is the true prior owner's value: keep it
         if aid not in saved:
-            current = self._name(aid) if self._enum_files(aid) is not None else self._get(aid)  # an enum's prior is its name
+            if self._raw_n(aid) is not None:
+                current = _text(self._epp_path(self._raw_n(aid)))  # the file's text: a name or a number
+            elif self._enum_files(aid) is not None:
+                current = self._name(aid)  # an enum's prior is its name
+            else:
+                current = self._get(aid)
             if current is None:
-                raise RuntimeError(f"cannot read {aid}; refusing to claim it")
+                raise Refused(f"cannot read {aid}; refusing to claim it")
             saved[aid] = current
             self._store(saved)
         self._prior = saved
         self._claimed.add(aid)
+        self._remembered.pop(aid, None)
+
+    def _dev_put(self, aid, path, text):
+        """A device write; the device refusing it (EBUSY for EPP under the performance governor, EINVAL) is Refused."""
+        try:
+            _put(path, text)
+        except OSError as exc:
+            raise Refused(f"{aid}: the device refused {text!r} ({exc.strerror or exc})") from exc
+
+    def _is_hint(self, aid, back):
+        """Whether back is what the firmware's hint resolves to: a name the device lists, or a number."""
+        return back is not None and (back.isdigit() or back in (self._options(aid) or ()))
 
     def _set_name(self, aid, name):
-        """Write an enum name unless the device holds it already, then read it back."""
-        if self._name(aid) == name:
+        """Write an enum name unless the device holds it already, then read it back. EPP "default" "represents
+        whatever hint value was set by the platform firmware" (Linux Documentation/admin-guide/pm/intel_pstate.rst):
+        a write-only alias, so its readback is that hint, any listed name or a number. The plugin remembers it wrote
+        "default" and does not write it again while the file still shows what it showed right after."""
+        alias = name == "default" and aid.endswith("_epp")
+        if self._name(aid) == name or (alias and self._remembered.get(aid) == ("default", self._name(aid))):
             return
-        _put(self._enum_files(aid)[0], name)  # a device refusal (EBUSY for EPP under the performance governor) propagates
+        self._dev_put(aid, self._enum_files(aid)[0], name)
+        back = None
         for _ in range(READBACK_TRIES):
             back = self._name(aid)
-            if back == name:
+            if back == name or (alias and self._is_hint(aid, back)):
+                if alias:
+                    self._remembered[aid] = ("default", back)
+                else:
+                    self._remembered.pop(aid, None)
                 return
             self._sleep(READBACK_WAIT_S)
-        raise RuntimeError(f"{aid} reads back {back!r} after writing {name!r}")
+        raise Refused(f"{aid} reads back {back!r} after writing {name!r}")
+
+    def _set_raw(self, aid, text):
+        """Write the EPP number (or a saved prior's text) and read it back: the file must read the text, or, when the
+        kernel shows a name for it, the write is accepted and the reading stays None. Not rewritten while the file
+        still shows what it showed right after the last write."""
+        path = self._epp_path(self._raw_n(aid))
+        current = _text(path)
+        if current == text or self._remembered.get(aid) == (text, current):
+            return
+        self._dev_put(aid, path, text)
+        back = None
+        for _ in range(READBACK_TRIES):
+            back = _text(path)
+            if back == text or (back is not None and not back.isdigit()):
+                self._remembered[aid] = (text, back)
+                return
+            self._sleep(READBACK_WAIT_S)
+        raise Refused(f"{aid} reads back {back!r} after writing {text!r}")
 
     def write(self, aid, value):
+        if self._raw_n(aid) is not None:
+            if not EPP_RAW_MIN <= value <= EPP_RAW_MAX:
+                raise RuntimeError(f"{value} is outside {EPP_RAW_MIN}-{EPP_RAW_MAX} for {aid}")
+            return self._set_raw(aid, str(value))
         if self._enum_files(aid) is not None:
             options = self._options(aid)  # one read serves the bound and the index-to-name mapping
             if not options:
@@ -251,7 +337,7 @@ class CpuFreqPlugin(Plugin):
 
     def _set(self, aid, value):
         path, per_unit = self._file(aid)
-        _put(path, str(value * per_unit))
+        self._dev_put(aid, path, str(value * per_unit))
         tol = 0 if aid == HWP_BOOST else 1  # a flag reads back exactly; the others may round by one unit
         for _ in range(READBACK_TRIES):
             back = self._get(aid)
@@ -259,7 +345,7 @@ class CpuFreqPlugin(Plugin):
                 return
             self._sleep(READBACK_WAIT_S)
         if back is None or abs(back - value) > tol:
-            raise RuntimeError(f"{aid} reads back {back} after writing {value}")
+            raise Refused(f"{aid} reads back {back} after writing {value}")
 
     def _ordered(self, aid, value):
         """Write aid. When value would cross its partner's current value, first move the partner to value,
@@ -279,11 +365,14 @@ class CpuFreqPlugin(Plugin):
     def release(self, aid):
         if aid not in self._prior:
             raise RuntimeError(f"no saved prior value for {aid}")
-        if self._enum_files(aid) is not None:
+        if self._raw_n(aid) is not None:
+            self._set_raw(aid, str(self._prior[aid]))
+        elif self._enum_files(aid) is not None:
             self._set_name(aid, self._prior[aid])
         else:
             self._ordered(aid, self._prior[aid])
         self._claimed.discard(aid)
+        self._remembered.pop(aid, None)
         saved = self._load()
         saved.pop(aid, None)
         self._store(saved)

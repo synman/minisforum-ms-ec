@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from userspace.boardctl.core import Core
+from userspace.boardctl.plugin import OwnerActive, Refused
 from userspace.boardctl.plugins import cpu_freq as cpu_freq_mod
 from userspace.boardctl.plugins.cpu_freq import CpuFreqPlugin
 
@@ -149,9 +150,9 @@ class CpuFreqTests(unittest.TestCase):
     def test_readings(self):
         self.assertEqual(fake(self.root).read(), {
             "max_perf_pct": 100, "min_perf_pct": 14, "no_turbo": 0, "hwp_dynamic_boost": 0,
-            "policy0_governor": 1, "policy0_epp": 2,
+            "policy0_governor": 1, "policy0_epp": 2, "policy0_epp_raw": None,
             "policy0_max_mhz": 5500, "policy0_min_mhz": 800, "policy0_cur_mhz": 4000,
-            "policy16_governor": 1, "policy16_epp": 2,
+            "policy16_governor": 1, "policy16_epp": 2, "policy16_epp_raw": None,
             "policy16_max_mhz": 4700, "policy16_min_mhz": 800, "policy16_cur_mhz": 4000})
 
     def test_floor_is_min_and_none_when_unreadable(self):
@@ -542,7 +543,7 @@ class SetterTests(unittest.TestCase):
         def refuse(path, text):
             raise OSError(16, "EBUSY")
         with mock.patch(f"{MODULE}._put", refuse):
-            with self.assertRaises(OSError):
+            with self.assertRaises(Refused):
                 p.write("policy0_epp", 4)
 
     def test_floor_of_the_new_keys(self):
@@ -592,6 +593,262 @@ class SetterTests(unittest.TestCase):
                         self.assertTrue(low <= event["new"] <= high, event)
         self.assertGreaterEqual(writes, 100)
 
+
+EPP = "energy_performance_preference"
+
+
+def epp_file(root, n=0):
+    return os.path.join(root, POLICIES, f"policy{n}", EPP)
+
+
+def quick(root):
+    return CpuFreqPlugin(root=root, sleep=lambda seconds: None)
+
+
+def kernel_epp(hint="balance_performance"):
+    """The kernel's EPP file: a write of "default" lands as the firmware's hint, any other text as written."""
+    def put_(path, text):
+        REAL_PUT(path, hint if os.path.basename(path) == EPP and text == "default" else text)
+    return put_
+
+
+def refuse(path, text):
+    raise OSError(16, "EBUSY")
+
+
+def spy_puts(case, behave=REAL_PUT):
+    puts = []
+
+    def spy(path, text):
+        puts.append(text)
+        behave(path, text)
+    patch = mock.patch(f"{MODULE}._put", side_effect=spy)
+    patch.start()
+    case.addCleanup(patch.stop)
+    return puts
+
+
+class RefusalTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="cpufreq-ref")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = make_tree(self.tmp)
+
+    def test_a_device_oserror_is_refused_for_every_kind_of_key(self):
+        p = quick(self.root)
+        for aid, value in (("policy0_epp", 4), ("policy0_governor", 0), ("max_perf_pct", 50),
+                           ("policy0_max_mhz", 3000), ("policy0_epp_raw", 10)):
+            with self.subTest(aid=aid), mock.patch(f"{MODULE}._put", refuse):
+                with self.assertRaises(Refused) as ctx:
+                    p.write(aid, value)
+                self.assertIs(type(ctx.exception), Refused)
+
+    def test_a_release_the_device_refuses_is_refused_and_keeps_the_claim(self):
+        p = quick(self.root)
+        p.claim("policy0_epp")
+        p.write("policy0_epp", 4)
+        with mock.patch(f"{MODULE}._put", refuse):
+            with self.assertRaises(Refused):
+                p.release("policy0_epp")
+        self.assertIn("policy0_epp", p._claimed)
+        self.assertEqual(saved(self.root), {"policy0_epp": "balance_performance"})
+        p.release("policy0_epp")
+        self.assertEqual(text_of(epp_file(self.root)), "balance_performance")
+
+    def test_a_readback_that_differs_is_refused(self):
+        p = quick(self.root)
+
+        def clamp(path, text):  # the driver raises a percent to its floor
+            REAL_PUT(path, "30" if os.path.basename(path) == "min_perf_pct" else text)
+        with mock.patch(f"{MODULE}._put", clamp):
+            with self.assertRaises(Refused):
+                p.write("min_perf_pct", 10)
+        with mock.patch(f"{MODULE}._put", lambda path, text: None):
+            for aid, value in (("policy0_governor", 0), ("policy0_epp", 4), ("policy0_max_mhz", 3000)):
+                with self.subTest(aid=aid), self.assertRaises(Refused):
+                    p.write(aid, value)
+
+    def test_a_claim_that_cannot_read_a_prior_is_refused(self):
+        os.remove(epp_file(self.root))
+        os.remove(os.path.join(self.root, PSTATE, "no_turbo"))
+        for aid in ("policy0_epp", "policy0_epp_raw", "no_turbo"):
+            with self.subTest(aid=aid), self.assertRaises(Refused):
+                quick(self.root).claim(aid)
+        self.assertFalse(os.path.exists(os.path.join(self.root, SAVED)))
+
+    def test_default_is_a_write_only_alias_for_the_firmware_hint(self):
+        put(epp_file(self.root), "power")
+        p = quick(self.root)
+        p.claim("policy0_epp")
+        puts = spy_puts(self, kernel_epp())
+        p.write("policy0_epp", 0)  # "default"
+        self.assertEqual(text_of(epp_file(self.root)), "balance_performance")
+        p.write("policy0_epp", 0)  # the file still shows what it showed right after: nothing is written
+        self.assertEqual(puts, ["default"])
+        put(epp_file(self.root), "power")  # the device changed since
+        p.write("policy0_epp", 0)
+        self.assertEqual(puts, ["default", "default"])
+        p.release("policy0_epp")
+        self.assertEqual(text_of(epp_file(self.root)), "power")
+
+    def test_default_accepts_a_numeric_hint_and_only_a_listed_name_or_number(self):
+        with mock.patch(f"{MODULE}._put", kernel_epp("128")):
+            quick(self.root).write("policy0_epp", 0)
+        self.assertEqual(text_of(epp_file(self.root)), "128")
+        with mock.patch(f"{MODULE}._put", kernel_epp("not_a_name")):
+            with self.assertRaises(Refused):
+                quick(self.root).write("policy0_epp", 0)
+
+    def test_the_default_alias_does_not_excuse_another_name_that_lands_wrong(self):
+        with mock.patch(f"{MODULE}._put", lambda path, text: REAL_PUT(path, "performance")):
+            with self.assertRaises(Refused):
+                quick(self.root).write("policy0_epp", 4)
+
+    def test_raw_epp_is_listed_only_when_the_epp_file_exists(self):
+        a = {x.id: x for x in quick(self.root).actuators()}["policy0_epp_raw"]
+        self.assertEqual((a.unit, a.min, a.max, a.safe, a.untargeted), ("epp", 0, 255, "handback", "hold"))
+        os.remove(epp_file(self.root, 16))
+        self.assertNotIn("policy16_epp_raw", {x.id for x in quick(self.root).actuators()})
+        self.assertNotIn("policy16_epp_raw", quick(self.root).read())
+        self.assertIn("policy0_epp_raw", quick(self.root).read())
+
+    def test_raw_epp_takes_0_to_255_and_refuses_outside(self):
+        p = quick(self.root)
+        for value in (0, 255, 128):
+            p.write("policy0_epp_raw", value)
+            self.assertEqual(text_of(epp_file(self.root)), str(value))
+            self.assertEqual(p.read()["policy0_epp_raw"], value)
+        for value in (-1, 256):
+            with self.assertRaisesRegex(RuntimeError, "outside 0-255"):
+                p.write("policy0_epp_raw", value)
+        self.assertEqual(text_of(epp_file(self.root)), "128")
+
+    def test_raw_epp_shown_as_a_name_is_accepted_reads_none_and_is_not_rewritten(self):
+        p = quick(self.root)
+        puts = spy_puts(self, lambda path, text: REAL_PUT(path, "balance_power"))
+        p.write("policy0_epp_raw", 100)
+        self.assertIsNone(p.read()["policy0_epp_raw"])
+        p.write("policy0_epp_raw", 100)
+        self.assertEqual(puts, ["100"])
+        p.write("policy0_epp_raw", 101)
+        self.assertEqual(puts, ["100", "101"])
+
+    def test_raw_epp_readback_that_differs_is_refused(self):
+        put(epp_file(self.root), 100)
+        p = quick(self.root)
+        with mock.patch(f"{MODULE}._put", lambda path, text: REAL_PUT(path, "40")):
+            with self.assertRaises(Refused):
+                p.write("policy0_epp_raw", 50)
+        with mock.patch(f"{MODULE}._put", lambda path, text: None):
+            with self.assertRaises(Refused):
+                p.write("policy0_epp_raw", 60)
+
+    def test_raw_epp_prior_is_the_files_text_and_is_written_back_as_text(self):
+        for start in ("power", "33"):
+            with self.subTest(start=start):
+                put(epp_file(self.root), start)
+                p = quick(self.root)
+                p.claim("policy0_epp_raw")
+                self.assertEqual(saved(self.root)["policy0_epp_raw"], start)
+                with mock.patch(f"{MODULE}._put", side_effect=REAL_PUT) as puts:
+                    p.write("policy0_epp_raw", 77)
+                    p.release("policy0_epp_raw")
+                self.assertEqual([c.args[1] for c in puts.call_args_list], ["77", start])
+                self.assertEqual(text_of(epp_file(self.root)), start)
+                self.assertNotIn("policy0_epp_raw", saved(self.root))
+
+    def test_a_claim_of_either_epp_key_is_refused_while_its_twin_is_claimed(self):
+        for first, second in (("policy0_epp", "policy0_epp_raw"), ("policy0_epp_raw", "policy0_epp")):
+            with self.subTest(first=first):
+                p = quick(self.root)
+                p.claim(first)
+                with self.assertRaisesRegex(OwnerActive, first) as ctx:
+                    p.claim(second)
+                self.assertIs(type(ctx.exception), OwnerActive)
+                self.assertEqual(set(saved(self.root)), {first})
+                p.claim("policy16_epp")  # another policy's file is another file
+                p.release(first)
+                p.claim(second)
+                p.release(second)
+                p.release("policy16_epp")
+
+    def test_core_with_both_epp_keys_managed_claims_one_and_hands_the_file_to_the_twin(self):
+        epp, raw = "cpu-freq/policy0_epp", "cpu-freq/policy0_epp_raw"
+        core = Core(write_config(self.tmp, [epp, raw], {epp: 4, raw: 77}))
+        core.plugins[NAME] = quick(self.root)
+        now = [100.0]
+        core.clock = lambda: now[0]
+        core.plugin_enable(NAME, True, "test")
+        puts = spy_puts(self)
+        for _ in range(3):
+            now[0] += 6.0
+            core.tick()
+        held = set(core.status()["claims"])
+        self.assertEqual(len(held), 1)
+        first = held.pop()
+        expect = {epp: "power", raw: "77"}
+        self.assertEqual(set(puts), {expect[first]})  # the file sees only the claimed key's writes
+        self.assertEqual(core.status()["plugins"][NAME]["state"], "running")
+        twin = raw if first == epp else epp
+        core._release(first, "test")
+        core.cfg["manage"].remove(first)  # the released key is no longer managed, so the twin may take the file
+        del puts[:]
+        now[0] += 6.0
+        core.tick()
+        self.assertIn(twin, core.status()["claims"])
+
+    def test_core_with_nothing_managed_lists_the_raw_keys_and_writes_nothing(self):
+        core = Core(write_config(self.tmp, manage=[]))
+        core.plugins[NAME] = quick(self.root)
+        self.assertTrue(core._load_acts(NAME))
+        puts = spy_puts(self)
+        core.tick()
+        self.assertEqual((core.status()["claims"], puts), ({}, []))
+        listing = core.listing()["actuators"]
+        self.assertIn("cpu-freq/policy0_epp_raw", listing)
+        self.assertIn("cpu-freq/policy16_epp_raw", listing)
+
+    def test_core_treats_a_refused_write_as_no_fault_and_retries_it(self):
+        key = "cpu-freq/policy0_epp"
+        core = Core(write_config(self.tmp, [key], {key: 4}))
+        core.plugins[NAME] = quick(self.root)
+        now = [100.0]
+        core.clock = lambda: now[0]
+        core.plugin_enable(NAME, True, "test")
+        with mock.patch(f"{MODULE}._put", refuse):
+            core.tick()
+            self.assertEqual(core.status()["plugins"][NAME]["state"], "running")
+        self.assertEqual(text_of(epp_file(self.root)), "balance_performance")
+        now[0] += 6.0
+        core.tick()
+        self.assertEqual(text_of(epp_file(self.root)), "power")
+        core.shutdown()
+        self.assertEqual(text_of(epp_file(self.root)), "balance_performance")
+
+    def test_core_fuzz_raw_epp_writes_within_bounds_and_never_repeats_a_value(self):
+        keys = ["cpu-freq/policy0_epp_raw", "cpu-freq/policy16_epp_raw"]
+        writes = 0
+        for seed in range(100):
+            rng = random.Random(seed)
+            with self.subTest(seed=seed), tempfile.TemporaryDirectory(prefix="cpufreq-fuzz-raw") as tmp:
+                make_tree(tmp)
+                targets = {key: rng.randint(-5, 300) for key in keys}  # in and out of range
+                core = Core(write_config(tmp, keys, targets))
+                core.plugins[NAME] = quick(tmp)
+                now = [100.0]
+                core.clock = lambda: now[0]
+                with CountedPuts(self) as puts:
+                    for _ in range(4):
+                        now[0] += 6.0  # past refresh_s: every tick asks again for each unchanged value
+                        core.tick()
+                for path, text, before in puts.writes:
+                    self.assertNotEqual(text, before, (path, text))
+                for event in journal_events(tmp):
+                    if event["event"] == "write":
+                        writes += 1
+                        self.assertTrue(0 <= event["new"] <= 255, event)
+        self.assertGreaterEqual(writes, 100)
+        print(f"fuzz cpu_freq raw epp: 100 seeds, {writes} journaled writes, 0 failing seeds")
 
 if __name__ == "__main__":
     unittest.main()

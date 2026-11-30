@@ -4,14 +4,16 @@ Actuators: cdev_<type>_<ordinal>_state (a cooling device's cur_state, 0 to its m
 <zone type>_trip<k>_mc (a trip temperature file the owner may write, in millidegrees Celsius). A cooling device
 bound to a zone whose mode is enabled is also written by the kernel's thermal governor, so its claim is refused
 with OwnerActive, also when a zone's binding or mode cannot be read. Trip points have no owner. All hand back to
-the prior value on fallback. hwmon_ro stays read-only.
+the prior value on fallback. Ownership is checked at claim, at every write and at every release, since a zone's mode
+can change at runtime: a bound device raises OwnerActive and nothing is written. A device refusal or a value the
+device changed raises Refused. hwmon_ro stays read-only.
 """
 import json
 import os
 import re
 import stat
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 THERMAL = "sys/class/thermal"
@@ -22,7 +24,11 @@ TRIP_FILE = re.compile(r"trip_point_(\d+)_temp$")
 CDEV_LINK = re.compile(r"cdev\d+$")
 # trip_point_<k>_temp: the sysfs ABI's signed 32-bit int, "Unit: millidegree Celsius" (Linux
 # Documentation/ABI/testing/sysfs-class-thermal, trip_point_[0-*]_temp). No sysfs file states a range, so the field's
-# width is the bound; a value the kernel driver does not take is refused by the device.
+# width is the bound; a value the kernel driver does not take is refused by the device (Refused). The x86_pkg_temp driver
+# (Linux drivers/thermal/intel/x86_pkg_temp_thermal.c, sys_set_trip_temp) takes THERMAL_TEMP_INVALID (-274000) as 0 and
+# 0 as "disable the threshold", otherwise computes val = (tj_max - temp) / 1000 and refuses the write (-EINVAL) when
+# val < 0 || val > 0x7f: outside tj_max - 127000 .. tj_max. The field width stays the bound; a prior of -274000 is
+# written back as is, which the driver takes as 0 (disabled).
 TRIP_MIN, TRIP_MAX = -2147483648, 2147483647
 
 
@@ -193,16 +199,22 @@ class ThermalPlugin(Plugin):
         self._prior = saved
 
     def _set(self, aid, path, value):
-        """Write value unless the file already holds it, then read it back."""
+        """Write value unless the file already holds it, then read it back. The device refusing the write, or
+        reading back another value, is Refused."""
         if _num(path) == value:
             return
-        _put(path, str(value))
+        try:
+            _put(path, str(value))
+        except OSError as exc:
+            raise Refused(f"{aid}: the device refused {value} ({exc.strerror or exc})") from exc
         back = _num(path)
         if back != value:
-            raise RuntimeError(f"{aid} reads back {back} after writing {value}")
+            raise Refused(f"{aid} reads back {back} after writing {value}")
 
     def write(self, aid, value):
-        path, low, high, _ = self._entry(aid)
+        path, low, high, cdev = self._entry(aid)
+        if cdev is not None:
+            self._check_owner(cdev)  # a zone's mode can change at runtime: ownership is judged at every write
         if not low <= value <= high:
             raise RuntimeError(f"{value} is outside {low}-{high} for {aid}")
         self._set(aid, path, value)
@@ -210,7 +222,10 @@ class ThermalPlugin(Plugin):
     def release(self, aid):
         if aid not in self._prior:
             raise RuntimeError(f"no saved prior value for {aid}")
-        self._set(aid, self._entry(aid)[0], self._prior[aid])
+        path, _, _, cdev = self._entry(aid)
+        if cdev is not None:
+            self._check_owner(cdev)  # the same OwnerActive as a claim: the core retries the release
+        self._set(aid, path, self._prior[aid])
         saved = self._load()
         saved.pop(aid, None)
         self._store(saved)
