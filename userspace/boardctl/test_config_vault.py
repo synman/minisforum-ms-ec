@@ -512,7 +512,7 @@ class BadEntryDaemonUpTests(BadEntryFixMixin, unittest.TestCase):
         reply = api.reply(json.dumps({"op": "clear", "key": key}), 0, 0)
         self.assertTrue(reply["ok"])
         self.assertIs(reply["saved"], False)
-        self.assertIn("not saved: the boardctl-config vault entry is invalid (bad value for tick_s)", reply["reason"])
+        self.assertIn("not saved: the boardctl-config vault entry last read as invalid (now: bad value for tick_s)", reply["reason"])
         self.assertEqual(self.store.text, before)
         self.assertEqual(len(self.store.writes), writes)
 

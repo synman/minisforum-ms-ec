@@ -2927,7 +2927,7 @@ class BootFallbackTests(unittest.TestCase):
         core = self.boot(store=store, text=None)
         self.assert_group_claimed(core)
         reason = core.set(B, 70, "test")
-        self.assertIn("not saved: the boardctl-config vault entry is invalid (bad value for tick_s)", reason)
+        self.assertIn("not saved: the boardctl-config vault entry last read as invalid (now: bad value for tick_s)", reason)
         self.assertIn("in memory only until a good entry loads", reason)
         self.assertEqual(core.overrides[B], (70, "test"))  # acts in memory as an accepted set does
         self.assertIsNotNone(core.clear(B, "test"))
@@ -3055,7 +3055,7 @@ class BootFallbackTests(unittest.TestCase):
         core = self.boot(store=store, text=None)
         self.assert_group_claimed(core)
         reason = core.set(B, 70, "test")
-        self.assertIn("is invalid (the entry is not JSON)", reason)
+        self.assertIn("last read as invalid (now: the entry is not JSON)", reason)
         self.assertNotIn("not been read", reason)
         self.assertEqual(store.writes, [])
 
@@ -3774,7 +3774,9 @@ class EntryStateTests(unittest.TestCase):
                 core.tick()  # a lock wait at the start of the next check
                 self.assertEqual(core._failure, start)
                 writes = len(store.writes)
-                self.assertIn("not saved", core.set(B, 70, "test"))
+                reason = core.set(B, 70, "test")
+                word = "unreadable" if start == "read" else "invalid"
+                self.assertIn(f"last read as {word} (now: lock wait)", reason)  # the state the last read found, and the latest error
                 self.assertEqual(len(store.writes), writes)  # never written over the entry
                 flag[0] = False
                 if start == "read":
@@ -4021,7 +4023,8 @@ def _entry_fuzz_one(tmp, rng, steps):
     for step in range(steps):
         state, err = core._failure, core.config_error
         writes, rows = len(store.writes), kept_rows(ctx.journal)
-        text_bad = False  # I1 keyed on the text in the store, not on the core's state: a set or clear never writes over a bad text
+        text_bad, text_read = False, checked_version == store.version  # I1 keyed on the text in the store before the op: a set
+        # or clear never writes over a bad text a check has read (read before the op: a write moves the fake's version)
         if store.doc is not None:
             try:
                 config_mod.check(store.doc)
@@ -4076,7 +4079,7 @@ def _entry_fuzz_one(tmp, rng, steps):
             problems.append(f"step {step} I1 a write by {op}")
         if len(store.writes) > writes and op in ("set", "clear") and state in ("check", "read"):
             problems.append(f"step {step} I1 {op} wrote the entry while {state}")
-        if len(store.writes) > writes and op in ("set", "clear") and text_bad and checked_version == store.version:
+        if len(store.writes) > writes and op in ("set", "clear") and text_bad and text_read:
             problems.append(f"step {step} I1 {op} wrote over a bad text a check had read (state {state})")
         checked = op in ("tick", "read fail", "sig fail") or (op in ("set", "clear", "put") and len(store.writes) > writes)
         # a load: a check that reached Good from a failure, or from a text other than the loaded one (I2 judges loads only)

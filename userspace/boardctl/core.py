@@ -307,7 +307,8 @@ class Core:
         4. Not saved (store mode; Check-fail, Read-fail; file mode is unchanged): a set or clear goes through the same document path a saved one does: build the
            document with the change from the config in force, run config.check on it (a value a saved set would refuse is
            refused the same way), make it the config in force (doc and cfg, targets and overrides alike), write nothing to the
-           store, and add the key to an unsaved set. The reply, journal and CLI carry the not-saved reason as now. So a clear
+           store, and add the key to an unsaved set. A clear of a key the entry does not hold changes nothing, in every
+           state, and is not listed. The reply, journal and CLI carry the not-saved reason as now. So a clear
            of a non-budget key held in targets stops driving it at once, through tick().
         5. status carries unsaved (sorted keys) while it is non-empty, and cli status prints an unsaved: line, as it prints
            waits:.
@@ -518,8 +519,9 @@ class Core:
         self.doc, self.cfg = doc, cfg  # the change alone: plugin states and claims are not re-decided, and no budget conf is reread
         self.unsaved.add(key)
         where = f"the {config.VAULT_ENTRY} vault entry" if self.store is not None else self.config_path
-        word = "unreadable" if state == "read" else "invalid"
-        return f"not saved: {where} is {word} ({error}); in memory only until a good entry loads"
+        word = "unreadable" if state == "read" else "invalid"  # the state names what the last read found; config_error is
+        # the latest error, which after a signature failure is the vault's, not the entry's
+        return f"not saved: {where} last read as {word} (now: {error}); in memory only until a good entry loads"
 
     def _commit(self, doc, **where):
         """Check a whole entry document and write it. The config is taken only once the store wrote it: a refused
