@@ -100,8 +100,9 @@ SPEC = {  # setting: (min, max, unit)
 }
 CAR_CHOICES = (4000, 6000, 8000)
 # allowed values: the screen list from ecoflow-mcp (dp3settings.go:63 screenTimeoutValues). The three timeout lists are
-# the device's own option lists, from HA ecoflow_cloud custom_components/ecoflow_cloud/devices/const.py (read 2026-11-29
-# 23:00 EST): AC_TIMEOUT_OPTIONS, DC_TIMEOUT_OPTIONS and UNIT_TIMEOUT_OPTIONS, each 0, 30, 60, 120, 240, 360, 720, 1440
+# the device's own option lists: the DELTA 3 1500 definition custom_components/ecoflow_cloud/devices/internal/delta3_1500.py
+# at HA ecoflow_cloud tag v1.7.2, lines 326-327 (unit), 334-335 (AC) and 342-343 (car, DC_TIMEOUT_OPTIONS), which use the
+# full lists in devices/const.py at the same tag: each 0, 30, 60, 120, 240, 360, 720, 1440
 ALLOWED = {"screen_timeout_seconds": (0, 10, 30, 60, 300, 1800),
            "ac_timeout_minutes": (0, 30, 60, 120, 240, 360, 720, 1440),
            "car_timeout_minutes": (0, 30, 60, 120, 240, 360, 720, 1440),

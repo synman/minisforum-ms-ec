@@ -45,8 +45,9 @@ def curve_floor(curve, temp):
 class FakeNvml:
     """Stands in for the NVML wrapper. A table value that is an exception is raised instead."""
 
-    def __init__(self, temps, fans):
+    def __init__(self, temps, fans, bounds=None):
         self.temps, self.fans = dict(temps), dict(fans)
+        self.bounds = dict(bounds) if bounds is not None else {BLACKWELL: (30, 100), ADA: (30, 100)}
         self.sets, self.defaults = [], []
         self.set_rc = self.default_rc = 0
 
@@ -62,6 +63,9 @@ class FakeNvml:
 
     def fan_speed(self, uuid):
         return self._get(self.fans, uuid)
+
+    def min_max_fan_speed(self, uuid):
+        return self._get(self.bounds, uuid)
 
     def set_fan_speed(self, uuid, pct):
         self.sets.append((uuid, pct))
@@ -117,6 +121,16 @@ class NvmlFanTests(unittest.TestCase):
             plugin_for(FakeNvml({}, {}), ("ada-fan-curve.service",)).claim("ada_fan")
         plugin_for(FakeNvml({}, {}), ("rtx-fan-curve.service",)).claim("ada_fan")  # its own unit is down
 
+    def test_actuator_takes_the_bounds_nvml_states(self):
+        nvml = FakeNvml({}, {}, bounds={BLACKWELL: (25, 100), ADA: (25, 100)})
+        found = {a.id: (a.min, a.max) for a in plugin_for(nvml).actuators()}
+        self.assertEqual(found, {"blackwell_fan": (25, 100), "ada_fan": (25, 100)})
+
+    def test_failed_bounds_call_lists_no_actuator_for_that_card(self):
+        gone = RuntimeError("nvmlDeviceGetMinMaxFanSpeed rc=3")
+        nvml = FakeNvml({}, {}, bounds={BLACKWELL: gone, ADA: (25, 100)})
+        self.assertEqual([a.id for a in plugin_for(nvml).actuators()], ["ada_fan"])
+
     def test_write_and_release_call_nvml_and_raise_on_rc(self):
         nvml = FakeNvml({}, {})
         plugin = plugin_for(nvml)
@@ -146,6 +160,7 @@ class NvmlFanTests(unittest.TestCase):
             core = Core(write_config(tmp, []))
             nvml = FakeNvml({BLACKWELL: 41, ADA: 50}, {BLACKWELL: 30, ADA: 48})
             core.plugins["nvml-fan"] = plugin_for(nvml)
+            core._load_acts("nvml-fan")  # the table was read at Core init, from the real NVML wrapper: read it again
             core.tick()
             status, actuators = core.status(), core.listing()["actuators"]
         self.assertEqual(status["plugins"]["nvml-fan"]["state"], "running")

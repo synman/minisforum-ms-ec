@@ -1,6 +1,7 @@
 """boardctl nvml_fan plugin: the two RTX cards' fans through NVML (ctypes, no pynvml).
 
-Actuators: blackwell_fan and ada_fan, pct 30-100, full on fallback. A card is claimed only
+Actuators: blackwell_fan and ada_fan, pct over the range NVML states for each card (nvmlDeviceGetMinMaxFanSpeed),
+full on fallback. A card with no stated range is listed with no actuator. A card is claimed only
 while its rtx-fan-curve or ada-fan-curve service is inactive, so there is one writer.
 """
 import ctypes
@@ -82,6 +83,14 @@ class _CtypesNvml:
             raise RuntimeError(f"nvmlDeviceGetFanSpeed rc={rc}")
         return value.value
 
+    def min_max_fan_speed(self, uuid):
+        lib, handle = self._library(), self._handle(uuid)
+        low, high = ctypes.c_uint(), ctypes.c_uint()
+        rc = lib.nvmlDeviceGetMinMaxFanSpeed(handle, ctypes.byref(low), ctypes.byref(high))
+        if rc != 0:
+            raise RuntimeError(f"nvmlDeviceGetMinMaxFanSpeed rc={rc}")
+        return low.value, high.value
+
     def set_fan_speed(self, uuid, pct):
         return self._library().nvmlDeviceSetFanSpeed_v2(self._handle(uuid), 0, pct)
 
@@ -107,7 +116,12 @@ class NvmlFanPlugin(Plugin):
         return self._nvml
 
     def actuators(self):
-        return [Actuator(aid, "pct", 30, 100, "full") for aid in CARDS]
+        out = []
+        for aid, card in CARDS.items():
+            bounds = _try(lambda: self._api().min_max_fan_speed(card["uuid"]))
+            if bounds is not None:
+                out.append(Actuator(aid, "pct", bounds[0], bounds[1], "full"))
+        return out
 
     def read(self):
         out = {}

@@ -213,7 +213,7 @@ def _value_problem(core, key, plug):
     elif key in core.holds:
         request = core.holds[key]
     else:
-        request = core.floors.get(key)
+        request = plug.floor_now.get(aid)  # the floor the plugin itself returned this tick, not the core's copy
     if request is None:
         return [f"I8 claimed {key} has no request"]
     want = min(max(request, act.min), act.max)
