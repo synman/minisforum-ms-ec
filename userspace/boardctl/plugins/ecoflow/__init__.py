@@ -158,9 +158,9 @@ class EcoFlowPlugin(Plugin):
         self._sends = queue.Queue()  # ("set", key, target, token) or ("done", aid, keys), in order
         self._latest = {}  # key -> the token of its newest queued set; an older one is dropped unsent
         self._intent = {}  # key -> the target queued or sent but not yet confirmed
-        self._failed = {}  # key -> (target, failure) of a set that did not land
+        self._failed = {}  # key -> (target, failure, origin) of a set that did not land; origin is (aid, generation) for a release
         self._drains = []  # the done events of queued releases: stop() waits for them, once, under one deadline
-        self._release_due = {}  # aid -> plan of a release whose sends failed: queued again until they land
+        self._release_due = set()  # aids whose release's sends failed: planned again from current state until they land
         self._retry = None      # the thread that queues those again, with backoff
         self._release_gen = {}  # aid -> generation: a claim starts a new one, voiding the older release's sends
 
@@ -259,13 +259,25 @@ class EcoFlowPlugin(Plugin):
         self._void_release(aid)
 
     def _void_release(self, aid):
-        """A claim starts a new generation for aid: its pending retry is dropped, and any queued release send or done of
-        the older generation is voided when it reaches the send loop. The saved prior stays: the first one is kept."""
+        """A claim starts a new generation for aid. Its due release leaves the retry set, its queued or in-flight sends
+        are voided when they reach the send loop, and its own failures are forgotten. The saved prior stays: the first
+        one is kept."""
         with self._lock:
             self._release_gen[aid] = self._release_gen.get(aid, 0) + 1
-            plan = self._release_due.pop(aid, None)
-            for key, _ in plan or []:
-                self._failed.pop(key, None)
+            self._release_due.discard(aid)
+            for key, failed in list(self._failed.items()):
+                if failed[2] is not None and failed[2][0] == aid:
+                    del self._failed[key]
+
+    def _forget(self, aid):
+        """Removes aid's saved entry and its claim: a release whose value landed, or one whose prior can never be restored."""
+        saved = self._load()
+        saved.pop(aid, None)
+        self._store(saved)
+        with self._lock:
+            self._saved = saved
+            self._claimed.discard(aid)
+            self._release_due.discard(aid)
 
     def _voided(self, token):
         """A release's send is void once its aid has been claimed again: the generation moved past the send's."""
@@ -304,10 +316,17 @@ class EcoFlowPlugin(Plugin):
         if aid not in saved:
             raise RuntimeError(f"no saved value for {aid}")
         if not _within(aid, saved[aid]):
-            return [aid]  # a prior outside the range is never sent: nothing is restored, and the release reports it
+            self._forget(aid)  # the prior can never be restored: its entry and claim go now, and nothing is sent
+            return [aid]  # reported as unrestored
         dev = self._fresh_cache()
         plan = self._plan(aid, _coerce(aid, saved[aid]), True, dev)
         keys = [k for k, _ in plan]
+        with self._lock:  # the fresh plan supersedes an earlier failure of its keys: it is sent, and the failure is reported
+            surfaced = [(k, self._failed.pop(k)) for k in keys if k in self._failed]
+        if surfaced:
+            self._queue(plan, dev, origin=(aid, self._release_gen.get(aid, 0)))  # no done item: the entry waits for the next release
+            key, (target, text, _) = surfaced[0]
+            raise OwnerActive(f"ecoflow set {key} = {target} failed ({text}); queued again")
         drained = threading.Event()
         with self._lock:
             self._track(drained)
@@ -317,22 +336,22 @@ class EcoFlowPlugin(Plugin):
             return [k for k in keys if k in self._intent or k in self._failed]
 
     def _queue(self, plan, dev, done=None, origin=None):
-        """Queue the writes that differ from the view. A key whose last set failed is queued again and the call raises
-        OwnerActive naming that failure: the core retries, and the retry plans from the requeued value."""
+        """Queue the writes that differ from the view. A write whose key's earlier write failed queues its own plan only:
+        the earlier failure is popped here and reported once, by an OwnerActive raised after the queueing, so the core
+        journals it. A failed release is never replayed: the retry plans it again from the current view."""
         with self._lock:
-            failed = [(k, *self._failed.pop(k)) for k, _ in plan if k in self._failed]
-        if failed:
-            for key, target, _ in failed:
-                self._enqueue(key, target, origin)
-            self._kick()
-            key, target, text = failed[0]
-            raise OwnerActive(f"ecoflow set {key} = {target} failed ({text}); queued again")
+            failed = [(k, *self._failed.pop(k)) for k, _ in plan
+                      if origin is None and k in self._failed and self._failed[k][2] is None]
+        sent = {}  # key -> the token of the set queued for it; a key already at its target is not sent
         for key, target in plan:
             if self._view(dev, key) != target:
-                self._enqueue(key, target, origin)
+                sent[key] = self._enqueue(key, target, origin)
         if done is not None:
-            self._sends.put(("done", done[0], done[1], done[2], done[3]))
+            self._sends.put(("done", done[0], done[1], done[2], done[3], sent))
         self._kick()
+        if failed:
+            key, target, text, _ = failed[0]
+            raise OwnerActive(f"ecoflow set {key} = {target} failed ({text}); the newer value of {key} is queued")
 
     def _ensure_retry(self):
         if not self._threaded:
@@ -347,24 +366,49 @@ class EcoFlowPlugin(Plugin):
             delay = retry_backoff(delay, self.retry_releases() > 0)
 
     def retry_releases(self):
-        """Queues again every release whose sends failed; each entry stays saved until its sends land. Returns how many
-        releases were queued again. The retry thread calls this, and a test may call it directly."""
-        with self._lock:  # the generation is read with the swap: a claim after it voids these sends
-            due, self._release_due = self._release_due, {}
-            gens = {aid: self._release_gen.get(aid, 0) for aid in due}
-        for aid, plan in due.items():
-            gen = gens[aid]
+        """Plans again every release whose sends failed, from the saved prior and the current view, so nothing stored at
+        release time is replayed: a partner claimed or written since is read at its current value. Each entry stays saved
+        until its sends land. Returns how many releases were queued again. The retry thread calls this, and a test may
+        call it directly."""
+        with self._lock:
+            if not self._release_due:
+                return 0
+        try:
+            dev = self._fresh_cache()
+        except OwnerActive:  # the cache is stale: one read, as the refresh thread makes; still stale means out of reach
+            self.refresh()
+            try:
+                dev = self._fresh_cache()
+            except OwnerActive:
+                return 0  # the due set stays for the next pass
+        saved = self._load()
+        queued, stale = [], []
+        with self._lock:  # swap and plan in one critical section: a claim either precedes it (not due) or follows it (voided)
+            due, self._release_due = self._release_due, set()
+            for aid in sorted(due):
+                if aid not in saved:
+                    continue
+                if not _within(aid, saved[aid]):
+                    stale.append(aid)  # its prior can never be restored: the entry goes now, nothing is sent
+                    continue
+                try:
+                    plan = self._plan(aid, _coerce(aid, saved[aid]), True, dev)
+                except RuntimeError:
+                    self._release_due.add(aid)  # no current reading to plan from yet: planned again next pass
+                    continue
+                for key, _ in plan:
+                    self._failed.pop(key, None)
+                queued.append((aid, plan, self._release_gen.get(aid, 0)))
+        for aid in stale:
+            self._forget(aid)
+        count = 0
+        for aid, plan, gen in queued:
             drained = threading.Event()
             with self._lock:
                 self._track(drained)
-                for key, _ in plan:
-                    self._failed.pop(key, None)
-            for key, target in plan:
-                self._enqueue(key, target, (aid, gen))
-            self._sends.put(("done", aid, plan, drained, gen))
-        if due:
-            self._kick()
-        return len(due)
+            self._queue(plan, dev, done=(aid, plan, drained, gen), origin=(aid, gen))  # a release never raises here
+            count += 1
+        return count
 
     def _kick(self):
         if self._threaded:
@@ -378,6 +422,7 @@ class EcoFlowPlugin(Plugin):
             self._latest[key] = token
             self._intent[key] = target
         self._sends.put(("set", key, target, token))
+        return token
 
     def _send_loop(self):
         while True:
@@ -399,9 +444,9 @@ class EcoFlowPlugin(Plugin):
 
     def _run(self, item):
         if item[0] == "done":
-            aid, plan, drained, gen = item[1], item[2], item[3], item[4]
+            aid, plan, drained, gen, sent = item[1], item[2], item[3], item[4], item[5]
             if self._release_gen.get(aid, 0) == gen:  # a voided release (a claim since) finishes nothing
-                self._finish(aid, plan)
+                self._finish(aid, plan, sent)
             drained.set()
             return
         _, key, target, token = item
@@ -422,29 +467,29 @@ class EcoFlowPlugin(Plugin):
                 if self._latest.get(key) is token:
                     self._intent.pop(key, None)
                     if not self._voided(token):  # a claim during the send: its failure is not the release's to keep
-                        self._failed[key] = (target, str(exc))
+                        self._failed[key] = (target, str(exc), token.origin)
             return
         with self._lock:
             if self._latest.get(key) is token:
                 self._intent.pop(key, None)
+                self._failed.pop(key, None)  # a confirmed send supersedes an earlier failure of its key
                 if self._dev is not None and not self._voided(token):
                     self._dev[key] = target
 
-    def _finish(self, aid, plan):
-        """Every write of a release is confirmed: remove its entry and its claim. A failed write leaves both, and its
-        sends are queued again by the retry thread until they land (or stop() ends the plugin)."""
+    def _finish(self, aid, plan, sent):
+        """Every write of a release is confirmed: remove its entry and its claim. A failed write leaves both, and the
+        retry thread plans it again until it lands. A write superseded by a newer request for its key never lands here:
+        the newer request stands, the entry stays, and the retry does not plan over it."""
         keys = [k for k, _ in plan]
         with self._lock:
             if any(k in self._failed for k in keys):
-                self._release_due[aid] = plan
+                self._release_due.add(aid)
                 self._ensure_retry()
                 return
-            self._release_due.pop(aid, None)
-        saved = self._load()
-        saved.pop(aid, None)
-        self._store(saved)
-        self._saved = saved
-        self._claimed.discard(aid)
+            self._release_due.discard(aid)
+            if aid in sent and self._latest.get(aid) is not sent[aid]:  # a newer request for the aid's own key stands
+                return
+        self._forget(aid)
 
     def _plan(self, aid, value, releasing, dev):
         """The (setting, value) writes for one request, in an order that keeps the pair consistent: downs first in

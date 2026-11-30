@@ -1103,6 +1103,127 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.load_saved(), {MAX: 100})
         self.assertIn(MAX, plugin._claimed)
 
+    def test_a_retry_never_writes_a_claimed_partner_over_its_newer_target(self):
+        """The app moves MAX below the claimed BACKUP, so releasing BACKUP must raise MAX to 60 (the pair rule). That send
+        fails with the cloud dead. MAX then gets a new target, 70, and the cloud returns. The retry plans from the current
+        view: MAX keeps 70, BACKUP lands at its prior 60, and the entry for BACKUP goes."""
+        self.refresh_read()
+        self.plugin.claim(BACKUP)
+        self.plugin.claim(MAX)
+        self.fake.put(MAX, 50)
+        self.plugin.refresh()
+        self.fake.mute = True
+        self.plugin.release(BACKUP)
+        self.assertIn(BACKUP, self.plugin._release_due)
+        self.assertEqual(self.load_saved(), {MAX: 100, BACKUP: 60})
+        self.fake.mute = False
+        self.clock.advance(400)
+        self.plugin.refresh()
+        self.plugin.write(MAX, 70)  # the partner's new target
+        self.assertEqual(self.plugin.retry_releases(), 1)
+        self.assertEqual(self.fake.value(MAX), 70)
+        self.assertEqual(self.fake.value(BACKUP), 60)
+        self.assertEqual(self.load_saved(), {MAX: 100})
+        self.assertNotIn(BACKUP, self.plugin._release_due)
+
+    def test_a_claim_again_drops_the_due_release_so_the_retry_cannot_overwrite_it(self):
+        self.refresh_read()
+        self.plugin.claim(MAX)
+        self.plugin.write(MAX, 90)
+        self.fake.mute = True
+        self.plugin.release(MAX)  # due: its send failed
+        self.fake.mute = False
+        self.clock.advance(400)
+        self.plugin.refresh()
+        self.plugin.claim(MAX)  # claimed again: the due release is dropped and its failure forgotten
+        self.plugin.write(MAX, 95)
+        self.assertEqual(self.plugin.retry_releases(), 0)
+        self.assertEqual(self.fake.value(MAX), 95)
+        self.assertEqual(self.load_saved(), {MAX: 100})
+
+    def test_a_release_superseded_by_a_newer_write_keeps_its_entry_and_is_not_retried(self):
+        """A release's send is queued behind a blocked send, and a newer write takes its key before the gate opens. The
+        newer write stands, the prior never landed so the entry stays, and the retry does not plan over the newer write."""
+        plugin, gate = self.gated_plugin()
+        plugin.claim(MAX)
+        plugin.write(MAX, 90)  # its send blocks on the gate
+        self.assertTrue(self.fake.set_entered.wait(10))
+        plugin.release(MAX)  # queued behind it
+        plugin.write(MAX, 95)  # the newer request
+        gate.set()
+        self.stop_threads(plugin)
+        self.assertEqual([c["value"] for c in self.sets(MAX)], [90, 95])  # the release's 100 is never sent
+        self.assertEqual(self.fake.value(MAX), 95)
+        self.assertEqual(self.load_saved(), {MAX: 100})
+        self.assertIn(MAX, plugin._claimed)
+        self.assertNotIn(MAX, plugin._release_due)
+
+    def test_a_write_after_a_failed_write_sends_only_its_own_value(self):
+        self.refresh_read()
+        self.fake.mute = True
+        self.plugin.write(MAX, 90)  # sent and failed
+        self.fake.mute = False
+        self.clock.advance(400)
+        self.plugin.refresh()
+        with self.assertRaises(OwnerActive) as reported:
+            self.plugin.write(MAX, 80)  # the earlier failure is reported once; the newer value is sent
+        self.assertIn("timed out", str(reported.exception))
+        self.assertEqual([c["value"] for c in self.sets(MAX)], [80])
+        self.assertEqual(self.fake.value(MAX), 80)
+
+    def test_a_partner_rewritten_before_the_release_lands_does_not_keep_the_entry(self):
+        """Releasing BACKUP raises the claimed MAX (the app had moved it to 50) to 60, after BACKUP's own send to 60.
+        BACKUP's send is held in the device, and MAX is rewritten to 70, superseding MAX's planned 60. When BACKUP's
+        own send lands, the entry goes, and MAX keeps its newer target."""
+        plugin, gate = self.gated_plugin()
+        gate.set()
+        plugin.claim(BACKUP)
+        plugin.claim(MAX)
+        plugin.write(BACKUP, 70)
+        self.assertTrue(self.fake.wait_for_sets(1))
+        self.fake.put(MAX, 50)
+        plugin.refresh()
+        hold = threading.Event()
+        self.fake.gate_sets = hold
+        self.fake.set_entered.clear()
+        plugin.release(BACKUP)
+        self.assertTrue(self.fake.set_entered.wait(10))  # BACKUP's send is inside the device
+        plugin.write(MAX, 70)  # the partner's rewrite supersedes MAX's planned 60
+        hold.set()
+        self.stop_threads(plugin)
+        self.assertEqual(self.fake.value(BACKUP), 60)
+        self.assertEqual(self.fake.value(MAX), 70)
+        self.assertEqual(self.load_saved(), {MAX: 100})
+        self.assertNotIn(BACKUP, plugin._claimed)
+
+    def test_a_release_whose_prior_is_out_of_range_removes_its_entry_and_sends_nothing(self):
+        self.refresh_read()
+        self.fake.put(MAX, 5)  # outside the range 50..100: it can never be restored
+        self.plugin.refresh()
+        self.plugin.claim(MAX)
+        self.assertEqual(self.load_saved(), {MAX: 5})
+        self.assertEqual(self.plugin.release(MAX), [MAX])  # reported as unrestored
+        self.assertEqual(self.load_saved(), {})
+        self.assertNotIn(MAX, self.plugin._claimed)
+        self.assertEqual(self.sets(MAX), [])
+        self.assertEqual(self.fake.value(MAX), 5)
+
+    def test_a_retry_drops_an_entry_whose_prior_is_out_of_range(self):
+        self.refresh_read()
+        self.plugin.claim(MAX)
+        self.plugin.write(MAX, 90)
+        self.fake.mute = True
+        self.plugin.release(MAX)  # due: its send failed
+        self.fake.mute = False
+        self.clock.advance(400)
+        self.plugin.refresh()
+        self.plugin._store({MAX: 5})  # the saved prior is now outside the range
+        self.assertEqual(self.plugin.retry_releases(), 0)
+        self.assertEqual(self.load_saved(), {})
+        self.assertNotIn(MAX, self.plugin._claimed)
+        self.assertNotIn(MAX, self.plugin._release_due)
+        self.assertEqual(self.fake.value(MAX), 90)
+
     def test_unthreaded_release_reports_nothing_unconfirmed(self):
         self.refresh_read()
         self.plugin.claim(MAX)
@@ -1203,7 +1324,8 @@ class EcoFlowTests(unittest.TestCase):
         self.plugin.claim("ac_timeout_minutes")
         self.assertEqual(self.plugin.release("ac_timeout_minutes"), ["ac_timeout_minutes"])
         self.assertEqual(self.fake.set_calls, [])
-        self.assertEqual(self.load_saved(), {"ac_timeout_minutes": 720})  # the prior is kept, not restored
+        self.assertEqual(self.load_saved(), {})  # the entry goes: an out-of-range prior can never be restored
+        self.assertNotIn("ac_timeout_minutes", self.plugin._claimed)
 
     def test_a_refused_sign_in_backs_off_60_seconds_then_doubles_to_an_hour(self):
         api = self.cloud()
