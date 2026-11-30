@@ -17,6 +17,7 @@ from . import plugin as plugin_mod
 
 _FAIL = object()   # a plugin call raised; that plugin is now faulted
 _UNSET = object()  # config not read yet
+URGENT_WRITES = ("safe fallback", "release failed")  # a trip's and a failed release's writes never wait
 _WAIT = object()   # a plugin call met OwnerActive: not a fault, retried next tick
 TABLE_RETRY_S = 30.0  # a running plugin whose table is short of a managed key is re-read at most this often
 GROUP = budget_mod.KEYS  # the packet power budget: managed, claimed and released as one group
@@ -92,7 +93,8 @@ class Core:
         self._faulted_now = set()  # plugins that faulted during this tick
         self._wait = {}  # slot (a key for its write, (key, "release") for its release) -> (target, waits in a row, retry time)
         self._last_read = {}  # budget key -> its last reading, for a key whose plugin is off and cannot be read now
-        self._entry_bad = False  # store mode: the entry exists but is unreadable or invalid, so no write may replace it
+        self._store_read = False  # store mode: the entry's text has been read once in this run (a signature succeeded)
+        self._entry_bad = False  # store mode: the entry was read and is invalid, so no write may replace it
         self._held_infeasible = None  # a held group's overrun the claimed keys cannot lower away: the reason, else None
         self._vault_stat = None  # store mode: the vault data file's stat at the last full check
         self._vault_checked = None  # store mode: the clock time of the last full check of the entry
@@ -253,12 +255,12 @@ class Core:
         off = sorted({_split(k)[0] for k in GROUP if self.state.get(_split(k)[0]) != "running"})
         refused = self._notes.get("claim")  # a claim refusal is the reason, ahead of any split note
         waiting = [refused] if refused else [v for tag, v in self._notes.items() if tag == "split" or tag.startswith("owner")]
-        if self._held and self._held_infeasible:  # the claimed keys cannot lower the held group to the budget in force
+        if self._frozen:
+            state, reason = "frozen", f"a budget release failed; retrying {', '.join(sorted(self._frozen))}"
+        elif self._held and self._held_infeasible:  # the claimed keys cannot lower the held group to the budget in force
             state, reason = "infeasible", self._held_infeasible
         elif self._held:  # a release in progress reads as such, whatever the manage says
             state, reason = "release held", "; ".join(msg for _, msg in self._held.values()) + "; retried each tick"
-        elif self._frozen:
-            state, reason = "frozen", f"a budget release failed; retrying {', '.join(sorted(self._frozen))}"
         elif not self._group_on():
             state, reason = "inactive", "manage does not list all four budget keys"
         elif self.budget.infeasible:
@@ -333,6 +335,7 @@ class Core:
                 self._journal("config", reason=f"kept previous config: {exc}", source="vault")
             self.config_error = str(exc)
             return
+        self._store_read = True  # the signature is a digest of the entry's text: the vault is readable from here on
         self._vault_checked = now
         if path is not None:
             self._vault_stat = stat_sig  # recorded only once the entry was checked, so a failed check retries
@@ -400,6 +403,9 @@ class Core:
         targets. Memory keeps the new config only once the entry was written."""
         if self.store is None:
             return
+        if not self._store_read:
+            raise self._refuse(f"the {config.VAULT_ENTRY} vault entry has not been read yet (the vault is unreadable): "
+                               "nothing is written over it", source, key=key)
         if self._entry_bad:
             raise self._refuse(f"the {config.VAULT_ENTRY} vault entry is invalid and boardctl never overwrites it: fix it "
                                "with `boardctl config edit`, then set or clear again", source, key=key)
@@ -427,6 +433,8 @@ class Core:
         except Exception as exc:
             raise self._refuse(f"not stored in the {config.VAULT_ENTRY} vault entry: {exc}", "vault", **where)
         self.doc, self.cfg, self.sig = doc, cfg, self.store.signature()
+        self._entry_bad = False  # a stored entry is a good one: the refusal ends with the fix
+        self._store_read = True  # the signature was just read and the entry written: the vault is readable
         self._vault_checked, self._vault_stat = self.clock(), self._own_stat()  # our own write is not a re-read
         return cfg
 
@@ -606,7 +614,7 @@ class Core:
         self._note("split", refusal)
         if split is None:  # no split ever passed: nothing is claimed yet
             if any(k in self.claims for k in GROUP):
-                self._release(GROUP[0], f"no budget split in force: {refusal}")
+                self._release(GROUP[0], f"no budget split in force: {refusal}")  # budget keys never wait
             return
         self.split = split
         watts = {k: self.overrides[k][0] if k in self.overrides else self.split[k] for k in GROUP}
@@ -743,7 +751,7 @@ class Core:
             name, aid = _split(key)
             if not self._claim_one(name, aid):
                 for done in [k for k in GROUP if k in self.claims]:
-                    self._release_one(done, "budget claim failed")
+                    self._release_one(done, "budget claim failed")  # budget keys never wait: a failed claim rolls back at once
                 return self._note("claim", f"budget group not claimed: {key} is not claimable this tick; released the others")
             self.claims[key] = name
             self.holds[key] = readings[key]
@@ -782,16 +790,16 @@ class Core:
             falls_back = (key not in GROUP and key not in self.holds
                           and key not in self.overrides and key not in self.cfg["targets"])
             if floor is None and falls_back:  # the request would be the floor, and there is none to write
-                self._release(key, "no target and no floor")
+                self._release(key, "no target and no floor")  # ordinary: may wait
                 continue
             if (act.untargeted == "hold" and key not in GROUP and key not in self.holds
                     and key not in self.overrides and key not in self.cfg["targets"]):
-                self._release(key, "no target and no hold in range")  # never fall back to a clamped or floor write
+                self._release(key, "no target and no hold in range")  # ordinary: may wait
                 continue
             unsafe = self._input_unsafe(key, readings) if key in GROUP else self._unsafe(key, readings)
             if unsafe:
                 if act.safe == "handback":
-                    self._release(key, "safe handback")
+                    self._release(key, "safe handback", force=True)  # a trip or missing input hands back at once, never waits
                     continue
                 target, source = act.max, "safe fallback"
             else:
@@ -828,7 +836,7 @@ class Core:
         for key, target, source in down:
             if self.state.get(_split(key)[0]) != "running":
                 continue
-            if not self._write(key, target, source) and key in GROUP:
+            if not self._write(key, target, source) and key in GROUP:  # ordinary drive: may wait, except a trip's safe fallback
                 budget_failed = True
         for key, target, source in up:
             if self.state.get(_split(key)[0]) != "running":
@@ -893,10 +901,11 @@ class Core:
     def _lower_held(self):
         """The held lowering for a group that became held, or stayed over the budget, during this tick."""
         if not self._held or self._frozen:
+            self._held_infeasible = None  # the lowering does not run: no stale reason
             return
         for key, target in sorted(self._held_lowering(self._fresh_readings()).items()):
             if self.state.get(_split(key)[0]) == "running":
-                self._write(key, target, "budget")
+                self._write(key, target, "budget")  # budget keys never wait
 
     def _request(self, key, floor):
         """The requested value and its source: an override, else the budget split, else a target, else a hold, else the floor."""
@@ -916,23 +925,24 @@ class Core:
             if key not in self.claims:
                 continue  # a group release above took it
             if self.state.get(self.claims[key]) != "running":
-                self._release(key, "plugin not running")
+                self._release(key, "plugin not running")  # ordinary per-tick retry: may wait
             elif key not in managed:
-                self._release(key, "key not managed")
+                self._release(key, "key not managed")  # ordinary per-tick retry: may wait
             elif key in self._frozen:
-                self._release(key, "retry: a budget release failed")
+                self._release(key, "retry: a budget release failed")  # budget keys never wait
             elif key in self._held:
-                self._release(key, self._held[key][0])  # retried each tick until the increase fits
+                self._release(key, self._held[key][0])  # budget keys never wait: retried each tick until the increase fits
 
     def _write(self, key, value, source):
         name, aid = _split(key)
         old = self.written.get(key, (None, 0))[0]
+        urgent = source in URGENT_WRITES  # a trip or a failed release acts at once and never starts or extends a wait
         wait = self._wait_state(key, value)  # a new target ends the backoff at once
-        if wait is not None and self.clock() < wait[2]:
+        if wait is not None and self.clock() < wait[2] and not urgent:
             return False  # still backing off: the device is not written again yet
         res = self._run_wait(name, lambda: self.plugins[name].write(aid, value), f"wait {key}")
         if res is _WAIT:  # retried once the backoff has passed (a budget key is retried next tick: its put-back never waits)
-            if key not in GROUP:
+            if key not in GROUP and not urgent:
                 self._wait_more(key, value, wait)
             return False
         self._wait.pop(key, None)  # a write that landed or faulted ends the run of waits
@@ -1025,7 +1035,7 @@ class Core:
             return False  # a refused release backs off like a refused write; a budget key's is retried every tick
         res = self._run_wait(name, lambda: self.plugins[name].release(aid), f"wait {key}")
         if res is _WAIT:  # the claim stays; retried once the backoff has passed
-            if key not in GROUP:
+            if key not in GROUP and not force:  # a forced release (safe handback, shutdown, reload) starts no wait
                 self._wait_more(slot, None, wait)
             return False
         self._wait.pop(slot, None)
@@ -1053,7 +1063,7 @@ class Core:
         self.holds.pop(key, None)
         act = self._act(key)
         if act is not None and act.safe == "full":  # full speed is safe only for a key whose max is safe; a handback key writes nothing
-            self._write(key, act.max, "release failed")
+            self._write(key, act.max, "release failed")  # a failed release falls back at once: never waits
         self.written.pop(key, None)
         return False
 
@@ -1116,7 +1126,7 @@ class Core:
             if self.state[name] != "running":  # off or faulted: give the keys back now, not next tick
                 for key in sorted(k for k, owner in self.claims.items() if owner == name):
                     if key in self.claims:
-                        self._release(key, "plugin off" if not on else "plugin faulted")
+                        self._release(key, "plugin off" if not on else "plugin faulted", force=True)  # operator command: acts now
 
     def status(self):
         with self.lock:

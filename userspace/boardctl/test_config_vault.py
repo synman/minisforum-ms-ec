@@ -1,6 +1,8 @@
 """boardctl config vault tests: the VaultStore write path, the secret refusal, the signature, and the config CLI."""
 import contextlib
+import copy
 import grp
+import hashlib
 import io
 import json
 import os
@@ -183,6 +185,12 @@ class ConfigCliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out), {"tick_s": 0.2})
 
+    def test_status_prints_a_waits_line_only_when_a_wait_exists(self):
+        reply = {"plugins": {}, "tripped": False, "claims": {}, "waits": {"taker/x": 4.0, "taker/x release": 5.0}}
+        lines = cli_mod._render("status", reply)
+        self.assertIn("waits: taker/x 4.0 s, taker/x release 5.0 s", lines)
+        self.assertFalse([line for line in cli_mod._render("status", dict(reply, waits={})) if line.startswith("waits")])
+
     def test_edit_valid_text_is_written_back(self):
         code, _, _ = self.run_cli(["config", "edit"], runner=self.editor('{"tick_s": 0.3}'))
         self.assertEqual(code, 0)
@@ -335,6 +343,136 @@ class DaemonRouteTests(unittest.TestCase):
         self.assertEqual(self.store.writes, [])
 
 
+class RawStore(FakeStore):
+    """The entry held as raw text, so it can be text that is not JSON."""
+
+    def __init__(self, text=None):
+        self.text, self.version, self.writes = text, 1, []
+
+    @property
+    def doc(self):
+        return None if self.text is None else json.loads(self.text)
+
+    @doc.setter
+    def doc(self, value):
+        self.text = None if value is None else json.dumps(value)
+
+    def signature(self):
+        return None if self.text is None else ("raw", hashlib.sha256(self.text.encode()).hexdigest())
+
+    def read_text(self):
+        return self.text
+
+    def read(self):
+        if self.text is None:
+            return None
+        try:
+            return json.loads(self.text)
+        except ValueError as exc:
+            raise config_mod.ConfigError("the boardctl-config vault entry is not valid JSON") from exc
+
+    def write(self, doc):
+        self.writes.append(copy.deepcopy(doc))
+        self.text = json.dumps(doc)
+
+
+class BadEntryFixMixin:
+    """An entry that is not JSON, or is JSON that fails the check, is fixed through `config edit` and `config import`."""
+    texts = {"non-JSON": "{not json", "invalid JSON": '{"tick_s": -1}'}
+    good = {"tick_s": 0.3}
+
+    def fixed(self):
+        self.assertEqual(json.loads(self.store.text)["tick_s"], 0.3)
+
+    def test_edit_fixes_each_entry(self):
+        for label, text in self.texts.items():
+            with self.subTest(label):
+                self.break_entry(text)
+                seen = []
+
+                def editor(argv):
+                    with open(argv[-1]) as handle:
+                        seen.append(handle.read().strip())
+                    with open(argv[-1], "w") as handle:
+                        handle.write(json.dumps(self.good))
+                    return 0
+                code, _, err = self.cli(["config", "edit"], runner=editor)
+                self.assertEqual((code, err), (0, ""))
+                self.assertEqual(seen, [text] if label == "non-JSON" else [json.dumps(json.loads(text), indent=2, sort_keys=True)])
+                self.fixed()
+
+    def test_import_fixes_each_entry(self):
+        path = os.path.join(self.tmp, "in.json")
+        with open(path, "w") as handle:
+            json.dump(self.good, handle)
+        for label, text in self.texts.items():
+            with self.subTest(label):
+                self.break_entry(text)
+                code, _, err = self.cli(["config", "import", path])
+                self.assertEqual((code, err), (0, ""))
+                self.fixed()
+
+    def test_show_prints_the_raw_text_of_a_non_json_entry(self):
+        self.break_entry("{not json")
+        code, out, err = self.cli(["config", "show"])
+        self.assertEqual(code, 0)
+        self.assertIn("{not json", out)
+        self.assertIn("not valid JSON", err)
+
+    def test_set_on_a_non_json_entry_names_edit_or_import(self):
+        self.break_entry("{not json")
+        code, _, err = self.cli(["config", "set", "tick_s", "0.3"])
+        self.assertEqual(code, 1)
+        self.assertIn("boardctl config edit", err)
+        self.assertEqual(self.store.writes, [])
+
+
+class BadEntryDaemonDownTests(BadEntryFixMixin, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-bad-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.store = RawStore()
+        self.socket = os.path.join(self.tmp, "absent.sock")
+
+    def break_entry(self, text):
+        self.store.text = text
+
+    def cli(self, argv, runner=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli_mod.main(["--socket", self.socket] + argv, store=self.store, runner=runner)
+        return code, out.getvalue(), err.getvalue()
+
+
+class BadEntryDaemonUpTests(BadEntryFixMixin, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-badup-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.store = RawStore()
+        self.rig = Rig(self.tmp, store=self.store, write_group=grp.getgrgid(os.getgid()).gr_name)
+        self.server = api_mod.serve(self.rig.core)
+        self.addCleanup(api_mod.close, self.server)
+        self.socket = self.rig.core.cfg["socket"]
+        self.good = dict(self.rig.doc, tick_s=0.3)  # the daemon's own config with one change
+
+    def break_entry(self, text):
+        self.store.text = text  # the operator corrupts the entry while the daemon runs
+        advance_vault_check(self.rig.core)
+        self.rig.core.tick()
+        self.assertTrue(self.rig.core._entry_bad)
+
+    def cli(self, argv, runner=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli_mod.main(["--socket", self.socket] + argv, store=self.store, runner=runner)
+        return code, out.getvalue(), err.getvalue()
+
+    def fixed(self):
+        super().fixed()
+        self.assertEqual(self.rig.core.cfg["tick_s"], 0.3)  # the daemon took it
+        self.assertFalse(self.rig.core._entry_bad)  # and the refusal ended with the fix
+
+
 class FakeVaultLibrary:
     """Stands in for vault_secrets.core: the entry text, a hard stop (SystemExit, as the library raises on an unreadable
     vault), or a read that waits on the vault lock, as the test sets it."""
@@ -383,6 +521,12 @@ class VaultFailureTests(unittest.TestCase):
         self.fake.text = json.dumps({"plugins_dir": os.path.join(self.tmp, "plugins"),
                                      "journal": os.path.join(self.tmp, "journal.jsonl"),
                                      "socket": os.path.join(self.tmp, "b.sock"), "tick_s": 0.2})
+
+    def test_the_raw_text_of_a_non_json_entry_is_readable_though_read_refuses_it(self):
+        self.fake.text = "{not json"
+        self.assertEqual(self.store.read_text(), "{not json")
+        with self.assertRaisesRegex(config_mod.ConfigError, "not valid JSON"):
+            self.store.read()
 
     def test_a_hard_stop_at_boot_keeps_the_daemon_up_with_no_config(self):
         self.fake.mode = "exit"

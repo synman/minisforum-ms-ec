@@ -56,6 +56,9 @@ def _render(op, reply):
             split = budget.get("split") or {}
             parts = [f"{label} {split[key]} W" for label, key in zip(("B", "A", "P1", "P2"), budget_mod.KEYS) if key in split]
             lines.append(f"budget: {budget['state']} ({budget['reason']})" + (f"; split {', '.join(parts)}" if parts else ""))
+        waits = reply.get("waits")
+        if waits:
+            lines.append("waits: " + ", ".join(f"{key} {secs} s" for key, secs in sorted(waits.items())))
         lines += [f"claimed: {key} by {owner}" for key, owner in sorted(reply["claims"].items())]
         for field in ("config_error", "journal_error"):
             if reply.get(field):
@@ -121,19 +124,28 @@ def _write(new, store, sig, socket_path):
 def config_main(args, store, runner, socket_path):
     """boardctl config show | edit | set | import. Show reads the entry. A write goes through the running daemon when
     there is one, and to the entry directly when there is not; either way a changed entry is refused."""
-    if args.csub == "show":
-        try:
-            print(json.dumps(store.read() or {}, indent=2, sort_keys=True))
-        except config_mod.ConfigError as exc:
-            print(f"boardctl: refused: {exc}", file=sys.stderr)
-            return 1
-        return 0
+    raw = None  # the entry's raw text when it is not JSON: show prints it, edit opens it, import replaces it
     try:
-        sig = store.signature()
+        sig = store.signature() if args.csub != "show" else None
         doc = store.read() or {}
     except config_mod.ConfigError as exc:
-        print(f"boardctl: refused: {exc}", file=sys.stderr)
-        return 1
+        try:
+            raw = store.read_text() if hasattr(store, "read_text") else None
+        except config_mod.ConfigError:
+            raw = None
+        if raw is None:
+            print(f"boardctl: refused: {exc}", file=sys.stderr)
+            return 1
+        doc = None
+        sig = store.signature() if args.csub != "show" else None
+    if args.csub == "show":
+        if doc is None:
+            print(raw)
+            print("boardctl: the entry above is not valid JSON; fix it with `boardctl config edit` or `boardctl config import`",
+                  file=sys.stderr)
+        else:
+            print(json.dumps(doc, indent=2, sort_keys=True))
+        return 0
     if args.csub == "import":
         try:
             with open(args.file) as handle:
@@ -143,6 +155,10 @@ def config_main(args, store, runner, socket_path):
             return 1
         return _write(raw, store, sig, socket_path)
     if args.csub == "set":
+        if doc is None:
+            print("boardctl: refused: the entry is not a JSON object, so there is no key to set; use `boardctl config edit` "
+                  "or `boardctl config import`", file=sys.stderr)
+            return 1
         try:
             value = json.loads(args.value)
         except ValueError:
@@ -161,7 +177,7 @@ def config_main(args, store, runner, socket_path):
     fd, path = tempfile.mkstemp(prefix="boardctl-config-", suffix=".json")  # created mode 0600
     try:
         with os.fdopen(fd, "w") as handle:
-            handle.write(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+            handle.write((raw if doc is None else json.dumps(doc, indent=2, sort_keys=True)) + "\n")
         if runner(shlex.split(os.environ.get("EDITOR") or "vi") + [path]) != 0:
             print("boardctl: the editor exited non-zero; nothing was written", file=sys.stderr)
             return 1

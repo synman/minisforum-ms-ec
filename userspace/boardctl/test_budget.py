@@ -361,6 +361,8 @@ def _held_covered(core, post):
         return False
     mins = {k: core._act(k).min for k in MANAGE}
     mins[P2_KEY] = max(mins[P2_KEY], core.cfg["pl2_min_w"], mins[P1_KEY])
+    if P1_KEY not in core.claims:
+        mins[P2_KEY] = max(mins[P2_KEY], post[P1_KEY])  # the plugin yields PL2 to a free PL1: its reading is PL2's floor
     # A faulted plugin cannot be read: the core judges its keys from their last reading. Only a key whose hardware moved
     # after that reading (seed 175: PL2 92 W read, 110 W now, changed by the faulting call itself) is an overrun it cannot see.
     if any(core.state.get(k.split("/", 1)[0]) == "faulted" and post[k] != core._last_read.get(k)
@@ -396,7 +398,7 @@ def _fuzz_one(tmp, rng):
     rig.core.tick()  # a clean first claim; the counts below start after it
     base = rig.stats_total()
     problems, externals, limit_changes = [], 0, 0
-    card_mins, infeasible_ticks, held_restarts, faulted_calls = 0, 0, 0, 0
+    card_mins, infeasible_ticks, held_restarts, faulted_calls, free_pl1_floor = 0, 0, 0, 0, 0
     prev_limits = False  # the previous step wrote a limits change, which a tick may apply one tick late
     for step in range(60):
         core = rig.core
@@ -539,6 +541,10 @@ def _fuzz_one(tmp, rng):
         elif _held_covered(core, post) and not budget_mod.budget_ok(post, core.cfg["budget_w"]):
             # a held group lowers the keys it still holds: the claimed keys could reach the budget, so it is not left over it
             problems.append(f"step {step} held group left the hardware over the budget in force: {post}")
+        if core._held and P1_KEY not in core.claims and P2_KEY in core.claims:
+            floor = max(core._act(P2_KEY).min, core.cfg["pl2_min_w"], post[P1_KEY])
+            if post[P2_KEY] == floor:  # a held group with PL1 free and PL2 at its floor: the state the free-PL1 rule governs
+                free_pl1_floor += 1
         held = [k for k in MANAGE if k in core.claims]
         # a frozen group keeps the failed key claimed; a withheld release keeps its increase claimed at the written value
         if len(held) not in (0, len(MANAGE)) and not core._frozen and not core._held:
@@ -553,6 +559,7 @@ def _fuzz_one(tmp, rng):
     post["limits"] = limit_changes
     post["card_min"], post["infeasible"], post["held_restart"] = card_mins, infeasible_ticks, held_restarts
     post["faulted_calls"] = faulted_calls
+    post["free_pl1_floor"] = free_pl1_floor
     return problems, post
 
 
@@ -650,6 +657,32 @@ class HeldGroupTests(unittest.TestCase):
         self.frozen_drive(split_p2=100, p2_hw=100, p2_written=110)  # reads 100 W, wrote 110 W, the split asks 100 W
         self.assertEqual(self.core.written[P2_KEY][0], 100)
 
+    def test_a_frozen_group_no_longer_reads_infeasible(self):
+        """Through _lower_held: the reason is cleared when the group is frozen. The status order is pinned below."""
+        self.hold(200)
+        self.core.tick()
+        self.assertEqual(self.core.status()["budget"]["state"], "infeasible")
+        self.core._frozen = {B_KEY}
+        self.core._lower_held()
+        self.assertEqual(self.core.status()["budget"]["state"], "frozen")
+        self.assertIsNone(self.core._held_infeasible)  # no stale reason is kept
+
+    def test_frozen_outranks_infeasible_in_status(self):
+        self.hold(200)
+        self.core.tick()
+        self.core._frozen = {B_KEY}  # frozen mid-tick, before the next lowering clears the reason
+        self.assertIsNotNone(self.core._held_infeasible)
+        self.assertEqual(self.core.status()["budget"]["state"], "frozen")
+
+    def test_a_released_group_no_longer_reads_infeasible(self):
+        self.hold(200)
+        self.core.tick()
+        self.assertEqual(self.core.status()["budget"]["state"], "infeasible")
+        self.core._held.clear()
+        self.core._lower_held()
+        self.assertNotIn("a release is held", self.core.status()["budget"]["reason"])  # the held reason is not left behind
+        self.assertIsNone(self.core._held_infeasible)
+
     def test_an_overrun_the_keys_cannot_reach_is_reported_as_infeasible(self):
         self.hold(200)  # 60 + 60 + 91 = 211 W is the lowest the claimed keys reach
         self.core.tick()
@@ -662,7 +695,7 @@ class BudgetFuzzTests(unittest.TestCase):
     def test_fuzz_packet_invariant(self):
         seeds, failing = 0, []
         totals = {"write": 0, "release": 0, "push": 0, "external": 0, "limits": 0,
-                  "card_min": 0, "infeasible": 0, "held_restart": 0, "faulted_calls": 0}
+                  "card_min": 0, "infeasible": 0, "held_restart": 0, "faulted_calls": 0, "free_pl1_floor": 0}
         for seed in range(300):
             tmp = tempfile.mkdtemp(prefix="bz")
             try:
@@ -683,7 +716,8 @@ class BudgetFuzzTests(unittest.TestCase):
               f"{len(failing)} failing seeds")
         print(f"fuzz_budget_counts: {totals['card_min']} card-minimum changes, {totals['infeasible']} infeasible ticks, "
               f"{totals['held_restart']} restarts while a release was held, "
-              f"{totals['faulted_calls']} R5-checked hardware calls in faulted infeasible ticks")
+              f"{totals['faulted_calls']} R5-checked hardware calls in faulted infeasible ticks, "
+              f"{totals['free_pl1_floor']} held ticks with PL1 free and PL2 at its floor")
         self.assertEqual(failing, [], f"first failure: {failing[:1]}")
         self.assertGreaterEqual(mean, 20)
         self.assertGreater(totals["release"], 0)

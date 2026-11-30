@@ -210,6 +210,11 @@ class VaultStore:
         text = self._entry_text()
         return None if text is None else hashlib.sha256(text.encode()).hexdigest()
 
+    def read_text(self):
+        """The entry's raw text, or None when it is absent: what `config show` and `config edit` use for an entry that is
+        not JSON, which read() refuses."""
+        return self._entry_text()
+
     def read(self):
         """The entry as a dict, or None when it is absent. An unreadable entry raises ConfigError."""
         text = self._entry_text()

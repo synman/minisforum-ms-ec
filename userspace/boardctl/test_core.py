@@ -2199,6 +2199,23 @@ class RealBudgetTests(unittest.TestCase):
         self.assertEqual(states[-1], {B: 90, A: 90, P1: 90, P2: 105})
         self.assertEqual([s for s in states if not budget_mod.budget_ok(s, 285)], [])
 
+    def test_a_held_group_with_a_free_pl1_asks_the_rest_of_a_when_pl2_cannot_give_it(self):
+        core, _ = self.rig()
+        core.tick()
+        self.assertEqual(set(core.claims), set(MANAGE))
+        for key in (B, P1):  # A and PL2 stay held; B and PL1 are free
+            core.claims.pop(key)
+        core.plugins["cpu-power"]._claimed.discard("pl1_w")
+        make_tree(self.tmp, pl1=100, pl2=110)  # PL1 free at 100 W, PL2 at 110 W
+        core.group_prior = {k: 120 for k in MANAGE}  # the releases are increases the budget in force withholds
+        core._held[A] = ("test", "release held: test")
+        core.cfg = dict(core.cfg, budget_w=260, pl2_min_w=80)  # B 90 + A 90 + PL2 110 = 290 W: 30 W over
+        core.tick()
+        watts = watts_of(self.fake, self.tmp)
+        # PL2 cannot go under PL1's 100 W (the real plugin yields it), so A gives the rest: 90 + 70 + 100 = 260 W
+        self.assertEqual((watts[A], watts[P2]), (70, 100))
+        self.assertTrue(budget_mod.budget_ok(watts, 260))
+
     def test_restart_releases_to_the_saved_prior_not_the_claim_reading(self):
         os.makedirs(os.path.join(self.tmp, "var", "lib", "boardctl"), exist_ok=True)
         put(os.path.join(self.tmp, "var", "lib", "boardctl", "cpu-power-saved.json"), json.dumps({"pl1_w": 80}))
@@ -2934,6 +2951,76 @@ class BootFallbackTests(unittest.TestCase):
             core.set(B, 70, "test")
         self.assertEqual(store.writes, [])
 
+    def good_entry(self):
+        return {"plugins_dir": os.path.join(self.tmp, "plugins"), "journal": self.journal,
+                "socket": os.path.join(self.tmp, "b.sock"), "manage": list(core_mod.GROUP),
+                "plugins": {"nvml-gpu": {"enabled": True}, "cpu-power": {"enabled": True}}}
+
+    def test_a_store_never_read_in_this_run_refuses_a_persisted_write(self):
+        class Down(FakeStore):
+            down = True
+
+            def signature(self):
+                if self.down:
+                    raise config_mod.ConfigError("vault unreadable")
+                return super().signature()
+        store = Down()
+        core = self.boot(store=store, text=None)
+        self.assert_group_claimed(core)
+        with self.assertRaisesRegex(Refused, "not been read"):
+            core.set(B, 70, "test")
+        self.assertEqual(store.writes, [])
+        store.edit(self.good_entry())
+        store.down = False
+        core.clock = lambda later=time.monotonic() + 1000: later
+        core.tick()
+        core.tick()
+        core.set(B, 70, "test")  # after one good read the ordinary rules apply
+        self.assertEqual(len(store.writes), 1)
+
+    def test_a_good_entry_written_through_the_daemon_ends_the_never_read_refusal(self):
+        class Down(FakeStore):
+            down = True
+
+            def signature(self):
+                if self.down:
+                    raise config_mod.ConfigError("vault unreadable")
+                return super().signature()
+        store = Down()
+        core = self.boot(store=store, text=None)
+        self.assert_group_claimed(core)
+        with self.assertRaisesRegex(Refused, "not been read"):
+            core.set(B, 70, "test")
+        store.down = False  # the vault is back; the operator writes a good entry through the daemon
+        core.config_put(self.good_entry(), store.signature(), "test")
+        core.tick()
+        core.set(B, 70, "test")
+        self.assertEqual(len(store.writes), 2)
+
+    def test_an_entry_that_is_not_json_is_refused_as_invalid_not_as_unread(self):
+        class NotJson(FakeStore):
+            def read(self):
+                raise config_mod.ConfigError("the entry is not JSON")
+        store = NotJson()
+        store.edit({})  # the entry exists, so the signature reads it
+        core = self.boot(store=store, text=None)
+        self.assert_group_claimed(core)
+        with self.assertRaisesRegex(Refused, "boardctl config edit"):
+            core.set(B, 70, "test")
+        self.assertEqual(store.writes, [])
+
+    def test_a_fix_written_through_the_daemon_ends_the_bad_entry_refusal(self):
+        store = FakeStore()
+        store.edit({"tick_s": -1})
+        core = self.boot(store=store, text=None)
+        self.assert_group_claimed(core)
+        with self.assertRaisesRegex(Refused, "boardctl config edit"):
+            core.set(B, 70, "test")
+        core.config_put(self.good_entry(), store.signature(), "test")  # the operator's fix, as the daemon takes it
+        core.tick()
+        core.set(B, 70, "test")
+        self.assertEqual(len(store.writes), 2)
+
     def test_a_fallback_boot_adopts_the_last_good_configs_overrides(self):
         pdir = os.path.join(self.tmp, "plugins")
         good = {"plugins_dir": pdir, "journal": self.journal, "socket": os.path.join(self.tmp, "b.sock"),
@@ -3016,15 +3103,17 @@ class Taker(Plugin):
         self.attempts = {"read": 0}
         self.refuse = True
         self.refuse_release = False
+        self.release_error = False
+        self.temp = 40
         self.writes = []
         self.releases = []
 
     def actuators(self):
-        return [Actuator("x", "pct", 0, 100, "full")]
+        return [Actuator("x", "pct", 0, 100, "full"), Actuator("h", "pct", 0, 100, "handback")]
 
     def read(self):
         self.attempts["read"] += 1
-        return {"temp": 40}
+        return {"temp": self.temp}
 
     def floor(self, aid, readings):
         return 10
@@ -3039,6 +3128,8 @@ class Taker(Plugin):
 
     def release(self, aid):
         self.releases.append(aid)
+        if self.release_error:
+            raise RuntimeError("the device broke")
         if self.refuse_release:
             raise Refused("the device is busy")
 
@@ -3197,6 +3288,55 @@ class RefusedBackoffTests(unittest.TestCase):
         self.core.set("taker/x", 10, "test")  # the same value as the target in force: it acts now
         self.assertEqual(self.core.status()["waits"], {})
         self.assertEqual(self.run_ticks(1), [1])
+
+    def test_a_trips_safe_fallback_write_never_waits(self):
+        self.doc["trips"] = {"taker/temp": 90}
+        put(self.path, json.dumps(self.doc))
+        self.core.tick()  # the config is applied
+        self.core.set("taker/x", 100, "test")  # the target is the key's max, which a trip also asks
+        self.now[0] = 1.0
+        self.assertEqual(self.run_ticks(1), [1])  # refused: a wait to 6 s
+        self.assertIn("taker/x", self.core.status()["waits"])
+        self.plug.temp = 95
+        self.now[0] = 2.0
+        self.assertEqual(self.run_ticks(2), [2])  # tripped: the same value is written at once
+        self.assertEqual(self.core.status()["waits"]["taker/x"], 3.0)  # the clock is now 3: the old wait to 6 s stands, never extended
+
+    def test_a_failed_releases_full_speed_write_never_waits(self):
+        self.core.tick()
+        self.core.set("taker/x", 100, "test")
+        self.now[0] = 1.0
+        self.assertEqual(self.run_ticks(1), [1])  # refused: a wait to 6 s on 100
+        self.plug.release_error = True
+        self.manage([])
+        before = len(self.plug.writes)
+        self.now[0] = 2.0
+        self.core.tick()  # the release fails: the key falls back to its max (100) at once, inside the wait
+        self.assertEqual(len(self.plug.writes), before + 1)
+
+    def test_a_safe_handback_release_inside_a_release_wait_is_tried_at_once(self):
+        self.doc["trips"] = {"taker/temp": 90}
+        self.doc["manage"] = ["taker/h"]
+        put(self.path, json.dumps(self.doc))
+        self.core.tick()
+        self.plug.refuse_release = True
+        self.manage([])  # not managed: an ordinary release, refused, waits 5 s
+        self.now[0] = 1.0
+        self.core.tick()
+        self.assertEqual(len(self.plug.releases), 1)
+        self.doc["trips"] = {"taker/temp": 90}
+        self.manage(["taker/h"])
+        self.plug.temp = 95
+        self.now[0] = 2.0
+        self.core.tick()  # tripped: the handback releases the key at once, inside the wait
+        self.assertEqual(len(self.plug.releases), 2)
+        self.assertEqual(self.core.status()["waits"]["taker/h release"], 4.0)  # refused again, it starts no longer wait
+
+    def test_turning_a_plugin_off_releases_inside_a_release_wait_and_starts_no_wait(self):
+        self.refused_release_within_backoff()
+        self.core.plugin_enable("taker", False, "test")
+        self.assertEqual(len(self.plug.releases), 2)  # tried at once
+        self.assertEqual(self.core.status()["waits"], {})  # refused again, it holds no wait
 
     def test_an_operator_clear_ends_a_release_wait(self):
         self.refused_release_within_backoff()
