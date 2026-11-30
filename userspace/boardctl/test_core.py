@@ -4086,7 +4086,7 @@ class EntryFuzzTests(unittest.TestCase):
             if problems:
                 failing.append((seed, problems[:2]))
         print(f"fuzz_entry: {seeds} seeds, {steps} steps, {totals['not_saved']} not-saved, {totals['returns']} returns, "
-              f"{totals['read_fails']} read-fails, {totals['signature_fails']} signature-fails, {totals['absent']} absent, "
+              f"{totals['read_fails']} read-fails, {totals['signature_fails']} steps in signature-fail, {totals['absent']} steps absent, "
               f"{totals['config_puts']} config_puts, {totals['not_saved_extra']} not-saved on the non-budget key, "
               f"{len(failing)} failing seeds")
         self.assertEqual(failing, [], f"first failure: {failing[:1]}")

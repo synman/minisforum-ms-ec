@@ -291,7 +291,7 @@ class Core:
         |---|---|---|---|
         | Good | signature ok, read ok, config.check ok: the config is applied | None | saved, as now |
         | Check-fail | text read, config.check (or JSON) fails | the error | store: not saved, in memory only; file: unchanged |
-        | Read-fail | signature ok, store.read raises (or, file mode, config.load raises with an OSError cause) | the error | store: not saved, in memory only; file: unchanged |
+        | Read-fail | signature ok, then store.read raises (both read the entry text, so this is a failure between the two calls, such as the lock taken in between; a lock wait at the start of a check is a Signature-fail) (or, file mode, config.load raises with an OSError cause) | the error | store: not saved, in memory only; file: unchanged |
         | Signature-fail | store.signature raises (vault unreadable) | the error | refused while the entry has never been read in this run (as now); after a good read, a persisted set or clear is tried and refused if the write fails, as now |
         | Absent | no entry (store) after a config was applied | "the entry is absent" | saved: writes the config in force plus the change (operator poll 1796069449111, as now). Changes unsaved when the entry was deleted stay in force and unsaved; the next saved set or clear writes them with its own change, and unsaved empties |
 
@@ -363,7 +363,7 @@ class Core:
         self._failure, self._bad_sig, self.config_error = None, _UNSET, None
         self.unsaved = set()
         if same:
-            self.cfg = cfg
+            self.cfg, self._reloaded = cfg, True  # taken back: the budget confs are read again, as after any config change
         else:
             self._apply(cfg)
         if self.store is not None:
@@ -413,7 +413,7 @@ class Core:
         except config.ConfigError as exc:
             if isinstance(exc.__cause__, ValueError):  # Check-fail: the entry text is not JSON, so it is not read again
                 self._fail("check", exc, sig, "vault")
-            else:  # Read-fail: a lock wait is no verdict on the entry; retried at the next due check
+            else:  # Read-fail: a failure after a good signature is no verdict on the entry; retried at the next tick
                 self._fail("read", exc, _UNSET, "vault")
                 self._vault_checked, self._vault_stat = None, None  # the read did not complete: the next tick checks again
             return
@@ -1024,15 +1024,18 @@ class Core:
             if key not in self.claims:
                 continue  # a group release above took it
             if self.state.get(self.claims[key]) != "running":
-                self._release(key, "plugin not running")  # ordinary per-tick retry: may wait
+                reason = "plugin not running"  # ordinary per-tick retry: may wait
             elif key not in managed:
-                self._release(key, "key not managed")  # ordinary per-tick retry: may wait
-            elif key in self._frozen or key in self._held:  # budget keys never wait; a group retry runs once per tick
-                if key in GROUP and self._group_retried:
-                    continue  # the group pass already retried this tick: one refused call per tick, not one per key
-                if key in GROUP:
-                    self._group_retried = True
-                self._release(key, "retry: a budget release failed" if key in self._frozen else self._held[key][0])
+                reason = "key not managed"  # ordinary per-tick retry: may wait
+            elif key in self._frozen or key in self._held:  # budget keys never wait
+                reason = "retry: a budget release failed" if key in self._frozen else self._held[key][0]
+            else:
+                continue
+            if key in GROUP:  # a budget key's release runs the whole group pass: once per tick, whichever branch asks
+                if self._group_retried:
+                    continue
+                self._group_retried = True
+            self._release(key, reason)
 
     def _write(self, key, value, source):
         name, aid = _split(key)
@@ -1134,7 +1137,8 @@ class Core:
         wait = self._wait_state(slot, None)
         if wait is not None and self.clock() < wait[2] and not force:
             return False  # a refused release backs off like a refused write; a budget key's is retried every tick
-        res = self._run_wait(name, lambda: self.plugins[name].release(aid), f"wait {key}")
+        res = self._run_wait(name, lambda: self.plugins[name].release(aid), f"wait {key} release")  # its own run: a write
+        # and a release of one key each journal their refusals once, whatever the other does
         if res is _WAIT:  # the claim stays; retried once the backoff has passed
             if key in GROUP:  # a refused budget release is a failed one: the group freezes until that key releases (journaled once per run by _note)
                 self._frozen.add(key)

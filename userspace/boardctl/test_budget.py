@@ -771,7 +771,7 @@ class RefusedBudgetTests(unittest.TestCase):
             self.assertIn(key, self.core.claims)
         self.assertIn("injected release refusal", self.journal())
 
-    def test_a_refused_pl2_write_leaves_no_partial_group(self):
+    def test_a_refused_pl2_write_skips_the_increases_and_leaves_no_partial_group(self):
         self.core.set(P1_KEY, 80, "test")  # PL1 first: PL1 never sits above PL2
         self.core.set(P2_KEY, 80, "test")  # PL2 must come down, and its write is refused
         self.cpu.refuse = {"write"}
@@ -780,6 +780,7 @@ class RefusedBudgetTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(self.rig.watts()[B_KEY], before[B_KEY])  # a refused decrease skips the increases of the tick
         self.assertIn("injected write refusal", self.journal())
+        self.assertEqual(sorted(self.core.claims), sorted(MANAGE))  # no partial group: every key stays claimed
 
     def test_a_persistent_budget_write_refusal_is_journaled_once_and_retried_each_tick(self):
         self.nv.refuse = {"write"}
@@ -806,6 +807,47 @@ class RefusedBudgetTests(unittest.TestCase):
         self.assertTrue(self.core._frozen)
         for key in self.core._frozen:
             self.assertIn(key, self.core.claims)  # a refused release keeps the claim
+
+
+class RefusedRouteTests(unittest.TestCase):
+    """A refused budget release on the routes that start one (the group leaves manage), and a key refused on both its
+    write and its release: one group release call per tick, and one journal row per run of each refusal."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="brr")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.rig = BudgetRig(self.tmp, b=70, a=70)
+        self.core = self.rig.core
+        self.core.tick()
+        self.nv = self.core.plugins["nvml-gpu"]
+
+    def rows(self, word):
+        with open(os.path.join(self.tmp, "journal.jsonl")) as handle:
+            return handle.read().count(word)
+
+    def ten_ticks(self):
+        per = []
+        for _ in range(10):
+            before = self.nv.refused
+            self.core.tick()
+            per.append(self.nv.refused - before)
+        return per
+
+    def test_a_group_leaving_manage_with_a_refused_release_tries_once_per_tick(self):
+        import json
+        self.rig.doc["manage"] = []
+        with open(self.rig.path, "w") as handle:
+            json.dump(self.rig.doc, handle)
+        self.nv.refuse = {"release"}
+        self.assertEqual(self.ten_ticks(), [1] * 10)
+        self.assertEqual(self.rows("injected release refusal"), 1)
+
+    def test_a_key_refused_on_both_write_and_release_journals_each_run_once(self):
+        self.core._held[B_KEY] = ("test", "release held: test")
+        self.nv.refuse = {"release", "write"}
+        self.rig.external(B_KEY, 95)  # off its split: the drive writes it every tick
+        self.assertEqual(self.ten_ticks(), [2] * 10)  # one write and one release a tick
+        self.assertEqual((self.rows("injected write refusal"), self.rows("injected release refusal")), (1, 1))
 
 
 class BudgetFuzzTests(unittest.TestCase):
