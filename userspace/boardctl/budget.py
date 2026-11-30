@@ -7,6 +7,9 @@ the GPU split (split_w) come from the config; when split_w is absent the GPU wat
 /etc/rtx-power-ada.conf, which stay the single source of truth for ultra-powerguard. A candidate that breaks a lowered limit is lowered
 from the split in force, never raised; when no split fits, the lowest the keys reach is driven and reported as
 infeasible (`status()` reads `infeasible`).
+The CPU gives first: when the budget falls, PL2 comes down to its floor (pl2_min_w, or its card minimum if higher) before B
+and A give up any watts. B and A are lowered only once PL2 is at that floor, B taking the rounded-up half of the excess.
+budget_w itself may not go under budget_min_w (config, default 180: Blackwell 60 + Ada 30 + CPU 90); the config refuses it.
 
 This guard has no off switch: no pref, config key or flag disables the rule while the group is managed. It is inactive
 only when the plugins are disabled, when `manage` lacks one of the four keys, when a missing input of a budget key hands
@@ -17,6 +20,7 @@ import os
 import re
 
 BUDGET_W = 285  # the default budget_w: the config value the guard reads
+BUDGET_MIN_W = 180  # the default budget_min_w: the floor budget_w may not go under (Blackwell 60 + Ada 30 + CPU 90)
 PL1_W = 90  # the default pl1_w
 PL2_MAX_W = 110  # the default pl2_max_w
 PL2_MIN_W = 90  # the default pl2_min_w

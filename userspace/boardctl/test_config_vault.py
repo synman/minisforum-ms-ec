@@ -127,6 +127,16 @@ class ConfigLimitTests(unittest.TestCase):
             with self.assertRaisesRegex(config_mod.ConfigError, key):
                 config_mod.check({key: 0})
 
+    def test_budget_w_under_the_floor_is_refused_naming_both_values(self):
+        with self.assertRaisesRegex(config_mod.ConfigError, "170.*180"):
+            config_mod.check({"budget_w": 170})
+        self.assertEqual(config_mod.check({"budget_w": 180})["budget_w"], 180)
+
+    def test_budget_min_w_lowers_the_floor_and_must_be_above_zero(self):
+        self.assertEqual(config_mod.check({"budget_min_w": 150, "budget_w": 160})["budget_w"], 160)
+        with self.assertRaisesRegex(config_mod.ConfigError, "budget_min_w"):
+            config_mod.check({"budget_min_w": 0})
+
     def test_pl1_w_must_be_above_zero(self):
         with self.assertRaises(config_mod.ConfigError):
             config_mod.check({"pl1_w": 0})
@@ -139,7 +149,7 @@ class ConfigLimitTests(unittest.TestCase):
 
     def test_defaults_are_the_stock_limits(self):
         cfg = config_mod.defaults()
-        self.assertEqual((cfg["budget_w"], cfg["pl2_min_w"], cfg["pl2_max_w"]), (285, 90, 110))
+        self.assertEqual((cfg["budget_w"], cfg["budget_min_w"], cfg["pl2_min_w"], cfg["pl2_max_w"]), (285, 180, 90, 110))
         self.assertEqual((cfg["tick_cap_s"], cfg["vault_check_s"], cfg["split_w"]), (5.0, 60, None))
 
 

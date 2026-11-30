@@ -216,6 +216,20 @@ class SplitTests(unittest.TestCase):
         split, _ = self.bud.refresh(BOUNDS, False, dict(LIM, budget_w=225), HI)  # excess 5 W: B gives 3 W, A gives 2 W
         self.assertEqual(split, {B_KEY: 67, A_KEY: 68, P1_KEY: 90, P2_KEY: 90})
 
+    def test_the_cpu_gives_first_then_the_gpus(self):
+        """Held at 70, 70, PL1 90, PL2 110: at 240 W only PL2 gives (down to 100 W); at 225 W PL2 reaches its 90 W floor
+        and B and A give the rest, B the rounded-up half."""
+        for budget_w, want in ((240, {B_KEY: 70, A_KEY: 70, P1_KEY: 90, P2_KEY: 100}),
+                               (225, {B_KEY: 67, A_KEY: 68, P1_KEY: 90, P2_KEY: 90})):
+            with self.subTest(budget_w=budget_w):
+                bud = Budget(self.tmp)
+                self.conf(70, 70)
+                bud.refresh(BOUNDS, False, LIM, HI)  # passed: 70, 70, PL1 90, PL2 110
+                put_conf(self.tmp, "rtx-power.conf", None)
+                put_conf(self.tmp, "rtx-power-ada.conf", None)
+                split, _ = bud.refresh(BOUNDS, False, dict(LIM, budget_w=budget_w), HI)
+                self.assertEqual(split, want)
+
     def test_lowering_keeps_pl2_at_its_card_minimum(self):
         self.conf(70, 70)
         self.bud.refresh(BOUNDS, False, LIM, HI)  # passed: 70, 70, PL1 90, PL2 110
@@ -310,7 +324,8 @@ def _enforcing(core):
 def _fuzz_one(tmp, rng):
     """One seed: random confs (some invalid), card maxes, a start with PL2 possibly under 90 W (so the claim pushes),
     overrides, write failures, faults, trips, config reloads, restarts and external writes that move a budget key
-    behind boardctl's back, sometimes past the budget, and limits changes (budget_w, PL2 and PL1 bounds). The budget
+    behind boardctl's back, sometimes past the budget, and limits changes (budget_w drawn from 150 to 320, refused whole
+    under budget_min_w, PL2 and PL1 bounds). The budget
     invariant is read after every hardware call by the fakes, against the config in force at that call, except during
     the one tick after an external write or a limits change, which is read at the tick's end. After every tick while
     the group is enforced, the split must fit the config in force.
@@ -330,13 +345,16 @@ def _fuzz_one(tmp, rng):
     base = rig.stats_total()
     problems, externals, limit_changes = [], 0, 0
     card_mins, infeasible_ticks, held_restarts, faulted_calls = 0, 0, 0, 0
+    prev_limits = False  # the previous step wrote a limits change, which a tick may apply one tick late
     for step in range(60):
         core = rig.core
         nv, cp = core.plugins["nvml-gpu"], core.plugins["cpu-power"]
         # a limits change that lets an earlier, withheld release finish is that release completing, not a new one (seed 38: all four keys held at 153 W, a raise to 174 W lets the Ada release finish)
         was_enforcing = _enforcing(core) and not core._held  # a release already held is retried, not begun here
+        was_held = bool(core._held)
         op = rng.random()
         switched = False  # a manage edit or plugin switch this step: the post-tick claim check does not judge it
+        limit_edit = None  # (config before the write, whether the drawn budget_w is refused, the drawn budget_w)
         # quiet: no set, trip, manage, enable or external write moves a key this step (conf, fault, restart, limit steps do)
         quiet = 0.12 <= op < 0.26 or 0.31 <= op < 0.38 or 0.43 <= op < 0.45 or op >= 0.50
         limits_only = False
@@ -369,6 +387,8 @@ def _fuzz_one(tmp, rng):
             switched = True
         elif op < 0.45:
             held_restarts += bool(core._held)
+            if rig.doc.get("budget_w", 285) < core.cfg["budget_min_w"]:  # a refused budget_w in the file would start on defaults
+                rig.write(**{k: core.cfg[k] for k in ("budget_w", "pl1_w", "pl2_min_w", "pl2_max_w")})
             rig.restart()
         elif op < 0.48 and _enforcing(core) and not nv.faults and not cp.faults:
             key = rng.choice(MANAGE)
@@ -381,9 +401,12 @@ def _fuzz_one(tmp, rng):
             externals += 1
             quiet = False
         elif op < 0.50:
-            limits = {"budget_w": rng.randint(100, 320), "pl2_max_w": rng.randint(90, 130), "pl1_w": rng.randint(40, 130)}
+            limits = {"budget_w": rng.randint(150, 320), "pl2_max_w": rng.randint(90, 130), "pl1_w": rng.randint(40, 130)}
             limits["pl2_min_w"] = rng.randint(60, limits["pl2_max_w"])
+            cfg_before = core.cfg
             rig.write(**limits)
+            # a budget_w under budget_min_w (default 180) is refused whole: the config in force must not change
+            limit_edit = (cfg_before, limits["budget_w"] < cfg_before["budget_min_w"], limits["budget_w"])
             rig.grace = True  # the tick that reads the new limits: per-call checks wait for its end
             limit_changes += 1
             limits_only = True
@@ -398,7 +421,6 @@ def _fuzz_one(tmp, rng):
             anchor = core.written[key][0] if key in core.written else plug.hw[aid]
             value = min(max(anchor + rng.choice([5, 20, 40, 60, 80]), act.min), act.max)  # up: the hardware sum leaves the written sum
             rig.external(key, value)
-            rig.grace = True
             externals += 1
             quiet = False
             if rng.random() < 0.5:
@@ -412,11 +434,20 @@ def _fuzz_one(tmp, rng):
         core = rig.core
         rig.grace = False
         post = rig.watts()
-        if was_enforcing and limits_only and not all(k in core.claims for k in MANAGE):
+        if was_enforcing and limits_only and not switched and not all(k in core.claims for k in MANAGE):
             problems.append(f"step {step} a limits change released the group: {sorted(core.claims)}")
+        if limit_edit is not None:
+            cfg_before, refused, drawn = limit_edit
+            if refused and core.cfg is not cfg_before:
+                problems.append(f"step {step} budget_w {drawn} under budget_min_w was applied")
+            if not refused and core.cfg["budget_w"] != drawn:
+                problems.append(f"step {step} budget_w {drawn} was not applied: {core.cfg['budget_w']}")
         # a group the config manages, whose plugins run clean and read, is claimed by the tick; a claim gate that refuses it
-        # is caught here, since the checks above only run while the group is enforcing
-        if (all(k in core.cfg["manage"] for k in MANAGE) and core.split and not switched and not nv.faults and not cp.faults
+        # is caught here, since the checks above only run while the group is enforcing. Not on the tick a held release
+        # finishes: its retry runs after the claim pass, so the group is claimed on the next tick, and the released keys
+        # sit at priors the budget in force was checked to hold (seed 125: budget_w 192 to 298, claimed again a tick later)
+        if (all(k in core.cfg["manage"] for k in MANAGE) and core.split and not switched and not prev_limits and not was_held
+                and not nv.faults and not cp.faults
                 and core.state.get("nvml-gpu") == "running" and core.state.get("cpu-power") == "running"
                 and all(core.readings.get(k) is not None for k in MANAGE)
                 and not core.tripped and not core._frozen and not core._held
@@ -434,7 +465,8 @@ def _fuzz_one(tmp, rng):
                     want = {k: core.overrides[k][0] if k in core.overrides else v for k, v in core.split.items()}
                     if post != want:  # an operator override in force is what its key drives, as the request
                         problems.append(f"step {step} infeasible hardware {post} is not the floor {want}")
-                    if quiet and any(post[k] > pre[k] for k in post):
+                    # the tick after a limits change may apply it (the reload is one tick late), so that tick is not quiet
+                    if quiet and not prev_limits and any(post[k] > pre[k] for k in post):
                         problems.append(f"step {step} a key rose during the infeasible lowering: {pre} -> {post}")
             else:
                 # narrowed, with the reason: while a plugin faults the group is frozen in place, and when the card minimums
@@ -445,6 +477,8 @@ def _fuzz_one(tmp, rng):
                 # a key whose plugin is faulted or off cannot be written by anyone, so a reading above its last write is not one this tick can take back
                 stuck_high = any(core.state.get(k.split("/", 1)[0]) != "running" and k in core.written
                                  and post[k] > core.written[k][0] for k in post)
+                # skip, traced seed 49: a card floor over budget_w (60+60+15 W on 133 W) with the split empty and a release held
+                # skip, open (traced seed 49, held group at 135 W over 133 W under an injected nvml release/claim fault): a held lowering is not driven
                 frozen_by_fault = bool(nv.faults or cp.faults or stuck_high)
                 if card_floor <= core.cfg["budget_w"] and not frozen_by_fault and not budget_mod.budget_ok(post, core.cfg["budget_w"]):
                     problems.append(f"step {step} hardware breaks the budget in force: {post}")
@@ -458,6 +492,7 @@ def _fuzz_one(tmp, rng):
         if rig.violations:
             problems.append(f"step {step} packet invariant broken: {rig.violations[0]}")
             break
+        prev_limits = limits_only
     total = rig.stats_total()
     post = {k: total[k] - base[k] for k in total}
     post["external"] = externals

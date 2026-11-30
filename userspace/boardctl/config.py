@@ -27,6 +27,7 @@ DEFAULTS = {
     "tick_cap_s": TICK_CAP_S,
     "vault_check_s": 60.0,  # the full vault check at most this often, between stat changes of the vault file
     "budget_w": budget_mod.BUDGET_W,
+    "budget_min_w": budget_mod.BUDGET_MIN_W,  # the floor budget_w may not go under
     "pl1_w": budget_mod.PL1_W,
     "pl2_min_w": budget_mod.PL2_MIN_W,
     "pl2_max_w": budget_mod.PL2_MAX_W,
@@ -68,6 +69,7 @@ CHECKS = {
     "tick_cap_s": lambda v: _is_num(v) and v > 0,
     "vault_check_s": lambda v: _is_num(v) and v > 0,
     "budget_w": lambda v: _is_num(v) and v > 0,
+    "budget_min_w": lambda v: _is_num(v) and v > 0,
     "pl1_w": lambda v: _is_num(v) and v > 0,
     "pl2_min_w": lambda v: _is_num(v) and v > 0,
     "pl2_max_w": lambda v: _is_num(v) and v > 0,
@@ -125,6 +127,8 @@ def check(raw):
                           "a budget key is put back within one tick")
     if cfg["pl2_min_w"] > cfg["pl2_max_w"]:
         raise ConfigError(f"pl2_min_w {cfg['pl2_min_w']} is above pl2_max_w {cfg['pl2_max_w']}")
+    if cfg["budget_w"] < cfg["budget_min_w"]:
+        raise ConfigError(f"budget_w {cfg['budget_w']} is under budget_min_w {cfg['budget_min_w']}")
     return cfg
 
 

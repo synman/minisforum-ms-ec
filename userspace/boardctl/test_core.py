@@ -1182,10 +1182,10 @@ class BudgetRig:
         watts = self.watts()
         total = watts[B] + watts[A] + watts[P2]
         raised = self._total is not None and total > self._total
-        # narrowed, with the reason: a key raised to its card minimum is forced by the card (R3). No call can keep it
-        # under the budget, so that raise is not the guard's failure; every other raise over the budget is.
-        forced = any(self._prev.get(k) is not None and watts[k] > self._prev[k] and watts[k] == self._card_min(k)
-                     for k in watts)
+        # narrowed, with the reason: while no split fits (infeasible), a key raised to its card minimum is forced by the card
+        # (R3) and no call can keep it under the budget. Elsewhere every raise over the budget is the guard's failure.
+        forced = self.core.budget.infeasible and any(
+            self._prev.get(k) is not None and watts[k] > self._prev[k] and watts[k] == self._card_min(k) for k in watts)
         self._total, self._prev = total, dict(watts)
         self.calls += 1
         if not self.grace and raised and not forced and not budget_mod.budget_ok(watts, self.core.cfg["budget_w"]):
@@ -1374,6 +1374,42 @@ class BudgetFindingTests(unittest.TestCase):
         rig.core.tick()
         self.assertEqual(sorted(rig.core.claims), sorted(MANAGE))  # R1: no budget check gates the claim
         self.assertEqual(rig.watts(), {B: 70, A: 70, P1: 90, P2: 110})
+        self.assertEqual(rig.violations, [])
+
+    def _pl2_held_rig(self, budget_w, claims, prior):
+        """PL2 held at its written 33 W while it reads 61 W, with PL1 free (unclaimed) at 61 W, B at 70 W and A at 60 W."""
+        nvml = dict(NVML_SPEC, hw={"blackwell_power_limit_w": 70, "ada_power_limit_w": 60})
+        cpu = dict(CPU_SPEC, hw={"pl1_w": 61, "pl2_w": 61})
+        rig = BudgetRig(self.tmp, nvml=nvml, cpu=cpu, b=70, a=60, budget_w=budget_w, refresh_s=0.0)
+        now = rig.core.clock()
+        rig.core.claims, rig.core.group_prior = claims, prior
+        for key, watts in prior.items():  # the plugin's own saved prior is what its release restores
+            rig.core.plugins[key.split("/", 1)[0]].saved[key.split("/", 1)[1]] = watts
+        rig.core.written = {P2: (33, now), A: (60, now)}
+        rig.core._since_read = {P2: 33}  # the write of 33 W is what was asked; the hardware holds the 61 W it reads
+        rig.core._held = {P2: ("release held", "held")}
+        return rig
+
+    def test_held_pl2_under_a_free_pl1_is_not_put_back_or_journaled(self):
+        rig = self._pl2_held_rig(285, {P2: "cpu-power"}, {P2: 110})
+        for _ in range(3):
+            rig.core._drive_all({B: 70, A: 60, P1: 61, P2: 61})
+        self.assertEqual(rig.watts()[P2], 61)
+        self.assertEqual([e for e in rig.events("write") if e["key"] == P2], [])
+
+    def test_a_raise_judged_later_in_the_tick_sees_held_pl2_at_its_reading(self):
+        rig = self._pl2_held_rig(235, {A: "nvml-gpu", P2: "cpu-power"}, {A: 120, P2: 110})
+        rig.check()  # the baseline total the release's first hardware call is judged against
+        rig.core._release(A, "test")  # P2 (110 W prior) is withheld first; A's 120 W is judged with P2 at 61 W, not 33 W
+        self.assertIn(A, rig.core._held)
+        self.assertEqual(rig.violations, [])
+
+    def test_after_a_pl1_release_raises_pl2_a_later_raise_sees_the_raised_pl2(self):
+        rig = self._pl2_held_rig(255, {P1: "cpu-power", P2: "cpu-power", A: "nvml-gpu"}, {P1: 100, P2: 130, A: 120})
+        rig.check()
+        rig.core._release(P1, "test")  # PL1's 100 W prior raises PL2 to 100 W; PL2 (130 W) and A (120 W) are then withheld
+        self.assertIn(P2, rig.core._held)
+        self.assertIn(A, rig.core._held)
         self.assertEqual(rig.violations, [])
 
     def test_own_write_whose_stat_cannot_be_read_is_no_stat_and_the_next_tick_checks_once(self):
@@ -1614,7 +1650,7 @@ class BudgetGroupTests(unittest.TestCase):
         core.written.pop(P1, None)
         core._since_read.pop(P1, None)
         core.claims.pop(P1)  # the other keys are judged, P1 is not released here
-        core.readings[B] = 70  # B is raised 70 -> 80 W: 80 + 80 + 110 = 270 W fits, so only the missing P1 withholds it
+        rig.external(B, 70)  # B is raised 70 -> 80 W: 80 + 80 + 110 = 270 W fits, so only the missing P1 withholds it
         core._since_read.pop(B, None)
         core.group_prior[B] = 80
         core._release(B, "test")
@@ -1652,6 +1688,7 @@ class BudgetGroupTests(unittest.TestCase):
         # claim at 285, lower to 150, restart, one tick: all four claimed, the hardware at the floor, never above its readings
         rig = BudgetRig(self.tmp)
         rig.core.tick()
+        rig.write(budget_min_w=100)  # the floor is lowered so that 150 W is a budget the config accepts
         self.lower_budget_w(rig, 150)
         floor = rig.watts()
         rig.restart()
@@ -1685,10 +1722,27 @@ class BudgetGroupTests(unittest.TestCase):
         self.assertEqual(rig.watts(), {B: 70, A: 70, P1: 90, P2: 110})
         self.assertEqual(rig.violations, [])
 
+    def test_budget_w_under_the_floor_is_refused_live_and_the_guard_keeps_enforcing(self):
+        rig = BudgetRig(self.tmp, b=70, a=70)
+        rig.core.tick()
+        before = rig.core.cfg
+        rig.write(budget_w=170)  # under budget_min_w 180: the edit is refused, the last good config stays
+        rig.core.tick()
+        rig.core.tick()
+        self.assertIs(rig.core.cfg, before)
+        self.assertEqual(len(rig.notes("budget_min_w")), 1)  # journaled once, not on every tick
+        self.assertEqual(rig.core.status()["budget"]["state"], "enforcing")
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        self.assertEqual(rig.watts(), {B: 70, A: 70, P1: 90, P2: 110})
+        self.lower_budget_w(rig, 240)  # a budget the floor allows is still enforced: the CPU gives 10 W, the GPUs nothing
+        self.assertEqual(rig.watts(), {B: 70, A: 70, P1: 90, P2: 100})
+        self.assertEqual(rig.violations, [])
+
     def test_budget_w_under_the_card_minimums_and_pl2_floor_is_infeasible_and_never_released(self):
         rig = BudgetRig(self.tmp, b=70, a=70)  # card minimums 60 + 60 and PL2 floor 90 need 210 W
         rig.core.tick()
         mark = len(rig.events("write"))
+        rig.write(budget_min_w=100)  # the floor is lowered so that 150 W is a budget the config accepts
         self.lower_budget_w(rig, 150)
         self.assertEqual(rig.core._budget_status()["state"], "infeasible")
         self.assertEqual(set(rig.core.claims), set(MANAGE))  # nothing released
@@ -1785,7 +1839,7 @@ class BudgetGroupTests(unittest.TestCase):
         rig.core.tick()
         self.assertEqual(set(rig.core.claims), set(MANAGE))
         rig.grace = True
-        rig.write(budget_w=130)  # the floor is 60 + 60 + PL2 15 = 135 W: over 130 W; B and A stay at their priors
+        rig.write(budget_w=130, budget_min_w=100)  # the floor is 60 + 60 + PL2 15 = 135 W: over 130 W; B and A stay at their priors
         rig.core.tick()
         rig.grace = False
         self.assertEqual(rig.core._budget_status()["state"], "infeasible")
@@ -2608,6 +2662,7 @@ class PacketBudgetCardMinTests(unittest.TestCase):
         rig.core.tick()
         self.assertEqual(rig.core.claims, {})
         self.assertEqual(rig.watts()[P1], 100)
+        self.assertEqual(rig.violations, [])  # the PL2 raise was judged with PL1's release, never 198 W mid-pass
         events = [e for e in json_lines(rig.core.cfg["journal"]) if e.get("event") == "release"]
         self.assertFalse([e for e in events if "held" in e.get("reason", "")])  # judged with PL2 raised: nothing withheld
         self.assertEqual([e["key"] for e in events if e["key"] in (P1, P2)], [P1, P2])  # PL1 goes first, PL2 follows

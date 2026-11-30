@@ -648,9 +648,11 @@ class Core:
             if key in GROUP and (self._frozen or self._held):
                 # a failed or withheld budget release moves nothing but the put-back of a key read above its last write
                 last = self.written.get(key)
-                if (self.state.get(name) == "running" and act is not None and last is not None
-                        and readings.get(key) is not None and readings[key] - last[0] > 1):
-                    wanted[key] = (last[0], "drift put-back")
+                if self.state.get(name) == "running" and act is not None and last is not None and readings.get(key) is not None:
+                    # never asked below what a free key whose below names this one forces: the larger of the written value and that key's reading
+                    target = max(last[0], self._free_partner_reading(key, readings) or 0)
+                    if readings[key] - target > 1:
+                        wanted[key] = (target, "drift put-back")
                 continue
             if self.state.get(name) != "running" or act is None:
                 continue  # released by _release_unrunnable
@@ -765,10 +767,12 @@ class Core:
         keys = [k for k in GROUP if k in self.claims]
         if reason == "safe handback":
             self._handed_back = True
-        # the judgement view: each key's hardware reading of this tick, else its written value. A key in neither is
-        # absent from the view, and a raise that needs it is withheld (fail closed).
-        judged = {k: v for k, v in self.readings.items() if v is not None and k in GROUP}
-        judged.update(self._since_read)  # a write or restore since the read is what the hardware holds now
+        # the judgement view: each key's hardware reading now, else its written value, and never below a value written or
+        # restored since that reading (a conservative view: a raise it wrongly withholds is retried next tick). A key in
+        # neither is absent from the view, and a raise that needs it is withheld (fail closed).
+        judged = {k: v for k, v in self._fresh_readings().items() if v is not None and k in GROUP}
+        for k, v in self._since_read.items():
+            judged[k] = max(judged[k], v) if k in judged else v
         view = {k: judged[k] if k in judged else self.written[k][0]
                 for k in GROUP if k in judged or k in self.written}
 
@@ -793,6 +797,35 @@ class Core:
             if not self._release_one(k, reason):
                 return
             view[k] = prior  # released: the key holds its prior from here on in this pass
+            if partner in view:  # a release that raised its below partner (PL1 over PL2) left that partner at least its prior
+                view[partner] = max(view[partner], prior)
+
+    def _fresh_readings(self):
+        """The budget keys' readings as the hardware holds them now. A write or an external change since the tick's read
+        is not in self.readings, so each budget plugin is read again before a release judges the budget. A key the tick
+        had no reading for stays absent (fail closed); a plugin that is faulted, or whose read fails, keeps its tick reading."""
+        readings = dict(self.readings)
+        for name in sorted({_split(k)[0] for k in GROUP}):
+            if self.state.get(name) == "faulted":
+                continue
+            values = self._run(name, lambda: self.plugins[name].read())
+            if values is _FAIL or not isinstance(values, dict):
+                continue
+            for aid, v in values.items():
+                key = f"{name}/{aid}"
+                if key in GROUP and _is_num(v) and readings.get(key) is not None:
+                    readings[key] = v
+        return readings
+
+    def _free_partner_reading(self, key, readings):
+        """The highest reading of an unclaimed budget key whose below names key: a free PL1 forces PL2 up to it."""
+        forced = []
+        for k in GROUP:
+            act = self._act(k)
+            if k not in self.claims and act is not None and act.below and f"{_split(k)[0]}/{act.below}" == key:
+                forced.append(readings.get(k))
+        forced = [v for v in forced if v is not None]
+        return max(forced) if forced else None
 
     def _release_one(self, key, reason):
         """Release one key; True when the plugin released it. A failed budget release keeps the claim and freezes."""
