@@ -516,9 +516,23 @@ class BoardctlTests(unittest.TestCase):
         self.assertEqual(core.holds, {"hold/hld": 60})
         self.assertEqual(core.plugins["hold"].hw["hld"], 60)
 
-    def test_hold_never_drives_below_the_floor(self):
-        core = hold_core(self.tmp, hw=10)  # the reading 10 is below the floor 15
-        self.assertEqual(core.plugins["hold"].hw["hld"], 15)
+    def test_hold_never_takes_a_reading_below_the_range(self):
+        core = hold_core(self.tmp, hw=10)  # below min 15: a setting boardctl may not hold at, so nothing is written
+        core.tick()
+        self.assertNotIn("hold/hld", core.claims)
+        self.assertEqual(core.plugins["hold"].hw["hld"], 10)
+
+    def test_removing_the_target_of_an_out_of_range_key_releases_it_unclamped(self):
+        core = hold_core(self.tmp, hw=200, targets={"hold/hld": 90})
+        self.assertEqual(core.plugins["hold"].hw["hld"], 90)
+        path = os.path.join(self.tmp, "config.json")
+        cfg = json.loads(open(path).read())
+        cfg["targets"] = {}
+        put(path, json.dumps(cfg, indent=1))
+        core.tick()
+        self.assertNotIn("hold/hld", core.claims)
+        self.assertNotEqual(core.plugins["hold"].hw["hld"], 125)  # never the clamped hold
+        self.assertNotEqual(core.plugins["hold"].hw["hld"], 15)   # never the floor
 
     def test_hold_never_takes_a_reading_above_the_range(self):
         core = hold_core(self.tmp, hw=200)  # above max 125: the operator's own setting, written by nobody

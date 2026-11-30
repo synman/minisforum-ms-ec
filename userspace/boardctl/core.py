@@ -515,10 +515,10 @@ class Core:
         held = None
         if act.untargeted == "hold":  # always kept, so a target removed later falls back to it, never to the floor
             held = readings.get(key)
-            if held is None:
-                return  # nothing to hold at: do not take the key
-            if held > act.max and key not in self.cfg["targets"] and key not in self.overrides:
-                return  # above the range is a setting boardctl may not write: leave it untaken until a target names it
+            if held is not None and not act.min <= held <= act.max:
+                held = None  # a reading outside the range is a setting boardctl may not hold at
+            if held is None and key not in self.cfg["targets"] and key not in self.overrides:
+                return  # nothing to hold at and nothing asked: boardctl writes nothing it was not asked for
         if not self._claim_one(name, aid):
             return
         self.claims[key] = name
@@ -568,6 +568,10 @@ class Core:
             floor = self.floors.get(key)
             if floor is None:
                 self._release(key, "no floor proven")
+                continue
+            if (act.untargeted == "hold" and key not in GROUP and key not in self.holds
+                    and key not in self.overrides and key not in self.cfg["targets"]):
+                self._release(key, "no target and no hold in range")  # never fall back to a clamped or floor write
                 continue
             unsafe = self._input_unsafe(key, readings) if key in GROUP else self._unsafe(key, readings)
             if unsafe:
