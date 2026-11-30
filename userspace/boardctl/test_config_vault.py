@@ -191,6 +191,13 @@ class ConfigCliTests(unittest.TestCase):
         self.assertIn("waits: taker/x 4.0 s, taker/x release 5.0 s", lines)
         self.assertFalse([line for line in cli_mod._render("status", dict(reply, waits={})) if line.startswith("waits")])
 
+    def test_status_prints_an_unsaved_line_only_when_keys_are_unsaved(self):
+        reply = {"plugins": {}, "tripped": False, "claims": {}, "unsaved": ["nvml-gpu/ada_power_limit_w"]}
+        self.assertIn("unsaved: nvml-gpu/ada_power_limit_w", cli_mod._render("status", reply))
+        self.assertFalse([line for line in cli_mod._render("status", dict(reply, unsaved=[])) if line.startswith("unsaved")])
+        self.assertFalse([line for line in cli_mod._render("status", {k: v for k, v in reply.items() if k != "unsaved"})
+                          if line.startswith("unsaved")])
+
     def test_edit_valid_text_is_written_back(self):
         code, _, _ = self.run_cli(["config", "edit"], runner=self.editor('{"tick_s": 0.3}'))
         self.assertEqual(code, 0)
@@ -479,7 +486,7 @@ class BadEntryDaemonUpTests(BadEntryFixMixin, unittest.TestCase):
         self.store.text = text  # the operator corrupts the entry while the daemon runs
         advance_vault_check(self.rig.core)
         self.rig.core.tick()
-        self.assertTrue(self.rig.core._entry_bad)
+        self.assertIn(self.rig.core._failure, ("check", "read"))
 
     def cli(self, argv, runner=None):
         out, err = io.StringIO(), io.StringIO()
@@ -490,7 +497,7 @@ class BadEntryDaemonUpTests(BadEntryFixMixin, unittest.TestCase):
     def fixed(self):
         super().fixed()
         self.assertEqual(self.rig.core.cfg["tick_s"], 0.3)  # the daemon took it
-        self.assertFalse(self.rig.core._entry_bad)  # and the not-saved state ended with the fix
+        self.assertIsNone(self.rig.core._failure)  # and the not-saved state ended with the fix
 
     def test_api_clear_on_a_bad_entry_replies_not_saved_and_writes_nothing(self):
         self.break_entry('{"tick_s": -1}')

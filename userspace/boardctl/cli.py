@@ -59,6 +59,9 @@ def _render(op, reply):
         waits = reply.get("waits")
         if waits:
             lines.append("waits: " + ", ".join(f"{key} {secs} s" for key, secs in sorted(waits.items())))
+        unsaved = reply.get("unsaved")
+        if unsaved:
+            lines.append("unsaved: " + ", ".join(unsaved))
         lines += [f"claimed: {key} by {owner}" for key, owner in sorted(reply["claims"].items())]
         for field in ("config_error", "journal_error"):
             if reply.get(field):

@@ -990,8 +990,12 @@ class BoardctlTests(unittest.TestCase):
                     core.set(rng.choice(KEYS), rng.randint(-5, 300), "fuzz")
                 except Refused:
                     pass
+                if bad_cfg is not None:  # rule 4: a set on a bad entry is the config in force; I5 judges reloads only
+                    bad_cfg = core.cfg
             elif roll < 0.5:
                 core.clear(rng.choice(KEYS), "fuzz")
+                if bad_cfg is not None:
+                    bad_cfg = core.cfg
             elif roll < 0.56:
                 try:
                     core.plugin_enable(rng.choice(["fan", "gpu", "ghost"]), rng.random() < 0.5, "fuzz")
@@ -1058,7 +1062,7 @@ class BoardctlTests(unittest.TestCase):
 
 
 BUDGET_BODY = '''
-from userspace.boardctl.plugin import OwnerActive
+from userspace.boardctl.plugin import OwnerActive, Refused
 
 
 class BudgetFake(Plugin):
@@ -1070,6 +1074,8 @@ class BudgetFake(Plugin):
         self.acts = {a[0]: Actuator(*a) for a in SPEC["acts"]}
         self.hw = dict(SPEC["hw"])
         self.faults = set()
+        self.refuse = set()  # test hook: "write" or "release" raises Refused (a readback mismatch), not a fault
+        self.refused = 0  # refused calls so far
         self.owned, self.saved, self.attempts = set(), {}, {}
         self.hot = False  # test hook: a trip reading on the package
         self.owner_active = False  # test hook: the owning service is up, so claim raises OwnerActive
@@ -1081,6 +1087,9 @@ class BudgetFake(Plugin):
         self.attempts[method] = self.attempts.get(method, 0) + 1
         if method in self.faults:
             raise RuntimeError("injected " + method + " fault")
+        if method in self.refuse:
+            self.refused += 1
+            raise Refused("injected " + method + " refusal")
 
     def actuators(self):
         return list(self.acts.values())
@@ -3041,7 +3050,7 @@ class BootFallbackTests(unittest.TestCase):
     def test_an_entry_that_is_not_json_is_refused_as_invalid_not_as_unread(self):
         class NotJson(FakeStore):
             def read(self):
-                raise config_mod.ConfigError("the entry is not JSON")
+                raise config_mod.ConfigError("the entry is not JSON") from ValueError("not JSON")  # as VaultStore.read raises it
         store = NotJson()
         store.edit({})  # the entry exists, so the signature reads it
         core = self.boot(store=store, text=None)
@@ -3140,12 +3149,12 @@ class BootFallbackTests(unittest.TestCase):
         advance_vault_check(core)
         core.tick()
         self.assertIsNotNone(core.config_error)
-        self.assertTrue(core._entry_bad)
+        self.assertIn(core._failure, ("check", "read"))  # the bad text is in force as a failed one
         store.doc, store.version = self.good_entry(), loaded[1]  # back to the same text: the same signature
         advance_vault_check(core)
         core.tick()
         self.assertIsNone(core.config_error)  # the failure of the other text is over
-        self.assertFalse(core._entry_bad)
+        self.assertIsNone(core._failure)
         self.assertEqual(core.cfg, cfg)  # nothing re-applied
         self.assertEqual(store.writes, [])
         core.set(B, 70, "test")  # and a set is saved again
@@ -3189,7 +3198,8 @@ class BootFallbackTests(unittest.TestCase):
                 core.plugin_enable("cpu-power", False, "test")
         self.assertEqual(len(reads), 1)  # read once; the same text is not read again on the due checks
         self.assertEqual(len(journal_rows(journal, "config")) - before_rows, 1)
-        self.assertEqual(core.cfg, cfg)
+        self.assertEqual(core.cfg["overrides"], {B: 70})  # rule 4: the set is the config in force, and nothing else moves
+        self.assertEqual({k: v for k, v in core.cfg.items() if k != "overrides"}, {k: v for k, v in cfg.items() if k != "overrides"})
         self.assertEqual(core.overrides[B], (70, "test"))
         self.assertEqual(core.state["cpu-power"], "off")
         self.assertEqual(store.writes, [])
@@ -3575,3 +3585,437 @@ class RefusedBackoffTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+def kept_rows(path):
+    """Journal rows that report a kept previous config (the failure rows of the state table)."""
+    if not os.path.exists(path):
+        return 0
+    with open(path) as handle:
+        return sum(1 for line in handle if "kept previous config" in line)
+
+
+class _Ctx:
+    """The attributes BootFallbackTests' helpers read, for a fuzz seed that is not a test case."""
+
+
+class EntryStateTests(unittest.TestCase):
+    """The entry-read state table (Core._reload): one test per transition, each through tick(), and the sequences it names."""
+
+    setUp = BootFallbackTests.setUp
+    boot = BootFallbackTests.boot
+    good_entry = BootFallbackTests.good_entry
+    assert_group_claimed = BootFallbackTests.assert_group_claimed
+
+    def bad_entry(self):
+        return dict(self.good_entry(), tick_s=-1)  # fails config.check: a Check-fail text
+
+    def store_core(self):
+        store = FakeStore()
+        store.edit(self.good_entry())
+        core = self.boot(store=store, text=None)
+        self.assert_group_claimed(core)
+        return store, core
+
+    def test_t1_a_read_fail_is_retried_at_each_due_check(self):
+        store, core = self.store_core()
+        real_read, failures = store.read, [1]
+
+        def flaky():
+            if failures[0]:
+                failures[0] -= 1
+                raise config_mod.ConfigError("the vault read is still blocked on its lock") from OSError("lock")
+            return real_read()
+
+        store.read = flaky
+        store.edit(dict(self.good_entry(), refresh_s=7.0))
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(core._failure, "read")
+        self.assertIn("blocked on its lock", core.config_error)
+        advance_vault_check(core)
+        core.tick()  # the next due check reads the entry again
+        self.assertIsNone(core._failure)
+        self.assertEqual(core.cfg["refresh_s"], 7.0)
+
+    def test_t1_a_check_fail_text_is_not_read_again_while_its_signature_holds(self):
+        store, core = self.store_core()
+        store.edit(self.bad_entry())
+        reads, real_read = [], store.read
+        store.read = lambda: (reads.append(1), real_read())[1]
+        for _ in range(4):
+            advance_vault_check(core)
+            core.tick()
+        self.assertEqual(core._failure, "check")
+        self.assertEqual(len(reads), 1)
+
+    def test_t2_a_return_to_the_loaded_text_is_a_good_load_and_drops_the_failure(self):
+        store, core = self.store_core()
+        loaded, cfg = store.signature(), copy.deepcopy(core.cfg)
+        store.edit(self.bad_entry())
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(core._failure, "check")
+        store.doc, store.version = self.good_entry(), loaded[1]
+        advance_vault_check(core)
+        core.tick()
+        self.assertIsNone(core._failure)
+        self.assertEqual(core.cfg, cfg)
+        self.assertEqual(store.writes, [])
+
+    def test_t3_a_good_load_makes_overrides_and_targets_the_entrys_and_empties_unsaved(self):
+        store, core = self.store_core()
+        store.edit(self.bad_entry())
+        advance_vault_check(core)
+        core.tick()
+        core.set(B, 70, "test")  # not saved: in memory only
+        self.assertEqual(core.unsaved, {B})
+        store.edit(dict(self.good_entry(), overrides={A: 65}))
+        advance_vault_check(core)
+        core.tick()
+        self.assertIsNone(core._failure)
+        self.assertEqual(core.unsaved, set())
+        self.assertNotIn(B, core.overrides)  # the entry's overrides, not the in-memory set
+        self.assertEqual(core.overrides[A][0], 65)
+
+    def test_t4_a_not_saved_change_is_the_config_in_force_through_tick_and_never_written(self):
+        store, core = self.store_core()
+        store.edit(self.bad_entry())
+        advance_vault_check(core)
+        core.tick()
+        writes = len(store.writes)
+        self.assertIn("not saved", core.set(B, 70, "test"))
+        self.assertEqual(len(store.writes), writes)  # no store write while the entry is check-failed
+        self.assertEqual(core.cfg["overrides"][B], 70)  # the change is the config in force
+        core.tick()
+        self.assertEqual(core.plugins["nvml-gpu"].hw["blackwell_power_limit_w"], 70)  # and it drives the hardware now
+        self.assertIn("not saved", core.clear(B, "test"))
+        self.assertNotIn(B, core.cfg["overrides"])
+        self.assertEqual(len(store.writes), writes)
+
+    def test_t5_status_reports_the_unsaved_keys_while_there_are_any(self):
+        store, core = self.store_core()
+        store.edit(self.bad_entry())
+        advance_vault_check(core)
+        core.tick()
+        core.set(B, 70, "test")
+        self.assertEqual(core.status()["unsaved"], [B])
+        store.edit(self.good_entry())
+        advance_vault_check(core)
+        core.tick()
+        self.assertNotIn("unsaved", core.status())
+
+    def test_t6_our_own_write_ends_the_failure_and_empties_unsaved(self):
+        store, core = self.store_core()
+        store.edit(self.bad_entry())
+        advance_vault_check(core)
+        core.tick()
+        core.set(B, 70, "test")
+        self.assertEqual(core.unsaved, {B})
+        store.doc, store.version = None, store.version + 1  # the entry is absent: a set writes the config in force plus the change
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(core._failure, "absent")
+        self.assertIsNone(core.set(B, 90, "test"))
+        self.assertEqual(len(store.writes), 1)
+        self.assertIsNone(core._failure)
+        self.assertEqual(core.unsaved, set())
+        self.assertIsNone(core.config_error)
+
+    def test_t7_kept_previous_config_is_journaled_once_per_distinct_error(self):
+        store, core = self.store_core()
+        before = kept_rows(self.journal)
+        store.edit(self.bad_entry())
+        for _ in range(3):
+            advance_vault_check(core)
+            core.tick()
+        self.assertEqual(kept_rows(self.journal) - before, 1)
+        store.edit(dict(self.good_entry(), budget_w=10))  # a different error: one more row
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(kept_rows(self.journal) - before, 2)
+        store.edit(self.bad_entry())
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(kept_rows(self.journal) - before, 3)
+        real_read = store.read
+
+        def blocked():
+            raise config_mod.ConfigError("the vault read is still blocked on its lock") from OSError("lock")
+
+        store.edit(dict(self.good_entry(), refresh_s=6.0))  # a new text, so the entry is read: and the read fails
+        store.read = blocked  # a read-fail retried at each due check: one row for its error, not one per retry
+        for _ in range(3):
+            advance_vault_check(core)
+            core.tick()
+        self.assertEqual(kept_rows(self.journal) - before, 4)
+        store.read = real_read
+
+    def test_sequence_loaded_absent_bad_absent_reports_absent_again(self):
+        store, core = self.store_core()
+        store.doc, store.version = None, store.version + 1
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(core._failure, "absent")
+        self.assertIn("is absent", core.config_error)
+        store.edit(self.bad_entry())
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(core._failure, "check")
+        before = kept_rows(self.journal)
+        store.doc, store.version = None, store.version + 1
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(core._failure, "absent")
+        self.assertEqual(core.config_error, f"the {config_mod.VAULT_ENTRY} vault entry is absent")
+        self.assertEqual(kept_rows(self.journal) - before, 1)  # absent again after the bad text: reported again
+
+    def test_a_real_config_path_that_is_a_directory_is_a_read_fail_retried_each_tick(self):
+        rig = BudgetRig(self.tmp, tick_s=0.05)
+        os.remove(rig.path)
+        os.mkdir(rig.path)
+        with mock.patch.object(config_mod, "load", wraps=config_mod.load) as load:
+            rig.core.tick()
+            rig.core.tick()
+        self.assertEqual(rig.core._failure, "read")
+        self.assertEqual(load.call_count, 2)  # read again at each tick, not pinned
+        os.rmdir(rig.path)
+        put(rig.path, json.dumps(rig.doc))
+        rig.core.tick()
+        self.assertIsNone(rig.core._failure)
+
+    def test_a_real_non_json_config_file_is_not_reread_while_its_stat_stays(self):
+        rig = BudgetRig(self.tmp, tick_s=0.05)
+        put(rig.path, "{not json")
+        rig.core.tick()
+        self.assertEqual(rig.core._failure, "check")
+        with mock.patch.object(config_mod, "load", wraps=config_mod.load) as load:
+            for _ in range(3):
+                rig.core.tick()
+        self.assertEqual(load.call_count, 0)  # the same stat: the text is not read again
+
+
+    def faulty_signature(self, store):
+        """Make the store's signature raise (Signature-fail) until the returned flag is cleared."""
+        real, flag = store.signature, [True]
+
+        def signature():
+            if flag[0]:
+                raise config_mod.ConfigError("the vault is unreadable (test)")
+            return real()
+
+        store.signature = signature
+        return flag
+
+    def test_a_runtime_plugin_switch_survives_a_signature_fail_and_recovery_to_the_same_text(self):
+        store, core = self.store_core()
+        core.plugin_enable("cpu-power", False, "test")
+        self.assertEqual(core.state["cpu-power"], "off")
+        flag = self.faulty_signature(store)
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(core._failure, "signature")
+        flag[0] = False
+        advance_vault_check(core)
+        core.tick()  # the same text again: a load of the config in force
+        self.assertIsNone(core._failure)
+        self.assertEqual(core.state["cpu-power"], "off")  # the runtime switch is not re-decided
+
+    def test_a_runtime_plugin_switch_survives_a_return_to_the_loaded_text_with_nothing_unsaved(self):
+        store, core = self.store_core()
+        loaded = store.signature()
+        core.plugin_enable("cpu-power", False, "test")
+        store.edit(self.bad_entry())
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(core._failure, "check")
+        store.doc, store.version = self.good_entry(), loaded[1]
+        advance_vault_check(core)
+        core.tick()
+        self.assertIsNone(core._failure)
+        self.assertEqual(core.state["cpu-power"], "off")
+
+    def test_a_return_to_the_loaded_text_drops_an_unsaved_change(self):
+        store, core = self.store_core()
+        loaded = store.signature()
+        store.edit(self.bad_entry())
+        advance_vault_check(core)
+        core.tick()
+        core.set(B, 70, "test")
+        self.assertEqual(core.unsaved, {B})
+        store.doc, store.version = self.good_entry(), loaded[1]
+        advance_vault_check(core)
+        core.tick()
+        self.assertIsNone(core._failure)
+        self.assertEqual(core.unsaved, set())
+        self.assertNotIn(B, core.cfg["overrides"])  # the change differed from the loaded config, so the load dropped it
+
+    def test_an_entry_deleted_while_changes_are_unsaved_keeps_them_and_the_next_saved_write_carries_them(self):
+        store, core = self.store_core()
+        store.edit(self.bad_entry())
+        advance_vault_check(core)
+        core.tick()
+        core.set(A, 65, "test")  # unsaved
+        store.doc, store.version = None, store.version + 1  # the entry is deleted
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(core._failure, "absent")
+        self.assertEqual(core.unsaved, {A})  # the change stays in force, and stays unsaved
+        self.assertEqual(core.cfg["overrides"][A], 65)
+        writes = len(store.writes)
+        self.assertIsNone(core.set(B, 70, "test"))
+        self.assertEqual(len(store.writes), writes + 1)
+        self.assertEqual(store.writes[-1]["overrides"], {A: 65, B: 70})  # the next saved write carries both
+        self.assertEqual(core.unsaved, set())
+
+
+class EntryStoreFuzz(FakeStore):
+    """A FakeStore whose next read or signature can fail. The fuzz arms a fault only for the tick that makes the check."""
+
+    def __init__(self):
+        super().__init__()
+        self.read_faults = self.sig_faults = 0
+
+    def signature(self):
+        if self.sig_faults:
+            self.sig_faults -= 1
+            raise config_mod.ConfigError("the vault signature failed (fuzz)")
+        return super().signature()
+
+    def read(self):
+        if self.read_faults:
+            self.read_faults -= 1
+            raise config_mod.ConfigError("the vault read failed (fuzz)") from OSError("fuzz")
+        return super().read()
+
+
+def _staged(doc, key, value):
+    """The document path a set or clear takes (Core._staged), mirrored here for the I3 reference."""
+    bucket = "overrides" if key in core_mod.GROUP else "targets"
+    table = dict(doc.get(bucket, {}))
+    if value is None:
+        table.pop(key, None)
+    else:
+        table[key] = value
+    return dict(doc, **{bucket: table})
+
+
+def _entry_fuzz_one(tmp, rng, steps):
+    """One seed of fuzz_entry: edits to good, check-fail and back-to-loaded texts, deletes, one-shot read faults, signature
+    faults, sets, clears and config_puts over a fake vault entry. After every step: I1 the store is written only by a saved
+    set, clear or config_put, and never by a set or clear in a check-fail or read-fail state; I2 after a good load the
+    overrides are the entry's and unsaved is empty; I3 in a not-saved state the config in force is config.check of the last
+    loaded text with every unsaved change applied in order; I4 config_error matches the state; I5 one kept-previous row per
+    distinct consecutive error. Returns (problems, counts of not-saved changes, returns to good, read-fails)."""
+    ctx = _Ctx()
+    ctx.tmp, ctx.journal = tmp, os.path.join(tmp, "journal.jsonl")
+    store = EntryStoreFuzz()
+    good = BootFallbackTests.good_entry(ctx)
+    store.edit(good)
+    core = BootFallbackTests.boot(ctx, store=store, text=None)
+    core.tick()
+    loaded_version = store.version
+    expected = copy.deepcopy(store.doc)  # I3: the last loaded text
+    loaded = copy.deepcopy(store.doc)
+    problems, counts = [], {"not_saved": 0, "returns": 0, "read_fails": 0}
+    keys = list(core_mod.GROUP)
+    for step in range(steps):
+        state, err = core._failure, core.config_error
+        writes, rows = len(store.writes), kept_rows(ctx.journal)
+        roll, op, key, value, ok = rng.random(), "tick", None, None, True
+        if roll < 0.30:
+            op = "tick"
+        elif roll < 0.40:
+            store.edit(dict(good, refresh_s=rng.choice([5.0, 6.0, 7.0])))
+            op = "edit good"
+        elif roll < 0.48:
+            store.edit(dict(good, tick_s=-1) if rng.random() < 0.5 else dict(good, budget_w=10))
+            op = "edit bad"
+        elif roll < 0.54:
+            store.doc, store.version = copy.deepcopy(loaded), loaded_version
+            op = "back"
+        elif roll < 0.58:
+            store.doc, store.version = None, store.version + 1
+            op = "delete"
+        elif roll < 0.62:
+            store.read_faults = 1
+            op = "read fail"
+        elif roll < 0.66:
+            store.sig_faults = rng.randint(1, 2)
+            op = "sig fail"
+        elif roll < 0.80:
+            op, key = "set", rng.choice(keys)
+            value = rng.randint(60, 100) if key in (B, A) else rng.randint(15, 110)
+            try:
+                core.set(key, value, "fuzz")
+            except Refused:
+                ok = False
+        elif roll < 0.88:
+            op, key = "clear", rng.choice(keys)
+            core.clear(key, "fuzz")
+        elif roll < 0.93:
+            op = "put"
+            try:
+                core.config_put(dict(good, refresh_s=rng.choice([5.0, 6.0])), store.signature(), "fuzz")
+            except (Refused, config_mod.ConfigError):
+                ok = False
+        if op in ("tick", "read fail", "sig fail"):
+            advance_vault_check(core)  # every tick's check is due: the store's text is the one a check reads
+            core.tick()
+            store.read_faults = store.sig_faults = 0
+        state_after, err_after = core._failure, core.config_error
+        if len(store.writes) - writes > 1 or (len(store.writes) > writes and op not in ("set", "clear", "put")):
+            problems.append(f"step {step} I1 a write by {op}")
+        if len(store.writes) > writes and op in ("set", "clear") and state in ("check", "read"):
+            problems.append(f"step {step} I1 {op} wrote the entry while {state}")
+        checked = op in ("tick", "read fail", "sig fail") or (op in ("set", "clear", "put") and len(store.writes) > writes)
+        if state_after is None and store.doc is not None and checked:  # the store text is a loaded one only after a check or write
+            if not core.unsaved and {k: v[0] for k, v in core.overrides.items() if k in core_mod.GROUP} != \
+                    {k: v for k, v in dict(store.doc.get("overrides", {})).items() if k in core_mod.GROUP}:
+                problems.append(f"step {step} I2 overrides are not the entry's after a good load")
+            if core.unsaved:
+                problems.append(f"step {step} I2 unsaved {sorted(core.unsaved)} after a good load")
+            expected = copy.deepcopy(store.doc)
+            loaded = copy.deepcopy(store.doc)
+            loaded_version = store.version
+        elif state_after in ("check", "read") and op in ("set", "clear") and state in ("check", "read") and ok:
+            expected = _staged(expected, key, value)
+            counts["not_saved"] += 1
+        if state_after in ("check", "read"):
+            if config_mod.check(expected) != core.cfg:
+                problems.append(f"step {step} I3 config in force is not the loaded text with the unsaved changes")
+        if state_after is None:
+            if err_after is not None:
+                problems.append(f"step {step} I4 config_error {err_after!r} in the good state")
+        elif state_after == "absent":
+            if not err_after or "absent" not in err_after:
+                problems.append(f"step {step} I4 absent without its error")
+        elif err_after is None:
+            problems.append(f"step {step} I4 {state_after} without an error")
+        if state in (None, "check", "read", "signature", "absent") and state_after is None and state is not None:
+            counts["returns"] += 1
+        if op == "read fail" and state_after == "read":
+            counts["read_fails"] += 1
+        if kept_rows(ctx.journal) - rows != (1 if err_after is not None and err_after != err else 0):
+            problems.append(f"step {step} I5 kept-previous rows {kept_rows(ctx.journal) - rows} for {err!r} -> {err_after!r}")
+    return problems, counts
+
+
+class EntryFuzzTests(unittest.TestCase):
+    def test_fuzz_entry(self):
+        seeds, steps, failing = 300, 60, []
+        totals = {"not_saved": 0, "returns": 0, "read_fails": 0}
+        for seed in range(seeds):
+            tmp = tempfile.mkdtemp(prefix="boardctl-entry-")
+            try:
+                problems, counts = _entry_fuzz_one(tmp, random.Random(seed), steps)
+            finally:
+                shutil.rmtree(tmp, True)
+            for k in totals:
+                totals[k] += counts[k]
+            if problems:
+                failing.append((seed, problems[:2]))
+        print(f"fuzz_entry: {seeds} seeds, {steps} steps, {totals['not_saved']} not-saved, {totals['returns']} returns, "
+              f"{totals['read_fails']} read-fails, {len(failing)} failing seeds")
+        self.assertEqual(failing, [], f"first failure: {failing[:1]}")

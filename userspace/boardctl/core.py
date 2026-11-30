@@ -94,9 +94,9 @@ class Core:
         self._wait = {}  # slot (a key for its write, (key, "release") for its release) -> (target, waits in a row, retry time)
         self._last_read = {}  # budget key -> its last reading, for a key whose plugin is off and cannot be read now
         self._store_read = False  # store mode: the entry's text has been read once in this run (a signature succeeded)
-        self._entry_bad = False  # store mode: the last read or check of the entry failed, so a set or clear is not saved
-        self._check_failed = False  # the last signature, read or check failed: cleared when the text in force is back
+        self._failure = None  # the state after a check: None (good), "check", "read", "signature" or "absent" (see _reload)
         self._bad_sig = _UNSET  # the signature of a text that failed its check: not read again until it moves
+        self.unsaved = set()  # keys set or cleared while the entry is check-failed or read-failed: in memory only
         self._held_infeasible = None  # a held group's overrun the claimed keys cannot lower away: the reason, else None
         self._vault_stat = None  # store mode: the vault data file's stat at the last full check
         self._vault_checked = None  # store mode: the clock time of the last full check of the entry
@@ -280,6 +280,37 @@ class Core:
     # ----- config -----------------------------------------------------------
 
     def _reload(self):
+        """The entry-read state machine, one table for store mode and file mode. "Loaded" means the text whose config is in
+        force (self.sig). A check runs when the entry or file is due, as before.
+
+        State after a check:
+        | State | How it is reached | config_error | set / clear |
+        |---|---|---|---|
+        | Good | signature ok, read ok, config.check ok: the config is applied | None | saved, as now |
+        | Check-fail | text read, config.check (or JSON) fails | the error | not saved: in memory only |
+        | Read-fail | signature ok, store.read raises (or, file mode, config.load raises with an OSError cause) | the error | not saved: in memory only |
+        | Signature-fail | store.signature raises (vault unreadable) | the error | refused while the entry has never been read in this run (as now); after a good read, a persisted set or clear is tried and refused if the write fails, as now |
+        | Absent | no entry (store) after a config was applied | "the entry is absent" | saved: writes the config in force plus the change (operator poll 1796069449111, as now). Changes unsaved when the entry was deleted stay in force and unsaved; the next saved set or clear writes them with its own change, and unsaved empties |
+
+        Transitions (each a rule; each tested):
+        1. A text that failed its check is not read again while its signature (or file stat) stays the same; a read-fail is
+           retried at the next due check (the next tick in file mode).
+        2. Any check that reaches Good, Absent, or the loaded text again is a load of what is there now: re-read it, and
+           re-apply it only when it differs from the config in force (an unsaved change makes it differ), so a load of the
+           config in force changes no runtime state: a plugin switch, an error or a wait survives it. Journal nothing new
+           when the config is unchanged, and set config_error from that load. Absent after a failure reports "absent" again.
+        3. A good load (and config_put, and our own _commit) makes the in-memory state exactly the entry's: every override,
+           every target, and the unsaved set below.
+        4. Not saved (Check-fail, Read-fail): a set or clear goes through the same document path a saved one does: build the
+           document with the change from the config in force, run config.check on it (a value a saved set would refuse is
+           refused the same way), make it the config in force (doc and cfg, targets and overrides alike), write nothing to the
+           store, and add the key to an unsaved set. The reply, journal and CLI carry the not-saved reason as now. So a clear
+           of a non-budget key held in targets stops driving it at once, through tick().
+        5. status carries unsaved (sorted keys) while it is non-empty, and cli status prints an unsaved: line, as it prints
+           waits:.
+        6. Our own write (_commit, config_put) is a good load of the written text: it ends any failure and empties unsaved.
+        7. The journal row "kept previous config" is written once per distinct error, in both modes.
+        """
         if self.store is not None:
             return self._reload_vault()
         try:
@@ -287,43 +318,53 @@ class Core:
             sig = (st.st_mtime_ns, st.st_size, st.st_ino)
         except OSError:
             sig = None
-        if sig == self.sig:
-            if self._check_failed:  # the file is back at the stat in force: the failure of the other file is over
-                self._clear_failure()
+        if sig == self.sig and self._failure is None:  # the loaded text, nothing failed: nothing to load
             return
-        if sig == self._bad_sig:  # the file that failed its check is unchanged: not loaded again, the failure stands
+        if sig == self._bad_sig:  # rule 1: the text that failed its check is unchanged, not read again
             return
-        startup = self.sig is _UNSET
-        if startup and sig is None:  # no config file at boot is a failed first read too: the boot fallback
+        if self.sig is _UNSET and sig is None:  # no config file at boot is a failed first read too: the boot fallback
             self.sig = sig
             self._boot_fallback()
             return
         try:
             new = config.load(self.config_path)
         except config.ConfigError as exc:
-            self._boot_fallback()
-            if self.config_error != str(exc):  # journaled once per change, not on every retry
-                self._journal("config", reason=f"kept previous config: {exc}", source="reload")
-            self.config_error = str(exc)
-            self._check_failed = True
-            # a read that failed (an OSError under load) is tried again at the next tick; a file that was read and fails
-            # its check is not read again until its stat moves
-            self._bad_sig = _UNSET if isinstance(exc.__cause__, OSError) else sig
+            if isinstance(exc.__cause__, OSError):  # read-fail: retried at the next tick
+                self._fail("read", exc, _UNSET, "reload")
+            else:  # check-fail: a file that was read and fails its check is not read again until its stat moves
+                self._fail("check", exc, sig, "reload")
             return
-        self.sig = sig
-        self._check_failed, self._bad_sig = False, _UNSET
-        self._apply(new)
+        self._good(sig, new, copy.deepcopy(new))
 
-    def _clear_failure(self):
-        """A failed signature, read or check is over once the text in force is back (its signature equals the loaded one):
-        the failure state is dropped and nothing is re-applied. An absent entry is not a failure and is not cleared here."""
-        self._check_failed, self._bad_sig, self._entry_bad = False, _UNSET, False
-        self.config_error = None
+    def _fail(self, kind, exc, bad_sig, source):
+        """A failed check or read (states Check-fail and Read-fail, or Signature-fail): the config in force is kept (the
+        boot fallback until one is applied), and the failure is journaled once per distinct error (rule 7)."""
+        self._boot_fallback()
+        if self.config_error != str(exc):
+            self._journal("config", reason=f"kept previous config: {exc}", source=source)
+        self.config_error = str(exc)
+        self._failure, self._bad_sig = kind, bad_sig
+
+    def _good(self, sig, cfg, doc):
+        """A good load (rule 3): the text is the config in force, and the in-memory overrides, targets and unsaved set are
+        the entry's own. doc is the entry as stored (store mode) or the checked config (file mode). A file's overrides are
+        not adopted (a file holds no operator overrides); a key set or cleared while the file was bad drops its override."""
+        self.sig, self.doc = sig, doc
+        self._failure, self._bad_sig, self.config_error = None, _UNSET, None
+        differs = cfg != self.cfg  # a load of the config in force changes no runtime state (plugin switches, errors, waits)
+        stale, self.unsaved = self.unsaved, set()
+        if differs or not self._applied:
+            self._apply(cfg)
+        if self.store is not None:
+            self._adopt_overrides(cfg)
+        else:
+            for key in stale:
+                self.overrides.pop(key, None)
 
     def _reload_vault(self):
         """Store mode: the config is the vault entry. The entry is decrypted (signature) only when the vault data file's
         stat moved, or vault_check_s passed since the last full check, or the store names no data file. A change is
-        read and checked; an invalid entry keeps the last good config and is reported."""
+        read and checked, and the state table on _reload says what each outcome is."""
         now = self.clock()
         path = self.store.data_path()
         if path is not None:
@@ -348,58 +389,42 @@ class Core:
             return
         try:
             sig = self.store.signature()
-        except config.ConfigError as exc:  # an unreadable vault is not a bad entry: nothing is known about the entry
-            self._boot_fallback()
-            if self.config_error != str(exc):  # journaled once per change, not every tick
-                self._journal("config", reason=f"kept previous config: {exc}", source="vault")
-            self.config_error = str(exc)
-            self._check_failed, self._bad_sig = True, _UNSET
+        except config.ConfigError as exc:  # Signature-fail: an unreadable vault is not a bad entry, nothing is known of it
+            self._fail("signature", exc, _UNSET, "vault")
             return
         self._store_read = True  # the signature is a digest of the entry's text: the vault is readable from here on
         self._vault_checked = now
         if path is not None:
             self._vault_stat = stat_sig  # recorded only once the entry was checked, so a failed check retries
-        if sig == self.sig:  # the text in force: a failure of another text is over, and nothing is re-applied
-            if self._check_failed:
-                self._clear_failure()
+        if sig == self.sig and self._failure is None:  # the loaded text, nothing failed: nothing to load
             return
-        if sig == self._bad_sig:  # the text that failed its check is unchanged: not read again, the failure stands
+        if sig == self._bad_sig:  # rule 1: the text that failed its check is unchanged, not read again
             return
-        self._entry_bad = False
         try:
             doc = self.store.read()
-        except config.ConfigError as exc:  # a read that failed (a lock wait) is no verdict on the entry: tried again at
-            self._entry_bad = True         # the next due check, never pinned as the bad text
-            self._boot_fallback()
-            if self.config_error != str(exc):  # journaled once per change, not on every retry
-                self._journal("config", reason=f"kept previous config: {exc}", source="vault")
-            self.config_error = str(exc)
-            self._check_failed, self._bad_sig = True, _UNSET
+        except config.ConfigError as exc:
+            if isinstance(exc.__cause__, ValueError):  # Check-fail: the entry text is not JSON, so it is not read again
+                self._fail("check", exc, sig, "vault")
+            else:  # Read-fail: a lock wait is no verdict on the entry; retried at the next due check
+                self._fail("read", exc, _UNSET, "vault")
             return
-        try:
-            new = None if doc is None else config.check(doc)
-        except config.ConfigError as exc:  # the text read fails its check: not read again until the signature moves
-            self._entry_bad = True
-            self._boot_fallback()
-            if self.config_error != str(exc):  # journaled once per change, not on every retry
-                self._journal("config", reason=f"kept previous config: {exc}", source="vault")
-            self.config_error = str(exc)
-            self._check_failed, self._bad_sig = True, sig
-            return
-        self.sig = sig
-        self._check_failed, self._bad_sig = False, _UNSET
-        if new is None:  # no entry: the boot fallback at boot; once a config is applied, it stays in force (a missing
-            if not self._applied:  # entry never turns the budget guard off), and the absence is reported
+        if doc is None:  # Absent: a config applied stays in force, and the absence is reported
+            self.sig, self._failure, self._bad_sig = sig, None, _UNSET
+            if not self._applied:
                 self._boot_fallback()
                 return
             reason = f"the {config.VAULT_ENTRY} vault entry is absent"
             if self.config_error != reason:
                 self._journal("config", reason=f"kept previous config: {reason}", source="vault")
             self.config_error = reason
+            self._failure = "absent"
             return
-        self.doc = {} if doc is None else doc
-        self._apply(new)
-        self._adopt_overrides(new)
+        try:
+            new = config.check(doc)
+        except config.ConfigError as exc:  # Check-fail: the text read fails its check, not read again until the signature moves
+            self._fail("check", exc, sig, "vault")
+            return
+        self._good(sig, new, doc)
 
     def _adopt_overrides(self, cfg):
         """In store mode a good load makes the in-memory overrides exactly what the entry holds, for every key: a budget
@@ -436,33 +461,53 @@ class Core:
         self._journal("config", reason=f"imported {path} into the {config.VAULT_ENTRY} vault entry; {note}",
                       source="import")
 
+    def _staged(self, key, value):
+        """The entry document with one change: a budget key in overrides, any other in targets; value None clears it."""
+        bucket = "overrides" if key in GROUP else "targets"
+        table = dict(self.doc.get(bucket, {}))
+        if value is None:
+            table.pop(key, None)
+        else:
+            table[key] = value
+        return dict(self.doc, **{bucket: table})
+
     def _persist(self, key, value, source):
-        """Store an accepted set (value) or a clear (None) in the vault entry: a budget key in overrides, any other in
-        targets. Memory keeps the new config only once the entry was written. Returns None when the change is stored, or
-        the reason it is not: while the entry is invalid it is never written over, so the change is in memory only."""
-        if self.store is None:
-            return None
-        if not self._store_read:
+        """Store an accepted set (value) or a clear (None) in the vault entry. In a check-fail or read-fail state the change
+        is not saved: it is made the config in force in memory only (state table on _reload). Returns None when the change
+        is stored (or nothing is stored in file mode), else the reason it is not."""
+        if self.store is not None and not self._store_read:
             raise self._refuse(f"the {config.VAULT_ENTRY} vault entry has not been read yet (the vault is unreadable): "
                                "nothing is written over it", source, key=key)
-        if self._entry_bad:
-            return (f"not saved: the {config.VAULT_ENTRY} vault entry is invalid ({self.config_error}); "
-                    "in memory only until a good entry loads")
+        if self._failure in ("check", "read"):
+            return self._unsaved_change(key, value, source)
+        if self.store is None:
+            return None
         bucket = "overrides" if key in GROUP else "targets"
         table = dict(self.doc.get(bucket, {}))
         if value is None and key not in table:
             return None
-        if value is None:
-            table.pop(key)
-        else:
-            table[key] = value
-        doc = dict(self.doc, **{bucket: table})
+        doc = self._staged(key, value)
         self._commit(doc, key=key)
         if value is None:
             self._journal("clear", key=key, reason=f"removed from {bucket} in the vault entry", source="vault")
         else:
             self._journal("set", key=key, new=value, reason=f"stored in {bucket} of the vault entry", source="vault")
         return None
+
+    def _unsaved_change(self, key, value, source):
+        """Not saved (rule 4): the change goes through the document path a saved one takes, is checked, becomes the config in
+        force, and is written nowhere. The key joins unsaved until a good load or write ends that."""
+        doc = self._staged(key, value)
+        try:
+            cfg = config.check(doc)
+        except config.ConfigError as exc:
+            raise self._refuse(f"{key} refused: {exc}", source, key=key)
+        error, state = self.config_error, self._failure
+        self.doc, self.cfg, self._reloaded = doc, cfg, True  # the change alone: plugin states and claims are not re-decided
+        self.unsaved.add(key)
+        where = f"the {config.VAULT_ENTRY} vault entry" if self.store is not None else self.config_path
+        word = "unreadable" if state == "read" else "invalid"
+        return f"not saved: {where} is {word} ({error}); in memory only until a good entry loads"
 
     def _commit(self, doc, **where):
         """Check a whole entry document and write it. The config is taken only once the store wrote it: a refused
@@ -473,7 +518,8 @@ class Core:
         except Exception as exc:
             raise self._refuse(f"not stored in the {config.VAULT_ENTRY} vault entry: {exc}", "vault", **where)
         self.doc, self.cfg, self.sig = doc, cfg, self.store.signature()
-        self._entry_bad = False  # a stored entry is a good one: the refusal ends with the fix
+        self._failure, self._bad_sig, self.config_error = None, _UNSET, None  # our own write is a good load (rule 6)
+        self.unsaved = set()
         self._store_read = True  # the signature was just read and the entry written: the vault is readable
         self._vault_checked, self._vault_stat = self.clock(), self._own_stat()  # our own write is not a re-read
         return cfg
@@ -555,7 +601,8 @@ class Core:
             self._adopt_overrides(cfg)  # and what the budget enforces, as a good load does
         self._journal("config", reason=f"boot: started from the {source}", source="boot")
 
-    def _apply(self, new, persist=True):
+    def _apply(self, new, persist=True, journal=True):
+        changed = new != self.cfg  # a good load equal to the config in force journals nothing new
         self.cfg = new
         self._applied = True
         self.config_error = None
@@ -580,7 +627,8 @@ class Core:
                 self._clear_waits(name=name)  # a plugin that is off holds no wait
         if self._group_on() and set(GROUP) & set(new["targets"]):
             self._journal("config", reason="budget targets ignored: the budget split is the request", source="reload")
-        self._journal("config", reason="applied", source="reload")
+        if changed and journal:
+            self._journal("config", reason="applied", source="reload")
         if persist:
             self._save_last_good(new)
 
@@ -884,7 +932,8 @@ class Core:
             if key in GROUP and budget_failed:
                 self._journal("skip", key=key, new=target, reason="a budget decrease failed this tick", source=source)
                 continue
-            self._write(key, target, source)  # ordinary drive: may wait, except a trip's safe fallback
+            if not self._write(key, target, source) and key in GROUP:  # a failed or refused budget write skips the rest
+                budget_failed = True
 
     def _held_lowering(self, readings):
         """A held group (not frozen) whose hardware breaks the budget in force: the keys still claimed on running plugins
@@ -982,7 +1031,10 @@ class Core:
             return False  # still backing off: the device is not written again yet
         res = self._run_wait(name, lambda: self.plugins[name].write(aid, value), f"wait {key}")
         if res is _WAIT:  # retried once the backoff has passed (a budget key is retried next tick: its put-back never waits)
-            if key not in GROUP and not urgent:
+            if key in GROUP:  # a refused budget write is a failed one, journaled as a faulted write is
+                self._journal("write", key=key, old=old, new=value, source=source,
+                              reason=f"failed: refused: {self._notes.get(f'wait {key}')}")
+            elif not urgent:
                 self._wait_more(key, value, wait)
             return False
         self._wait.pop(key, None)  # a write that landed or faulted ends the run of waits
@@ -1075,7 +1127,12 @@ class Core:
             return False  # a refused release backs off like a refused write; a budget key's is retried every tick
         res = self._run_wait(name, lambda: self.plugins[name].release(aid), f"wait {key}")
         if res is _WAIT:  # the claim stays; retried once the backoff has passed
-            if key not in GROUP and not force:  # a forced release (safe handback, shutdown, reload) starts no wait
+            if key in GROUP:  # a refused budget release is a failed one: the group freezes until that key releases
+                self._frozen.add(key)
+                self._journal("release", key=key, old=old, source="core",
+                              reason=f"{reason}; release refused: {self._notes.get(f'wait {key}')}")
+                return False
+            if not force:  # a forced release (safe handback, shutdown, reload) starts no wait
                 self._wait_more(slot, None, wait)
             return False
         self._wait.pop(slot, None)
@@ -1175,9 +1232,12 @@ class Core:
             plugins = {n: {"state": "skipped", "error": e} for n, e in self.skipped.items()}
             plugins.update({n: {"state": s, "error": self.errors.get(n), "retry_in_s": self._retry_in(n, s)}
                             for n, s in self.state.items()})
-            return {"plugins": plugins, "tripped": self.tripped, "claims": dict(self.claims),
-                    "config_error": self.config_error, "journal_error": self.journal_error,
-                    "budget": self._budget_status(), "untaken": dict(self._untaken), "waits": self._waits()}
+            out = {"plugins": plugins, "tripped": self.tripped, "claims": dict(self.claims),
+                   "config_error": self.config_error, "journal_error": self.journal_error,
+                   "budget": self._budget_status(), "untaken": dict(self._untaken), "waits": self._waits()}
+            if self.unsaved:  # rule 5: the keys in memory only while the entry is bad
+                out["unsaved"] = sorted(self.unsaved)
+            return out
 
     def _waits(self):
         """Key (a release's with ' release') -> seconds until the next try of a write or release that was refused."""
