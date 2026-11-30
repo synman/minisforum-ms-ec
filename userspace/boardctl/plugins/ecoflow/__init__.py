@@ -267,6 +267,15 @@ class EcoFlowPlugin(Plugin):
             for key, _ in plan or []:
                 self._failed.pop(key, None)
 
+    def _voided(self, token):
+        """A release's send is void once its aid has been claimed again: the generation moved past the send's."""
+        return token.origin is not None and self._release_gen.get(token.origin[0], 0) != token.origin[1]
+
+    def _track(self, drained):
+        """Appends a drain event under the lock, first dropping the events already set: they wait for nothing."""
+        self._drains = [e for e in self._drains if not e.is_set()]
+        self._drains.append(drained)
+
     def prior(self, aid):
         return self._saved.get(aid)
 
@@ -301,7 +310,7 @@ class EcoFlowPlugin(Plugin):
         keys = [k for k, _ in plan]
         drained = threading.Event()
         with self._lock:
-            self._drains.append(drained)
+            self._track(drained)
             gen = self._release_gen.get(aid, 0)
         self._queue(plan, dev, done=(aid, plan, drained, gen), origin=(aid, gen))  # queued: returns at once; stop() waits for the drain
         with self._lock:
@@ -347,7 +356,7 @@ class EcoFlowPlugin(Plugin):
             gen = gens[aid]
             drained = threading.Event()
             with self._lock:
-                self._drains.append(drained)
+                self._track(drained)
                 for key, _ in plan:
                     self._failed.pop(key, None)
             for key, target in plan:
@@ -396,7 +405,7 @@ class EcoFlowPlugin(Plugin):
             drained.set()
             return
         _, key, target, token = item
-        if token.origin is not None and self._release_gen.get(token.origin[0], 0) != token.origin[1]:
+        if self._voided(token):
             with self._lock:  # a claim since the release voids its send: the intent it set is withdrawn
                 if self._latest.get(key) is token:
                     self._intent.pop(key, None)
@@ -412,12 +421,13 @@ class EcoFlowPlugin(Plugin):
             with self._lock:
                 if self._latest.get(key) is token:
                     self._intent.pop(key, None)
-                    self._failed[key] = (target, str(exc))
+                    if not self._voided(token):  # a claim during the send: its failure is not the release's to keep
+                        self._failed[key] = (target, str(exc))
             return
         with self._lock:
             if self._latest.get(key) is token:
                 self._intent.pop(key, None)
-                if self._dev is not None:
+                if self._dev is not None and not self._voided(token):
                     self._dev[key] = target
 
     def _finish(self, aid, plan):

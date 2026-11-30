@@ -987,7 +987,7 @@ class EcoFlowTests(unittest.TestCase):
         plugin.claim(MAX)  # voids that release's send and its done
         plugin.write(MAX, 95)  # the newer request
         gate.set()
-        plugin.stop()  # waits for the release's done item to reach the send loop
+        self.stop_threads(plugin)  # joins the send loop: the release's done item has been reached
         self.assertEqual([c["value"] for c in self.sets(MAX)], [90, 95])  # the release's 100 is never sent
         self.assertEqual(self.fake.value(MAX), 95)
         self.assertEqual(self.load_saved(), {MAX: 100})
@@ -1003,9 +1003,100 @@ class EcoFlowTests(unittest.TestCase):
         plugin.release(MAX)
         plugin.claim(MAX)
         gate.set()
-        plugin.stop()
+        self.stop_threads(plugin)
         self.assertEqual([c["value"] for c in self.sets(MAX)], [90])
         self.assertEqual(self.fake.value(MAX), 90)
+        self.assertEqual(self.load_saved(), {MAX: 100})
+        self.assertIn(MAX, plugin._claimed)
+
+    def test_a_voided_send_in_flight_that_fails_records_no_failure(self):
+        """A release's send is inside the device when a claim lands; the send then fails. Its failure is void: nothing
+        is stored in _failed, so the next write sends its own value instead of requeueing the old prior."""
+        plugin, gate = self.gated_plugin()
+        gate.set()
+        plugin.claim(MAX)
+        plugin.write(MAX, 90)
+        self.assertTrue(self.fake.wait_for_sets(1))
+        hold = threading.Event()
+        self.fake.gate_sets = hold
+        self.fake.set_entered.clear()
+        plugin.release(MAX)  # its send is now held inside the device
+        self.assertTrue(self.fake.set_entered.wait(10))
+        drained = plugin._drains[-1]
+        plugin.claim(MAX)  # a claim while the send is in flight
+        self.fake.mute = True
+        hold.set()  # the send fails: the device never answers
+        self.assertTrue(drained.wait(10))
+        self.assertNotIn(MAX, plugin._failed)
+        self.fake.mute = False
+        self.clock.advance(400)
+        plugin.refresh()
+        plugin.write(MAX, 95)  # no OwnerActive: nothing requeues the old prior
+        self.stop_threads(plugin)  # joins the sender, so the 95 is sent before the asserts
+        self.assertEqual([c["value"] for c in self.sets(MAX)], [90, 95])  # the failed 100 never applied
+        self.assertEqual(self.fake.value(MAX), 95)
+        self.assertEqual(self.load_saved(), {MAX: 100})
+        self.assertIn(MAX, plugin._claimed)
+
+    def test_drains_are_pruned_and_a_failed_release_then_stop_returns_at_once(self):
+        plugin, gate = self.gated_plugin()
+        gate.set()
+        for _ in range(3):  # each release appends a drain; the set ones are dropped as the next is appended
+            plugin.claim(MAX)
+            plugin.write(MAX, 90)
+            plugin.release(MAX)
+            plugin._drains[-1].wait(10)
+        self.assertLessEqual(len(plugin._drains), 1)
+        plugin.claim(MAX)
+        plugin.write(MAX, 90)
+        self.assertTrue(self.fake.wait_for_sets(7))  # three writes and three releases so far, all confirmed
+        self.fake.mute = True
+        plugin.release(MAX)  # fails: the entry stays and the release is pending
+        self.assertTrue(plugin._drains[-1].wait(10))
+        started = time.monotonic()
+        plugin.stop()
+        self.assertLess(time.monotonic() - started, 1.0)  # not the 15 s RELEASE_WAIT_S bound
+
+    def test_a_claim_racing_the_retry_snapshot_is_voided_because_the_read_holds_the_lock(self):
+        """retry_releases() takes the swap and the generation read in one critical section. A hook runs inside the
+        generation read and starts a claim on another thread. With the read locked, that claim cannot run until the
+        snapshot is taken, so the retry's sends are voided. Had the read sat outside the lock, the claim would finish
+        inside the hook and the stale prior would be sent."""
+        plugin, gate = self.gated_plugin()
+        gate.set()
+        plugin.claim(MAX)
+        plugin.write(MAX, 90)
+        self.assertTrue(self.fake.wait_for_sets(1))
+        self.fake.mute = True
+        plugin.release(MAX)
+        self.assertTrue(plugin._drains[-1].wait(10))
+        self.assertIn(MAX, plugin._release_due)
+        self.fake.mute = False
+        self.clock.advance(400)
+        plugin.refresh()
+        hold = threading.Event()
+        self.fake.gate_sets = hold
+        self.fake.set_entered.clear()
+        plugin.write("xboost", 0)  # holds the send loop, so the retry's send is queued behind it, unchecked
+        self.assertTrue(self.fake.set_entered.wait(10))
+        claimer = threading.Thread(target=plugin.claim, args=(MAX,))
+        armed = [True]
+
+        class HookedGens(dict):
+            def get(self, key, default=None):
+                if armed:
+                    armed.pop()
+                    claimer.start()
+                    claimer.join(0.2)
+                return super().get(key, default)
+
+        plugin._release_gen = HookedGens(plugin._release_gen)
+        self.assertEqual(plugin.retry_releases(), 1)
+        claimer.join(10)
+        self.assertEqual(plugin._release_gen[MAX], 2)  # the claim ran, after the retry's snapshot
+        hold.set()
+        self.stop_threads(plugin)
+        self.assertEqual(self.fake.value(MAX), 90)  # the retry's stale 100 was voided, not sent
         self.assertEqual(self.load_saved(), {MAX: 100})
         self.assertIn(MAX, plugin._claimed)
 
