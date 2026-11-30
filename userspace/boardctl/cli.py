@@ -231,6 +231,8 @@ def main(argv=None, store=None, runner=None):
     if not reply.get("ok"):
         print(f"boardctl: {reply.get('error', 'request failed')}", file=sys.stderr)
         return 1
+    if reply.get("saved") is False:  # accepted in memory only: say why it was not saved; still a success
+        print(f"boardctl: {reply['reason']}", file=sys.stderr)
     for line in _render(args.op, reply):
         print(line)
     return 0

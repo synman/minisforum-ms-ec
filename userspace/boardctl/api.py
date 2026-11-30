@@ -85,15 +85,16 @@ class Api:
         if not self.allowed(uid, gid):
             raise Refused("refused: this peer may not write (not uid 0 or in the write group)")
         source = f"uid {uid}"
+        reason = None  # set and clear return why the change was kept in memory only, None when it was saved
         if op == "set":
-            core.set(req["key"], req["value"], source)
+            reason = core.set(req["key"], req["value"], source)
         elif op == "clear":
-            core.clear(req["key"], source)
+            reason = core.clear(req["key"], source)
         elif op == "config_put":
             core.config_put(req["doc"], req["expect"], source)
         else:
             core.plugin_enable(req["name"], req["enabled"], source)
-        return {}
+        return {} if reason is None else {"saved": False, "reason": reason}
 
 
 def serve(core, may_write=None):

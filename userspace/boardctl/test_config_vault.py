@@ -490,7 +490,28 @@ class BadEntryDaemonUpTests(BadEntryFixMixin, unittest.TestCase):
     def fixed(self):
         super().fixed()
         self.assertEqual(self.rig.core.cfg["tick_s"], 0.3)  # the daemon took it
-        self.assertFalse(self.rig.core._entry_bad)  # and the refusal ended with the fix
+        self.assertFalse(self.rig.core._entry_bad)  # and the not-saved state ended with the fix
+
+    def test_api_clear_on_a_bad_entry_replies_not_saved_and_writes_nothing(self):
+        self.break_entry('{"tick_s": -1}')
+        before = self.store.text
+        api = api_mod.Api(self.rig.core, may_write=lambda uid, gid: True)
+        reply = api.reply(json.dumps({"op": "clear", "key": "x"}), 0, 0)
+        self.assertTrue(reply["ok"])
+        self.assertIs(reply["saved"], False)
+        self.assertIn("not saved: the boardctl-config vault entry is invalid (bad value for tick_s)", reply["reason"])
+        self.assertEqual(self.store.text, before)
+        self.assertEqual(self.store.writes, [])
+
+    def test_cli_prints_the_not_saved_reason_to_stderr_and_exits_zero(self):
+        self.break_entry('{"tick_s": -1}')
+        for argv in (["set", "x", "1"], ["clear", "x"]):
+            with self.subTest(argv=argv):
+                reply = {"ok": True, "saved": False, "reason": "not saved: the entry is invalid (bad value for tick_s)"}
+                with mock.patch.object(cli_mod, "_send", lambda path, req: reply):
+                    code, _, err = self.cli(argv)
+                self.assertEqual(code, 0)
+                self.assertIn("not saved: the entry is invalid (bad value for tick_s)", err)
 
 
 class FakeVaultLibrary:

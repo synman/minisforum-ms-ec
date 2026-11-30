@@ -2835,8 +2835,8 @@ class BootFallbackTests(unittest.TestCase):
 
         def flaky(path):
             calls.append(path)
-            if len(calls) == 1:
-                raise config_mod.ConfigError("read failed: EIO")
+            if len(calls) == 1:  # a read that failed: load raises it from the OSError, as it does for a real read
+                raise config_mod.ConfigError("cannot read config.json: EIO") from OSError(5, "EIO")
             return real(path)
         with mock.patch.object(config_mod, "load", flaky):
             rig.core.tick()
@@ -2911,19 +2911,25 @@ class BootFallbackTests(unittest.TestCase):
                 self.assertEqual(cleared["manage"], list(core_mod.GROUP))
                 self.assertEqual(cleared["overrides"], {})
 
-    def test_a_set_or_clear_after_a_bad_entry_boot_is_refused_and_the_entry_is_untouched(self):
+    def test_a_set_or_clear_after_a_bad_entry_boot_is_in_memory_only_and_the_entry_is_untouched(self):
         store = FileStore(os.path.join(self.tmp, "vault.json"))
         store.edit({"tick_s": -1})
         with open(store.path, "rb") as handle:
             before = handle.read()
         core = self.boot(store=store, text=None)
         self.assert_group_claimed(core)
-        for call in (lambda: core.set(B, 70, "test"), lambda: core.clear(B, "test")):
-            with self.assertRaisesRegex(Refused, "boardctl config edit"):
-                call()
+        reason = core.set(B, 70, "test")
+        self.assertIn("not saved: the boardctl-config vault entry is invalid (bad value for tick_s)", reason)
+        self.assertIn("in memory only until a good entry loads", reason)
+        self.assertEqual(core.overrides[B], (70, "test"))  # acts in memory as an accepted set does
+        self.assertIsNotNone(core.clear(B, "test"))
+        self.assertNotIn(B, core.overrides)
         with open(store.path, "rb") as handle:
             self.assertEqual(handle.read(), before)  # byte for byte
         self.assertEqual(store.writes, [])
+        self.assertEqual(core.journal_error, None)
+        rows = journal_rows(self.journal, "set") + journal_rows(self.journal, "clear")
+        self.assertTrue(any(r.get("reason", "").startswith("not saved: ") for r in rows))
         store.edit({"plugins_dir": os.path.join(self.tmp, "plugins"), "journal": self.journal,
                     "socket": os.path.join(self.tmp, "b.sock"), "manage": list(core_mod.GROUP),
                     "plugins": {"nvml-gpu": {"enabled": True}, "cpu-power": {"enabled": True}}})  # the operator fixes it
@@ -2957,15 +2963,14 @@ class BootFallbackTests(unittest.TestCase):
         core.set(B, 70, "test")  # the entry was never bad: the write is stored
         self.assertEqual(len(store.writes), 1)
 
-    def test_an_invalid_entry_stays_refused_after_a_tick_with_an_unchanged_signature(self):
+    def test_an_invalid_entry_stays_not_saved_after_a_tick_with_an_unchanged_signature(self):
         store = FakeStore()
         store.edit({"tick_s": -1})
         core = self.boot(store=store, text=None)
         core.clock = lambda later=time.monotonic() + 1000: later
         core.tick()
         core.tick()
-        with self.assertRaisesRegex(Refused, "boardctl config edit"):
-            core.set(B, 70, "test")
+        self.assertIn("not saved", core.set(B, 70, "test"))
         self.assertEqual(store.writes, [])
 
     def good_entry(self):
@@ -3041,17 +3046,18 @@ class BootFallbackTests(unittest.TestCase):
         store.edit({})  # the entry exists, so the signature reads it
         core = self.boot(store=store, text=None)
         self.assert_group_claimed(core)
-        with self.assertRaisesRegex(Refused, "boardctl config edit"):
-            core.set(B, 70, "test")
+        reason = core.set(B, 70, "test")
+        self.assertIn("is invalid (the entry is not JSON)", reason)
+        self.assertNotIn("not been read", reason)
         self.assertEqual(store.writes, [])
 
-    def test_a_fix_written_through_the_daemon_ends_the_bad_entry_refusal(self):
+    def test_a_fix_written_through_the_daemon_ends_the_not_saved_state(self):
         store = FakeStore()
         store.edit({"tick_s": -1})
         core = self.boot(store=store, text=None)
         self.assert_group_claimed(core)
-        with self.assertRaisesRegex(Refused, "boardctl config edit"):
-            core.set(B, 70, "test")
+        self.assertIn("not saved", core.set(B, 70, "test"))
+        self.assertEqual(store.writes, [])
         core.config_put(self.good_entry(), store.signature(), "test")  # the operator's fix, as the daemon takes it
         core.tick()
         core.set(B, 70, "test")
@@ -3123,6 +3129,175 @@ class BootFallbackTests(unittest.TestCase):
         with open(self.good) as handle:
             self.assertEqual(json.load(handle)["tick_s"], 0.07)
         self.assertEqual(os.listdir(os.path.dirname(self.good)), ["last-good-config.json"])
+
+    def test_a_bad_entry_edited_back_to_the_loaded_text_clears_its_failure(self):
+        store = FakeStore()
+        store.edit(self.good_entry())
+        core = self.boot(store=store, text=None)
+        self.assert_group_claimed(core)
+        loaded, cfg = store.signature(), copy.deepcopy(core.cfg)
+        store.edit({"tick_s": -1})
+        advance_vault_check(core)
+        core.tick()
+        self.assertIsNotNone(core.config_error)
+        self.assertTrue(core._entry_bad)
+        store.doc, store.version = self.good_entry(), loaded[1]  # back to the same text: the same signature
+        advance_vault_check(core)
+        core.tick()
+        self.assertIsNone(core.config_error)  # the failure of the other text is over
+        self.assertFalse(core._entry_bad)
+        self.assertEqual(core.cfg, cfg)  # nothing re-applied
+        self.assertEqual(store.writes, [])
+        core.set(B, 70, "test")  # and a set is saved again
+        self.assertEqual(len(store.writes), 1)
+
+    def test_a_bad_file_moved_back_to_the_loaded_stat_clears_its_failure(self):
+        rig = BudgetRig(self.tmp, tick_s=0.05)
+        with open(rig.path) as handle:
+            good_text = handle.read()
+        loaded = core_mod._stat_sig(rig.path)
+        self.assertEqual(rig.core.sig, loaded)  # the config in force was loaded at this stat
+        with open(rig.path, "w") as handle:
+            handle.write(json.dumps({"tick_s": -1}))
+        rig.core.tick()
+        self.assertIsNotNone(rig.core.config_error)
+        with open(rig.path, "w") as handle:  # the same bytes back, the same inode, the same mtime: the same stat
+            handle.write(good_text)
+        os.utime(rig.path, ns=(loaded[0], loaded[0]))
+        self.assertEqual(core_mod._stat_sig(rig.path), loaded)
+        cfg = copy.deepcopy(rig.core.cfg)
+        rig.core.tick()
+        self.assertIsNone(rig.core.config_error)  # the failure of the other file is over
+        self.assertEqual(rig.core.cfg, cfg)  # nothing re-applied
+
+    def test_a_vault_entry_that_stays_bad_is_not_reread_and_is_journaled_once(self):
+        store = FakeStore()
+        store.edit(self.good_entry())
+        core = self.boot(store=store, text=None)
+        self.assert_group_claimed(core)
+        journal, before_rows = core.cfg["journal"], None
+        cfg = copy.deepcopy(core.cfg)
+        reads, real_read = [], store.read
+        store.read = lambda: (reads.append(1), real_read())[1]
+        before_rows = len(journal_rows(journal, "config"))
+        store.edit({"tick_s": -1})
+        for step in range(10):
+            advance_vault_check(core)
+            core.tick()
+            if step == 0:  # the bad entry is in force as before: a set is in memory only, a plugin switch too
+                self.assertIn("not saved", core.set(B, 70, "test"))
+                core.plugin_enable("cpu-power", False, "test")
+        self.assertEqual(len(reads), 1)  # read once; the same text is not read again on the due checks
+        self.assertEqual(len(journal_rows(journal, "config")) - before_rows, 1)
+        self.assertEqual(core.cfg, cfg)
+        self.assertEqual(core.overrides[B], (70, "test"))
+        self.assertEqual(core.state["cpu-power"], "off")
+        self.assertEqual(store.writes, [])
+
+    def test_vault_bad_texts_with_the_same_reason_are_journaled_once(self):
+        store = FakeStore()
+        store.edit(self.good_entry())
+        core = self.boot(store=store, text=None)
+        self.assert_group_claimed(core)
+        journal = core.cfg["journal"]
+        before_rows = len(journal_rows(journal, "config"))
+        store.edit({"tick_s": "x"})
+        advance_vault_check(core)
+        core.tick()
+        store.edit({"tick_s": "y"})  # another bad text, the same reason: the reason did not change
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(len(journal_rows(journal, "config")) - before_rows, 1)
+        self.assertIn("bad value for tick_s", core.config_error)
+
+    def test_a_file_that_stays_bad_is_not_reloaded_and_is_journaled_once(self):
+        rig = BudgetRig(self.tmp, tick_s=0.05)
+        journal, cfg = rig.core.cfg["journal"], copy.deepcopy(rig.core.cfg)
+        before_rows = len(journal_rows(journal, "config"))
+        rig.core.plugin_enable("cpu-power", False, "test")  # an in-memory switch made before the ticks
+        put(rig.path, json.dumps({"tick_s": -1}))
+        real, loads = config_mod.load, []
+
+        def counting(path):
+            loads.append(path)
+            return real(path)
+        with mock.patch.object(config_mod, "load", counting):
+            for _ in range(10):
+                rig.core.tick()
+        self.assertEqual(len(loads), 1)  # read once, not on every tick
+        self.assertEqual(len(journal_rows(journal, "config")) - before_rows, 1)
+        self.assertEqual(rig.core.cfg, cfg)
+        self.assertEqual(rig.core.state["cpu-power"], "off")
+
+    def test_file_bad_texts_with_the_same_reason_are_journaled_once(self):
+        rig = BudgetRig(self.tmp, tick_s=0.05)
+        journal = rig.core.cfg["journal"]
+        before_rows = len(journal_rows(journal, "config"))
+        put(rig.path, json.dumps({"tick_s": "x"}))
+        rig.core.tick()
+        put(rig.path, json.dumps({"tick_s": "y"}))  # another bad text, the same reason
+        rig.core.tick()
+        self.assertEqual(len(journal_rows(journal, "config")) - before_rows, 1)
+        self.assertIn("bad value for tick_s", rig.core.config_error)
+
+
+class StoreOverrideTests(unittest.TestCase):
+    """A good entry load makes the in-memory overrides exactly the entry's, for every key: a non-budget set or clear made
+    while the entry was bad does not outlive the load, and the key is driven to the entry's target."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-override-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.pdir = os.path.join(self.tmp, "plugins")
+        install(self.pdir, HOLD)
+        self.journal = os.path.join(self.tmp, "journal.jsonl")
+        self.store = FakeStore()
+        self.store.edit(self.entry(30))
+        self.core = Core(os.path.join(self.tmp, "config.json"), root=self.tmp, store=self.store)
+        self.settle()
+
+    def entry(self, target):
+        return {"plugins_dir": self.pdir, "journal": self.journal, "socket": os.path.join(self.tmp, "b.sock"),
+                "tick_s": 0.05, "manage": ["hold/hld"], "targets": {"hold/hld": target},
+                "plugins": {"hold": {"enabled": True}}}
+
+    def tick(self):
+        advance_vault_check(self.core)  # past vault_check_s: the entry is read in full on this tick
+        self.core.tick()
+
+    def settle(self, ticks=5):
+        for _ in range(ticks):
+            self.tick()
+
+    def hw(self):
+        return self.core.plugins["hold"].hw["hld"]
+
+    def test_a_non_budget_set_made_while_bad_is_dropped_by_a_good_load(self):
+        self.assertEqual(self.hw(), 30)
+        self.store.edit({"tick_s": -1})
+        self.tick()
+        self.assertIn("not saved", self.core.set("hold/hld", 60, "test"))
+        self.settle()
+        self.assertEqual(self.hw(), 60)  # in memory while the entry is bad
+        self.store.edit(self.entry(40))  # a good entry with a different target for the same key
+        self.settle()
+        self.assertNotIn("hold/hld", self.core.overrides)  # the in-memory set does not outlive the load
+        self.assertEqual(self.hw(), 40)  # and the key is driven to the entry's target
+        self.assertEqual(self.store.writes, [])
+
+    def test_a_non_budget_clear_made_while_bad_is_followed_by_the_entry_target(self):
+        self.assertIsNone(self.core.set("hold/hld", 60, "test"))  # saved while good: the entry holds 60
+        self.settle()
+        self.assertEqual(self.hw(), 60)
+        self.store.edit({"tick_s": -1})
+        self.tick()
+        self.assertIn("not saved", self.core.clear("hold/hld", "test"))
+        self.settle()
+        self.assertNotIn("hold/hld", self.core.overrides)
+        self.store.edit(self.entry(40))
+        self.settle()
+        self.assertNotIn("hold/hld", self.core.overrides)
+        self.assertEqual(self.hw(), 40)
 
 
 TAKER_SPEC = {"name": "taker"}
