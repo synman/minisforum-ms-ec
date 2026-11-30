@@ -11,11 +11,33 @@ Actuators: max_charge_soc, min_discharge_soc and backup_reserve_soc, which keep 
 car_input_current_ma. The AC output switch is floored on: ac_output never sends 0, because its AC sockets power the
 MS-02 Ultra.
 
-Threading: a daemon thread refreshes the device every POLL_S seconds with a READ_TIMEOUT_S reply wait, and a second
-daemon thread sends the set calls. read() only returns the last good result and makes no call; it goes None after
-STALE_S. write and release plan their set calls, queue them for the send thread and return at once; each set has a
-WRITE_TIMEOUT_S reply wait. A failed or timed-out set leaves its key unconfirmed: the next write of that key raises
-OwnerActive naming the failure and queues the set again. An unreachable or offline device is OwnerActive, never a fault.
+STATE MODEL. Every send follows from this model and nothing else. Per aid:
+- FREE: no saved entry, not claimed.
+- CLAIMED: claimed; a saved entry holds the first prior.
+- DUE: released, not yet restored; the saved entry still holds the prior.
+Events:
+- claim(aid): FREE or DUE becomes CLAIMED. The first prior is kept (an existing entry is never overwritten). Claiming a
+  DUE aid cancels its restore.
+- write(aid, v): CLAIMED only. Plans with _plan (a claimed partner may move, an unclaimed one never) and queues the
+  sends. Returns at once.
+- release(aid): CLAIMED becomes DUE and the call returns at once with the keys not yet restored. A prior outside its
+  range: the entry is removed, nothing is sent, the aid is FREE, and the key is returned as unrestored.
+- The restore pass (_restore): the only place a restore is planned. It runs right after each release() and again from
+  the retry thread with backoff, 5 s doubling to 300 s, while any aid is DUE. For each DUE aid in sorted order, it plans
+  from the saved prior and the current view. Partner rule: a restore may move a partner only when that partner is DUE
+  too; a CLAIMED or FREE partner never moves, and the restoring key yields to it as _plan does for an unclaimed partner.
+  It queues the sends with a done marker for the aid.
+- Send step: takes one queued send. A send whose aid was claimed since it was queued is void and sends nothing. A newer
+  queued send for the same key replaces an older one unsent. Success updates the cached view. A failure records nothing
+  but the aid staying DUE, or for a write, a failure the next write of that key reports as OwnerActive while sending its
+  own new value, never the old one.
+- Done: when every send of a restore landed and the aid is still DUE with no newer send queued for its own key, the entry
+  is removed and the aid is FREE. Otherwise it stays DUE for the next pass.
+- stop(): runs the pass until no aid is DUE or one RELEASE_WAIT_S deadline passes, then returns the aids still DUE.
+
+State discipline: every read-modify-write of the saved file, the claims, the DUE set and the queues happens under the
+plugin's one lock. The send loop and the retry loop survive any exception: catch, keep the aid DUE, and continue. A loop
+thread found dead is restarted by the next call.
 
 Saved priors persist across boots, unlike the other plugins: the DELTA 3 keeps its settings through a reboot, so an
 entry is never dropped on a boot.
@@ -35,7 +57,7 @@ READ_TIMEOUT_S = 10   # the refresh thread: one latestQuotas reply wait per refr
 WRITE_TIMEOUT_S = 15  # a live release measured 4.6 s; a timeout is retried as OwnerActive
 POLL_S = 15           # the cloud is slow and rate-limited: one refresh at most this often
 STALE_S = 120         # a last good result older than this reads None
-RELEASE_RETRY_START_S = 5   # a failed release send is queued again after 5 s, doubling while it stays due...
+RELEASE_RETRY_START_S = 5   # a restore pass runs 5 s after a release, doubling while an aid stays DUE...
 RELEASE_RETRY_MAX_S = 300   # ...to at most 300 s, and its entry stays saved until every send lands
 SAVED = os.path.join("var", "lib", "boardctl", "ecoflow-saved.json")  # StateDirectory: a restart keeps the first prior
 SPEC = {  # setting: (min, max, unit)
@@ -69,7 +91,7 @@ FLOOR = {"ac_output": 1, "ac_always_on": 1}
 # refuses any other value that reaches the plugin (OwnerActive, never a fault). Two mechanisms hold it on purpose.
 POWER_SAFE = {"grid_bypass_disabled": 0, "ac_timeout_minutes": 0, "unit_timeout_minutes": 0,
               "ac_always_on": 1, "ac_output": 1}
-RELEASE_WAIT_S = 15  # release waits this long for its queue to drain; the core's shutdown allows 20 s after SIGTERM
+RELEASE_WAIT_S = 15  # stop() runs restore passes for this long at most; the core's shutdown allows 20 s after SIGTERM
 MAX_CHARGE, MIN_DISCHARGE, BACKUP = "max_charge_soc", "min_discharge_soc", "backup_reserve_soc"
 PAIR = (MIN_DISCHARGE, BACKUP, MAX_CHARGE)  # the order downs are written in; ups go in reverse
 BELOW = {MIN_DISCHARGE: BACKUP, BACKUP: MAX_CHARGE}
@@ -109,8 +131,8 @@ def _coerce(aid, value):
 
 
 def retry_backoff(delay, due):
-    """The next wait between release retries: 5 s, doubling while sends stay due, capped at 300 s; back to 5 s once none
-    is due."""
+    """The next wait between restore passes: 5 s, doubling while an aid stays DUE, capped at 300 s; back to 5 s once
+    none is due."""
     if not due:
         return RELEASE_RETRY_START_S
     return min(max(delay * 2, RELEASE_RETRY_START_S), RELEASE_RETRY_MAX_S)
@@ -130,13 +152,20 @@ def _within(aid, value):
     return lo <= value <= hi
 
 
+def _is_write(origin):
+    """True for a send a write queued: a write of its own key, or a pair move a write queued for its aid."""
+    return origin[0] == "write" or (origin[0] == "pair" and origin[2] == "write")
+
+
 class _Send:
-    """The token of one queued send. origin is (aid, generation) for a release's send, None for a write's."""
+    """One queued set. aid and gen name the claim generation it was queued under: a claim since voids it. origin is
+    ("write", key), ("restore", aid) or ("pair", aid, "write" | "restore"); landed is set once the device confirmed it."""
 
-    __slots__ = ("origin",)
+    __slots__ = ("aid", "gen", "key", "target", "origin", "landed")
 
-    def __init__(self, origin=None):
-        self.origin = origin
+    def __init__(self, aid, gen, key, target, origin):
+        self.aid, self.gen, self.key, self.target, self.origin = aid, gen, key, target, origin
+        self.landed = False
 
 
 class EcoFlowPlugin(Plugin):
@@ -150,33 +179,42 @@ class EcoFlowPlugin(Plugin):
         self._threaded = threaded
         self._lock = threading.RLock()
         self._stop = threading.Event()
-        self._thread = None
+        self._thread = None   # the refresh thread
+        self._sender = None   # the send thread
+        self._retry = None    # the restore passes, while any aid is DUE
         self._dev = None      # the last good device record, every setting's live value merged in
         self._fetched = None  # clock time of the last good refresh
         self._saved = {}
-        self._claimed = set()  # the keys this plugin holds: only these partners may be moved
-        self._sends = queue.Queue()  # ("set", key, target, token) or ("done", aid, keys), in order
-        self._latest = {}  # key -> the token of its newest queued set; an older one is dropped unsent
-        self._intent = {}  # key -> the target queued or sent but not yet confirmed
-        self._failed = {}  # key -> (target, failure, origin) of a set that did not land; origin is (aid, generation) for a release
-        self._drains = []  # the done events of queued releases: stop() waits for them, once, under one deadline
-        self._release_due = set()  # aids whose release's sends failed: planned again from current state until they land
-        self._retry = None      # the thread that queues those again, with backoff
-        self._release_gen = {}  # aid -> generation: a claim starts a new one, voiding the older release's sends
+        self._claimed = set()  # the aids this plugin holds: only these partners may be moved by a write
+        self._due = set()      # the aids released and not yet restored
+        self._gen = {}         # aid -> claim generation: a claim since a send was queued voids it
+        self._sends = queue.Queue()  # ("set", token) or ("done", aid, tokens), in order
+        self._pending = 0      # queued items not yet run
+        self._latest = {}      # key -> its newest queued send, until it is run
+        self._intent = {}      # key -> the target queued or sent but not yet confirmed
+        self._failed = {}      # key -> (target, text) of a write's set that did not land
+        self._sending = None   # the send last handed to the cloud: the fuzz reads its origin as the device applies it
 
     def actuators(self):
         return [Actuator(aid, unit, lo, hi, "handback", untargeted="hold", below=BELOW.get(aid, ""))
                 for aid, (lo, hi, unit) in SPEC.items()]
 
-    def _ensure_thread(self):
-        if not self._threaded:
+    def _ensure_threads(self):
+        if not self._threaded or self._stop.is_set():
             return
         with self._lock:
-            if self._thread is None:
+            if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._loop, name="ecoflow-refresh", daemon=True)
                 self._thread.start()
+            if self._sender is None or not self._sender.is_alive():
                 self._sender = threading.Thread(target=self._send_loop, name="ecoflow-send", daemon=True)
                 self._sender.start()
+
+    def _ensure_retry(self):
+        """Starts the restore passes' thread while an aid is DUE. Called with the lock held."""
+        if self._threaded and (self._retry is None or not self._retry.is_alive()):
+            self._retry = threading.Thread(target=self._retry_loop, name="ecoflow-restore", daemon=True)
+            self._retry.start()
 
     def _loop(self):
         while True:
@@ -184,19 +222,45 @@ class EcoFlowPlugin(Plugin):
             if self._stop.wait(POLL_S):
                 return
 
+    def _retry_loop(self):
+        delay = RELEASE_RETRY_START_S
+        while not self._stop.wait(delay):
+            try:
+                self.retry_releases()
+            except Exception:
+                pass  # the aid stays DUE and the next pass plans it again
+            with self._lock:
+                if not self._due:
+                    self._retry = None  # cleared under the lock, so a release that follows restarts the thread
+                    return
+            delay = retry_backoff(delay, True)
+
+    def _send_loop(self):
+        while not self._stop.is_set() or not self._sends.empty():
+            if not self.send_step():
+                self._stop.wait(0.05)
+
     def stop(self):
-        """Ends the threads and waits for the queued releases to drain, under one deadline of RELEASE_WAIT_S shared by
-        every queued release, so this plugin never takes more than that from the core's 20 s shutdown. Returns the
-        keys whose sends are still unconfirmed."""
-        self._stop.set()
-        self._sends.put(None)  # the sender runs the queued sends in order, then exits
+        """Runs restore passes until no aid is DUE or RELEASE_WAIT_S passes, then ends the threads. Returns the aids still
+        DUE, so this plugin never takes more than that from the core's 20 s shutdown."""
         end = time.monotonic() + RELEASE_WAIT_S
+        while time.monotonic() < end:
+            with self._lock:
+                if not self._due:
+                    break
+            if end - time.monotonic() >= READ_TIMEOUT_S:  # a refresh that could outlast the deadline is never started
+                self.retry_releases()
+            else:
+                self._restore()  # too little time for a read: plan from the view it has
+            while time.monotonic() < end:
+                with self._lock:
+                    if self._pending == 0:
+                        break
+                time.sleep(0.02)
+            time.sleep(0.05)  # a failing pass is paced, not spun
+        self._stop.set()
         with self._lock:
-            drains, self._drains = list(self._drains), []
-        for drained in drains:
-            drained.wait(max(0.0, end - time.monotonic()))
-        with self._lock:
-            return sorted(set(self._intent) | set(self._failed))
+            return sorted(self._due)
 
     def refresh(self):
         """One latestQuotas read over MQTT. A failure keeps the last good result, which goes stale."""
@@ -219,8 +283,14 @@ class EcoFlowPlugin(Plugin):
         age = self.clock() - fetched
         return (dev, age) if age <= STALE_S else (None, age)
 
+    def _fresh_cache(self):
+        dev, _ = self._cached()
+        if dev is None or not _fresh(dev):
+            raise OwnerActive(f"ecoflow device {SN} is offline or its data is stale")
+        return dev
+
     def read(self):
-        self._ensure_thread()  # started by the first read, so a plugin that is off never polls the server
+        self._ensure_threads()  # started by the first read, so a plugin that is off never polls the server
         dev, age = self._cached()
         out = {"online": 0, "age_s": None if age is None else round(age, 1)}
         if dev is None:
@@ -241,61 +311,114 @@ class EcoFlowPlugin(Plugin):
         # ac_output: the AC sockets power the Ultra, so boardctl never switches them off (1, not the setting's 0)
         return FLOOR.get(aid, SPEC[aid][0])
 
-    def claim(self, aid):
-        if not self.cloud.has_login():
-            raise OwnerActive("no EcoFlow app login in the board-center vault")
-        dev, _ = self._cached()
-        if dev is None or not _fresh(dev):
-            raise OwnerActive(f"ecoflow device {SN} is offline or its data is stale")
-        saved = self._load()  # a value left by an earlier run is the true prior owner's value: keep it
-        if aid not in saved:
-            prior = _num(dev.get(aid))
-            if prior is None:
-                raise RuntimeError(f"cannot read the current value of {aid}")
-            saved[aid] = prior
-        self._saved = saved
-        self._store(saved)
-        self._claimed.add(aid)
-        self._void_release(aid)
-
-    def _void_release(self, aid):
-        """A claim starts a new generation for aid. Its due release leaves the retry set, its queued or in-flight sends
-        are voided when they reach the send loop, and its own failures are forgotten. The saved prior stays: the first
-        one is kept."""
-        with self._lock:
-            self._release_gen[aid] = self._release_gen.get(aid, 0) + 1
-            self._release_due.discard(aid)
-            for key, failed in list(self._failed.items()):
-                if failed[2] is not None and failed[2][0] == aid:
-                    del self._failed[key]
-
-    def _forget(self, aid):
-        """Removes aid's saved entry and its claim: a release whose value landed, or one whose prior can never be restored."""
-        saved = self._load()
-        saved.pop(aid, None)
-        self._store(saved)
-        with self._lock:
-            self._saved = saved
-            self._claimed.discard(aid)
-            self._release_due.discard(aid)
-
-    def _voided(self, token):
-        """A release's send is void once its aid has been claimed again: the generation moved past the send's."""
-        return token.origin is not None and self._release_gen.get(token.origin[0], 0) != token.origin[1]
-
-    def _track(self, drained):
-        """Appends a drain event under the lock, first dropping the events already set: they wait for nothing."""
-        self._drains = [e for e in self._drains if not e.is_set()]
-        self._drains.append(drained)
-
     def prior(self, aid):
         return self._saved.get(aid)
 
-    def _fresh_cache(self):
+    def claim(self, aid):
+        if not self.cloud.has_login():
+            raise OwnerActive("no EcoFlow app login in the board-center vault")
+        dev = self._fresh_cache()
+        with self._lock:
+            saved = self._load()  # a value left by an earlier run is the true prior owner's value: keep it
+            if aid not in saved:
+                prior = _num(dev.get(aid))
+                if prior is None:
+                    raise RuntimeError(f"cannot read the current value of {aid}")
+                saved[aid] = prior
+                self._store(saved)
+            self._saved = saved
+            if aid not in self._claimed:  # a new claim voids the sends queued under the previous one
+                self._gen[aid] = self._gen.get(aid, 0) + 1
+            self._claimed.add(aid)
+            self._due.discard(aid)  # a claim during a queued restore cancels it
+
+    def _forget(self, aid):
+        """Removes aid's saved entry, its claim and its DUE mark. Called with the lock held."""
+        saved = self._load()
+        saved.pop(aid, None)
+        self._store(saved)
+        self._saved = saved
+        self._claimed.discard(aid)
+        self._due.discard(aid)
+
+    def write(self, aid, value):
+        """Plan the writes and queue them for the send thread; returns at once."""
+        dev = self._fresh_cache()
+        with self._lock:
+            if aid not in self._claimed:
+                raise OwnerActive(f"{aid} is not claimed by boardctl; the write is refused")
+            plan = self._plan(aid, _coerce(aid, value), self._claimed, False, dev)
+            failed = [(k, self._failed.pop(k)) for k, _ in plan if k in self._failed]
+            for key, target in plan:
+                if self._view(dev, key) != target:
+                    self._enqueue(aid, key, target, ("write", key) if key == aid else ("pair", aid, "write"))
+        self._kick()
+        if failed:
+            key, (target, text) = failed[0]
+            raise OwnerActive(f"ecoflow set {key} = {target} failed ({text}); the newer value of {key} is queued")
+
+    def release(self, aid):
+        """CLAIMED becomes DUE and the restore pass queues its sends; returns at once with the keys not yet restored."""
+        with self._lock:
+            saved = self._load()
+            if aid not in saved:
+                raise RuntimeError(f"no saved value for {aid}")
+            if not _within(aid, saved[aid]):
+                self._forget(aid)  # the prior can never be restored: its entry and claim go now, and nothing is sent
+                return [aid]
+            self._claimed.discard(aid)
+            self._due.add(aid)
+            self._ensure_retry()
+        self._restore()  # plans now from the current view; a stale view waits for the retry
+        with self._lock:
+            return [aid] if aid in self._due else []  # only this aid's keys still unrestored
+
+    def retry_releases(self):
+        """One restore pass, refreshing the device first when its view is stale (one read, as the refresh thread makes).
+        Returns how many DUE aids it planned. The retry thread calls this, and so does stop() and a test."""
+        with self._lock:
+            if not self._due:
+                return 0
         dev, _ = self._cached()
         if dev is None or not _fresh(dev):
-            raise OwnerActive(f"ecoflow device {SN} is offline or its data is stale")
-        return dev
+            self.refresh()
+        return self._restore()
+
+    def _restore(self):
+        """The restore pass, the only place a restore is planned: for each DUE aid in sorted order, plans from its saved
+        prior and the current view, and queues the sends with a done marker. Returns how many aids it planned."""
+        try:
+            dev = self._fresh_cache()
+        except OwnerActive:
+            return 0  # no current view: the DUE aids wait for the next pass
+        planned = 0
+        with self._lock:
+            saved = self._load()
+            for aid in sorted(self._due):
+                if not _within(aid, saved.get(aid)):
+                    self._forget(aid)  # a prior out of range: the entry goes, nothing is sent
+                    continue
+                try:
+                    plan = self._plan(aid, _coerce(aid, saved[aid]), self._due, True, dev)
+                except (RuntimeError, OwnerActive):
+                    continue  # no reading to plan from yet: the next pass plans it
+                tokens = []  # the sends this pass waits for: its own, or a pending send that already sets the key
+                for k, v in plan:
+                    if self._view(dev, k) != v:
+                        tokens.append(self._enqueue(aid, k, v, ("restore", aid) if k == aid else ("pair", aid, "restore")))
+                    elif k in self._latest:
+                        tokens.append(self._latest[k])
+                self._put(("done", aid, tokens))
+                planned += 1
+        self._kick()
+        return planned
+
+    def _done(self, aid, tokens):
+        """A restore's done marker: when every send landed and no newer send is queued for the aid's own key, the entry
+        and the claim go and the aid is FREE. Otherwise it stays DUE for the next pass."""
+        with self._lock:
+            if aid in self._due and all(t.landed for t in tokens) and aid not in self._latest:
+                self._forget(aid)
 
     def _view(self, dev, key):
         """The value a key will hold: its newest queued or sent target, else the last confirmed reading."""
@@ -304,197 +427,86 @@ class EcoFlowPlugin(Plugin):
                 return self._intent[key]
         return _num(dev.get(key))
 
-    def write(self, aid, value):
-        """Plan the writes and queue them for the send thread; returns at once."""
-        dev = self._fresh_cache()
-        self._queue(self._plan(aid, _coerce(aid, value), False, dev), dev)
-
-    def release(self, aid):
-        """Queue the prior's writes; the entry and the claim go only once every write is confirmed. Waits up to
-        RELEASE_WAIT_S for the queue to drain (threaded), then returns the keys whose sends are still unconfirmed."""
-        saved = self._load()
-        if aid not in saved:
-            raise RuntimeError(f"no saved value for {aid}")
-        if not _within(aid, saved[aid]):
-            self._forget(aid)  # the prior can never be restored: its entry and claim go now, and nothing is sent
-            return [aid]  # reported as unrestored
-        dev = self._fresh_cache()
-        plan = self._plan(aid, _coerce(aid, saved[aid]), True, dev)
-        keys = [k for k, _ in plan]
-        with self._lock:  # the fresh plan supersedes an earlier failure of its keys: it is sent, and the failure is reported
-            surfaced = [(k, self._failed.pop(k)) for k in keys if k in self._failed]
-        if surfaced:
-            self._queue(plan, dev, origin=(aid, self._release_gen.get(aid, 0)))  # no done item: the entry waits for the next release
-            key, (target, text, _) = surfaced[0]
-            raise OwnerActive(f"ecoflow set {key} = {target} failed ({text}); queued again")
-        drained = threading.Event()
-        with self._lock:
-            self._track(drained)
-            gen = self._release_gen.get(aid, 0)
-        self._queue(plan, dev, done=(aid, plan, drained, gen), origin=(aid, gen))  # queued: returns at once; stop() waits for the drain
-        with self._lock:
-            return [k for k in keys if k in self._intent or k in self._failed]
-
-    def _queue(self, plan, dev, done=None, origin=None):
-        """Queue the writes that differ from the view. A write whose key's earlier write failed queues its own plan only:
-        the earlier failure is popped here and reported once, by an OwnerActive raised after the queueing, so the core
-        journals it. A failed release is never replayed: the retry plans it again from the current view."""
-        with self._lock:
-            failed = [(k, *self._failed.pop(k)) for k, _ in plan
-                      if origin is None and k in self._failed and self._failed[k][2] is None]
-        sent = {}  # key -> the token of the set queued for it; a key already at its target is not sent
-        for key, target in plan:
-            if self._view(dev, key) != target:
-                sent[key] = self._enqueue(key, target, origin)
-        if done is not None:
-            self._sends.put(("done", done[0], done[1], done[2], done[3], sent))
-        self._kick()
-        if failed:
-            key, target, text, _ = failed[0]
-            raise OwnerActive(f"ecoflow set {key} = {target} failed ({text}); the newer value of {key} is queued")
-
-    def _ensure_retry(self):
-        if not self._threaded:
-            return
-        if self._retry is None:  # the lock is re-entrant: the caller may hold it
-            self._retry = threading.Thread(target=self._retry_loop, name="ecoflow-release-retry", daemon=True)
-            self._retry.start()
-
-    def _retry_loop(self):
-        delay = RELEASE_RETRY_START_S
-        while not self._stop.wait(delay):
-            delay = retry_backoff(delay, self.retry_releases() > 0)
-
-    def retry_releases(self):
-        """Plans again every release whose sends failed, from the saved prior and the current view, so nothing stored at
-        release time is replayed: a partner claimed or written since is read at its current value. Each entry stays saved
-        until its sends land. Returns how many releases were queued again. The retry thread calls this, and a test may
-        call it directly."""
-        with self._lock:
-            if not self._release_due:
-                return 0
-        try:
-            dev = self._fresh_cache()
-        except OwnerActive:  # the cache is stale: one read, as the refresh thread makes; still stale means out of reach
-            self.refresh()
-            try:
-                dev = self._fresh_cache()
-            except OwnerActive:
-                return 0  # the due set stays for the next pass
-        saved = self._load()
-        queued, stale = [], []
-        with self._lock:  # swap and plan in one critical section: a claim either precedes it (not due) or follows it (voided)
-            due, self._release_due = self._release_due, set()
-            for aid in sorted(due):
-                if aid not in saved:
-                    continue
-                if not _within(aid, saved[aid]):
-                    stale.append(aid)  # its prior can never be restored: the entry goes now, nothing is sent
-                    continue
-                try:
-                    plan = self._plan(aid, _coerce(aid, saved[aid]), True, dev)
-                except RuntimeError:
-                    self._release_due.add(aid)  # no current reading to plan from yet: planned again next pass
-                    continue
-                for key, _ in plan:
-                    self._failed.pop(key, None)
-                queued.append((aid, plan, self._release_gen.get(aid, 0)))
-        for aid in stale:
-            self._forget(aid)
-        count = 0
-        for aid, plan, gen in queued:
-            drained = threading.Event()
-            with self._lock:
-                self._track(drained)
-            self._queue(plan, dev, done=(aid, plan, drained, gen), origin=(aid, gen))  # a release never raises here
-            count += 1
-        return count
-
-    def _kick(self):
-        if self._threaded:
-            self._ensure_thread()
-        else:
-            self._drain()
-
-    def _enqueue(self, key, target, origin=None):
-        token = _Send(origin)
+    def _enqueue(self, aid, key, target, origin):
+        token = _Send(aid, self._gen.get(aid, 0), key, target, origin)
         with self._lock:
             self._latest[key] = token
             self._intent[key] = target
-        self._sends.put(("set", key, target, token))
+            self._put(("set", token))
         return token
 
-    def _send_loop(self):
-        while True:
-            item = self._sends.get()
-            if item is None:
-                return
-            self._run(item)
+    def _put(self, item):
+        with self._lock:
+            self._pending += 1
+        self._sends.put(item)
+
+    def _kick(self):
+        if self._threaded:
+            self._ensure_threads()
+        else:
+            self._drain()
 
     def _drain(self):
         """Send everything queued, in order, on the calling thread: the mode without threads, which the tests use."""
-        while True:
-            try:
-                item = self._sends.get_nowait()
-            except queue.Empty:
-                return
-            if item is None:
-                return
+        while self.send_step():
+            pass
+
+    def send_step(self):
+        """Runs one queued item; False when none is queued. The send thread calls this in a loop, and a test or the fuzz
+        calls it by hand. A failure keeps the aid DUE and the loop goes on."""
+        try:
+            item = self._sends.get_nowait()
+        except queue.Empty:
+            return False
+        try:
             self._run(item)
+        except Exception:
+            pass  # the aid stays DUE; the next pass plans it again
+        finally:
+            with self._lock:
+                self._pending -= 1
+        return True
 
     def _run(self, item):
         if item[0] == "done":
-            aid, plan, drained, gen, sent = item[1], item[2], item[3], item[4], item[5]
-            if self._release_gen.get(aid, 0) == gen:  # a voided release (a claim since) finishes nothing
-                self._finish(aid, plan, sent)
-            drained.set()
+            self._done(item[1], item[2])
             return
-        _, key, target, token = item
-        if self._voided(token):
-            with self._lock:  # a claim since the release voids its send: the intent it set is withdrawn
-                if self._latest.get(key) is token:
-                    self._intent.pop(key, None)
-            return
+        token = item[1]
         with self._lock:
-            if self._latest.get(key) is not token:
+            if self._latest.get(token.key) is not token:
                 return  # a later write of this key replaced it before it was sent
+            voided = self._gen.get(token.aid, 0) != token.gen  # a claim since it was queued voids it
+            if voided or (_is_write(token.origin) and token.aid not in self._claimed):  # a write needs a claim now
+                del self._latest[token.key]
+                self._intent.pop(token.key, None)
+                return
+        self._sending = token
         try:
-            result = self.cloud.set_setting(SN, key, target, WRITE_TIMEOUT_S)
+            result = self.cloud.set_setting(SN, token.key, token.target, WRITE_TIMEOUT_S)
             if result.get("confirmed") is not True:
                 raise AppApiError("the device did not confirm the value")
-        except (AppApiError, OwnerActive) as exc:
+        except Exception as exc:
             with self._lock:
-                if self._latest.get(key) is token:
-                    self._intent.pop(key, None)
-                    if not self._voided(token):  # a claim during the send: its failure is not the release's to keep
-                        self._failed[key] = (target, str(exc), token.origin)
+                if self._latest.get(token.key) is token:
+                    del self._latest[token.key]
+                    self._intent.pop(token.key, None)
+                    if token.origin[0] == "write" and self._gen.get(token.aid, 0) == token.gen:
+                        self._failed[token.key] = (token.target, str(exc))
             return
         with self._lock:
-            if self._latest.get(key) is token:
-                self._intent.pop(key, None)
-                self._failed.pop(key, None)  # a confirmed send supersedes an earlier failure of its key
-                if self._dev is not None and not self._voided(token):
-                    self._dev[key] = target
+            token.landed = True
+            if self._latest.get(token.key) is token:
+                del self._latest[token.key]
+                self._intent.pop(token.key, None)
+                self._failed.pop(token.key, None)  # a confirmed send supersedes an earlier failure of its key
+            if self._dev is not None and self._gen.get(token.aid, 0) == token.gen:
+                self._dev[token.key] = token.target
 
-    def _finish(self, aid, plan, sent):
-        """Every write of a release is confirmed: remove its entry and its claim. A failed write leaves both, and the
-        retry thread plans it again until it lands. A write superseded by a newer request for its key never lands here:
-        the newer request stands, the entry stays, and the retry does not plan over it."""
-        keys = [k for k, _ in plan]
-        with self._lock:
-            if any(k in self._failed for k in keys):
-                self._release_due.add(aid)
-                self._ensure_retry()
-                return
-            self._release_due.discard(aid)
-            if aid in sent and self._latest.get(aid) is not sent[aid]:  # a newer request for the aid's own key stands
-                return
-        self._forget(aid)
-
-    def _plan(self, aid, value, releasing, dev):
+    def _plan(self, aid, value, movers, releasing, dev):
         """The (setting, value) writes for one request, in an order that keeps the pair consistent: downs first in
-        PAIR order, then ups in reverse. A write never raises a partner; a release may move a claimed partner either way.
-        An unclaimed partner is never moved, and the requested key yields to it."""
+        PAIR order, then ups in reverse. A write never raises a partner. A partner moves only when it is in movers: the
+        claimed partners for a write, the DUE partners for a restore. An unmoved partner is never changed, and the
+        requested key yields to it."""
         if aid not in PAIR:
             return [(aid, value)]
         cur = {k: self._view(dev, k) for k in PAIR}
@@ -504,7 +516,7 @@ class EcoFlowPlugin(Plugin):
         new[aid] = value
 
         def movable(key, up):
-            return key != aid and key in self._claimed and (releasing or not up)
+            return key != aid and key in movers and (releasing or not up)
 
         for _ in range(3):
             if new[MIN_DISCHARGE] + 5 > new[BACKUP]:
@@ -512,15 +524,19 @@ class EcoFlowPlugin(Plugin):
                     new[BACKUP] = new[MIN_DISCHARGE] + 5
                 elif movable(MIN_DISCHARGE, up=False) or aid == MIN_DISCHARGE:
                     new[MIN_DISCHARGE] = new[BACKUP] - 5
+                elif aid == BACKUP:
+                    new[BACKUP] = new[MIN_DISCHARGE] + 5  # the requested reserve yields to the discharge limit
                 else:
-                    new[BACKUP] = new[MIN_DISCHARGE] + 5
+                    raise RuntimeError("the device breaks the pair rule and no partner may move: the request waits")
             if new[BACKUP] > new[MAX_CHARGE]:
                 if movable(MAX_CHARGE, up=True):
                     new[MAX_CHARGE] = new[BACKUP]
                 elif movable(BACKUP, up=False) or aid == BACKUP:
                     new[BACKUP] = new[MAX_CHARGE]
+                elif aid == MAX_CHARGE:
+                    new[MAX_CHARGE] = new[BACKUP]  # the requested charge limit yields to the reserve
                 else:
-                    new[MAX_CHARGE] = new[BACKUP]
+                    raise RuntimeError("the device breaks the pair rule and no partner may move: the request waits")
         if not new[MIN_DISCHARGE] + 5 <= new[BACKUP] <= new[MAX_CHARGE]:
             raise RuntimeError("no order of writes keeps min discharge + 5 <= backup reserve <= max charge")
         keys = [k for k in PAIR if k == aid or new[k] != cur[k]]

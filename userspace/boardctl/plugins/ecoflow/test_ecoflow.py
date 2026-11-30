@@ -356,6 +356,12 @@ class EcoFlowTests(unittest.TestCase):
             if thread is not None:
                 thread.join(10)
 
+    def settle(self, plugin, seconds=10):
+        """Waits for a threaded plugin's queue to empty: a state bound, never a send count."""
+        deadline = time.monotonic() + seconds
+        while plugin._pending and time.monotonic() < deadline:
+            time.sleep(0.01)
+
     def sleep(self, seconds):
         self.sleeps.append(seconds)  # the limiter and Retry-After waits: recorded, and they move the fake clock
         self.clock.advance(seconds)
@@ -567,6 +573,7 @@ class EcoFlowTests(unittest.TestCase):
             ("quiet_mode", 1, 5, "quietMode", {"enabled": 1}),  # riversettings.go:147-148, delta3settings.go:132
             ("car_input_current_ma", 6000, 5, "dcChgCfg", {"dcChgCfg": 6000}),  # riversettings.go:151-152
         ]
+        self.hold(*(case[0] for case in cases))
         for setting, value, module, op, params in cases:
             self.plugin.write(setting, value)
             doc = self.last_set()
@@ -577,6 +584,7 @@ class EcoFlowTests(unittest.TestCase):
         """delta3settings.go:154-163 and riversettings.go:109-121: ac_output 0 is floored to 1, with the markers."""
         self.fake.put("ac_output", 0)
         self.refresh_read()
+        self.hold("ac_output")
         self.plugin.write("ac_output", 0)
         self.assertEqual(self.sets("ac_output")[-1]["value"], 1)
         self.assertEqual(self.last_set()["params"], {"enabled": 1, "xboost": 1, "out_voltage": -1, "out_freq": 255})
@@ -586,6 +594,7 @@ class EcoFlowTests(unittest.TestCase):
         self.refresh_read()
         cases = {"ac_charge_watts": 1200, "xboost": 0, "car_charger": 1, "dc_output": 1, "quiet_mode": 1,
                  "car_input_current_ma": 6000, MAX: 90}
+        self.hold(*cases)
         for aid, value in cases.items():
             self.plugin.write(aid, value)
             self.assertEqual(self.sets(aid)[-1], {"sn": SN, "setting": aid, "value": value, "confirmed": True})
@@ -593,6 +602,7 @@ class EcoFlowTests(unittest.TestCase):
 
     def test_write_equal_to_the_mapped_current_value_sends_nothing(self):
         self.refresh_read()
+        self.hold("xboost", "ac_output", MAX)
         self.plugin.write("xboost", 1)
         self.plugin.write("ac_output", 1)
         self.plugin.write(MAX, 100)
@@ -601,6 +611,7 @@ class EcoFlowTests(unittest.TestCase):
     def test_unconfirmed_reply_is_retried_as_owner_active_not_a_fault(self):
         self.refresh_read()
         self.fake.confirm = False
+        self.hold("xboost")
         self.plugin.write("xboost", 0)  # sent, not confirmed by the readback: the write does not raise
         with self.assertRaises(OwnerActive) as refused:
             self.plugin.write("xboost", 0)
@@ -608,6 +619,7 @@ class EcoFlowTests(unittest.TestCase):
 
     def test_charge_watts_and_car_current_round_to_allowed_steps(self):
         self.refresh_read()
+        self.hold("ac_charge_watts", "car_input_current_ma")
         for value, want in ((1449, 1400), (1450, 1500), (200, 200)):
             self.plugin.write("ac_charge_watts", value)
             self.assertEqual(self.sets("ac_charge_watts")[-1]["value"], want)
@@ -622,7 +634,7 @@ class EcoFlowTests(unittest.TestCase):
         self.fake.put(BACKUP, 80)
         self.fake.put(MIN_D, 10)
         self.refresh_read()
-        self.hold(BACKUP)
+        self.hold(BACKUP, MAX)
         self.plugin.write(MAX, 60)
         self.assertEqual(self.set_log(), [(BACKUP, 60), (MAX, 60)])
 
@@ -630,6 +642,7 @@ class EcoFlowTests(unittest.TestCase):
         self.fake.put(MAX, 90)
         self.fake.put(BACKUP, 80)
         self.refresh_read()
+        self.hold(BACKUP)
         self.plugin.write(BACKUP, 95)
         self.assertEqual(self.set_log(), [(BACKUP, 90)])
 
@@ -637,6 +650,7 @@ class EcoFlowTests(unittest.TestCase):
         self.fake.put(MIN_D, 10)
         self.fake.put(BACKUP, 20)
         self.refresh_read()
+        self.hold(MIN_D)
         self.plugin.write(MIN_D, 30)
         self.assertEqual(self.set_log(), [(MIN_D, 15)])
         self.assertEqual(self.fake.value(BACKUP), 20)
@@ -645,7 +659,7 @@ class EcoFlowTests(unittest.TestCase):
         self.fake.put(MIN_D, 25)
         self.fake.put(BACKUP, 60)
         self.refresh_read()
-        self.hold(MIN_D)
+        self.hold(MIN_D, BACKUP)
         self.plugin.write(BACKUP, 20)
         self.assertEqual(self.set_log(), [(MIN_D, 15), (BACKUP, 20)])
 
@@ -692,20 +706,21 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (55, 55))
         self.assertFalse(self.sets(MAX))
 
-    def test_release_in_sorted_order_restores_every_prior_through_a_claimed_partner(self):
+    def test_release_in_sorted_order_yields_each_restore_to_a_claimed_partner(self):
         self.refresh_read()
         self.hold(MAX, BACKUP, MIN_D)
         self.plugin.write(MAX, 55)  # the claimed reserve moves down with it
         self.assertEqual(self.set_log(), [(BACKUP, 55), (MAX, 55)])
         for key in sorted([MAX, BACKUP, MIN_D]):  # the core releases in sorted key order
             self.plugin.release(key)
-        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX), self.fake.value(MIN_D)), (60, 100, 15))
+        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX), self.fake.value(MIN_D)), (55, 100, 15))
         self.assertEqual(self.plugin._claimed, set())
 
     # ----- failures: an unreachable or offline device is an owner's absence --
 
     def test_write_with_unreachable_device_fails_on_the_send_and_surfaces_on_the_next_write(self):
         self.refresh_read()
+        self.hold("xboost")
         self.fake.mute = True
         self.plugin.write("xboost", 0)  # sent and failed: the write does not wait for the send
         with self.assertRaises(OwnerActive) as refused:
@@ -725,6 +740,7 @@ class EcoFlowTests(unittest.TestCase):
 
     def test_write_with_a_dropped_send_surfaces_the_failure_on_the_next_write(self):
         self.refresh_read()
+        self.hold("xboost")
         self.fake.drop_publish = True
         self.plugin.write("xboost", 0)
         with self.assertRaises(OwnerActive) as refused:
@@ -738,13 +754,11 @@ class EcoFlowTests(unittest.TestCase):
         self.fake.mute = True
         self.plugin.release(MAX)  # queued; the send fails, so nothing is removed
         self.assertEqual(self.load_saved(), {MAX: 100})
-        self.assertIn(MAX, self.plugin._claimed)
+        self.assertIn(MAX, self.plugin._due)
         self.fake.mute = False
         self.clock.advance(400)  # the dropped session's backoff has passed
         self.plugin.refresh()    # a reconnect; without it the cached device record is older than STALE_S
-        with self.assertRaises(OwnerActive):
-            self.plugin.release(MAX)  # the failure surfaces and the set is queued again
-        self.plugin.release(MAX)
+        self.assertEqual(self.plugin.retry_releases(), 1)  # the restore pass sends it again, and it lands
         self.assertEqual(self.load_saved(), {})
         self.assertEqual(self.fake.value(MAX), 100)
 
@@ -835,6 +849,7 @@ class EcoFlowTests(unittest.TestCase):
         with mock.patch.object(mqtt.Session, "wait_for", spy):
             self.refresh_read()
             refresh_waits = list(seen)
+            self.plugin.claim("xboost")
             self.plugin.write("xboost", 0)
         self.assertEqual(refresh_waits, [("get_reply", eco.READ_TIMEOUT_S)])  # the refresh's one reply wait
         self.assertIn(("set_reply", eco.WRITE_TIMEOUT_S), seen)
@@ -853,6 +868,8 @@ class EcoFlowTests(unittest.TestCase):
 
     def test_write_queues_and_returns_while_the_send_is_blocked(self):
         plugin, gate = self.gated_plugin()
+        plugin.claim("xboost")
+        plugin.claim(MAX)
         plugin.write("xboost", 0)  # its send blocks on the gate
         plugin.write(MAX, 90)      # queued behind it: both writes returned while the send is held
         self.assertEqual(self.fake.set_requests, 0)
@@ -862,6 +879,8 @@ class EcoFlowTests(unittest.TestCase):
 
     def test_a_queued_write_replaced_by_a_later_write_of_its_key_is_dropped(self):
         plugin, gate = self.gated_plugin()
+        plugin.claim("xboost")
+        plugin.claim(MAX)
         plugin.write("xboost", 0)  # blocks in its send
         plugin.write(MAX, 90)
         plugin.write(MAX, 80)  # replaces the queued 90, which is never sent
@@ -873,6 +892,7 @@ class EcoFlowTests(unittest.TestCase):
         self.refresh_read()
         self.fake.confirm = False
         self.fake.silent_sets = True  # sent, no set_reply, and the readback shows nothing changed
+        self.hold("xboost")
         self.plugin.write("xboost", 0)
         with self.assertRaises(OwnerActive) as refused:
             self.plugin.write("xboost", 0)
@@ -895,6 +915,7 @@ class EcoFlowTests(unittest.TestCase):
             ("car_timeout_minutes", 720, 5, "carStandby", {"standbyMins": 720}),  # :125-126
             ("unit_timeout_minutes", 0, 1, "standbyTime", {"standbyMin": 0}),  # :127-128
         ]
+        self.hold(*(case[0] for case in cases))
         for setting, value, module, op, params in cases:
             self.plugin.write(setting, value)
             doc = self.last_set()
@@ -910,6 +931,7 @@ class EcoFlowTests(unittest.TestCase):
         plugin's POWER_SAFE refusal. This test checks the second, so mutating only one of them leaves it green. A
         refusal is OwnerActive, never a fault. Nothing is sent."""
         self.refresh_read()
+        self.hold("ac_timeout_minutes", "unit_timeout_minutes", "car_timeout_minutes")
         for aid in ("ac_timeout_minutes", "unit_timeout_minutes"):
             with self.assertRaises(OwnerActive) as refused:
                 self.plugin.write(aid, 720)
@@ -960,6 +982,7 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.plugin.floor("ac_timeout_minutes", readings), 0)
         self.assertEqual(self.plugin.floor("unit_timeout_minutes", readings), 0)
         self.assertEqual(self.plugin.floor("grid_bypass_disabled", readings), 0)
+        self.hold("ac_always_on")
         self.plugin.write("ac_always_on", 0)  # floored to 1, which the device already holds: nothing is sent
         self.assertEqual(self.fake.set_calls, [])
 
@@ -1022,11 +1045,10 @@ class EcoFlowTests(unittest.TestCase):
         self.fake.set_entered.clear()
         plugin.release(MAX)  # its send is now held inside the device
         self.assertTrue(self.fake.set_entered.wait(10))
-        drained = plugin._drains[-1]
         plugin.claim(MAX)  # a claim while the send is in flight
         self.fake.mute = True
         hold.set()  # the send fails: the device never answers
-        self.assertTrue(drained.wait(10))
+        self.settle(plugin)
         self.assertNotIn(MAX, plugin._failed)
         self.fake.mute = False
         self.clock.advance(400)
@@ -1038,93 +1060,20 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.load_saved(), {MAX: 100})
         self.assertIn(MAX, plugin._claimed)
 
-    def test_drains_are_pruned_and_a_failed_release_then_stop_returns_at_once(self):
-        plugin, gate = self.gated_plugin()
-        gate.set()
-        for _ in range(3):  # each release appends a drain; the set ones are dropped as the next is appended
-            plugin.claim(MAX)
-            plugin.write(MAX, 90)
-            plugin.release(MAX)
-            plugin._drains[-1].wait(10)
-        self.assertLessEqual(len(plugin._drains), 1)
-        plugin.claim(MAX)
-        plugin.write(MAX, 90)
-        deadline = time.monotonic() + 10  # a bound only: the write landing is a state, not a send count
-        while not (self.fake.value(MAX) == 90 and MAX not in plugin._intent) and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual((self.fake.value(MAX), MAX in plugin._intent), (90, False))
-        self.fake.mute = True
-        plugin.release(MAX)  # fails: the entry stays and the release is pending
-        self.assertTrue(plugin._drains[-1].wait(10))
-        started = time.monotonic()
-        plugin.stop()
-        self.assertLess(time.monotonic() - started, 1.0)  # not the 15 s RELEASE_WAIT_S bound
-
-    def test_a_claim_racing_the_retry_snapshot_is_voided_because_the_read_holds_the_lock(self):
-        """retry_releases() takes the swap and the generation read in one critical section. A hook runs inside the
-        generation read and starts a claim on another thread. With the read locked, that claim cannot run until the
-        snapshot is taken, so the retry's sends are voided. Had the read sat outside the lock, the claim would finish
-        inside the hook and the stale prior would be sent."""
-        plugin, gate = self.gated_plugin()
-        gate.set()
-        plugin.claim(MAX)
-        plugin.write(MAX, 90)
-        self.assertTrue(self.fake.wait_for_sets(1))
-        self.fake.mute = True
-        plugin.release(MAX)
-        self.assertTrue(plugin._drains[-1].wait(10))
-        self.assertIn(MAX, plugin._release_due)
-        self.fake.mute = False
-        self.clock.advance(400)
-        plugin.refresh()
-        hold = threading.Event()
-        self.fake.gate_sets = hold
-        self.fake.set_entered.clear()
-        plugin.write("xboost", 0)  # holds the send loop, so the retry's send is queued behind it, unchecked
-        self.assertTrue(self.fake.set_entered.wait(10))
-        claimer = threading.Thread(target=plugin.claim, args=(MAX,))
-        armed = [True]
-
-        class HookedGens(dict):
-            def get(self, key, default=None):
-                if armed:
-                    armed.pop()
-                    claimer.start()
-                    claimer.join(0.2)
-                return super().get(key, default)
-
-        plugin._release_gen = HookedGens(plugin._release_gen)
-        self.assertEqual(plugin.retry_releases(), 1)
-        claimer.join(10)
-        self.assertEqual(plugin._release_gen[MAX], 2)  # the claim ran, after the retry's snapshot
-        hold.set()
-        self.stop_threads(plugin)
-        self.assertEqual(self.fake.value(MAX), 90)  # the retry's stale 100 was voided, not sent
-        self.assertEqual(self.load_saved(), {MAX: 100})
-        self.assertIn(MAX, plugin._claimed)
-
-    def test_a_retry_never_writes_a_claimed_partner_over_its_newer_target(self):
-        """The app moves MAX below the claimed BACKUP, so releasing BACKUP must raise MAX to 60 (the pair rule). That send
-        fails with the cloud dead. MAX then gets a new target, 70, and the cloud returns. The retry plans from the current
-        view: MAX keeps 70, BACKUP lands at its prior 60, and the entry for BACKUP goes."""
-        self.refresh_read()
-        self.plugin.claim(BACKUP)
-        self.plugin.claim(MAX)
-        self.fake.put(MAX, 50)
-        self.plugin.refresh()
+    def test_a_retry_never_moves_a_claimed_partner(self):
+        """BACKUP is released with prior 60 while MAX is claimed at 55 (the pair rule's bound). The restore yields BACKUP to
+        55 and never raises MAX. The cloud is down at release, so the restore waits in the retry until it lands."""
+        self.conflict()
         self.fake.mute = True
         self.plugin.release(BACKUP)
-        self.assertIn(BACKUP, self.plugin._release_due)
-        self.assertEqual(self.load_saved(), {MAX: 100, BACKUP: 60})
         self.fake.mute = False
         self.clock.advance(400)
         self.plugin.refresh()
-        self.plugin.write(MAX, 70)  # the partner's new target
         self.assertEqual(self.plugin.retry_releases(), 1)
-        self.assertEqual(self.fake.value(MAX), 70)
-        self.assertEqual(self.fake.value(BACKUP), 60)
+        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (55, 55))
+        self.assertEqual(self.sets(MAX)[-1]["value"], 55)  # MAX was never raised
         self.assertEqual(self.load_saved(), {MAX: 100})
-        self.assertNotIn(BACKUP, self.plugin._release_due)
+        self.assertNotIn(BACKUP, self.plugin._due)
 
     def test_a_claim_again_drops_the_due_release_so_the_retry_cannot_overwrite_it(self):
         self.refresh_read()
@@ -1141,14 +1090,15 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.fake.value(MAX), 95)
         self.assertEqual(self.load_saved(), {MAX: 100})
 
-    def test_a_release_superseded_by_a_newer_write_keeps_its_entry_and_is_not_retried(self):
-        """A release's send is queued behind a blocked send, and a newer write takes its key before the gate opens. The
-        newer write stands, the prior never landed so the entry stays, and the retry does not plan over the newer write."""
+    def test_a_release_superseded_by_a_claim_and_a_newer_write_keeps_its_entry_and_is_not_restored(self):
+        """A release's send is queued behind a blocked send. A claim then voids the restore, and a newer write takes the
+        key before the gate opens. The newer write stands and the prior never lands, so the entry stays."""
         plugin, gate = self.gated_plugin()
         plugin.claim(MAX)
         plugin.write(MAX, 90)  # its send blocks on the gate
         self.assertTrue(self.fake.set_entered.wait(10))
         plugin.release(MAX)  # queued behind it
+        plugin.claim(MAX)  # voids the restore
         plugin.write(MAX, 95)  # the newer request
         gate.set()
         self.stop_threads(plugin)
@@ -1156,10 +1106,11 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.fake.value(MAX), 95)
         self.assertEqual(self.load_saved(), {MAX: 100})
         self.assertIn(MAX, plugin._claimed)
-        self.assertNotIn(MAX, plugin._release_due)
+        self.assertNotIn(MAX, plugin._due)
 
     def test_a_write_after_a_failed_write_sends_only_its_own_value(self):
         self.refresh_read()
+        self.hold(MAX)
         self.fake.mute = True
         self.plugin.write(MAX, 90)  # sent and failed
         self.fake.mute = False
@@ -1172,26 +1123,26 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.fake.value(MAX), 80)
 
     def test_a_partner_rewritten_before_the_release_lands_does_not_keep_the_entry(self):
-        """Releasing BACKUP raises the claimed MAX (the app had moved it to 50) to 60, after BACKUP's own send to 60.
-        BACKUP's send is held in the device, and MAX is rewritten to 70, superseding MAX's planned 60. When BACKUP's
-        own send lands, the entry goes, and MAX keeps its newer target."""
+        """BACKUP's restore to 50 (the bound of the claimed MAX) is held in the device. MAX is rewritten to 70 meanwhile.
+        When BACKUP's send lands, the entry goes, and MAX keeps its newer target."""
         plugin, gate = self.gated_plugin()
         gate.set()
+        self.fake.put(BACKUP, 60)
+        plugin.refresh()
         plugin.claim(BACKUP)
         plugin.claim(MAX)
-        plugin.write(BACKUP, 70)
-        self.assertTrue(self.fake.wait_for_sets(1))
         self.fake.put(MAX, 50)
         plugin.refresh()
         hold = threading.Event()
         self.fake.gate_sets = hold
         self.fake.set_entered.clear()
-        plugin.release(BACKUP)
-        self.assertTrue(self.fake.set_entered.wait(10))  # BACKUP's send is inside the device
-        plugin.write(MAX, 70)  # the partner's rewrite supersedes MAX's planned 60
+        plugin.release(BACKUP)  # BACKUP's restore to 50 is inside the device
+        self.assertTrue(self.fake.set_entered.wait(10))
+        plugin.write(MAX, 70)  # the claimed partner's rewrite
         hold.set()
+        self.settle(plugin)  # BACKUP's send lands and its done marker runs before stop() could re-plan it
         self.stop_threads(plugin)
-        self.assertEqual(self.fake.value(BACKUP), 60)
+        self.assertEqual(self.fake.value(BACKUP), 50)
         self.assertEqual(self.fake.value(MAX), 70)
         self.assertEqual(self.load_saved(), {MAX: 100})
         self.assertNotIn(BACKUP, plugin._claimed)
@@ -1221,7 +1172,7 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.plugin.retry_releases(), 0)
         self.assertEqual(self.load_saved(), {})
         self.assertNotIn(MAX, self.plugin._claimed)
-        self.assertNotIn(MAX, self.plugin._release_due)
+        self.assertNotIn(MAX, self.plugin._due)
         self.assertEqual(self.fake.value(MAX), 90)
 
     def test_unthreaded_release_reports_nothing_unconfirmed(self):
@@ -1481,9 +1432,9 @@ class EcoFlowTests(unittest.TestCase):
         self.plugin.write(MAX, 90)
         self.fake.mute = True
         self.plugin.release(MAX)  # the send fails: the release is pending in the retry
-        self.assertIn(MAX, self.plugin._release_due)
+        self.assertIn(MAX, self.plugin._due)
         self.plugin.claim(MAX)  # re-claimed while the cloud is still dead
-        self.assertNotIn(MAX, self.plugin._release_due)
+        self.assertNotIn(MAX, self.plugin._due)
         self.fake.mute = False
         self.clock.advance(400)
         self.plugin.refresh()
@@ -1493,6 +1444,220 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.fake.value(MAX), 95)
         self.assertEqual(self.load_saved(), {MAX: 100})
         self.assertIn(MAX, self.plugin._claimed)
+
+    def conflict(self):
+        """BACKUP is claimed with prior 60. MAX is claimed with target 55, and the app has moved BACKUP to 50."""
+        self.fake.put(BACKUP, 60)
+        self.fake.put(MAX, 100)
+        self.refresh_read()
+        self.plugin.claim(BACKUP)
+        self.plugin.claim(MAX)
+        self.fake.put(BACKUP, 50)
+        self.plugin.refresh()
+        self.plugin.write(MAX, 55)
+
+    def test_conflicting_partner_claimed_max_is_never_raised_when_backup_restores_with_the_cloud_down(self):
+        self.conflict()
+        self.fake.mute = True  # the cloud is down at release
+        self.plugin.release(BACKUP)
+        self.fake.mute = False
+        self.clock.advance(400)
+        self.plugin.refresh()
+        self.assertEqual(self.plugin.retry_releases(), 1)
+        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (55, 55))
+        self.assertEqual(self.sets(MAX)[-1]["value"], 55)  # MAX was never raised above its 55
+        self.assertEqual(self.load_saved(), {MAX: 100})
+
+    def test_conflicting_partner_free_max_never_moves(self):
+        self.fake.put(BACKUP, 60)
+        self.fake.put(MAX, 55)
+        self.refresh_read()
+        self.plugin.claim(BACKUP)
+        self.fake.put(BACKUP, 50)
+        self.plugin.refresh()
+        self.plugin.release(BACKUP)
+        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (55, 55))
+        self.assertFalse(self.sets(MAX))
+        self.assertEqual(self.load_saved(), {})
+
+    def test_conflicting_partner_with_max_due_restores_both_in_an_order_that_keeps_the_pair_rule(self):
+        self.conflict()
+        self.fake.mute = True
+        self.plugin.release(MAX)     # its restore fails: MAX stays DUE
+        self.plugin.release(BACKUP)  # its restore may move the DUE MAX, and fails too
+        self.fake.mute = False
+        self.clock.advance(400)
+        self.plugin.refresh()
+        self.plugin.retry_releases()
+        self.plugin.retry_releases()  # the second pass finishes BACKUP once MAX has its prior
+        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (60, 100))
+        self.assertEqual(self.load_saved(), {})
+
+    def test_stop_with_three_due_aids_and_the_cloud_down_returns_within_the_deadline(self):
+        keys = ["xboost", "car_charger", "dc_output"]
+        self.fake.put("xboost", 1)
+        self.fake.put("car_charger", 0)
+        self.fake.put("dc_output", 0)
+        self.refresh_read()
+        self.hold(*keys)
+        for key, target in zip(keys, (0, 1, 1)):
+            self.plugin.write(key, target)
+        self.fake.mute = True
+        for key in keys:
+            self.assertEqual(self.plugin.release(key), [key])
+        with mock.patch.object(eco, "RELEASE_WAIT_S", 0.5):
+            started = time.monotonic()
+            reported = self.plugin.stop()
+        self.assertLess(time.monotonic() - started, 2.0)  # one deadline, not one per aid
+        self.assertEqual(reported, sorted(keys))
+
+    def test_a_send_that_raises_does_not_stop_the_loop(self):
+        self.refresh_read()
+        self.plugin.claim(MAX)
+        real = self.plugin.cloud.set_setting
+        calls = []
+
+        def flaky(sn, setting, value, timeout):
+            calls.append(setting)
+            if len(calls) == 1:
+                raise RuntimeError("boom")
+            return real(sn, setting, value, timeout)
+
+        with mock.patch.object(self.plugin.cloud, "set_setting", flaky):
+            self.plugin.write(MAX, 90)  # the send raises: its failure is recorded and the loop goes on
+            with self.assertRaises(OwnerActive):
+                self.plugin.write(MAX, 95)  # reports that failure, and the newer value is sent
+        self.assertEqual(self.fake.value(MAX), 95)
+        self.plugin.release(MAX)  # its done marker raises once inside the send loop: the aid stays DUE, the loop goes on
+        done = self.plugin._done
+        calls = []
+
+        def raising_done(aid, tokens):
+            calls.append(aid)
+            if len(calls) == 1:
+                raise RuntimeError("done failed")
+            return done(aid, tokens)
+
+        self.plugin.claim(MAX)
+        with mock.patch.object(self.plugin, "_done", raising_done):
+            self.plugin.release(MAX)
+        self.assertIn(MAX, self.plugin._due)
+        self.assertEqual(self.plugin.retry_releases(), 1)
+        self.assertEqual(self.load_saved(), {})
+
+    def test_a_claim_and_a_restore_pass_on_separate_threads_keep_the_saved_file_whole(self):
+        """Two read-modify-writes of the saved file race: claim(BACKUP) on one thread, and the restore pass forgetting DUE
+        MAX on another (its prior 5 is out of range). The claim's thread is held between its read and its store until the
+        other thread has finished. Under the lock that thread waits, so the claim stores after it and MAX stays gone.
+        Without the lock the claim stores a snapshot that still holds MAX."""
+        plugin = self.make(self.root)  # unthreaded: a restore pass queues and nothing is sent
+        plugin._kick = lambda: None
+        plugin.refresh()
+        plugin._store({MAX: 5})
+        plugin._due.add(MAX)
+        real_load = plugin._load
+        entered, gate = threading.Event(), threading.Event()
+        barrier = threading.Barrier(2)
+
+        def hooked_load():
+            data = real_load()
+            if threading.current_thread().name == "claimer":
+                entered.set()
+                gate.wait(0.5)  # held between the read and the store, so the other thread gets its chance
+            return data
+
+        plugin._load = hooked_load
+        errors = []
+
+        def claimer():
+            try:
+                barrier.wait(10)
+                plugin.claim(BACKUP)
+            except Exception as exc:  # the thread's failure is the test's failure
+                errors.append(exc)
+
+        def restorer():
+            try:
+                barrier.wait(10)
+                self.assertTrue(entered.wait(10))
+                plugin.retry_releases()  # forgets MAX; the lock makes it wait for the claim's store
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                gate.set()
+
+        threads = [threading.Thread(target=claimer, name="claimer"), threading.Thread(target=restorer, name="restorer")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(20)
+        self.assertEqual(errors, [])
+        self.assertEqual(set(self.load_saved()), {BACKUP})  # MAX's entry is gone and BACKUP's is stored
+        self.assertNotIn(MAX, plugin._due)
+        self.assertIn(BACKUP, plugin._claimed)
+
+    def test_a_pair_move_queued_by_a_write_is_void_once_its_writer_is_released(self):
+        """write(MAX, 60) queues BACKUP's pair move to 60 with MAX. MAX is released before that send runs, so the move is
+        void: BACKUP is not moved, and its claim and entry stand."""
+        self.fake.put(MAX, 90)
+        self.fake.put(BACKUP, 80)
+        self.refresh_read()
+        self.hold(MAX, BACKUP)
+        self.plugin._kick = lambda: None  # the sends wait in the queue until the test drains it
+        self.plugin.write(MAX, 60)
+        self.plugin.release(MAX)
+        self.plugin._drain()
+        self.assertEqual(self.fake.value(BACKUP), 80)
+        self.assertFalse(self.sets(BACKUP))
+        self.assertIn(BACKUP, self.plugin._claimed)
+
+    def test_stop_never_starts_a_refresh_it_cannot_finish_before_its_deadline(self):
+        """The view is stale and a restore is DUE. With less than READ_TIMEOUT_S left, stop() must not refresh: a read that
+        takes 3 s would otherwise carry stop() past its 0.5 s deadline."""
+        self.fake.put("xboost", 1)
+        self.refresh_read()
+        self.plugin.claim("xboost")
+        self.plugin.write("xboost", 0)
+        self.fake.mute = True
+        self.plugin.release("xboost")  # its restore to 1 fails: DUE
+        self.clock.advance(400)  # the view is stale
+        calls = []
+        real_read = self.plugin.cloud.read_quotas
+
+        def slow_read(sn, timeout):
+            calls.append(timeout)
+            time.sleep(3.0)
+            return real_read(sn, timeout)
+
+        with mock.patch.object(self.plugin.cloud, "read_quotas", slow_read), \
+                mock.patch.object(eco, "RELEASE_WAIT_S", 0.5):
+            started = time.monotonic()
+            reported = self.plugin.stop()
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5)  # the deadline, not the slow read
+        self.assertEqual(calls, [])
+        self.assertEqual(reported, ["xboost"])
+
+    def test_a_write_that_would_move_an_unclaimed_partner_raises_so_it_waits(self):
+        """The device already breaks the pair rule and the requested key cannot move the partner that must yield: the write
+        raises RuntimeError rather than moving a partner nobody asked to move. Nothing is sent."""
+        self.fake.put(MAX, 30)  # BACKUP 40 sits above MAX 30, and only MIN is claimed
+        self.fake.put(BACKUP, 40)
+        self.fake.put(MIN_D, 10)
+        self.refresh_read()
+        self.hold(MIN_D)
+        with self.assertRaises(RuntimeError):
+            self.plugin.write(MIN_D, 12)  # the unclaimed MAX would have to move
+        self.assertEqual(self.fake.set_calls, [])
+        self.fake.put(MIN_D, 30)  # MIN 30 sits above BACKUP 20, and only MAX is claimed by a fresh plugin
+        self.fake.put(BACKUP, 20)
+        self.fake.put(MAX, 90)
+        plugin = self.make(self.root)
+        plugin.refresh()
+        plugin.claim(MAX)
+        with self.assertRaises(RuntimeError):
+            plugin.write(MAX, 95)  # the unclaimed BACKUP would have to move
+        self.assertEqual(self.fake.set_calls, [])
 
     def test_release_retry_backs_off_5_seconds_doubling_to_300(self):
         delay, seen = eco.RELEASE_RETRY_START_S, []
