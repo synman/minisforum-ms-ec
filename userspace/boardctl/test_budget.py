@@ -79,8 +79,8 @@ class SplitTests(unittest.TestCase):
         self.conf(80, 80)
         self.bud.refresh(BOUNDS, False, LIM, HI)  # passed: 80, 80, PL1 90, PL2 110
         split, why = self.bud.refresh(dict(BOUNDS, **{B_KEY: (150, 200)}), False, LIM, HI)  # 150 + 80 + 110 > 285
-        # B is driven at its minimum 150 W; A gives the excess 35 W down to 60 W; PL2 is the 75 W left, under its 90 W floor
-        self.assertEqual(split, {B_KEY: 150, A_KEY: 60, P1_KEY: 75, P2_KEY: 75})
+        # B is driven at its minimum 150 W; A gives its 20 W down to 60 W; PL2 holds its 90 W floor, a 15 W overrun
+        self.assertEqual(split, {B_KEY: 150, A_KEY: 60, P1_KEY: 90, P2_KEY: 90})
         self.assertTrue(self.bud.infeasible)
         self.assertIn("breaks the 285 W budget", why)
 
@@ -90,13 +90,13 @@ class SplitTests(unittest.TestCase):
         self.conf(80, 80)
         readings = {B_KEY: 80, A_KEY: 80, P1_KEY: 90, P2_KEY: 110}
         split, why = self.bud.refresh(dict(BOUNDS, **{B_KEY: (150, 200)}), False, LIM, readings)
-        self.assertEqual(split, {B_KEY: 150, A_KEY: 60, P1_KEY: 75, P2_KEY: 75})
+        self.assertEqual(split, {B_KEY: 150, A_KEY: 60, P1_KEY: 90, P2_KEY: 90})
         self.assertTrue(self.bud.infeasible)
         self.assertIn("breaks the 285 W budget", why)
         fresh = Budget(self.tmp)
         put_conf(self.tmp, "rtx-power.conf", None)  # no good split: the FALLBACK candidate, still capped at the readings
         split, why = fresh.refresh(dict(BOUNDS, **{B_KEY: (150, 200)}), False, LIM, readings)
-        self.assertEqual(split, {B_KEY: 150, A_KEY: 60, P1_KEY: 75, P2_KEY: 75})
+        self.assertEqual(split, {B_KEY: 150, A_KEY: 60, P1_KEY: 90, P2_KEY: 90})
         self.assertIsNotNone(why)
 
     def test_start_over_budget_lowers_from_the_readings_never_raising(self):
@@ -118,7 +118,7 @@ class SplitTests(unittest.TestCase):
         self.conf(90, 95)
         split, why = self.bud.refresh(BOUNDS, False, dict(LIM, budget_w=200), HI)  # PL2 would be 15 W
         # no split ever passed: the lowest reachable split is driven, never refused, so a low budget_w never turns the guard off
-        self.assertEqual(split, {B_KEY: 60, A_KEY: 60, P1_KEY: 80, P2_KEY: 80})
+        self.assertEqual(split, {B_KEY: 60, A_KEY: 60, P1_KEY: 90, P2_KEY: 90})
         self.assertTrue(self.bud.infeasible)
         self.assertIn("200 W", why)
 
@@ -149,8 +149,8 @@ class SplitTests(unittest.TestCase):
         passed, why = self.bud.refresh(BOUNDS, False, LIM, HI)
         self.assertEqual(passed, {B_KEY: 70, A_KEY: 70, P1_KEY: 90, P2_KEY: 110})
         split, why = self.bud.refresh(BOUNDS, False, dict(LIM, budget_w=200), HI)
-        # the PL2 floor 90 with the card minimums 60 + 60 needs 210 W: the lowest reachable split, infeasible
-        self.assertEqual(split, {B_KEY: 60, A_KEY: 60, P1_KEY: 80, P2_KEY: 80})
+        # the PL2 floor 90 with the card minimums 60 + 60 needs 210 W: PL2 holds 90 W, infeasible, a 10 W overrun
+        self.assertEqual(split, {B_KEY: 60, A_KEY: 60, P1_KEY: 90, P2_KEY: 90})
         self.assertTrue(self.bud.infeasible)
         self.assertIn("200 W", why)
         split, why = self.bud.refresh(BOUNDS, False, dict(LIM, budget_w=250), HI)
@@ -253,8 +253,40 @@ class SplitTests(unittest.TestCase):
         put_conf(self.tmp, "rtx-power.conf", None)
         put_conf(self.tmp, "rtx-power-ada.conf", None)
         split, _ = self.bud.refresh(BOUNDS, False, dict(LIM, budget_w=200, pl1_w=90), HI)
-        self.assertTrue(self.bud.infeasible)  # the floor PL2 80 W is under its 90 W minimum: PL1 holds 60 W, not 80 W
-        self.assertEqual(split, {B_KEY: 60, A_KEY: 60, P1_KEY: 60, P2_KEY: 80})
+        self.assertTrue(self.bud.infeasible)  # PL2 holds its 90 W floor; PL1 holds 60 W, not raised to pl1_w 90
+        self.assertEqual(split, {B_KEY: 60, A_KEY: 60, P1_KEY: 60, P2_KEY: 90})
+
+    def test_infeasible_floor_holds_pl2_at_90_and_reports_the_overrun(self):
+        """The operator's ruling: when even the minimums break the budget, PL2 holds its 90 W floor and the overrun is reported."""
+        self.conf(70, 70)
+        self.bud.refresh(BOUNDS, False, LIM, HI)  # passed: 70, 70, PL1 90, PL2 110
+        put_conf(self.tmp, "rtx-power.conf", None)
+        put_conf(self.tmp, "rtx-power-ada.conf", None)
+        split, why = self.bud.refresh(BOUNDS, False, dict(LIM, budget_w=180), HI)  # 60 + 60 leave 60 W under the 90 W floor
+        self.assertEqual(split, {B_KEY: 60, A_KEY: 60, P1_KEY: 90, P2_KEY: 90})
+        self.assertLessEqual(split[P1_KEY], split[P2_KEY])
+        self.assertTrue(self.bud.infeasible)
+        self.assertIn("an overrun of 30 W", why)
+
+    def test_infeasible_floor_never_raises_a_pl2_held_under_the_floor(self):
+        self.conf(70, 70)
+        self.bud.refresh(BOUNDS, False, dict(LIM, pl2_min_w=60, pl2_max_w=80), HI)  # passed: 70, 70, PL1 80, PL2 80
+        put_conf(self.tmp, "rtx-power.conf", None)
+        put_conf(self.tmp, "rtx-power-ada.conf", None)
+        split, _ = self.bud.refresh(BOUNDS, False, dict(LIM, budget_w=180, pl2_max_w=80), HI)  # floor 90, PL2 held at 80
+        self.assertEqual(split[P2_KEY], 80)  # the floor is a lower bound for lowering, never a reason to raise
+        self.assertEqual((split[B_KEY], split[A_KEY]), (60, 60))
+        self.assertTrue(self.bud.infeasible)
+
+    def test_infeasible_floor_caps_each_key_at_its_reading(self):
+        self.conf(70, 70)
+        self.bud.refresh(BOUNDS, False, LIM, HI)  # passed: 70, 70, PL1 90, PL2 110
+        put_conf(self.tmp, "rtx-power.conf", None)
+        put_conf(self.tmp, "rtx-power-ada.conf", None)
+        readings = dict(HI, **{P2_KEY: 80})  # the hardware holds PL2 at 80 W, under the 90 W floor
+        split, _ = self.bud.refresh(BOUNDS, False, dict(LIM, budget_w=180), readings)
+        self.assertTrue(self.bud.infeasible)
+        self.assertEqual(split, {B_KEY: 60, A_KEY: 60, P1_KEY: 80, P2_KEY: 80})
 
     def test_fits_refuses_a_split_with_pl1_above_pl1_w(self):
         limits = {"budget_w": 285, "pl1_w": 90, "pl2_min_w": 90, "pl2_max_w": 110}

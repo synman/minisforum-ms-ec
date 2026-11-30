@@ -5,8 +5,9 @@ the package PL1 and PL2. The four keys are one group: the core manages all four 
 releases them together. The split below is the request for each key. The limits (budget_w, pl2_min_w, pl2_max_w) and
 the GPU split (split_w) come from the config; when split_w is absent the GPU watts come from /etc/rtx-power.conf and
 /etc/rtx-power-ada.conf, which stay the single source of truth for ultra-powerguard. A candidate that breaks a lowered limit is lowered
-from the split in force, never raised; when no split fits, the lowest the keys reach is driven and reported as
-infeasible (`status()` reads `infeasible`).
+from the split in force, never raised; when no split fits, B and A go to their card minimums and PL2 holds its floor
+(pl2_min_w, or its card minimum if higher): by the operator's ruling the 90 W floor holds when nothing fits, the split
+may exceed budget_w, and the overrun is reported as infeasible (`status()` reads `infeasible`).
 The CPU gives first: when the budget falls, PL2 comes down to its floor (pl2_min_w, or its card minimum if higher) before B
 and A give up any watts. B and A are lowered only once PL2 is at that floor, B taking the rounded-up half of the excess.
 budget_w itself may not go under budget_min_w (config, default 180: Blackwell 60 + Ada 30 + CPU 90); the config refuses it.
@@ -92,15 +93,24 @@ def _lower(held, bounds, limits):
     return {B_KEY: b, A_KEY: a, P1_KEY: max(p1_min, min(held[P1_KEY], limits["pl1_w"], p2)), P2_KEY: p2}
 
 
-def _floor(held, bounds, limits):
-    """Rule 2 of the fallback: when no split fits, the lowest the keys reach without raising: B and A at their card
-    minimums (held is already clamped to the bounds, so a held key is never below its minimum), PL2 at the budget's
-    room under them, never above the split in force and never below PL1's card minimum (PL2 is never below PL1)."""
-    b = bounds.get(B_KEY, (held[B_KEY],))[0]
-    a = bounds.get(A_KEY, (held[A_KEY],))[0]
+def _floor(held, bounds, limits, readings):
+    """Rule 2 of the fallback: when no split fits, B and A at their card minimums (held is already clamped to the bounds,
+    so a held key is never below its minimum) and PL2 at the budget's room under them, but never below the same PL2 floor
+    as _lower: max(pl2_min_w, PL2 card minimum, PL1 card minimum). By the operator's ruling the 90 W floor (pl2_min_w)
+    holds when nothing fits; the overrun is reported by the caller, not absorbed by PL2. The floor is a lower bound for
+    lowering, never a reason to raise: each key is capped at its reading when one exists (and held at its card minimum,
+    which the card forces anyway), so a PL2 the hardware holds under the floor is not asked up to it. PL1 follows, never
+    above PL2."""
+    def capped(key, watts):
+        reading = readings.get(key)
+        return watts if reading is None else max(bounds.get(key, (0,))[0], min(watts, reading))
+
+    b = capped(B_KEY, bounds.get(B_KEY, (held[B_KEY],))[0])
+    a = capped(A_KEY, bounds.get(A_KEY, (held[A_KEY],))[0])
     p1_min = bounds.get(P1_KEY, (0,))[0]
-    p2 = max(p1_min, min(held[P2_KEY], max(bounds.get(P2_KEY, (0,))[0], limits["budget_w"] - b - a)))
-    return {B_KEY: b, A_KEY: a, P1_KEY: max(p1_min, min(held[P1_KEY], limits["pl1_w"], p2)), P2_KEY: p2}
+    p2_floor = max(limits["pl2_min_w"], bounds.get(P2_KEY, (0,))[0], p1_min)
+    p2 = capped(P2_KEY, max(p1_min, min(held[P2_KEY], max(p2_floor, limits["budget_w"] - b - a))))
+    return {B_KEY: b, A_KEY: a, P1_KEY: capped(P1_KEY, max(p1_min, min(held[P1_KEY], limits["pl1_w"], p2))), P2_KEY: p2}
 
 
 class Budget:
@@ -168,9 +178,10 @@ class Budget:
         if fits(lowered, limits, p1_min):
             self.passed = lowered
             return dict(lowered), f"{why}; lowered to fit the {budget_w} W budget"
-        floor = _floor(held, bounds, limits)
+        floor = _floor(held, bounds, limits, readings)
         self.infeasible = True
         total = floor[B_KEY] + floor[A_KEY] + floor[P2_KEY]
         note = (f"budget_w {budget_w} W is under the lowest split reachable without raising a key: "
-                f"B {floor[B_KEY]} W + A {floor[A_KEY]} W + PL2 {floor[P2_KEY]} W = {total} W; {why}")
+                f"B {floor[B_KEY]} W + A {floor[A_KEY]} W + PL2 {floor[P2_KEY]} W = {total} W, "
+                f"an overrun of {total - budget_w} W (PL2 holds its floor); {why}")
         return dict(floor), note

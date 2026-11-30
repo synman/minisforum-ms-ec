@@ -1621,10 +1621,10 @@ class BudgetGroupTests(unittest.TestCase):
         rig = BudgetRig(self.tmp, nvml=dict(NVML_SPEC, acts=acts))
         rig.core.tick()
         self.assertEqual(sorted(rig.core.claims), sorted(MANAGE))  # R1, and R3: B is held at its card minimum
-        self.assertEqual(rig.core.split, {B: 150, A: 60, P1: 75, P2: 75})
+        self.assertEqual(rig.core.split, {B: 150, A: 60, P1: 90, P2: 90})
         # 150 + 60 + the PL2 floor 90 = 300 W is over 285 W: no split reaches the budget, so the guard reads infeasible
         self.assertEqual(rig.core.status()["budget"]["state"], "infeasible")
-        self.assertEqual(rig.watts(), {B: 150, A: 60, P1: 75, P2: 75})
+        self.assertEqual(rig.watts(), {B: 150, A: 60, P1: 90, P2: 90})
         self.assertEqual(len(rig.notes("breaks the 285 W budget")), 1)
 
     def test_external_write_is_put_back_within_one_tick_lowering_first(self):
@@ -1672,7 +1672,7 @@ class BudgetGroupTests(unittest.TestCase):
         rig.core.tick()
         self.assertEqual(sorted(rig.core.claims), sorted(MANAGE))  # R1: a start under a low budget_w is claimed
         self.assertEqual(rig.core.status()["budget"]["state"], "infeasible")
-        self.assertEqual(rig.watts(), {B: 60, A: 60, P1: 80, P2: 80})
+        self.assertEqual(rig.watts(), {B: 60, A: 60, P1: 90, P2: 90})  # PL2 holds its 90 W floor under the 200 W budget
         store.edit(dict(store.doc, budget_w=285))
         advance_vault_check(rig.core)  # the entry is due its full check by the clock, not by a reset
         rig.core.tick()
@@ -1801,7 +1801,19 @@ class BudgetGroupTests(unittest.TestCase):
         self.lower_budget_w(rig, 150)
         self.assertEqual(rig.core._budget_status()["state"], "infeasible")
         self.assertEqual(set(rig.core.claims), set(MANAGE))  # nothing released
-        self.assertEqual(rig.watts(), {B: 60, A: 60, P1: 30, P2: 30})  # the lowest reached without raising a key
+        self.assertEqual(rig.watts(), {B: 60, A: 60, P1: 90, P2: 90})  # PL2 holds its 90 W floor, a 30 W overrun, no key raised
+        self.assertTrue(all(w["new"] < w["old"] for w in rig.events("write")[mark:]))
+
+    def test_infeasible_floor_never_raises_a_pl2_the_hardware_holds_under_the_floor(self):
+        rig = BudgetRig(self.tmp, b=70, a=70)  # claimed at 70, 70, PL1 90, PL2 110
+        rig.core.tick()
+        rig.external(P2, 80)  # the hardware reads PL2 80 W, under the 90 W floor
+        mark = len(rig.events("write"))
+        rig.write(budget_min_w=100)
+        self.lower_budget_w(rig, 150)  # 60 + 60 + the 90 W floor is over 150 W: infeasible
+        rig.core.tick()  # the tick after
+        self.assertEqual(rig.core._budget_status()["state"], "infeasible")
+        self.assertEqual(rig.watts()[P2], 80)  # the floor is a lower bound for lowering: PL2 is not raised to it
         self.assertTrue(all(w["new"] < w["old"] for w in rig.events("write")[mark:]))
 
     def release_setup(self):
@@ -1894,15 +1906,16 @@ class BudgetGroupTests(unittest.TestCase):
         rig.core.tick()
         self.assertEqual(set(rig.core.claims), set(MANAGE))
         rig.grace = True
-        rig.write(budget_w=130, budget_min_w=100)  # the floor is 60 + 60 + PL2 15 = 135 W: over 130 W; B and A stay at their priors
+        rig.write(budget_w=130, budget_min_w=100)  # the floor is 60 + 60 + PL2 90 = 210 W: over 130 W; B and A stay at their priors
         rig.core.tick()
         rig.grace = False
         self.assertEqual(rig.core._budget_status()["state"], "infeasible")
         self.assertFalse(budget_mod.budget_ok(rig.watts(), 130))  # the state in force is over the budget
         self.assertEqual((rig.watts()[B], rig.watts()[A]), (60, 60))
         rig.core.plugin_enable("cpu-power", False, "test")
-        # B and A are unchanged: released without a check. PL1 and PL2 must rise to their priors, which 135 W cannot hold
-        self.assertEqual(set(rig.core.claims), {P1, P2})
+        # B, A and PL1 are unchanged (PL1 is held at its prior 90 W by the floor split): released without a check. PL2 sits
+        # at its 90 W floor and must rise to its prior 110 W, which 210 W cannot hold
+        self.assertEqual(set(rig.core.claims), {P2})
 
     def test_pl2_min_w_of_100_shapes_the_split_refusal(self):
         rig = BudgetRig(self.tmp, b=100, a=100, pl2_min_w=100)
