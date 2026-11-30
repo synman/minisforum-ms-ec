@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from userspace.boardctl.core import Core
-from userspace.boardctl.plugin import OwnerActive
+from userspace.boardctl.plugin import OwnerActive, Refused
 from userspace.boardctl.plugins import cpu_power as cpu_power_mod
 from userspace.boardctl.plugins.cpu_power import OWNER, UNBOUNDED_W, CpuPowerPlugin
 
@@ -181,6 +181,13 @@ class CpuPowerTests(unittest.TestCase):
             fake(self.root, lambda unit: unit == OWNER).claim("pl2_w")
         self.assertFalse(os.path.exists(os.path.join(self.root, SAVED)))
         fake(self.root, lambda unit: False).claim("pl2_w")  # owner down: the claim is allowed
+
+    def test_readback_mismatch_is_refused_not_a_fault(self):
+        p = fake(self.root)
+        with mock.patch(f"{MODULE}._put", lambda path, text: None):  # the write is silently dropped
+            with self.assertRaises(Refused) as ctx:
+                p.write("pl1_w", 60)
+        self.assertIs(type(ctx.exception), Refused)
 
     def test_write_readback_mismatch_raises(self):
         p = fake(self.root)

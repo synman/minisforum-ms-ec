@@ -68,7 +68,7 @@ import queue
 import threading
 import time
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused
 
 from userspace.boardctl.plugins.ecoflow.appapi import AppApi, AppApiError, device_readings, vault_credentials
 
@@ -646,7 +646,7 @@ class EcoFlowPlugin(Plugin):
                 elif aid == BACKUP:
                     new[BACKUP] = new[MIN_DISCHARGE] + 5  # the requested reserve yields to the discharge limit
                 else:
-                    raise RuntimeError("the device breaks the pair rule and no partner may move: the request waits")
+                    raise Refused("the device breaks the pair rule and no partner may move: the request waits")
             if new[BACKUP] > new[MAX_CHARGE]:
                 if movable(MAX_CHARGE, up=True):
                     new[MAX_CHARGE] = new[BACKUP]
@@ -655,9 +655,10 @@ class EcoFlowPlugin(Plugin):
                 elif aid == MAX_CHARGE:
                     new[MAX_CHARGE] = new[BACKUP]  # the requested charge limit yields to the reserve
                 else:
-                    raise RuntimeError("the device breaks the pair rule and no partner may move: the request waits")
+                    raise Refused("the device breaks the pair rule and no partner may move: the request waits")
         if not new[MIN_DISCHARGE] + 5 <= new[BACKUP] <= new[MAX_CHARGE]:
-            raise RuntimeError("no order of writes keeps min discharge + 5 <= backup reserve <= max charge")
+            # no order of moves fits the current values and claims: state-blocked, a later read or claim can clear it
+            raise Refused("no order of writes keeps min discharge + 5 <= backup reserve <= max charge")
         keys = [k for k in PAIR if k == aid or new[k] != cur[k]]
         downs = [k for k in PAIR if k in keys and new[k] < cur[k]]
         ups = [k for k in reversed(PAIR) if k in keys and new[k] >= cur[k]]

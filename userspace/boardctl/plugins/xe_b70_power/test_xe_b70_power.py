@@ -210,6 +210,13 @@ class XeB70PowerTests(unittest.TestCase):
         self.assertEqual((self.value(os.path.join(self.gt, "min_freq")), self.value(os.path.join(self.gt, "max_freq"))),
                          (2800, 2800))
 
+    def test_readback_mismatch_is_refused_not_a_fault(self):
+        skewed = lambda path, value: REAL_WRITE(path, value + 200)
+        with mock.patch.object(xe, "_write_file", side_effect=skewed):
+            with self.assertRaises(Refused) as ctx:
+                self.plugin.write("gt_max_mhz", 2000)
+        self.assertIs(type(ctx.exception), Refused)
+
     def test_readback_mismatch_raises(self):
         skewed = lambda path, value: REAL_WRITE(path, value + 200)
         with mock.patch.object(xe, "_write_file", side_effect=skewed):

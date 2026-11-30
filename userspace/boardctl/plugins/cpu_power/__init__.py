@@ -14,7 +14,7 @@ import json
 import os
 import subprocess
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, near, prior_goes_back, rolled_back
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, near, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 RAPL = "sys/class/powercap/intel-rapl:0"
@@ -153,7 +153,7 @@ class CpuPowerPlugin(Plugin):
                     _put(self._limit_path(aid), str(prior * 1_000_000))
                 except OSError as exc:
                     note = f"; putting {prior} W back failed: {exc}"
-            raise RuntimeError(f"{aid} reads back {back} W after writing {value} W{note}")
+            raise Refused(f"{aid} reads back {back} W after writing {value} W{note}")
 
     def _ordered(self, aid, value):
         """Write aid. When value would cross the partner's current watts, first move the partner to value,

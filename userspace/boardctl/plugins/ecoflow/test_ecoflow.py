@@ -14,6 +14,7 @@ import unittest
 import uuid
 from unittest import mock
 
+from userspace.boardctl.plugin import Refused
 from userspace.boardctl.core import Core
 from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
 from userspace.boardctl.plugins import ecoflow as eco
@@ -1762,14 +1763,16 @@ class EcoFlowTests(unittest.TestCase):
 
     def test_a_write_that_would_move_an_unclaimed_partner_raises_so_it_waits(self):
         """The device already breaks the pair rule and the requested key cannot move the partner that must yield: the write
-        raises RuntimeError rather than moving a partner nobody asked to move. Nothing is sent."""
+        raises Refused (state-blocked: a later claim or read can clear it) rather than moving a partner nobody asked to move.
+        Nothing is sent."""
         self.fake.put(MAX, 30)  # BACKUP 40 sits above MAX 30, and only MIN is claimed
         self.fake.put(BACKUP, 40)
         self.fake.put(MIN_D, 10)
         self.refresh_read()
         self.hold(MIN_D)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(Refused) as ctx:
             self.plugin.write(MIN_D, 12)  # the unclaimed MAX would have to move
+        self.assertIs(type(ctx.exception), Refused)
         self.assertEqual(self.fake.set_calls, [])
         self.fake.put(MIN_D, 30)  # MIN 30 sits above BACKUP 20, and only MAX is claimed by a fresh plugin
         self.fake.put(BACKUP, 20)
@@ -1777,8 +1780,22 @@ class EcoFlowTests(unittest.TestCase):
         plugin = self.make(self.root)
         plugin.refresh()
         plugin.claim(MAX)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaises(Refused) as ctx:
             plugin.write(MAX, 95)  # the unclaimed BACKUP would have to move
+        self.assertIs(type(ctx.exception), Refused)
+        self.assertEqual(self.fake.set_calls, [])
+
+    def test_a_write_no_order_of_moves_can_keep_the_pair_rule_and_is_refused(self):
+        """Min discharge and max charge sit at 10 and unclaimed, and BACKUP is claimed at 10. Any BACKUP that keeps the rule
+        needs 15 <= BACKUP <= 10, which no order of moves reaches: the write is refused, nothing is sent."""
+        self.fake.put(MIN_D, 10)
+        self.fake.put(BACKUP, 10)
+        self.fake.put(MAX, 10)
+        self.refresh_read()
+        self.hold(BACKUP)
+        with self.assertRaises(Refused) as ctx:
+            self.plugin.write(BACKUP, 10)
+        self.assertIs(type(ctx.exception), Refused)
         self.assertEqual(self.fake.set_calls, [])
 
     def test_core_unmanaging_three_claimed_pair_keys_in_one_config_change_lands_every_prior(self):

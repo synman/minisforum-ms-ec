@@ -726,7 +726,7 @@ class RefusalTests(unittest.TestCase):
                             quick(self.root).write("policy0_epp_raw", 10)
                         self.assertEqual(open(epp).read().strip(), "balance_performance")
 
-    def test_a_release_reads_back_once_and_a_write_keeps_the_full_wait(self):
+    def test_a_release_reads_back_twice_and_a_write_keeps_the_full_wait(self):
         sleeps = []
         p = CpuFreqPlugin(root=self.root, sleep=sleeps.append)
         p.claim("policy0_max_mhz")
@@ -734,11 +734,36 @@ class RefusalTests(unittest.TestCase):
         with mock.patch(f"{MODULE}._put", lambda path, text: None):  # every write is dropped
             with self.assertRaises(Refused):
                 p.write("policy0_max_mhz", 2000)
-            self.assertEqual(len(sleeps), 50)
+            self.assertEqual(len(sleeps), 49)  # 50 reads, a wait between each pair: none after the last
             del sleeps[:]
             with self.assertRaises(Refused):
                 p.release("policy0_max_mhz")
-        self.assertEqual((len(sleeps), p._tries), (1, 50))  # one try in a release, the full wait restored after it
+        self.assertEqual((len(sleeps), p._tries), (1, 50))  # two reads in a release, one wait between: the full tries restored
+
+    def test_a_release_whose_limit_lands_within_its_wait_is_seen(self):
+        limit_file = os.path.join(self.root, POLICIES, "policy0", "scaling_max_freq")
+        p = CpuFreqPlugin(root=self.root, sleep=lambda seconds: REAL_PUT(limit_file, "5500000"))  # the kernel applies it in the wait
+        p.claim("policy0_max_mhz")
+        p.write("policy0_max_mhz", 3000)
+        with mock.patch(f"{MODULE}._put", lambda path, text: None):  # the release's own write is dropped
+            p.release("policy0_max_mhz")
+        self.assertEqual(scaling(self.root, 0, "max"), 5500000)
+
+    def test_a_release_seen_within_its_wait_with_a_pushed_partner_ends_uncrossed(self):
+        max_file = os.path.join(self.root, POLICIES, "policy0", "scaling_max_freq")
+        put(max_file, 1000000)
+        p = CpuFreqPlugin(root=self.root, sleep=lambda seconds: REAL_PUT(max_file, "1000000"))
+        p.claim("policy0_max_mhz")
+        p.claim("policy0_min_mhz")
+        p.write("policy0_min_mhz", 1500)  # the max is pushed 1000 -> 1500 with it
+
+        def drop_max(path, text):  # the release's write to the max limit is dropped; the kernel applies it in the wait
+            if path != max_file:
+                REAL_PUT(path, text)
+        with mock.patch(f"{MODULE}._put", drop_max):
+            p.release("policy0_max_mhz")
+        # the min is lowered with the release and a lowering is never put back: the pair ends at 1000 and 1000
+        self.assertEqual((scaling(self.root, 0, "min"), scaling(self.root, 0, "max")), (1000000, 1000000))
 
     def test_a_lowering_never_goes_back_up_whatever_the_bad_readback(self):
         for stored in ("2000000", "x"):  # 2000 MHz, and an unreadable file

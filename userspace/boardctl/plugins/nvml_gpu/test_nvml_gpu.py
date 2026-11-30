@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from userspace.boardctl.core import Core
-from userspace.boardctl.plugin import OwnerActive
+from userspace.boardctl.plugin import OwnerActive, Refused
 from userspace.boardctl.plugins.nvml_gpu import NvmlGpuPlugin
 
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -158,6 +158,12 @@ class NvmlGpuTests(unittest.TestCase):
         plugin = self.plugin(FakeNvml(fake_cards(), skew=-2))
         with self.assertRaisesRegex(RuntimeError, "read back 73"):
             plugin.write("blackwell_power_limit_w", 75)
+
+    def test_readback_mismatch_is_refused_not_a_fault(self):
+        plugin = self.plugin(FakeNvml(fake_cards(), skew=-2))
+        with self.assertRaises(Refused) as ctx:
+            plugin.write("blackwell_power_limit_w", 75)
+        self.assertIs(type(ctx.exception), Refused)
 
     def test_a_bad_power_readback_puts_the_prior_back_on_a_raise_and_never_raises_a_lowering(self):
         class Wrong(FakeNvml):  # a write of 90 W lands at 95 W, a write of 60 W at 55 W

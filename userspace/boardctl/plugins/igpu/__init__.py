@@ -10,7 +10,7 @@ import glob
 import json
 import os
 
-from userspace.boardctl.plugin import Actuator, Plugin, near, prior_goes_back, rolled_back
+from userspace.boardctl.plugin import Actuator, Plugin, Refused, near, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 B70_PCI = "0000:89:00.0"
@@ -132,7 +132,7 @@ class IgpuPlugin(Plugin):
                     _write_file(path, prior)
                 except OSError as exc:
                     note = f"; putting {prior} back failed: {exc}"
-            raise RuntimeError(f"{aid} read back {got} after writing {value}{note}")
+            raise Refused(f"{aid} read back {got} after writing {value}{note}")
 
     def release(self, aid):
         if aid not in self._saved:

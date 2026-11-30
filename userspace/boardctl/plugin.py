@@ -56,7 +56,8 @@ def rolled_back(write, undo, unmoved):
     """Run write(); when it raises, run undo() (None: nothing to undo) and re-raise the original. undo runs only while
     unmoved() says the key still reads its prior: a key that moved (clamped part way, or landing late) keeps its pushed
     partner, so the pair never crosses. A failing or skipped undo adds a note to the original, never replaces it. Used
-    to put a pushed partner back when the key's own write fails."""
+    to put a pushed partner back when the key's own write fails. A key whose write lands after the check's read can still
+    meet an undone partner: the check sees only what has landed by then."""
     try:
         write()
     except Exception as exc:

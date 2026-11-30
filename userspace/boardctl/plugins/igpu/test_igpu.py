@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from userspace.boardctl.core import Core
+from userspace.boardctl.plugin import Refused
 from userspace.boardctl.plugins import igpu as igpu_mod
 from userspace.boardctl.plugins.igpu import B70_PCI, IgpuPlugin
 
@@ -204,6 +205,40 @@ class IgpuTests(unittest.TestCase):
         with mock.patch.object(igpu_mod, "_write_file", side_effect=skewed):
             with self.assertRaisesRegex(RuntimeError, "read back 1900"):
                 self.plugin.write("rps_boost_mhz", 1700)
+
+    def test_readback_mismatch_is_refused_not_a_fault(self):
+        skewed = lambda path, value: REAL_WRITE(path, value + 200)
+        with mock.patch.object(igpu_mod, "_write_file", side_effect=skewed):
+            with self.assertRaises(Refused) as ctx:
+                self.plugin.write("rps_boost_mhz", 1700)
+        self.assertIs(type(ctx.exception), Refused)
+
+    def test_an_unreadable_key_after_a_failed_write_keeps_its_pushed_partner(self):
+        for aid in ("rps_min_mhz", "rps_max_mhz"):
+            self.plugin.claim(aid)
+        put(os.path.join(self.gt, "rps_max_freq_mhz"), 1000)
+
+        def unreadable(path, value):  # the min's file holds text after every write, so it reads back as nothing
+            REAL_WRITE(path, "x" if os.path.basename(path) == "rps_min_freq_mhz" else value)
+        with mock.patch.object(igpu_mod, "_write_file", unreadable), self.assertRaises(Refused) as ctx:
+            self.plugin.write("rps_min_mhz", 1500)  # the max is pushed 1000 -> 1500 first
+        self.assertIn("the partner push stays", "".join(ctx.exception.__notes__))
+        self.assertEqual(self.value("rps_max_freq_mhz"), 1500)
+
+    def test_a_key_with_no_prior_reading_keeps_its_pushed_partner(self):
+        for aid in ("rps_min_mhz", "rps_max_mhz"):
+            self.plugin.claim(aid)
+        put(os.path.join(self.gt, "rps_max_freq_mhz"), 1000)
+        put(os.path.join(self.gt, "rps_min_freq_mhz"), "x")  # unreadable before the write, so no prior is read
+
+        def lands_then_fails(path, value):  # the min's write lands, then reports an error
+            REAL_WRITE(path, value)
+            if os.path.basename(path) == "rps_min_freq_mhz":
+                raise OSError(5, "EIO")
+        with mock.patch.object(igpu_mod, "_write_file", lands_then_fails), self.assertRaises(OSError) as ctx:
+            self.plugin.write("rps_min_mhz", 1500)
+        self.assertIn("the partner push stays", "".join(ctx.exception.__notes__))
+        self.assertEqual(self.value("rps_max_freq_mhz"), 1500)
 
     def test_a_bad_readback_puts_the_prior_back_on_a_raise_and_never_raises_a_lowering(self):
         stores = lambda path, value: REAL_WRITE(path, {1700: 2000, 600: 50}.get(value, value))

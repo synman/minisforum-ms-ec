@@ -266,7 +266,7 @@ class XeB70PowerPlugin(Plugin):
                     _write_file(path, prior * unit)
                 except OSError as exc:
                     note = f"; putting {prior} back failed: {exc}"
-            raise RuntimeError(f"{aid} read back {got} after writing {value}{note}")
+            raise Refused(f"{aid} read back {got} after writing {value}{note}")
 
     def release(self, aid):
         if aid not in self._saved:

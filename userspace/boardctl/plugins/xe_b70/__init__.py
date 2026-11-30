@@ -13,6 +13,8 @@ from userspace.boardctl.plugin import Actuator, Plugin
 
 PCI = os.path.join("sys", "bus", "pci", "devices", "0000:89:00.0")
 RESTORE = "/data/b70-tune/fanapply.sh"
+RESTORE_TIMEOUT_S = 5  # fanapply.sh is ten sysfs writes and a log line; past this it is hung, and a release must finish inside
+# the 20 s TimeoutStopSec of the shutdown. An expired run raises TimeoutExpired, which the core faults as any failed release.
 # Factory table captured 2026-11-29 (temp C : pwm). Interpolation is linear and rounded up, so
 # it sits at or above the firmware's own step-held curve.
 FACTORY = ((35, 38), (50, 51), (64, 77), (69, 128), (74, 204), (78, 255), (84, 255), (90, 255), (94, 255), (95, 255))
@@ -58,7 +60,7 @@ class XeB70Plugin(Plugin):
 
     def __init__(self, root="/", run=None):
         self.root = root
-        self._run = run or (lambda argv: subprocess.run(argv).returncode)
+        self._run = run or (lambda argv: subprocess.run(argv, timeout=RESTORE_TIMEOUT_S).returncode)
 
     def _attr(self, name):
         dev = _hwmon(self.root)

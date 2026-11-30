@@ -33,6 +33,7 @@ EPP_RAW_ID = re.compile(r"policy(\d+)_epp_raw$")
 # present" (Linux Documentation/admin-guide/pm/intel_pstate.rst, energy_performance_preference).
 EPP_RAW_MIN, EPP_RAW_MAX = 0, 255
 READBACK_TRIES, READBACK_WAIT_S = 50, 0.01  # cpufreq applies a scaling limit through a work item, not at once
+RELEASE_TRIES = 2  # a release reads twice, with one READBACK_WAIT_S between the reads (see release)
 
 
 def _num(path):
@@ -72,7 +73,7 @@ class CpuFreqPlugin(Plugin):
     def __init__(self, root="/", sleep=time.sleep):
         self.root = root
         self._sleep = sleep
-        self._tries = READBACK_TRIES  # a release runs on one try, see release
+        self._tries = READBACK_TRIES  # a release runs on RELEASE_TRIES reads, see release
         self._prior = {}  # memory copy of the saved prior values, by actuator id
         self._claimed = set()  # the keys this plugin holds: only these partners may be moved
         self._remembered = {}  # EPP keys: id -> (what was written, the text the file showed right after)
@@ -297,7 +298,9 @@ class CpuFreqPlugin(Plugin):
             return
         self._dev_put(aid, self._enum_files(aid)[0], name)
         back = None
-        for _ in range(self._tries):
+        for n in range(self._tries):
+            if n:
+                self._sleep(READBACK_WAIT_S)  # between reads only: no wait after the last one
             back = self._name(aid)
             if back == name or (alias and self._is_hint(aid, back)):
                 if alias:
@@ -305,7 +308,6 @@ class CpuFreqPlugin(Plugin):
                 else:
                     self._remembered.pop(aid, None)
                 return
-            self._sleep(READBACK_WAIT_S)
         note = ""
         if prior is not None and (back is None or back not in (self._options(aid) or ())):  # outside the device's own list
             note = self._put_back(aid, self._enum_files(aid)[0], prior)
@@ -321,12 +323,13 @@ class CpuFreqPlugin(Plugin):
             return
         self._dev_put(aid, path, text)
         back = None
-        for _ in range(self._tries):
+        for n in range(self._tries):
+            if n:
+                self._sleep(READBACK_WAIT_S)  # between reads only: no wait after the last one
             back = _text(path)
             if back == text or (back is not None and not back.isdigit()):
                 self._remembered[aid] = (text, back)
                 return
-            self._sleep(READBACK_WAIT_S)
         note = self._put_back(aid, path, current) if back is None and current is not None else ""  # unreadable: the prior goes back
         raise Refused(f"{aid} reads back {back!r} after writing {text!r}{note}")
 
@@ -356,11 +359,12 @@ class CpuFreqPlugin(Plugin):
         prior = self._get(aid)  # the reading just before the write
         self._dev_put(aid, path, str(value * per_unit))
         tol = 0 if aid == HWP_BOOST else 1  # a flag reads back exactly; the others may round by one unit
-        for _ in range(self._tries):
+        for n in range(self._tries):
+            if n:
+                self._sleep(READBACK_WAIT_S)  # between reads only: no wait after the last one
             back = self._get(aid)
             if back is not None and abs(back - value) <= tol:
                 return
-            self._sleep(READBACK_WAIT_S)
         if back is None or abs(back - value) > tol:
             note = ""
             if prior_goes_back(prior, value, back, clamps=True):  # no third value: the prior goes back, a lowering never raises a key
@@ -387,10 +391,12 @@ class CpuFreqPlugin(Plugin):
         rolled_back(lambda: self._set(aid, value), undo, near(lambda: self._get(aid), before, 1))
 
     def release(self, aid):
-        """The shutdown pass releases every claimed key inside TimeoutStopSec=20: at the full READBACK_TRIES x
-        READBACK_WAIT_S (0.5 s) a failing readback, the 24 policies' 5 keys and 4 pstate keys (124) could wait 62 s, so a
-        release reads back once (one 0.01 s wait per key, 1.24 s in all); a limit that lands late is the next tick's."""
-        self._tries = 1
+        """The shutdown pass releases every claimed key inside TimeoutStopSec=20. A release reads back RELEASE_TRIES (2)
+        times with one READBACK_WAIT_S between them, so a limit that lands within that wait is seen; a later one is the
+        next tick's. Shutdown arithmetic: one key's release sleeps at most three times (its pushed partner's write, its
+        own write, and the undo of that partner when its own write fails), so the 24 policies' 5 keys and the 4 pstate
+        keys (124) sleep at most 124 x 3 x 0.01 s = 3.72 s; the sysfs I/O between the sleeps is not bounded here."""
+        self._tries = RELEASE_TRIES
         try:
             self._release(aid)
         finally:

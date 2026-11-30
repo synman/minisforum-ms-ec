@@ -11,7 +11,7 @@ import json
 import os
 import subprocess
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, prior_goes_back
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, prior_goes_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 CARDS = {"blackwell_": "GPU-3e3d4d5f-96df-5440-d10d-92e8d160445c",
@@ -232,7 +232,7 @@ class NvmlGpuPlugin(Plugin):
                     send(prior)
                 except Exception as exc:
                     note = f"; putting {prior} back failed: {exc}"
-            raise RuntimeError(f"{aid} read back {got} after writing {value}{note}")
+            raise Refused(f"{aid} read back {got} after writing {value}{note}")
 
     def release(self, aid):
         uuid, kind = _split(aid)

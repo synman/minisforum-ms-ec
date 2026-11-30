@@ -5,12 +5,15 @@ import math
 import os
 import random
 import shutil
+import subprocess
 import tempfile
+import time
 import unittest
 from fractions import Fraction
 from unittest import mock
 
 from userspace.boardctl.core import Core
+from userspace.boardctl.plugins import xe_b70 as xe_mod
 from userspace.boardctl.plugins.xe_b70 import XeB70Plugin
 
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -127,6 +130,24 @@ class XeB70Tests(unittest.TestCase):
             self.assertEqual(read_file(dev, "pwm1_enable"), "1")
             # 200 truncates to 78 %, so the smallest byte that runs at 79 % or more is 202.
             self.assertEqual(read_file(dev, "pwm1"), "202")
+
+    def test_default_runner_passes_the_restore_timeout(self):
+        with mock.patch.object(xe_mod.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            XeB70Plugin(root="/nonexistent").release("fan")
+        self.assertEqual(xe_mod.RESTORE_TIMEOUT_S, 5)
+        self.assertEqual(run.call_args, mock.call(["/bin/bash", RESTORE], timeout=xe_mod.RESTORE_TIMEOUT_S))
+
+    def test_an_expired_restore_raises_timeout_expired(self):
+        tmp = tempfile.mkdtemp(prefix="xeb70-timeout")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        script = os.path.join(tmp, "slow-fanapply.sh")
+        with open(script, "w") as f:
+            f.write("sleep 30\n")
+        with mock.patch.object(xe_mod, "RESTORE", script), mock.patch.object(xe_mod, "RESTORE_TIMEOUT_S", 0.5):
+            started = time.monotonic()
+            with self.assertRaises(subprocess.TimeoutExpired):
+                XeB70Plugin(root="/nonexistent").release("fan")
+            self.assertLess(time.monotonic() - started, 10)
 
     def test_release_runs_fanapply_and_raises_on_failure(self):
         calls, rc = [], [0]
