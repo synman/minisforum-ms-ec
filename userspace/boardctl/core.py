@@ -363,7 +363,7 @@ class Core:
         self._failure, self._bad_sig, self.config_error = None, _UNSET, None
         self.unsaved = set()
         if same:
-            self.cfg, self._reloaded = cfg, True  # taken back: the budget confs are read again, as after any config change
+            self.cfg = cfg  # _reloaded gates only the budget conf re-read, which no set, clear or take-back changes
         else:
             self._apply(cfg)
         if self.store is not None:
