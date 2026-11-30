@@ -124,8 +124,8 @@ class CpuFreqTests(unittest.TestCase):
 
     def test_bounds_are_read_live_from_each_policy(self):
         acts = {a.id: a for a in fake(self.root).actuators()}
-        self.assertEqual((acts["max_perf_pct"].min, acts["max_perf_pct"].max), (1, 100))
-        self.assertEqual((acts["min_perf_pct"].min, acts["min_perf_pct"].max), (1, 100))
+        self.assertEqual((acts["max_perf_pct"].min, acts["max_perf_pct"].max), (0, 100))
+        self.assertEqual((acts["min_perf_pct"].min, acts["min_perf_pct"].max), (0, 100))
         self.assertEqual((acts["no_turbo"].min, acts["no_turbo"].max), (0, 1))
         self.assertEqual((acts["policy0_max_mhz"].min, acts["policy0_max_mhz"].max), (800, 5500))
         self.assertEqual((acts["policy16_min_mhz"].min, acts["policy16_min_mhz"].max), (800, 4700))
@@ -147,7 +147,7 @@ class CpuFreqTests(unittest.TestCase):
 
     def test_floor_is_min_and_none_when_unreadable(self):
         p = fake(self.root)
-        self.assertEqual(p.floor("max_perf_pct", {"cpu-freq/max_perf_pct": 100}), 1)
+        self.assertEqual(p.floor("max_perf_pct", {"cpu-freq/max_perf_pct": 100}), 0)
         self.assertEqual(p.floor("no_turbo", {"cpu-freq/no_turbo": 0}), 0)
         self.assertEqual(p.floor("policy0_max_mhz", {"cpu-freq/policy0_max_mhz": 5500}), 800)
         self.assertIsNone(p.floor("max_perf_pct", {"cpu-freq/max_perf_pct": None}))
@@ -171,6 +171,12 @@ class CpuFreqTests(unittest.TestCase):
         restarted.claim("max_perf_pct")  # must keep 100 from the first claim, not save 60
         restarted.release("max_perf_pct")
         self.assertEqual(pstate(self.root, "max_perf_pct"), 100)
+
+    def test_percent_setter_takes_zero_which_the_old_floor_refused(self):
+        p = fake(self.root)
+        p.claim("min_perf_pct")
+        p.write("min_perf_pct", 0)  # the old bound was 1-100: 0 is in intel_pstate's 0-100 domain
+        self.assertEqual(pstate(self.root, "min_perf_pct"), 0)
 
     def test_write_readback_mismatch_raises(self):
         p = fake(self.root)
@@ -245,9 +251,9 @@ class CpuFreqTests(unittest.TestCase):
 
     def test_write_bounds_are_enforced(self):
         p = fake(self.root)
-        with self.assertRaisesRegex(RuntimeError, "outside 1-100"):
-            p.write("max_perf_pct", 0)
-        with self.assertRaisesRegex(RuntimeError, "outside 1-100"):
+        with self.assertRaisesRegex(RuntimeError, "outside 0-100"):
+            p.write("max_perf_pct", -1)
+        with self.assertRaisesRegex(RuntimeError, "outside 0-100"):
             p.write("min_perf_pct", 101)
         with self.assertRaisesRegex(RuntimeError, "outside 0-1"):
             p.write("no_turbo", 2)
@@ -267,7 +273,7 @@ class CpuFreqTests(unittest.TestCase):
         self.assertEqual(status["plugins"][NAME]["state"], "running")
         self.assertEqual(status["claims"], {})
         self.assertEqual(actuators["cpu-freq/policy0_max_mhz"]["floor"], 800)
-        self.assertEqual(actuators["cpu-freq/max_perf_pct"]["floor"], 1)
+        self.assertEqual(actuators["cpu-freq/max_perf_pct"]["floor"], 0)
         self.assertEqual(pstate(self.root, "max_perf_pct"), 100)
         self.assertEqual(scaling(self.root, 0, "max"), 5500000)
 

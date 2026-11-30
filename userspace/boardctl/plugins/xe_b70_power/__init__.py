@@ -1,7 +1,7 @@
 """boardctl xe_b70_power plugin: the Arc B70 GT clock window and power cap through the patched xe driver's sysfs and hwmon files.
 
 Actuators: gt_min_mhz and gt_max_mhz (bounds rpn_freq to rp0_freq, read live; min never above max) and power_cap_w
-(50 W to power1_crit, read live). Floor is the hardware minimum. No service owns these, so claim never refuses.
+(the device's minimum cap to power1_crit, both read live). Floor is the hardware minimum. No service owns these, so claim never refuses.
 Claim saves the prior values in memory and in var/lib/boardctl/xe-b70-power-saved.json (StateDirectory, so a restart
 keeps the first prior); release writes them back. A pair partner is moved only when it is claimed; an unclaimed partner
 is never moved, and the written key yields to it.
@@ -20,7 +20,6 @@ GT_FILE = {"gt_min_mhz": "min_freq", "gt_max_mhz": "max_freq"}
 PARTNER = {"gt_min_mhz": "gt_max_mhz", "gt_max_mhz": "gt_min_mhz"}
 GT_STEP_MHZ = 50
 POWER_STEP_W = 1
-POWER_FLOOR_W = 50
 SAVED = os.path.join("var", "lib", "boardctl", "xe-b70-power-saved.json")
 
 
@@ -83,11 +82,19 @@ class XeB70PowerPlugin(Plugin):
         gt = self._gt()
         return None if gt is None else os.path.join(gt, GT_FILE[aid])
 
+    def _cap_min(self, hw):
+        """The device's minimum power cap in W: power1_cap_min, else power1_min, else 0 when neither is exposed."""
+        for name in ("power1_cap_min", "power1_min"):
+            uw = _num(os.path.join(hw, name))
+            if uw is not None:
+                return uw // 1000000
+        return 0
+
     def _bounds(self, aid):
         if aid == "power_cap_w":
             hw = self._hwmon()
             crit = None if hw is None else _num(os.path.join(hw, "power1_crit"))
-            return None if crit is None else (POWER_FLOOR_W, crit // 1000000)
+            return None if crit is None else (self._cap_min(hw), crit // 1000000)
         gt = self._gt()
         if gt is None:
             return None

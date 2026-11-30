@@ -1,7 +1,8 @@
 """boardctl cpu-power plugin: the package power limits PL1 and PL2 through Intel RAPL sysfs.
 
-Actuators: pl1_w and pl2_w, watts 15-125, handed back to firmware on fallback. ultra-powerguard.service
-owns both limits, so a claim is refused while it runs: there is never a second writer.
+Actuators: pl1_w and pl2_w, watts, handed back to firmware on fallback. Each bound is read from the device on every
+call (see _bounds). ultra-powerguard.service owns both limits, so a claim is refused while it runs: there is never a
+second writer.
 """
 import json
 import os
@@ -13,12 +14,12 @@ from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 RAPL = "sys/class/powercap/intel-rapl:0"
 OWNER = "ultra-powerguard.service"
 SAVED = "var/lib/boardctl/cpu-power-saved.json"  # StateDirectory: a restart keeps the first prior
-# Fixed bounds: constraint_0_max_power_uw reads 55 W, below the live PL1 of 90 W, so it is no usable bound.
-MIN_W, MAX_W = 15, 125
 LIMIT = {"pl1_w": "constraint_0_power_limit_uw", "pl2_w": "constraint_1_power_limit_uw"}
 WINDOW = {"pl1_window_s": "constraint_0_time_window_us", "pl2_window_s": "constraint_1_time_window_us"}
-ACTUATORS = [Actuator("pl1_w", "W", MIN_W, MAX_W, "handback", untargeted="hold", below="pl2_w"),
-             Actuator("pl2_w", "W", MIN_W, MAX_W, "handback", untargeted="hold")]
+MIN_CONSTRAINT = {"pl1_w": "constraint_0_min_power_uw", "pl2_w": "constraint_1_min_power_uw"}
+MAX_CONSTRAINT = {"pl1_w": "constraint_0_max_power_uw", "pl2_w": "constraint_1_max_power_uw"}
+ZONE_RANGE = "max_power_range_uw"  # the zone's limit-field width: the device's own ceiling when no constraint max fits
+UNBOUNDED_W = 10_000  # sentinel: the device exposes no maximum at all, so the write's own range is the only check
 
 
 def _service_active(unit):
@@ -57,6 +58,28 @@ class CpuPowerPlugin(Plugin):
         uw = _num(self._limit_path(aid))
         return None if uw is None else uw // 1_000_000
 
+    def _rapl_w(self, rel):
+        uw = _num(self._path(os.path.join(RAPL, rel)))
+        return None if uw is None else uw // 1_000_000
+
+    def _bounds(self, aid):
+        """(min, max) watts for aid, read from the device each call.
+        min: constraint_N_min_power_uw when present, else 0.
+        max: constraint_N_max_power_uw when present and at or above the limit the device had before boardctl wrote
+        (the saved prior of a claim, else the live limit): the file reads 55 W on a live 90 W PL1, so it is used
+        only when it does not sit below the limit it bounds. The reference is the prior, not the live limit, so a
+        write below the file's value cannot make the file the ceiling mid-claim. Else the zone's max_power_range_uw
+        (the limit field's width: Intel RAPL PKG_POWER_LIMIT is a 15-bit power field in units of
+        MSR_RAPL_POWER_UNIT, which powercap does not expose); else UNBOUNDED_W."""
+        lo = self._rapl_w(MIN_CONSTRAINT[aid]) or 0
+        ref = self._load().get(aid)
+        if ref is None:
+            ref = self._watts(aid)
+        hi = self._rapl_w(MAX_CONSTRAINT[aid])
+        if hi is None or ref is None or hi < ref:
+            hi = self._rapl_w(ZONE_RANGE)
+        return lo, UNBOUNDED_W if hi is None else hi
+
     def read(self):
         out = {aid: self._watts(aid) for aid in LIMIT}
         for key, rel in WINDOW.items():
@@ -65,10 +88,14 @@ class CpuPowerPlugin(Plugin):
         return out
 
     def actuators(self):
-        return list(ACTUATORS)
+        out = []
+        for aid in LIMIT:
+            lo, hi = self._bounds(aid)
+            out.append(Actuator(aid, "W", lo, hi, "handback", untargeted="hold", below="pl2_w" if aid == "pl1_w" else ""))
+        return out
 
     def floor(self, aid, readings):
-        return None if readings.get(f"{self.name}/{aid}") is None else MIN_W
+        return None if readings.get(f"{self.name}/{aid}") is None else self._bounds(aid)[0]
 
     def _load(self):
         try:
@@ -106,8 +133,9 @@ class CpuPowerPlugin(Plugin):
         self._claimed.add(aid)
 
     def write(self, aid, value):
-        if not MIN_W <= value <= MAX_W:
-            raise RuntimeError(f"{value} W is outside {MIN_W}-{MAX_W} for {aid}")
+        lo, hi = self._bounds(aid)
+        if not lo <= value <= hi:
+            raise RuntimeError(f"{value} W is outside {lo}-{hi} for {aid}")
         self._ordered(aid, value)
 
     def _set(self, aid, value):

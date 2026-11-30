@@ -16,7 +16,7 @@ PREFIX = "xe-b70-power/"
 KEYS = ["gt_min_mhz", "gt_max_mhz", "power_cap_w"]
 MANAGED = [PREFIX + key for key in KEYS]
 # Bounds the fake sysfs states; the fuzz checks every journaled write against these.
-BOUNDS = {"gt_min_mhz": (400, 2800), "gt_max_mhz": (400, 2800), "power_cap_w": (50, 550)}
+BOUNDS = {"gt_min_mhz": (400, 2800), "gt_max_mhz": (400, 2800), "power_cap_w": (0, 550)}  # no power1_cap_min: floor 0
 REAL_WRITE = xe._write_file
 
 
@@ -108,7 +108,15 @@ class XeB70PowerTests(unittest.TestCase):
         put(os.path.join(self.hw, "power1_crit"), 500 * 1000000)
         acts = {a.id: (a.min, a.max, a.unit) for a in self.plugin.actuators()}
         self.assertEqual(acts, {"gt_min_mhz": (300, 2600, "MHz"), "gt_max_mhz": (300, 2600, "MHz"),
-                                "power_cap_w": (50, 500, "W")})
+                                "power_cap_w": (0, 500, "W")})
+
+    def test_power_cap_floor_is_the_device_minimum_and_the_setter_takes_40_W(self):
+        put(os.path.join(self.hw, "power1_cap_min"), 30 * 1000000)
+        acts = {a.id: a for a in self.plugin.actuators()}
+        self.assertEqual((acts["power_cap_w"].min, acts["power_cap_w"].max), (30, 550))
+        self.plugin.claim("power_cap_w")
+        self.plugin.write("power_cap_w", 40)  # the old hardcoded 50 W floor refused 40 W
+        self.assertEqual(self.value(os.path.join(self.hw, "power1_cap")), 40 * 1000000)
 
     def test_no_actuators_without_the_b70(self):
         bare = XeB70PowerPlugin(root=os.path.join(self.root, "absent"))
@@ -118,7 +126,7 @@ class XeB70PowerTests(unittest.TestCase):
     def test_floor_is_hardware_minimum_and_none_when_unreadable(self):
         readings = {"xe-b70-power/gt_max_mhz": 900, "xe-b70-power/power_cap_w": 275}
         self.assertEqual(self.plugin.floor("gt_max_mhz", readings), 400)
-        self.assertEqual(self.plugin.floor("power_cap_w", readings), 50)
+        self.assertEqual(self.plugin.floor("power_cap_w", readings), 0)
         self.assertIsNone(self.plugin.floor("gt_max_mhz", {"xe-b70-power/gt_max_mhz": None}))
 
     def test_claim_saves_and_release_restores(self):
@@ -229,7 +237,7 @@ class XeB70PowerTests(unittest.TestCase):
         core.tick()
         listed = core.listing()["actuators"]
         self.assertEqual(listed["xe-b70-power/gt_min_mhz"]["floor"], 400)
-        self.assertEqual(listed["xe-b70-power/power_cap_w"]["floor"], 50)
+        self.assertEqual(listed["xe-b70-power/power_cap_w"]["floor"], 0)
         self.assertEqual(core.status()["claims"], {})
         self.assertFalse(os.path.exists(os.path.join(self.root, "var")))
 

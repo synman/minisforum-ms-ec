@@ -67,6 +67,8 @@ class XeB70Plugin(Plugin):
         return os.path.join(dev, name)
 
     def actuators(self):
+        # 0-255: the 8-bit register width of the hwmon pwmN ABI (Linux Documentation/hwmon/sysfs-interface:
+        # "pwm[1-*] ... Integer value in the range 0 to 255"). The device's width, not a tuning choice.
         return [Actuator("fan", "pwm", 0, 255, "full")]
 
     def read(self):

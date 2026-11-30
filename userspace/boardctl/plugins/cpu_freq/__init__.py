@@ -1,6 +1,6 @@
 """boardctl cpu-freq plugin: Intel pstate percentages, the turbo switch and each cpufreq policy's MHz limits.
 
-Actuators: max_perf_pct and min_perf_pct (pct 1-100), no_turbo (0-1), and per policy policy<N>_max_mhz and
+Actuators: max_perf_pct and min_perf_pct (pct 0-100), no_turbo (0-1), and per policy policy<N>_max_mhz and
 policy<N>_min_mhz, bounded by that policy's cpuinfo limits (a policy without them is not listed). No service
 owns these, so no claim is refused. All hand back to firmware on fallback.
 """
@@ -74,9 +74,9 @@ class CpuFreqPlugin(Plugin):
 
     def _bounds(self, aid):
         if aid == "no_turbo":
-            return (0, 1)
+            return (0, 1)  # boolean switch: the device's own 0/1 domain (see actuators)
         if aid in ("max_perf_pct", "min_perf_pct"):
-            return (1, 100)
+            return (0, 100)  # intel_pstate percent domain, see actuators
         m = POLICY_ID.match(aid)
         if m is None:
             raise KeyError(f"no cpu-freq actuator {aid}")
@@ -107,8 +107,11 @@ class CpuFreqPlugin(Plugin):
         return out
 
     def actuators(self):
-        table = [Actuator("max_perf_pct", "pct", 1, 100, "handback", untargeted="hold"),
-                 Actuator("min_perf_pct", "pct", 1, 100, "handback", untargeted="hold", below="max_perf_pct"),
+        # max_perf_pct and min_perf_pct: 0-100 percent, the domain intel_pstate accepts for both
+        # (Linux Documentation/admin-guide/pm/intel_pstate.rst, "max_perf_pct ... min_perf_pct").
+        # no_turbo: the 0/1 boolean switch, the device's own domain (same document, no_turbo attribute).
+        table = [Actuator("max_perf_pct", "pct", 0, 100, "handback", untargeted="hold"),
+                 Actuator("min_perf_pct", "pct", 0, 100, "handback", untargeted="hold", below="max_perf_pct"),
                  Actuator("no_turbo", "flag", 0, 1, "handback", untargeted="hold")]
         for n in self._policies():
             bounds = self._policy_bounds(n)

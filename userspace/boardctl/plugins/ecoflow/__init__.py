@@ -79,17 +79,18 @@ STALE_S = 120         # a last good result older than this reads None
 RELEASE_RETRY_START_S = 5   # a restore pass runs 5 s after a release, doubling while an aid stays DUE...
 RELEASE_RETRY_MAX_S = 300   # ...to at most 300 s, and its entry stays saved until every send lands
 SAVED = os.path.join("var", "lib", "boardctl", "ecoflow-saved.json")  # StateDirectory: a restart keeps the first prior
-SPEC = {  # setting: (min, max, unit)
-    "max_charge_soc": (50, 100, "%"),
-    "min_discharge_soc": (0, 30, "%"),
-    "backup_reserve_soc": (5, 100, "%"),
-    "ac_charge_watts": (200, 1500, "W"),
-    "ac_output": (0, 1, ""),
-    "xboost": (0, 1, ""),
-    "car_charger": (0, 1, ""),
-    "dc_output": (0, 1, ""),
-    "quiet_mode": (0, 1, ""),
-    "car_input_current_ma": (4000, 8000, "mA"),
+SPEC = {  # setting: (min, max, unit). Ranges checked against ecoflow-mcp's DELTA 3 table (delta3settings.go); each
+    # row inherits its Lo/Hi from the RIVER 2 row it copies (riversettings.go) and the numbers here match both.
+    "max_charge_soc": (50, 100, "%"),            # riversettings.go:82 (Lo 50, Hi 100), via delta3settings.go:74 upsConfig
+    "min_discharge_soc": (0, 30, "%"),           # riversettings.go:89 (Lo 0, Hi 30), via delta3settings.go:74 dsgCfg
+    "backup_reserve_soc": (5, 100, "%"),         # riversettings.go:101 (Lo 5, Hi 100), via delta3settings.go:74 watthConfig
+    "ac_charge_watts": (200, 1500, "W"),         # delta3settings.go:152 (Lo 200, Hi 1500, steps of 100)
+    "ac_output": (0, 1, ""),                     # riversettings.go:115 enabled 0/1 (switch), via delta3settings.go:74 acOutCfg
+    "xboost": (0, 1, ""),                        # riversettings.go:125 enabled 0/1 (switch), via delta3settings.go:74 acOutCfg
+    "car_charger": (0, 1, ""),                   # riversettings.go:143 enabled 0/1 (switch), via delta3settings.go:74 mpptCar
+    "dc_output": (0, 1, ""),                     # riversettings.go:145 enabled 0/1 (switch), via delta3settings.go:74 dcOutCfg
+    "quiet_mode": (0, 1, ""),                    # riversettings.go:147 enabled 0/1 (switch), via delta3settings.go:74 quietCfg
+    "car_input_current_ma": (4000, 8000, "mA"),  # riversettings.go:151 (Lo 4000, Hi 8000); list gen1settings.go:35 {4000, 6000, 8000}
     "grid_bypass_disabled": (0, 1, ""),          # delta3settings.go:98-100
     "ac_always_on": (0, 1, ""),                  # delta3settings.go:102-104
     "solar_charge_priority": (0, 1, ""),         # delta3settings.go:105-106
@@ -103,7 +104,9 @@ CAR_CHOICES = (4000, 6000, 8000)
 # allowed values: the screen list from ecoflow-mcp (dp3settings.go:63 screenTimeoutValues). The three timeout lists are
 # the device's own option lists: the DELTA 3 1500 definition custom_components/ecoflow_cloud/devices/internal/delta3_1500.py
 # at HA ecoflow_cloud tag v1.7.2, lines 326-327 (unit), 334-335 (AC) and 342-343 (car, DC_TIMEOUT_OPTIONS), which use the
-# full lists in devices/const.py at the same tag: each 0, 30, 60, 120, 240, 360, 720, 1440
+# full lists in devices/const.py at the same tag: each 0, 30, 60, 120, 240, 360, 720, 1440. A value outside a list is
+# refused here (_coerce) because the device rejects it. ecoflow-mcp's delta3settings.go:82-85 offers only 0, 720 and
+# 1440 for the car and unit timeouts, a narrower operator choice; the wider list here is kept as the device's own.
 ALLOWED = {"screen_timeout_seconds": (0, 10, 30, 60, 300, 1800),
            "ac_timeout_minutes": (0, 30, 60, 120, 240, 360, 720, 1440),
            "car_timeout_minutes": (0, 30, 60, 120, 240, 360, 720, 1440),
