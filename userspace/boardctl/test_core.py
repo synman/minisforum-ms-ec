@@ -4017,6 +4017,7 @@ def _entry_fuzz_one(tmp, rng, steps):
     problems, counts = [], {"not_saved": 0, "returns": 0, "read_fails": 0, "signature_fails": 0, "absent": 0, "config_puts": 0,
                             "not_saved_extra": 0}
     keys = list(core_mod.GROUP) + [EXTRA_KEY]
+    checked_version = store.version  # the store text the last check read (I1 judges writes over texts a check has read)
     for step in range(steps):
         state, err = core._failure, core.config_error
         writes, rows = len(store.writes), kept_rows(ctx.journal)
@@ -4065,15 +4066,18 @@ def _entry_fuzz_one(tmp, rng, steps):
                 ok = False
         if op in ("tick", "read fail", "sig fail"):
             advance_vault_check(core)  # every tick's check is due: the store's text is the one a check reads
+            faults = (store.sig_faults, store.read_faults)
             core.tick()
+            if (store.sig_faults, store.read_faults) == faults:  # no signature or read fault fired: this check read the text
+                checked_version = store.version
             store.read_faults = store.sig_faults = 0
         state_after, err_after = core._failure, core.config_error
         if len(store.writes) - writes > 1 or (len(store.writes) > writes and op not in ("set", "clear", "put")):
             problems.append(f"step {step} I1 a write by {op}")
         if len(store.writes) > writes and op in ("set", "clear") and state in ("check", "read"):
             problems.append(f"step {step} I1 {op} wrote the entry while {state}")
-        if len(store.writes) > writes and op in ("set", "clear") and text_bad:
-            problems.append(f"step {step} I1 {op} wrote over a bad text (state {state})")
+        if len(store.writes) > writes and op in ("set", "clear") and text_bad and checked_version == store.version:
+            problems.append(f"step {step} I1 {op} wrote over a bad text a check had read (state {state})")
         checked = op in ("tick", "read fail", "sig fail") or (op in ("set", "clear", "put") and len(store.writes) > writes)
         # a load: a check that reached Good from a failure, or from a text other than the loaded one (I2 judges loads only)
         load = op in ("tick", "read fail", "sig fail") and state_after is None and (state is not None or store.version != loaded_version)

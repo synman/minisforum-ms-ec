@@ -500,15 +500,21 @@ class BadEntryDaemonUpTests(BadEntryFixMixin, unittest.TestCase):
         self.assertIsNone(self.rig.core._failure)  # and the not-saved state ended with the fix
 
     def test_api_clear_on_a_bad_entry_replies_not_saved_and_writes_nothing(self):
+        api = api_mod.Api(self.rig.core, may_write=lambda uid, gid: True)
+        key = "fan/pwm1"
+        self.store.text = json.dumps(dict(self.rig.doc, targets={key: 50}))  # the entry holds a target for the key
+        advance_vault_check(self.rig.core)
+        self.rig.core.tick()
+        self.assertEqual(self.rig.core.cfg["targets"], {key: 50})
+        writes = len(self.store.writes)
         self.break_entry('{"tick_s": -1}')
         before = self.store.text
-        api = api_mod.Api(self.rig.core, may_write=lambda uid, gid: True)
-        reply = api.reply(json.dumps({"op": "clear", "key": "x"}), 0, 0)
+        reply = api.reply(json.dumps({"op": "clear", "key": key}), 0, 0)
         self.assertTrue(reply["ok"])
         self.assertIs(reply["saved"], False)
         self.assertIn("not saved: the boardctl-config vault entry is invalid (bad value for tick_s)", reply["reason"])
         self.assertEqual(self.store.text, before)
-        self.assertEqual(self.store.writes, [])
+        self.assertEqual(len(self.store.writes), writes)
 
     def test_cli_prints_the_not_saved_reason_to_stderr_and_exits_zero(self):
         self.break_entry('{"tick_s": -1}')
