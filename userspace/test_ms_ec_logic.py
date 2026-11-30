@@ -439,28 +439,26 @@ class CtlTests(unittest.TestCase):
         before = self.t.snapshot()
         self.refused(self.c.set, "sys1", "200", text="allow_write is 0")
         self.assertEqual(before, self.t.snapshot())
-    def test_floor_from_file_is_reread_every_call(self):
+    def test_floor_from_file_is_shown_as_stock_and_never_enforced(self):
         self.t.write_conf({"sys1": 100})
-        self.refused(self.c.set, "sys1", "99", text="below the floor 100")
-        self.assertEqual(self.t.get("pwm2_enable"), "2")
-        r = self.c.set("2", "100")
-        self.assertEqual((self.t.get("pwm2_enable"), self.t.get("pwm2"), r["pwm"], r["floor"]), ("1", "100", 100, 100))
+        r = self.c.set("sys1", "99")  # below the stock 100: written as asked, the stock is shown
+        self.assertEqual((self.t.get("pwm2_enable"), self.t.get("pwm2"), r["pwm"], r["stock"]), ("1", "99", 99, 100))
         self.t.write_conf({"sys1": 150})
-        self.refused(self.c.set, "sys1", "120", text="below the floor 150")
+        self.assertEqual(self.c.set("sys1", "120")["stock"], 150)
         self.t.write_conf({"sys1": 90})
         self.assertEqual(self.c.set("sys1", "120")["pwm"], 120)
-    def test_floor_from_takeover_reading(self):
-        self.refused(self.c.set, "sys1", "129", text="below the floor 130")
-        self.assertFalse(os.path.exists(self.t.takeover))
-        self.c.set("sys1", "140")
+    def test_stock_from_takeover_reading_is_shown_and_never_enforced(self):
+        r = self.c.set("sys1", "129")  # below the stock 130: written as asked
+        self.assertEqual((r["pwm"], r["stock"]), (129, 130))
         self.assertEqual(json.loads(self.t.get_path(self.t.takeover)), {"sys1": 130})
-        self.assertEqual(self.c.set("sys1", "131")["floor"], 130)  # reused while manual, not re-read
-        self.refused(self.c.set, "sys1", "125", text="below the floor 130")
+        self.assertEqual(self.c.set("sys1", "131")["stock"], 130)  # reused while manual, not re-read
+        self.assertEqual(self.c.set("sys1", "125")["pwm"], 125)
         os.remove(self.t.takeover)
-        self.refused(self.c.set, "sys1", "200", text="no stock reading")
+        r = self.c.set("sys1", "200")  # no stock reading is left: still written, with no stock to show
+        self.assertEqual((r["pwm"], r["stock"]), (200, None))
     def test_file_floor_beats_takeover_and_bad_file_is_refused(self):
         self.t.write_conf({"cpu": 50})
-        self.assertEqual(self.c.set("cpu", "60")["floor"], 50)
+        self.assertEqual(self.c.set("cpu", "60")["stock"], 50)
         self.t.put(self.t.conf, "{not json")
         self.refused(self.c.set, "sys2", "250", text="cannot read")
         self.t.write_conf({"sys2": "high"})

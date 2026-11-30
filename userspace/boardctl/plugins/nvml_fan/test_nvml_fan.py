@@ -168,7 +168,7 @@ class NvmlFanTests(unittest.TestCase):
             core.tick()
             self.assertEqual(set(core.claims), {"nvml-fan/blackwell_fan", "nvml-fan/ada_fan"})
 
-    def test_core_never_writes_below_nvml_floor(self):
+    def test_core_writes_the_target_clamped_to_range_never_raised_to_the_floor(self):
         for seed in range(200):
             rng = random.Random(seed)
             with self.subTest(seed=seed), tempfile.TemporaryDirectory(prefix="nvml") as tmp:
@@ -182,8 +182,8 @@ class NvmlFanTests(unittest.TestCase):
                     before = len(nvml.sets)
                     core.tick()
                     for uuid, pct in nvml.sets[before:]:
-                        aid = "blackwell_fan" if uuid == BLACKWELL else "ada_fan"
-                        self.assertGreaterEqual(pct, curve_floor(CURVES[aid], temps[aid]))
+                        # the target 0 is clamped to the actuator range 30..100 and never raised to the curve floor
+                        self.assertEqual(pct, min(max(0, 30), 100))
                 self.assertTrue(nvml.sets)
 
     def test_core_tests_use_private_plugins_dir(self):

@@ -99,15 +99,9 @@ class Fake(Plugin):
 
     def write(self, aid, value):
         self._hit("write")
-        floor = self.floor_now.get(aid)
         if aid not in self.owned:
             self.violations.append("write unowned " + aid)
-        if floor is None:  # only the max fallback after a failed release may write without a floor
-            if value != self.acts[aid].max:
-                self.violations.append("write without floor " + aid)
-        elif value < floor:
-            self.violations.append("write below floor " + aid)
-        self.hw[aid] = value
+        self.hw[aid] = value  # the floor is shown, never enforced: any value the core asks for is written
 
     def release(self, aid):
         self._hit("release")
@@ -220,8 +214,9 @@ def _invariant_problems(core):
             out.append(f"I2 claim not owned by plugin {key}")
         if core.state.get(owner) != "running":
             out.append(f"I3 claim held by non-running plugin {key}")
-        if plug.floor_now.get(aid) is None:
-            out.append(f"I7 claim without a floor {key}")
+        asked = key in core.overrides or key in core.cfg["targets"] or key in core.holds or key in core_mod.GROUP
+        if plug.floor_now.get(aid) is None and not asked:  # a request that falls back to the floor needs one
+            out.append(f"I7 claim without a floor or a request {key}")
         if core.tripped and plug.hw[aid] != plug.acts[aid].max:
             out.append(f"I4 tripped but not at max {key}")
     return out
@@ -267,16 +262,49 @@ class BoardctlTests(unittest.TestCase):
         self.assertEqual(rig.fan().owned, set())
         self.assertEqual(rig.events("claim"), [])
 
-    def test_set_below_floor_refused(self):
+    def test_set_below_floor_accepted(self):
         rig = Rig(self.tmp, manage=["fan/pwm2"])
         rig.fan().sensors["temp_a"] = 52
         rig.core.tick()
-        with self.assertRaisesRegex(Refused, "below the factory floor 52"):
-            rig.core.set("fan/pwm2", 40, "test")
+        rig.core.set("fan/pwm2", 40, "test")  # below the stock floor 52: shown, not refused
+        rig.core.tick()
+        self.assertEqual(rig.fan().hw["pwm2"], 40)
+        self.assertEqual(rig.core.floors["fan/pwm2"], 52)
         rig.core.set("fan/pwm2", 60, "test")
         rig.core.tick()
         self.assertEqual(rig.fan().hw["pwm2"], 60)
         self.assertEqual(rig.fan().violations, [])
+
+    def test_config_target_below_floor_is_written_as_is(self):
+        rig = Rig(self.tmp, manage=["fan/pwm2"], targets={"fan/pwm2": 30})
+        rig.fan().sensors["temp_a"] = 52
+        rig.core.tick()
+        self.assertEqual(rig.fan().hw["pwm2"], 30)
+        self.assertEqual(rig.fan().violations, [])
+
+    def test_target_key_with_no_floor_known_is_claimed_and_written(self):
+        rig = Rig(self.tmp, manage=["fan/pwm2"], targets={"fan/pwm2": 60})
+        rig.fan().none.add("temp_a")  # the floor reads None
+        rig.core.tick()
+        self.assertIn("fan/pwm2", rig.core.claims)
+        self.assertEqual(rig.fan().hw["pwm2"], 60)
+        self.assertNotIn("fan/pwm2", rig.core.floors)
+
+    def test_untargeted_key_with_no_floor_known_is_not_claimed(self):
+        rig = Rig(self.tmp, manage=["fan/pwm2"])
+        rig.fan().none.add("temp_a")
+        rig.core.tick()
+        self.assertNotIn("fan/pwm2", rig.core.claims)
+        self.assertEqual(rig.fan().attempts.get("claim", 0), 0)
+        self.assertEqual(rig.fan().attempts.get("write", 0), 0)
+
+    def test_floor_shown_by_listing_and_get_after_a_set_below_it(self):
+        rig = Rig(self.tmp, manage=["fan/pwm2"])
+        rig.fan().sensors["temp_a"] = 52
+        rig.core.tick()
+        rig.core.set("fan/pwm2", 40, "test")
+        self.assertEqual(rig.core.get("fan/pwm2")["floor"], 52)
+        self.assertEqual(rig.core.listing()["actuators"]["fan/pwm2"]["floor"], 52)
 
     def test_floor_none_releases(self):
         rig = Rig(self.tmp, manage=["fan/pwm1"])
@@ -446,8 +474,8 @@ class BoardctlTests(unittest.TestCase):
         self.assertFalse(denied["ok"])
         self.assertIn("may not write", denied["error"])
         allow["ok"] = True
-        low = ask({"op": "set", "key": "fan/pwm2", "value": 10})
-        self.assertIn("below the factory floor 40", low["error"])
+        low = ask({"op": "set", "key": "fan/pwm2", "value": 10})  # below the stock floor 40: accepted, shown
+        self.assertTrue(low["ok"], low)
         self.assertTrue(ask({"op": "set", "key": "fan/pwm2", "value": 60})["ok"])
         self.assertTrue(ask({"op": "plugin", "name": "gpu", "enabled": False})["ok"])
         self.assertEqual(rig.core.state["gpu"], "off")
@@ -570,10 +598,10 @@ class BoardctlTests(unittest.TestCase):
         core.shutdown()
         self.assertEqual(order, ["release", "stop"])
 
-    def test_an_in_range_hold_below_the_floor_rises_to_the_floor(self):
-        core = hold_core(self.tmp, hw=30, floor=40)  # 30 is inside 15..125 but below the floor 40
+    def test_an_in_range_hold_below_the_floor_is_held_as_is(self):
+        core = hold_core(self.tmp, hw=30, floor=40)  # 30 is inside 15..125 and below the floor 40: held, not raised
         self.assertEqual(core.holds, {"hold/hld": 30})
-        self.assertEqual(core.plugins["hold"].hw["hld"], 40)
+        self.assertEqual(core.plugins["hold"].hw["hld"], 30)
 
     def test_an_untaken_key_leaves_status_when_it_is_no_longer_managed(self):
         core = hold_core(self.tmp, hw=200)
@@ -1318,6 +1346,25 @@ PAIR = {"name": "pair", "acts": [["lo", "MHz", 800, 3000, "handback", "hold", "h
 
 
 class PairHoldTests(unittest.TestCase):
+    def test_low_side_yields_below_its_floor_to_keep_the_pair(self):
+        """The low side yields to its partner's target even below its own floor: the floor is shown, never enforced,
+        so the pair rule wins and the low side never ends above the high side."""
+        tmp = tempfile.mkdtemp(prefix="pairfloor")  # short path: AF_UNIX sockets have a length cap
+        self.addCleanup(shutil.rmtree, tmp, True)
+        pdir = os.path.join(tmp, "plugins")
+        install(pdir, dict(PAIR, const=2600))  # both floors 2600
+        path = os.path.join(tmp, "config.json")
+        put(path, json.dumps({"plugins_dir": pdir, "journal": os.path.join(tmp, "journal.jsonl"),
+                              "socket": os.path.join(tmp, "b.sock"), "tick_s": 0.05, "refresh_s": 5.0,
+                              "manage": ["pair/lo", "pair/hi"]}))
+        core = Core(path)
+        plug = core.plugins["pair"]
+        plug.hw.update(lo=2800, hi=2800)
+        core.tick()
+        core.set("pair/hi", 2000, "test")
+        core.tick()
+        self.assertEqual(plug.hw, {"lo": 2000, "hi": 2000})
+
     def test_held_low_yields_to_overridden_high_and_returns(self):
         tmp = tempfile.mkdtemp(prefix="pairhold")  # short path: AF_UNIX sockets have a length cap
         self.addCleanup(shutil.rmtree, tmp, True)

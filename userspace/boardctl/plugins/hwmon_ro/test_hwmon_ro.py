@@ -202,9 +202,8 @@ class HwmonRoTests(unittest.TestCase):
             code, out, _ = self.run_cli("--socket", sock, "get", "fake/pwm1")
             self.assertEqual(code, 0)
             self.assertIn("fake/pwm1 none 100 fake", out)
-            code, _, err = self.run_cli("--socket", sock, "set", "fake/pwm1", "50")
-            self.assertEqual(code, 1)
-            self.assertIn("below the factory floor 100", err)
+            code, _, err = self.run_cli("--socket", sock, "set", "fake/pwm1", "50")  # below the stock floor 100
+            self.assertEqual(code, 0, err)
             code, _, _ = self.run_cli("--socket", sock, "set", "fake/pwm1", "150")
             self.assertEqual(code, 0)
             missing = os.path.join(self.root, "none.sock")

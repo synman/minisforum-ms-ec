@@ -526,14 +526,14 @@ class LiveFloorTests(unittest.TestCase):
                        conf=os.path.join(d, "none.json"), takeover=os.path.join(d, "takeover.json"),
                        live_floor=live)
 
-    def test_ctl_takes_live_floor(self):
+    def test_ctl_shows_live_floor_as_stock_and_writes_below_it(self):
         c = self.ctl_for({"pwm2": 150, "ts": time.time()})
-        with self.assertRaisesRegex(ctl.CtlError, "below the floor 150"):
-            c.set("sys1", 120)
+        result = c.set("sys1", 120)  # below the live stock 150: written as asked, the stock is shown
+        self.assertEqual((result["stock"], result["pwm"]), (150, 120))
 
     def test_ctl_ignores_stale_live_floor(self):
         c = self.ctl_for({"pwm2": 150, "ts": time.time() - 60})
-        self.assertEqual(c.set("sys1", 120)["floor"], 100)
+        self.assertEqual(c.set("sys1", 120)["stock"], 100)
 
     def test_ctl_warns_on_unreadable_live_floor(self):
         c = self.ctl_for(None)
@@ -542,7 +542,7 @@ class LiveFloorTests(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             result = c.set("sys1", 120)
-        self.assertEqual(result["floor"], 100)
+        self.assertEqual(result["stock"], 100)
         lines = err.getvalue().splitlines()
         self.assertEqual(len(lines), 1)
         self.assertIn("ignoring unreadable", lines[0])

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0
 """ms_ec_ctl: a safe getter/setter for the four ms_ec fan channels (MS-02 Ultra); stdlib only.
 Commands: get [--json] | set CH VALUE | auto CH|all | param NAME VALUE.  CH is 1-4 or cpu, sys1, sys2, pcie.
-The floor comes from /etc/ms-ec/fanctl.json, else from the stock pwm reading saved at takeover (README)."""
+The stock value comes from /etc/ms-ec/fanctl.json, else from the stock pwm reading saved at takeover (README).
+It is shown as "stock" in a set's result, never enforced: a set below it is written as asked."""
 import argparse
 import errno
 import json
@@ -198,15 +199,11 @@ class Ctl:
         live = self.live_floor(i)
         if live is not None:
             floor = live if floor is None else max(floor, live)
-        if floor is None:
-            raise CtlError(f"{name} is manual but no stock reading was saved; run 'auto {name}', then set again")
-        if v < floor:
-            raise CtlError(f"{name}: {v} is below the floor {floor}")
         if en == 2:
             self.save_stock({**self.saved_stock(), name: stock})
             self._put(f"{d}/pwm{i}_enable", "1")
         self._put(f"{d}/pwm{i}", str(v))
-        return {"channel": i, "name": name, "requested": v, "floor": floor, "pwm": self._num(f"{d}/pwm{i}")}
+        return {"channel": i, "name": name, "requested": v, "stock": floor, "pwm": self._num(f"{d}/pwm{i}")}
 
     def auto(self, which):
         idx = range(1, 5) if str(which).strip().lower() == "all" else [self.channel(which)]
@@ -262,7 +259,7 @@ def main(argv=None, ctl=None):
             print(json.dumps(data, indent=2) if a.json else render(data))
         elif a.cmd == "set":
             r = ctl.set(a.ch, a.value)
-            print(f"pwm{r['channel']} ({r['name']}): requested {r['requested']}, reads back {r['pwm']} (floor {r['floor']})")
+            print(f"pwm{r['channel']} ({r['name']}): requested {r['requested']}, reads back {r['pwm']} (stock {r['stock']})")
             print(f"the value holds for {ctl.param('watchdog_s')} s unless written again")
         elif a.cmd == "auto":
             print("firmware control: " + ", ".join(ctl.auto(a.ch)))

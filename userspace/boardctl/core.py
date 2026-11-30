@@ -511,8 +511,7 @@ class Core:
     def _plan_key(self, key, readings):
         name, aid = _split(key)
         act = self.acts.get(name, {}).get(aid)
-        floor = self.floors.get(key)
-        if self.state.get(name) != "running" or act is None or floor is None or key in self.claims:
+        if self.state.get(name) != "running" or act is None or key in self.claims:
             return
         if act.safe == "handback" and self._unsafe(key, readings):
             return  # do not take over a key that must hand back this tick
@@ -529,6 +528,8 @@ class Core:
                     self._journal("skip", key=key, reason=why, source="core")
                 self._untaken_tick[key] = why
                 return  # nothing to hold at and nothing asked: boardctl writes nothing it was not asked for
+        if self.floors.get(key) is None and key not in self.overrides and key not in self.cfg["targets"] and held is None:
+            return  # the request would fall back to the floor, so the floor must be known before the key is claimed
         if not self._claim_one(name, aid):
             return
         self.claims[key] = name
@@ -542,7 +543,7 @@ class Core:
             return
         for key in GROUP:
             name = _split(key)[0]
-            if (self.state.get(name) != "running" or self._act(key) is None or self.floors.get(key) is None
+            if (self.state.get(name) != "running" or self._act(key) is None
                     or readings.get(key) is None or self._input_unsafe(key, readings)):
                 return
         # a release returns each key to its prior: the plugin's own prior when it keeps one, else the reading at claim
@@ -576,8 +577,10 @@ class Core:
             if self.state.get(name) != "running" or act is None:
                 continue  # released by _release_unrunnable
             floor = self.floors.get(key)
-            if floor is None:
-                self._release(key, "no floor proven")
+            falls_back = (key not in GROUP and key not in self.holds
+                          and key not in self.overrides and key not in self.cfg["targets"])
+            if floor is None and falls_back:  # the request would be the floor, and there is none to write
+                self._release(key, "no target and no floor")
                 continue
             if (act.untargeted == "hold" and key not in GROUP and key not in self.holds
                     and key not in self.overrides and key not in self.cfg["targets"]):
@@ -591,7 +594,7 @@ class Core:
                 target, source = act.max, "safe fallback"
             else:
                 request, source = self._request(key, floor)
-                target = min(max(max(floor, request), act.min), act.max)
+                target = min(max(request, act.min), act.max)  # the stock floor is shown, never enforced on a request
                 if key in GROUP and self.tripped and readings.get(key) is not None:
                     target = min(target, readings[key])  # a trip never raises a budget key
             wanted[key] = (target, source)
@@ -601,7 +604,7 @@ class Core:
                 partner = f"{_split(key)[0]}/{act.below}"
                 held = wanted[partner][0] if partner in wanted else readings.get(partner)
                 if held is not None:
-                    wanted[key] = (max(min(target, held), self.floors[key]), source)
+                    wanted[key] = (max(min(target, held), act.min), source)
         plans = []
         for key, (target, source) in sorted(wanted.items()):
             last = self.written.get(key)
@@ -743,11 +746,6 @@ class Core:
                 raise self._refuse(f"plugin {name} is not running", source, key=key)
             if not (isinstance(value, int) and not isinstance(value, bool)) or not act.min <= value <= act.max:
                 raise self._refuse(f"{value} is outside {act.min}-{act.max} for {key}", source, key=key)
-            floor = self.floors.get(key)
-            if floor is None:
-                raise self._refuse(f"no factory floor is known for {key}", source, key=key)
-            if value < floor:
-                raise self._refuse(f"{value} is below the factory floor {floor} for {key}", source, key=key)
             if key in GROUP:
                 if not self.split:
                     raise self._refuse("the packet power budget is not in force: the config does not manage all four keys",

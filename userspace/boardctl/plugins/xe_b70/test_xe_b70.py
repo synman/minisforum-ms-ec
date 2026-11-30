@@ -151,7 +151,7 @@ class XeB70Tests(unittest.TestCase):
                     minimal = min(c for c in range(256) if c >= v and Fraction(c * 100 // 255) >= bound)
                     self.assertEqual(w, minimal)
 
-    def test_core_never_writes_below_b70_floor(self):
+    def test_core_writes_the_target_clamped_to_range_never_raised_to_the_floor(self):
         for seed in range(200):
             rng = random.Random(seed)
             with self.subTest(seed=seed), tempfile.TemporaryDirectory(prefix="xe") as root, \
@@ -165,7 +165,8 @@ class XeB70Tests(unittest.TestCase):
                     write_file(dev, "temp3_input", vram * 1000)
                     core.tick()
                     self.assertEqual(read_file(dev, "pwm1_enable"), "1")
-                    self.assertGreaterEqual(int(read_file(dev, "pwm1")), factory_floor(max(pkg, vram)))
+                    # the target 0 is clamped to the actuator range 0..255 and never raised to the factory floor
+                    self.assertEqual(int(read_file(dev, "pwm1")), min(max(0, 0), 255))
 
     def test_core_tests_use_private_plugins_dir(self):
         seen = []

@@ -110,13 +110,13 @@ echo 2 | sudo tee pwm2_enable
 ### `userspace/ms_ec_ctl.py` (stdlib only, importable and a CLI)
 
 - `get [--json]`: per channel (`cpu`, `sys1`, `sys2`, `pcie`) enable, pwm, rpm; temps; the three parameters. Never writes.
-- `set CH VALUE`: CH is 1-4 or a name, VALUE 0-255. Refuses if `allow_write` is 0 or VALUE is under the floor.
+- `set CH VALUE`: CH is 1-4 or a name, VALUE 0-255. Refuses only if `allow_write` is 0. A VALUE under the stock floor is written as asked; the result shows the floor as `stock`.
 - `auto CH|all`: back to firmware control.
 - `param NAME VALUE`: the only way it touches module parameters (`allow_write` 0-1, `watchdog_s` 5-300, `verify_ms` 500-10000).
 
-Floor: re-read on every call from `/etc/ms-ec/fanctl.json`, `{"floor": {"cpu": N, "sys1": N, "sys2": N, "pcie": N}}`
+Stock (shown, never enforced): re-read on every call from `/etc/ms-ec/fanctl.json`, `{"floor": {"cpu": N, "sys1": N, "sys2": N, "pcie": N}}`
 in hwmon units. A channel with no entry uses its pwm reading taken while it was still in firmware control (the stock
-curve), saved at takeover in `/run/ms-ec/takeover.json` and reused while it stays manual.
+curve), saved at takeover in `/run/ms-ec/takeover.json` and reused while it stays manual. The stock never refuses a set.
 
 ---
 
@@ -427,7 +427,7 @@ Run it from the repo root: `python3 -m userspace.boardctl.core --config /etc/boa
 **Config vault.** `boardctl config show` prints the entry. `boardctl config edit` opens it in `$EDITOR` (default `vi`) as a 0600 temp file and writes it back only if it passes the same check; a refused edit writes nothing. `boardctl config set <key.path> <json>` changes one value, and `boardctl config import <file>` validates a JSON file and writes it as the entry. Every write is refused when the entry changed since the CLI read it (a stale edit writes nothing). While a daemon runs, a CLI write goes to it over the socket as `config_put` and the daemon writes the entry; with no daemon the CLI writes the entry directly. The entry never holds a secret: a key named like a password, token, secret or key is refused by name, and the writer takes the JSON on stdin, never on argv. Budget keys set through the API are stored under `overrides`, the rest under `targets`. On start with no entry, `/etc/boardctl/config.json` is imported once into it and renamed `config.json.imported-<UTC stamp>`; a failed import is journaled and retried on the next start. The vault entry is the config when no path is given or when `NVAULT_CONFIG` is set; the unit sets it to `/etc/boardctl/vault/config.json`. Every vault call addresses that vault: an `NVAULT_CONFIG` that names another path refuses the call, and the variable is set only when it is absent. A path alone reads that file, as before. A vault that cannot be read never ends the daemon: a read that fails at boot leaves the config at the defaults, where nothing is managed, so the budget guard is inactive and no key is claimed; `status` shows the reason as `config_error` until a good entry loads. A read or write that waits on the vault lock is bounded (0.5 s for a read, 10 s for a write, killed when it expires), and a write that cannot be confirmed is refused with nothing stored.
 
 **Safety rules.**
-- Floor: a claimed key is never written below its factory floor for that tick. A floor of `None` (or one above `max`) releases the key.
+- Floor: shown, never enforced. A set, target, override or hold is written as asked, even below the floor. Only a request that falls back to the floor (no override, target, hold or budget split) needs a known floor: a floor of `None` (or one above `max`) releases that key, and it is not claimed.
 - Trip: a trip reading at or above its value, or missing, trips the state. It clears only after every trip reading is below its value minus `trip_hysteresis` for `trip_clear_ticks` consecutive ticks.
 - Fallback: while tripped, or when an `inputs` reading is missing, a `full` actuator goes to `max` and a `handback` actuator is released to firmware.
 - Faults: a plugin that raises in any method is `faulted`, its keys are released (written to `max` if the release fails), and the other plugins keep running. A faulted or switched-off plugin stays so until a config reload or a `plugin` request turns it back on.
