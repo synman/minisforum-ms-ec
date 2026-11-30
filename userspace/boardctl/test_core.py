@@ -990,12 +990,8 @@ class BoardctlTests(unittest.TestCase):
                     core.set(rng.choice(KEYS), rng.randint(-5, 300), "fuzz")
                 except Refused:
                     pass
-                if bad_cfg is not None:  # rule 4: a set on a bad entry is the config in force; I5 judges reloads only
-                    bad_cfg = core.cfg
             elif roll < 0.5:
                 core.clear(rng.choice(KEYS), "fuzz")
-                if bad_cfg is not None:
-                    bad_cfg = core.cfg
             elif roll < 0.56:
                 try:
                     core.plugin_enable(rng.choice(["fan", "gpu", "ghost"]), rng.random() < 0.5, "fuzz")
@@ -1076,6 +1072,7 @@ class BudgetFake(Plugin):
         self.faults = set()
         self.refuse = set()  # test hook: "write" or "release" raises Refused (a readback mismatch), not a fault
         self.refused = 0  # refused calls so far
+        self.refused_down = 0  # refused writes whose target is below the key's reading (a refused decrease)
         self.owned, self.saved, self.attempts = set(), {}, {}
         self.hot = False  # test hook: a trip reading on the package
         self.owner_active = False  # test hook: the owning service is up, so claim raises OwnerActive
@@ -1083,12 +1080,14 @@ class BudgetFake(Plugin):
         self.stats = {"write": 0, "release": 0, "push": 0}
         self.watch = lambda: None
 
-    def _hit(self, method):
+    def _hit(self, method, aid=None, value=None):
         self.attempts[method] = self.attempts.get(method, 0) + 1
         if method in self.faults:
             raise RuntimeError("injected " + method + " fault")
         if method in self.refuse:
             self.refused += 1
+            if method == "write" and value < self.hw[aid]:
+                self.refused_down += 1
             raise Refused("injected " + method + " refusal")
 
     def actuators(self):
@@ -1127,7 +1126,7 @@ class BudgetFake(Plugin):
         self.hw[aid] = value
 
     def write(self, aid, value):
-        self._hit("write")
+        self._hit("write", aid, value)
         try:
             if aid not in self.owned or not self.acts[aid].min <= value <= self.acts[aid].max:
                 raise RuntimeError("refused " + aid + " " + str(value))
@@ -3869,6 +3868,53 @@ class EntryStateTests(unittest.TestCase):
         self.assertEqual(store.writes[-1]["overrides"], {A: 65, B: 70})  # the next saved write carries both
         self.assertEqual(core.unsaved, set())
 
+    def test_a_read_fail_is_retried_at_the_next_tick_not_at_the_next_interval(self):
+        store, core = self.store_core()
+        store.edit(dict(self.good_entry(), refresh_s=7.0))
+        real_read, failures = store.read, [1]
+
+        def flaky():
+            if failures[0]:
+                failures[0] -= 1
+                raise config_mod.ConfigError("the vault read is still blocked on its lock") from OSError("lock")
+            return real_read()
+
+        store.read = flaky
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(core._failure, "read")
+        core.tick()  # no clock advance: the failed read left its check unrecorded, so this tick is due and reads again
+        self.assertIsNone(core._failure)
+        self.assertEqual(core.cfg["refresh_s"], 7.0)
+
+    def test_a_runtime_plugin_switch_survives_a_return_to_the_loaded_text_after_an_unsaved_set(self):
+        # a set needs the budget group in force, so it comes before the switch (a switch off makes the group inactive)
+        store, core = self.store_core()
+        loaded = store.signature()
+        store.edit(self.bad_entry())
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(core._failure, "check")
+        core.set(B, 70, "test")  # not saved: in memory only
+        self.assertEqual(core.unsaved, {B})
+        core.plugin_enable("cpu-power", False, "test")  # a runtime switch made while the entry is bad
+        store.doc, store.version = self.good_entry(), loaded[1]
+        advance_vault_check(core)
+        core.tick()
+        self.assertIsNone(core._failure)
+        self.assertNotIn(B, core.cfg["overrides"])  # the unsaved set is gone
+        self.assertEqual(core.state["cpu-power"], "off")  # and the runtime switch stands
+
+    def test_a_file_mode_set_in_a_check_fail_state_is_an_in_memory_override_with_no_reason(self):
+        rig = BudgetRig(self.tmp, tick_s=0.05)
+        put(rig.path, "{not json")
+        rig.core.tick()
+        self.assertEqual(rig.core._failure, "check")
+        cfg = copy.deepcopy(rig.core.cfg)
+        self.assertIsNone(rig.core.set(B, 70, "test"))  # file mode: no not-saved reason, as before the entry was stored
+        self.assertEqual(rig.core.cfg, cfg)  # nothing staged into cfg
+        self.assertEqual(rig.core.overrides[B], (70, "test"))
+
 
 class EntryStoreFuzz(FakeStore):
     """A FakeStore whose next read or signature can fail. The fuzz arms a fault only for the tick that makes the check."""
@@ -3901,6 +3947,10 @@ def _staged(doc, key, value):
     return dict(doc, **{bucket: table})
 
 
+EXTRA_KEY = "extra-fan/pwm"  # a managed non-budget actuator: its set and clear land in targets, not overrides
+EXTRA_SPEC = {"name": "extra-fan", "acts": [["pwm", "pwm", 0, 255, "handback", "hold"]], "hw": {"pwm": 100}}
+
+
 def _entry_fuzz_one(tmp, rng, steps):
     """One seed of fuzz_entry: edits to good, check-fail and back-to-loaded texts, deletes, one-shot read faults, signature
     faults, sets, clears and config_puts over a fake vault entry. After every step: I1 the store is written only by a saved
@@ -3911,15 +3961,19 @@ def _entry_fuzz_one(tmp, rng, steps):
     ctx = _Ctx()
     ctx.tmp, ctx.journal = tmp, os.path.join(tmp, "journal.jsonl")
     store = EntryStoreFuzz()
-    good = BootFallbackTests.good_entry(ctx)
+    base = BootFallbackTests.good_entry(ctx)
+    good = dict(base, manage=list(core_mod.GROUP) + [EXTRA_KEY],
+                plugins=dict(base["plugins"], **{EXTRA_SPEC["name"]: {"enabled": True}}))
     store.edit(good)
+    install_budget(os.path.join(tmp, "plugins"), EXTRA_SPEC)  # this seed's own non-budget plugin; boot is shared, unchanged
     core = BootFallbackTests.boot(ctx, store=store, text=None)
     core.tick()
     loaded_version = store.version
     expected = copy.deepcopy(store.doc)  # I3: the last loaded text
     loaded = copy.deepcopy(store.doc)
-    problems, counts = [], {"not_saved": 0, "returns": 0, "read_fails": 0}
-    keys = list(core_mod.GROUP)
+    problems, counts = [], {"not_saved": 0, "returns": 0, "read_fails": 0, "signature_fails": 0, "absent": 0, "config_puts": 0,
+                            "not_saved_extra": 0}
+    keys = list(core_mod.GROUP) + [EXTRA_KEY]
     for step in range(steps):
         state, err = core._failure, core.config_error
         writes, rows = len(store.writes), kept_rows(ctx.journal)
@@ -3970,18 +4024,26 @@ def _entry_fuzz_one(tmp, rng, steps):
         if len(store.writes) > writes and op in ("set", "clear") and state in ("check", "read"):
             problems.append(f"step {step} I1 {op} wrote the entry while {state}")
         checked = op in ("tick", "read fail", "sig fail") or (op in ("set", "clear", "put") and len(store.writes) > writes)
+        # a load: a check that reached Good from a failure, or from a text other than the loaded one (I2 judges loads only)
+        load = op in ("tick", "read fail", "sig fail") and state_after is None and (state is not None or store.version != loaded_version)
         if state_after is None and store.doc is not None and checked:  # the store text is a loaded one only after a check or write
             if not core.unsaved and {k: v[0] for k, v in core.overrides.items() if k in core_mod.GROUP} != \
                     {k: v for k, v in dict(store.doc.get("overrides", {})).items() if k in core_mod.GROUP}:
                 problems.append(f"step {step} I2 overrides are not the entry's after a good load")
             if core.unsaved:
                 problems.append(f"step {step} I2 unsaved {sorted(core.unsaved)} after a good load")
+            if load and any(k not in core_mod.GROUP for k in core.overrides):
+                problems.append(f"step {step} I2 a non-budget override survives a good load: {sorted(core.overrides)}")
+            if dict(core.cfg["targets"]) != dict(store.doc.get("targets", {})):
+                problems.append(f"step {step} I2 the targets in force are not the entry's")
             expected = copy.deepcopy(store.doc)
             loaded = copy.deepcopy(store.doc)
             loaded_version = store.version
         elif state_after in ("check", "read") and op in ("set", "clear") and state in ("check", "read") and ok:
             expected = _staged(expected, key, value)
             counts["not_saved"] += 1
+            if key == EXTRA_KEY:
+                counts["not_saved_extra"] += 1
         if state_after in ("check", "read"):
             if config_mod.check(expected) != core.cfg:
                 problems.append(f"step {step} I3 config in force is not the loaded text with the unsaved changes")
@@ -3997,6 +4059,12 @@ def _entry_fuzz_one(tmp, rng, steps):
             counts["returns"] += 1
         if op == "read fail" and state_after == "read":
             counts["read_fails"] += 1
+        if state_after == "signature":
+            counts["signature_fails"] += 1
+        if state_after == "absent":
+            counts["absent"] += 1
+        if op == "put" and ok:
+            counts["config_puts"] += 1
         if kept_rows(ctx.journal) - rows != (1 if err_after is not None and err_after != err else 0):
             problems.append(f"step {step} I5 kept-previous rows {kept_rows(ctx.journal) - rows} for {err!r} -> {err_after!r}")
     return problems, counts
@@ -4005,7 +4073,8 @@ def _entry_fuzz_one(tmp, rng, steps):
 class EntryFuzzTests(unittest.TestCase):
     def test_fuzz_entry(self):
         seeds, steps, failing = 300, 60, []
-        totals = {"not_saved": 0, "returns": 0, "read_fails": 0}
+        totals = {"not_saved": 0, "returns": 0, "read_fails": 0, "signature_fails": 0, "absent": 0, "config_puts": 0,
+                  "not_saved_extra": 0}
         for seed in range(seeds):
             tmp = tempfile.mkdtemp(prefix="boardctl-entry-")
             try:
@@ -4017,5 +4086,7 @@ class EntryFuzzTests(unittest.TestCase):
             if problems:
                 failing.append((seed, problems[:2]))
         print(f"fuzz_entry: {seeds} seeds, {steps} steps, {totals['not_saved']} not-saved, {totals['returns']} returns, "
-              f"{totals['read_fails']} read-fails, {len(failing)} failing seeds")
+              f"{totals['read_fails']} read-fails, {totals['signature_fails']} signature-fails, {totals['absent']} absent, "
+              f"{totals['config_puts']} config_puts, {totals['not_saved_extra']} not-saved on the non-budget key, "
+              f"{len(failing)} failing seeds")
         self.assertEqual(failing, [], f"first failure: {failing[:1]}")

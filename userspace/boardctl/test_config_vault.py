@@ -708,6 +708,80 @@ class VaultIntegrationTests(unittest.TestCase):
         self.assertEqual(self.store.read()["tick_s"], 0.3)  # the refused write never reached the vault
 
 
+class VaultReadSplitTests(unittest.TestCase):
+    """The real VaultStore over FakeVaultLibrary: an entry whose text is not JSON is a check-fail and is not read again while
+    it stays; a hard stop and a read past its bound are read-fails, retried at the next tick."""
+
+    setUp = VaultFailureTests.setUp
+    good_entry = VaultFailureTests.good_entry
+
+    def reads(self):
+        """Count the store's read() calls: the decode that a check-fail is not repeated for. signature() is not counted."""
+        counted, real = [], self.store.read
+        self.store.read = lambda: (counted.append(1), real())[1]
+        return counted
+
+    def test_a_non_json_entry_is_a_check_fail_and_is_not_read_again_while_it_stays(self):
+        self.fake.text = "{not json"
+        counted = self.reads()
+        core = Core(os.path.join(self.tmp, "absent.json"), root=self.tmp, store=self.store)
+        self.assertEqual(core._failure, "check")  # the store's ConfigError carries the ValueError: a check, not a read
+        self.assertIn("not valid JSON", core.config_error)
+        for _ in range(3):
+            advance_vault_check(core)
+            core.tick()
+        self.assertEqual(core._failure, "check")
+        self.assertEqual(len(counted), 1)  # boot's decode only: the same signature is not decoded again
+
+    def arm_after_signature(self, mode):
+        """The signature (a good decode of the entry's digest) succeeds, then the library is set to fail: the next call is the
+        read, so the failure is a read-fail, not a signature-fail. Returns a restore function."""
+        real = self.store.signature
+
+        def signature():
+            value = real()
+            self.fake.mode = mode
+            return value
+
+        self.store.signature = signature
+
+        def restore():
+            self.store.signature = real
+            self.fake.mode = "ok"
+        return restore
+
+    def test_a_hard_stop_is_a_read_fail_retried_at_the_next_tick(self):
+        self.good_entry()
+        core = Core(os.path.join(self.tmp, "absent.json"), root=self.tmp, store=self.store)
+        self.assertIsNone(core._failure)
+        self.fake.text = json.dumps(dict(json.loads(self.fake.text), tick_s=0.3))  # a changed text, so the read is needed
+        restore = self.arm_after_signature("exit")
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(core._failure, "read")
+        self.assertIn("SystemExit", core.config_error)
+        restore()
+        core.tick()  # no clock advance: the failed read left its check unrecorded, so this tick reads again
+        self.assertIsNone(core._failure)
+        self.assertEqual(core.cfg["tick_s"], 0.3)
+
+    def test_a_read_past_its_bound_is_a_read_fail_retried_at_the_next_tick(self):
+        self.good_entry()
+        core = Core(os.path.join(self.tmp, "absent.json"), root=self.tmp, store=self.store)
+        self.fake.text = json.dumps(dict(json.loads(self.fake.text), tick_s=0.3))  # a changed text, so the read is needed
+        restore = self.arm_after_signature("block")
+        with mock.patch.object(config_mod, "READ_TIMEOUT_S", 0.2):
+            advance_vault_check(core)
+            core.tick()
+        self.assertEqual(core._failure, "read")
+        self.assertIn("did not finish", core.config_error)
+        restore()
+        self.fake.release.set()  # the blocked read ends
+        self.store._reader.join(5)
+        core.tick()  # no clock advance: retried at this tick
+        self.assertIsNone(core._failure)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -401,6 +401,7 @@ def _fuzz_one(tmp, rng, seed=0):
     card_mins, infeasible_ticks, held_restarts, faulted_calls, free_pl1_floor = 0, 0, 0, 0, 0
     prev_limits = False  # the previous step wrote a limits change, which a tick may apply one tick late
     refused = 0  # budget writes or releases the plugins refused this seed (Refused, a readback mismatch)
+    refused_down = 0  # of those, the refused writes whose target is below the key's reading
     refusals = random.Random(seed * 7919 + 1)
     for step in range(60):
         core = rig.core
@@ -489,14 +490,16 @@ def _fuzz_one(tmp, rng, seed=0):
         for plug in (nv, cp):
             plug.refuse = {refuse} if refuse else set()
         refused0 = nv.refused + cp.refused
+        refdown0 = nv.refused_down + cp.refused_down
         pre = rig.watts()
         calls0 = rig.calls
         rig.core.tick()
         core = rig.core
         for plug in (nv, cp):
             plug.refuse = set()
-        refused_step = nv.refused + cp.refused - refused0  # a refused call excuses this tick's budget reading, as a fault does
-        refused += refused_step
+        refused += nv.refused + cp.refused - refused0
+        refused_step = nv.refused_down + cp.refused_down - refdown0  # the excuse: a refused decrease (see frozen_by_fault)
+        refused_down += refused_step
         rig.grace = False
         post = rig.watts()
         if was_enforcing and limits_only and not switched and not all(k in core.claims for k in MANAGE):
@@ -543,11 +546,11 @@ def _fuzz_one(tmp, rng, seed=0):
                 stuck_high = any(core.state.get(k.split("/", 1)[0]) != "running" and k in core.written
                                  and post[k] > core.written[k][0] for k in post)
                 # skip, traced seed 49: a card floor over budget_w (60+60+15 W on 133 W) with the split empty and a release held
-                # a refused call excuses the tick's budget reading, as a fault does. A refused decrease (the device refuses a
-                # write of a key that reads above it) leaves the group over the budget this tick, its increases are skipped,
-                # and no core change can lower the refused key. Seeds 23, 39 and 255 are such ticks (journal traced: a refused
-                # write of B or A reading 110-130 W, then "a budget decrease failed this tick" on every increase). Narrowing
-                # the excuse to refused-and-frozen ticks fails exactly those seeds, so a refusal is excused as a whole.
+                # the excuse: a refused budget write whose target is below its key's reading (a refused decrease). The device
+                # keeps that key above its target, so the group stays over the budget this tick and no core change can lower the
+                # refused key. Seeds 23, 39 and 255 are such ticks (round 1 trace: a refused write of B or A reading 110-130 W,
+                # then "a budget decrease failed this tick" on every increase). Refused increases and refused releases are not
+                # excused: a refused increase leaves the hardware under its target, which keeps the budget.
                 frozen_by_fault = bool(nv.faults or cp.faults or stuck_high or refused_step)
                 if card_floor <= core.cfg["budget_w"] and not frozen_by_fault and not budget_mod.budget_ok(post, core.cfg["budget_w"]):
                     problems.append(f"step {step} hardware breaks the budget in force: {post}")
@@ -577,6 +580,7 @@ def _fuzz_one(tmp, rng, seed=0):
     post["faulted_calls"] = faulted_calls
     post["free_pl1_floor"] = free_pl1_floor
     post["refused"] = refused
+    post["refused_down"] = refused_down
     return problems, post
 
 
@@ -765,7 +769,7 @@ class RefusedBudgetTests(unittest.TestCase):
         self.assertTrue(set(self.core._frozen) <= {B_KEY, A_KEY})
         for key in self.core._frozen:  # a frozen key is still claimed: keys the pass released before it stay released, as a fault leaves them
             self.assertIn(key, self.core.claims)
-        self.assertIn("release refused", self.journal())
+        self.assertIn("injected release refusal", self.journal())
 
     def test_a_refused_pl2_write_leaves_no_partial_group(self):
         self.core.set(P1_KEY, 80, "test")  # PL1 first: PL1 never sits above PL2
@@ -775,7 +779,33 @@ class RefusedBudgetTests(unittest.TestCase):
         before = self.rig.watts()
         self.core.tick()
         self.assertEqual(self.rig.watts()[B_KEY], before[B_KEY])  # a refused decrease skips the increases of the tick
-        self.assertIn("refused", self.journal())
+        self.assertIn("injected write refusal", self.journal())
+
+    def test_a_persistent_budget_write_refusal_is_journaled_once_and_retried_each_tick(self):
+        self.nv.refuse = {"write"}
+        self.nv.hw["blackwell_power_limit_w"] = 60  # B's put-back is a write each tick, and each one is refused
+        before = self.journal().count("injected write refusal")
+        for _ in range(10):
+            calls = self.nv.attempts.get("write", 0)
+            self.core.tick()
+            self.assertEqual(self.nv.attempts.get("write", 0) - calls, 1)  # one plugin call per tick
+        self.assertEqual(self.journal().count("injected write refusal") - before, 1)  # one row for the run
+        self.nv.refuse = set()
+        self.core.tick()  # the write lands: the run ends
+        self.assertEqual(self.nv.hw["blackwell_power_limit_w"], 70)
+
+    def test_a_persistent_budget_release_refusal_is_journaled_once_and_retried_each_tick(self):
+        self.core._held[B_KEY] = ("test", "release held: test")
+        self.nv.refuse = {"release"}
+        before = self.journal().count("injected release refusal")
+        for _ in range(10):
+            refused = self.nv.refused
+            self.core.tick()
+            self.assertEqual(self.nv.refused - refused, 1)  # the refused key is released once per tick
+        self.assertEqual(self.journal().count("injected release refusal") - before, 1)  # one row for the run
+        self.assertTrue(self.core._frozen)
+        for key in self.core._frozen:
+            self.assertIn(key, self.core.claims)  # a refused release keeps the claim
 
 
 class BudgetFuzzTests(unittest.TestCase):
@@ -783,7 +813,7 @@ class BudgetFuzzTests(unittest.TestCase):
         seeds, failing = 0, []
         totals = {"write": 0, "release": 0, "push": 0, "external": 0, "limits": 0,
                   "card_min": 0, "infeasible": 0, "held_restart": 0, "faulted_calls": 0, "free_pl1_floor": 0,
-                  "refused": 0}
+                  "refused": 0, "refused_down": 0}
         for seed in range(300):
             tmp = tempfile.mkdtemp(prefix="bz")
             try:
@@ -806,7 +836,7 @@ class BudgetFuzzTests(unittest.TestCase):
               f"{totals['held_restart']} restarts while a release was held, "
               f"{totals['faulted_calls']} R5-checked hardware calls in faulted infeasible ticks, "
               f"{totals['free_pl1_floor']} held ticks with PL1 free and PL2 at its floor, "
-              f"{totals['refused']} refused budget writes or releases")
+              f"{totals['refused']} refused budget writes or releases, {totals['refused_down']} of them refused decreases (the excuse)")
         self.assertEqual(failing, [], f"first failure: {failing[:1]}")
         self.assertGreaterEqual(mean, 20)
         self.assertGreater(totals["release"], 0)
