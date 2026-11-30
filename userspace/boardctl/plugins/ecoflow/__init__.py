@@ -8,8 +8,7 @@ appapi.py. The official open API refuses this model (code 1006).
 
 Actuators: max_charge_soc, min_discharge_soc and backup_reserve_soc, which keep min_discharge_soc + 5 <= backup_reserve_soc
 <= max_charge_soc; ac_charge_watts; the 0/1 switches ac_output, xboost, car_charger, dc_output and quiet_mode; and
-car_input_current_ma. The AC output switch is floored on: ac_output never sends 0, because its AC sockets power the
-MS-02 Ultra.
+car_input_current_ma.
 
 STATE MODEL (amended on e6f7639). Every send follows from this model and nothing else. Per aid:
 - FREE: no saved entry, not claimed.
@@ -84,32 +83,27 @@ SPEC = {  # setting: (min, max, unit)
     "min_discharge_soc": (0, 30, "%"),
     "backup_reserve_soc": (5, 100, "%"),
     "ac_charge_watts": (200, 1500, "W"),
-    "ac_output": (1, 1, ""),
+    "ac_output": (0, 1, ""),
     "xboost": (0, 1, ""),
     "car_charger": (0, 1, ""),
     "dc_output": (0, 1, ""),
     "quiet_mode": (0, 1, ""),
     "car_input_current_ma": (4000, 8000, "mA"),
-    "grid_bypass_disabled": (0, 0, ""),          # delta3settings.go:98-100: 1 drains the battery, so the range is 0..0
-    "ac_always_on": (1, 1, ""),                  # delta3settings.go:102-104: 0 would cut the AC sockets, so 1..1
+    "grid_bypass_disabled": (0, 1, ""),          # delta3settings.go:98-100
+    "ac_always_on": (0, 1, ""),                  # delta3settings.go:102-104
     "solar_charge_priority": (0, 1, ""),         # delta3settings.go:105-106
     "backup_reserve_enabled": (0, 0, ""),        # delta3settings.go:107-115: off only; on is backup_reserve_soc
     "screen_timeout_seconds": (0, 1800, "s"),    # delta3settings.go:116-122, values in ALLOWED
-    "ac_timeout_minutes": (0, 0, "min"),         # delta3settings.go:123-124: only never, see POWER_SAFE
+    "ac_timeout_minutes": (0, 1440, "min"),      # delta3settings.go:123-124, values in ALLOWED
     "car_timeout_minutes": (0, 1440, "min"),     # delta3settings.go:125-126, values in ALLOWED
-    "unit_timeout_minutes": (0, 0, "min"),       # delta3settings.go:127-128: only never, see POWER_SAFE
+    "unit_timeout_minutes": (0, 1440, "min"),    # delta3settings.go:127-128, values in ALLOWED
 }
 CAR_CHOICES = (4000, 6000, 8000)
-# allowed values from ecoflow-mcp: screen (dp3settings.go:63 screenTimeoutValues), car (dp3settings.go:70 acTimeoutValues
-# minus the values below 720, delta3settings.go:82 d3CarTimeoutValues)
-ALLOWED = {"screen_timeout_seconds": (0, 10, 30, 60, 300, 1800), "car_timeout_minutes": (0, 720, 1440)}
-# the AC sockets power the Ultra: these are floored on (the value is raised to the floor, never lowered below it)
-FLOOR = {"ac_output": 1, "ac_always_on": 1}
-# a timeout that is not never switches the AC sockets (or the whole unit) off: only 0 is allowed
-# the second guard for the power-cut values: the actuator's own range (SPEC) makes the core clamp to these, and this
-# refuses any other value that reaches the plugin (OwnerActive, never a fault). Two mechanisms hold it on purpose.
-POWER_SAFE = {"grid_bypass_disabled": 0, "ac_timeout_minutes": 0, "unit_timeout_minutes": 0,
-              "ac_always_on": 1, "ac_output": 1}
+# allowed values from ecoflow-mcp: screen (dp3settings.go:63 screenTimeoutValues), ac timeout (dp3settings.go:70
+# acTimeoutValues), car (dp3settings.go:70 acTimeoutValues minus the values below 720, delta3settings.go:82
+# d3CarTimeoutValues), unit (delta3settings.go:85 d3UnitTimeoutValues)
+ALLOWED = {"screen_timeout_seconds": (0, 10, 30, 60, 300, 1800), "ac_timeout_minutes": (0, 720, 1440),
+           "car_timeout_minutes": (0, 720, 1440), "unit_timeout_minutes": (0, 720, 1440)}
 RELEASE_WAIT_S = 15  # stop() runs restore passes for this long at most; the core's shutdown allows 20 s after SIGTERM
 MAX_CHARGE, MIN_DISCHARGE, BACKUP = "max_charge_soc", "min_discharge_soc", "backup_reserve_soc"
 PAIR = (MIN_DISCHARGE, BACKUP, MAX_CHARGE)  # the order downs are written in; ups go in reverse
@@ -132,15 +126,11 @@ def _fresh(dev):
 
 
 def _coerce(aid, value):
-    """The value the device will be asked for: nearest allowed step, AC output held at 1 or more, then bounds."""
+    """The value the device will be asked for: nearest allowed step, then bounds."""
     if aid == "ac_charge_watts":
         value = (value + 50) // 100 * 100  # nearest 100 W, halves up
     elif aid == "car_input_current_ma":
         value = min(CAR_CHOICES, key=lambda c: (abs(c - value), c))  # nearest allowed, ties to the lower
-    elif aid in FLOOR:
-        value = max(value, FLOOR[aid])  # never below the floor: the AC sockets power the Ultra
-    if aid in POWER_SAFE and value != POWER_SAFE[aid]:
-        raise OwnerActive(f"{aid} {value} would cut the MS-02 Ultra's power, which the AC sockets feed; only {POWER_SAFE[aid]} is allowed")
     if aid in ALLOWED and value not in ALLOWED[aid]:
         raise OwnerActive(f"{aid} {value} is not an allowed value {ALLOWED[aid]}")
     lo, hi, _ = SPEC[aid]
@@ -158,14 +148,11 @@ def retry_backoff(delay, due):
 
 
 def _within(aid, value):
-    """True when the plugin would send value for aid as it is, with no clamp: inside the actuator range, the
-    power-safe value where one is set, and in the allowed set where one is. This is the second of the two guards;
-    the first is the actuator range the core clamps to."""
+    """True when the plugin would send value for aid as it is, with no clamp: inside the actuator range and in the
+    allowed set where one is."""
     if value is None:
         return False
     lo, hi, _ = SPEC[aid]
-    if aid in POWER_SAFE and value != POWER_SAFE[aid]:
-        return False
     if aid in ALLOWED and value not in ALLOWED[aid]:
         return False
     return lo <= value <= hi
@@ -367,8 +354,7 @@ class EcoFlowPlugin(Plugin):
     def floor(self, aid, readings):
         if readings.get(f"{self.name}/{aid}") is None:
             return None
-        # ac_output: the AC sockets power the Ultra, so boardctl never switches them off (1, not the setting's 0)
-        return FLOOR.get(aid, SPEC[aid][0])
+        return SPEC[aid][0]
 
     def prior(self, aid):
         return self._saved.get(aid)

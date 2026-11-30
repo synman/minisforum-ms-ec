@@ -533,7 +533,7 @@ class EcoFlowTests(unittest.TestCase):
 
     def test_array_keys_flatten_to_element_names(self):
         """sanitize.go:70-93: element 1 of pd.reserved is the grid bypass state."""
-        self.fake.quotas["pd.reserved"] = [1, 0]  # element 1 is 0: inside the grid range 0..0, so it reads
+        self.fake.quotas["pd.reserved"] = [1, 0]  # element 1 is 0: inside the grid range 0..1, so it reads
         self.assertEqual(self.refresh_read()["grid_bypass_disabled"], 0)
 
     def test_offline_device_reads_none_for_every_value(self):
@@ -546,9 +546,10 @@ class EcoFlowTests(unittest.TestCase):
         reading = self.refresh_read()
         self.assertEqual((reading["online"], reading[MAX]), (1, 100))
 
-    def test_floors_are_setting_minimums_and_ac_output_is_one(self):
+    def test_floors_are_setting_minimums(self):
         readings = {f"ecoflow/{k}": v for k, v in self.refresh_read().items()}  # the core prefixes reading keys
-        self.assertEqual(self.plugin.floor("ac_output", readings), 1)
+        for aid in ("ac_output", "ac_always_on", "grid_bypass_disabled", "ac_timeout_minutes", "unit_timeout_minutes"):
+            self.assertEqual(self.plugin.floor(aid, readings), 0, aid)
         self.assertEqual(self.plugin.floor(MAX, readings), 50)
         self.assertEqual(self.plugin.floor(MIN_D, readings), 0)
         self.assertEqual(self.plugin.floor("car_input_current_ma", readings), 4000)
@@ -579,16 +580,6 @@ class EcoFlowTests(unittest.TestCase):
             doc = self.last_set()
             self.assertEqual((doc["moduleType"], doc["operateType"], doc["params"]), (module, op, params), setting)
             self.assertEqual((doc["from"], doc["version"]), ("HomeAssistant", "1.0"), setting)  # hub.go:37
-
-    def test_ac_output_is_never_sent_as_zero(self):
-        """delta3settings.go:154-163 and riversettings.go:109-121: ac_output 0 is floored to 1, with the markers."""
-        self.fake.put("ac_output", 0)
-        self.refresh_read()
-        self.hold("ac_output")
-        self.plugin.write("ac_output", 0)
-        self.assertEqual(self.sets("ac_output")[-1]["value"], 1)
-        self.assertEqual(self.last_set()["params"], {"enabled": 1, "xboost": 1, "out_voltage": -1, "out_freq": 255})
-        self.assertTrue(all(c["value"] != 0 for c in self.sets("ac_output")))
 
     def test_each_setter_writes_its_own_setting_and_value(self):
         self.refresh_read()
@@ -807,7 +798,6 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.fake.value(MAX), 90)
         core.shutdown()
         self.assertEqual(self.fake.value(MAX), 100)
-        self.assertTrue(all(c["value"] != 0 for c in self.sets("ac_output")))
         self.assertEqual(self.load_saved(), {})
 
     def test_core_keeps_plugin_running_when_the_device_is_unreachable(self):
@@ -926,65 +916,38 @@ class EcoFlowTests(unittest.TestCase):
                          "car_timeout_minutes": "mppt.carStandbyMin", "unit_timeout_minutes": "pd.standbyMin"}[setting]
             self.assertEqual(self.fake.quotas[state_key], value, setting)  # the readback the device applied
 
-    def test_timeouts_that_would_switch_the_ultra_off_are_refused_naming_it(self):
-        """Two mechanisms hold the power-cut values: the actuator range (SPEC, which the core clamps to) and the
-        plugin's POWER_SAFE refusal. This test checks the second, so mutating only one of them leaves it green. A
-        refusal is OwnerActive, never a fault. Nothing is sent."""
+    def test_timeout_values_send_their_allowed_value(self):
+        """delta3settings.go:123-128: the AC and unit timeouts take 720 and 1440 as written."""
+        self.fake.quotas.update({"mppt.acStandbyMins": 0, "pd.standbyMin": 0})
         self.refresh_read()
-        self.hold("ac_timeout_minutes", "unit_timeout_minutes", "car_timeout_minutes")
-        for aid in ("ac_timeout_minutes", "unit_timeout_minutes"):
-            with self.assertRaises(OwnerActive) as refused:
-                self.plugin.write(aid, 720)
-            self.assertIn("Ultra", str(refused.exception))
-        with self.assertRaises(OwnerActive) as allowed:
-            self.plugin.write("car_timeout_minutes", 800)
-        self.assertIn("not an allowed value", str(allowed.exception))
-        self.assertEqual(self.fake.set_calls, [])
+        self.hold("ac_timeout_minutes", "unit_timeout_minutes")
+        self.plugin.write("ac_timeout_minutes", 720)
+        self.assertEqual(self.fake.quotas["mppt.acStandbyMins"], 720)
+        self.plugin.write("unit_timeout_minutes", 1440)
+        self.assertEqual(self.fake.quotas["pd.standbyMin"], 1440)
 
-    def test_plugin_refuses_grid_bypass_one_directly_and_the_payload_is_the_go_row(self):
-        """delta3settings.go:97-100: grid bypass disabled sends bypassBan banBypassEn 1, which drains the battery.
-        The command builder still produces that row (so the Go mapping is tested), and the plugin refuses to send it.
-        Two mechanisms hold it: the actuator range 0..0 and the plugin's POWER_SAFE check."""
+    def test_timeout_outside_its_allowed_values_is_refused_and_nothing_is_sent(self):
         self.refresh_read()
-        command = setting_command("grid_bypass_disabled", 1, self.fake.quotas)
-        self.assertEqual((command["moduleType"], command["operateType"], command["params"]),
-                         (1, "bypassBan", {"banBypassEn": 1}))
-        with self.assertRaises(OwnerActive):
-            self.plugin.write("grid_bypass_disabled", 1)
+        self.hold("ac_timeout_minutes")
+        with self.assertRaises(OwnerActive) as refused:
+            self.plugin.write("ac_timeout_minutes", 30)
+        self.assertIn("not an allowed value", str(refused.exception))
         self.assertEqual(self.fake.set_calls, [])
 
-    def test_core_clamps_power_cut_targets_and_the_plugin_keeps_running(self):
-        """Two mechanisms hold the power-cut values: the actuator range (SPEC, which the core clamps to) and the plugin's
-        POWER_SAFE refusal. The live ac timeout is 720 and the core takes the target 30 and clamps it to 0, so only 0
-        is sent. Mutating the range alone turns this red (30 is refused, not clamped); mutating POWER_SAFE alone
-        leaves it green, because the range still clamps. Both must go for 30 to reach the device."""
-        self.fake.quotas.update({"mppt.acStandbyMins": 720, "pd.reserved.1": 0})
-        core_dir = os.path.join(self.root, "clamp")
-        os.makedirs(core_dir)
-        keys = [PREFIX + "grid_bypass_disabled", PREFIX + "ac_timeout_minutes"]
-        config = write_config(core_dir, keys, {PREFIX + "grid_bypass_disabled": 1, PREFIX + "ac_timeout_minutes": 30})
-        core = Core(config)
-        core.clock = self.clock
-        core.plugins["ecoflow"] = self.plugin
-        core.plugin_enable("ecoflow", True, "test")
-        self.tick(core)
-        self.tick(core)
-        sent = [c["value"] for c in self.fake.set_calls if c["setting"] in ("grid_bypass_disabled", "ac_timeout_minutes")]
-        self.assertEqual(sent, [0])  # the target 30 is clamped to 0 and sent; grid 1 clamps to the 0 it already holds
-        self.assertEqual(self.fake.quotas["mppt.acStandbyMins"], 0)
-        self.assertEqual(core.state["ecoflow"], "running")
-        self.assertNotIn("ecoflow", core.errors)
-
-    def test_floors_keep_the_ultra_powered_and_bypass_allowed(self):
-        self.fake.quotas["pd.acAutoOutConfig"] = 1
-        readings = {f"ecoflow/{k}": v for k, v in self.refresh_read().items()}
-        self.assertEqual(self.plugin.floor("ac_always_on", readings), 1)
-        self.assertEqual(self.plugin.floor("ac_timeout_minutes", readings), 0)
-        self.assertEqual(self.plugin.floor("unit_timeout_minutes", readings), 0)
-        self.assertEqual(self.plugin.floor("grid_bypass_disabled", readings), 0)
-        self.hold("ac_always_on")
-        self.plugin.write("ac_always_on", 0)  # floored to 1, which the device already holds: nothing is sent
-        self.assertEqual(self.fake.set_calls, [])
+    def test_zero_and_one_switches_send_their_value_with_the_go_payload(self):
+        """ac_output and the switches at delta3settings.go:98-104 take 0 or 1 as written; each send is the Go payload."""
+        self.fake.quotas.update({"mppt.cfgAcEnabled": 1, "pd.acAutoOutConfig": 1, "pd.reserved.1": 0})
+        self.refresh_read()
+        cases = (("ac_output", "mppt.cfgAcEnabled", 0), ("ac_always_on", "pd.acAutoOutConfig", 0),
+                 ("grid_bypass_disabled", "pd.reserved.1", 1))
+        self.hold(*(case[0] for case in cases))
+        for aid, state_key, value in cases:
+            command = setting_command(aid, value, self.fake.quotas)
+            self.plugin.write(aid, value)
+            self.assertEqual(self.sets(aid)[-1]["value"], value, aid)
+            self.assertEqual((self.last_set()["moduleType"], self.last_set()["operateType"], self.last_set()["params"]),
+                             (command["moduleType"], command["operateType"], command["params"]), aid)
+            self.assertEqual(self.fake.quotas[state_key], value, aid)
 
     def test_release_waits_for_its_drain_and_reports_sends_still_unconfirmed(self):
         plugin, gate = self.gated_plugin()
@@ -1230,10 +1193,10 @@ class EcoFlowTests(unittest.TestCase):
 
     # ----- round 3: nothing unasked, sign-in backoff, client id, reply id -------------
 
-    # live values outside their range, one per power-safe or ranged key: the device starts here
-    OUT_OF_RANGE = {"ac_timeout_minutes": ("mppt.acStandbyMins", 720), "unit_timeout_minutes": ("pd.standbyMin", 720),
-                    "ac_always_on": ("pd.acAutoOutConfig", 0), "grid_bypass_disabled": ("pd.reserved.1", 1),
-                    "ac_output": ("mppt.cfgAcEnabled", 0)}
+    # live values outside their range, one per ranged key: the device starts here
+    OUT_OF_RANGE = {"ac_timeout_minutes": ("mppt.acStandbyMins", 1500), "unit_timeout_minutes": ("pd.standbyMin", 1500),
+                    "ac_always_on": ("pd.acAutoOutConfig", 2), "grid_bypass_disabled": ("pd.reserved.1", 2),
+                    "ac_output": ("mppt.cfgAcEnabled", 2)}
 
     def _start_out_of_range(self):
         for quota, live in self.OUT_OF_RANGE.values():
@@ -1270,7 +1233,7 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(core.state["ecoflow"], "running")
 
     def test_release_with_an_out_of_range_prior_sends_nothing_and_reports_it(self):
-        self.fake.quotas["mppt.acStandbyMins"] = 720
+        self.fake.quotas["mppt.acStandbyMins"] = 1500
         self.refresh_read()
         self.plugin.claim("ac_timeout_minutes")
         self.assertEqual(self.plugin.release("ac_timeout_minutes"), ["ac_timeout_minutes"])
@@ -1325,11 +1288,11 @@ class EcoFlowTests(unittest.TestCase):
     # ----- round 5: real values, queued releases, one drain deadline, a bounded vault ---
 
     def test_core_sends_an_explicit_target_over_an_out_of_range_live_value(self):
-        """The device holds 720 on ac_timeout_minutes, outside its range 0..0. status (the reading) shows 720 before
+        """The device holds 1500 on ac_timeout_minutes, outside its range 0..1440. status (the reading) shows 1500 before
         the core acts; with an explicit target of 0 the core sends 0."""
-        self.fake.quotas["mppt.acStandbyMins"] = 720
+        self.fake.quotas["mppt.acStandbyMins"] = 1500
         self.refresh_read()
-        self.assertEqual(self.plugin.read()["ac_timeout_minutes"], 720)
+        self.assertEqual(self.plugin.read()["ac_timeout_minutes"], 1500)
         core_dir = os.path.join(self.root, "explicit")
         os.makedirs(core_dir)
         key = PREFIX + "ac_timeout_minutes"

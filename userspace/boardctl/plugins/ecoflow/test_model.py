@@ -6,7 +6,7 @@ its writer before the move is sent. The plugin runs unthreaded with its send que
 interleaving. The fake cloud is the device: it checks invariant 1 where each send is applied (every send carries its
 origin, a write of its key, a restore of its aid, or a pair move for its aid, and the fake records the model state of the
 keys it touches: CLAIMED, DUE or FREE), and it checks the pair rule after every applied set. At quiescence (cloud up,
-queue drained, the restore passes run, then the core's re-assert of each claimed target, then drained) invariants 2 to 6
+queue drained, the restore passes run, then the core's re-assert of each claimed target, then drained) invariants 2 to 5
 are checked exactly.
 """
 import random
@@ -22,8 +22,6 @@ from userspace.boardctl.plugins.ecoflow.appapi import READINGS, AppApiError
 SEEDS, STEPS = 500, 200
 START = {MAX_CHARGE: 90, MIN_DISCHARGE: 10, BACKUP: 40, "ac_charge_watts": 1000, "car_input_current_ma": 6000,
          "screen_timeout_seconds": 60, "car_timeout_minutes": 720}
-FORBIDDEN = {"ac_output": 0, "ac_always_on": 0, "grid_bypass_disabled": 1}  # invariant 6, exact values
-NONZERO_TIMEOUT = ("ac_timeout_minutes", "unit_timeout_minutes")  # invariant 6: any nonzero value
 
 
 class FakeCloud:
@@ -150,11 +148,6 @@ def run_seed(seed):
                 if state(aid) != need or state(setting) != need:
                     violations.append(f"pair move {setting}={value} for {aid} ({mover}): "
                                       f"{setting} {state(setting)}, {aid} {state(aid)}")
-            for name, bad in FORBIDDEN.items():
-                if setting == name and value == bad:
-                    violations.append(f"forbidden send {setting}={value}")
-            if setting in NONZERO_TIMEOUT and value != 0:
-                violations.append(f"forbidden send {setting}={value}")
 
         def after_set(setting, value):
             """The pair rule after every applied set, not only at quiescence."""
@@ -359,13 +352,6 @@ def run_seed(seed):
         # invariant 5: the pair rule holds on the device
         if not device[MIN_DISCHARGE] + 5 <= device[BACKUP] <= device[MAX_CHARGE]:
             violations.append(f"pair rule broken: {device[MIN_DISCHARGE]}, {device[BACKUP]}, {device[MAX_CHARGE]}")
-        # invariant 6: never sent (checked at each send above) and never left at a forbidden value
-        for name, bad in FORBIDDEN.items():
-            if device.get(name) == bad:
-                violations.append(f"device holds forbidden {name}={bad}")
-        for name in NONZERO_TIMEOUT:
-            if device.get(name, 0) != 0:
-                violations.append(f"device holds forbidden {name}={device[name]}")
         return restores, voids, violations, events
     finally:
         shutil.rmtree(root, True)
