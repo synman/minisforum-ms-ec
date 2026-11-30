@@ -72,7 +72,6 @@ class Core:
         self._reloaded = False   # the config changed since the budget confs were last read
         self._frozen = set()     # budget keys whose release failed: the group is frozen until they release
         self._held = {}          # budget key -> (release reason, message): an increase a release withheld, retried
-        self._freed = {}         # budget key -> the prior it holds since its release, until the group is claimed again
         self._handed_back = False  # a trip released the group; cleared when the group is claimed again
         self._table_read = {}  # plugin name -> when its actuator table was last re-read
         self._streak = {}  # plugin name -> faults in a row, reset by a clean tick
@@ -216,7 +215,8 @@ class Core:
     def _budget_status(self):
         """The budget guard's state, its reason and the current split, for status and the CLI."""
         off = sorted({_split(k)[0] for k in GROUP if self.state.get(_split(k)[0]) != "running"})
-        waiting = [v for tag, v in self._notes.items() if tag in ("split", "claim") or tag.startswith("owner")]
+        refused = self._notes.get("claim")  # a claim refusal is the reason, ahead of any split note
+        waiting = [refused] if refused else [v for tag, v in self._notes.items() if tag == "split" or tag.startswith("owner")]
         if self._held:  # a release in progress reads as such, whatever the manage says
             state, reason = "release held", "; ".join(msg for _, msg in self._held.values()) + "; retried each tick"
         elif self._frozen:
@@ -277,9 +277,11 @@ class Core:
                 if self.config_error == self._vault_stat_error:
                     self.config_error = None
                 self._vault_stat_error = None
-            due = stat_sig != self._vault_stat or now - self._vault_checked >= self.cfg["vault_check_s"]
-            if not due:
-                return
+            due = stat_sig != self._vault_stat or self._vault_full_check_due(now)
+        else:  # no data file to stat: the entry is checked on the first tick and then once per vault_check_s
+            due = self._vault_full_check_due(now)
+        if not due:
+            return
         try:
             sig = self.store.signature()
         except config.ConfigError as exc:
@@ -368,6 +370,10 @@ class Core:
         self.doc, self.cfg, self.sig = doc, cfg, self.store.signature()
         self._vault_checked, self._vault_stat = self.clock(), self._own_stat()  # our own write is not a re-read
         return cfg
+
+    def _vault_full_check_due(self, now):
+        """The first full check after start, then one each vault_check_s."""
+        return self._vault_checked is None or now - self._vault_checked >= self.cfg["vault_check_s"]
 
     def _own_stat(self):
         path = self.store.data_path()
@@ -610,12 +616,11 @@ class Core:
             if (self.state.get(name) != "running" or self._act(key) is None
                     or readings.get(key) is None or self._input_unsafe(key, readings)):
                 return
-        # a release returns each key to its prior: the plugin's own prior when it keeps one, else the reading at claim
+        # a release returns each key to its prior: the plugin's own prior when it keeps one, else the reading at claim.
+        # Priors are not checked here: a release withholds any raise the budget cannot take, so a prior over budget is safe.
         priors = {key: self._prior_of(key, readings[key]) for key in GROUP}
-        budget_w = self.cfg["budget_w"]
-        if not (budget_mod.budget_ok({key: readings[key] for key in GROUP}, budget_w)
-                and budget_mod.budget_ok(priors, budget_w)):
-            return self._note("claim", "budget group not claimed: the readings, or a prior kept from a failed release, break the packet budget")
+        if not budget_mod.budget_ok({key: readings[key] for key in GROUP}, self.cfg["budget_w"]):
+            return self._note("claim", "budget group not claimed: the readings break the packet budget")
         for key in GROUP:
             name, aid = _split(key)
             if not self._claim_one(name, aid):
@@ -739,6 +744,8 @@ class Core:
                       reason="ok" if ok else f"failed: {self.errors[name]}")
         if ok:
             self.written[key] = (value, self.clock())
+            if key in GROUP:
+                self.readings[key] = value  # the hardware now holds the value written: a release judges it so
         return ok
 
     def _release(self, key, reason):
@@ -751,19 +758,19 @@ class Core:
         keys = [k for k in GROUP if k in self.claims]
         if reason == "safe handback":
             self._handed_back = True
-
-        def now(k):  # what the key holds at this moment: its written value while claimed, its prior once released
-            return self.written.get(k, (self.group_prior[k],))[0] if k in self.claims else self._freed[k]
+        # the judgement view: each key's hardware reading of this tick, else its written value. A key in neither is
+        # absent from the view, and a raise that needs it is withheld (fail closed).
+        view = {k: self.readings[k] if self.readings.get(k) is not None else self.written[k][0]
+                for k in GROUP if self.readings.get(k) is not None or k in self.written}
 
         def decrease(k):
-            return now(k) > self.group_prior[k]
+            return k in view and view[k] > self.group_prior[k]
 
         for k in sorted(keys, key=lambda k: (not decrease(k), k)):
             prior = self.group_prior[k]
-            if now(k) < prior:  # an increase: withheld unless the budget in force holds with the other keys as they are
-                watts = {j: now(j) for j in GROUP}
-                watts[k] = prior
-                if not budget_mod.budget_ok(watts, self.cfg["budget_w"]):
+            if view.get(k) is None or view[k] < prior:  # an increase: withheld unless the budget in force holds
+                watts = dict(view, **{k: prior})
+                if len(watts) < len(GROUP) or not budget_mod.budget_ok(watts, self.cfg["budget_w"]):
                     msg = f"release held: prior {prior} W of {k} would break the {self.cfg['budget_w']} W budget"
                     if k not in self._held:  # journaled once per hold, not on every retry
                         self._journal("release", key=k, reason=msg, source="core")
@@ -771,6 +778,7 @@ class Core:
                     continue
             if not self._release_one(k, reason):
                 return
+            view[k] = prior  # released: the key holds its prior from here on in this pass
 
     def _release_one(self, key, reason):
         """Release one key; True when the plugin released it. A failed budget release keeps the claim and freezes."""
@@ -787,7 +795,7 @@ class Core:
             self.holds.pop(key, None)
             self.written.pop(key, None)
             if key in GROUP:
-                self._freed[key] = self.group_prior[key]  # the prior it now holds: what a later release judges
+                self.readings[key] = self.group_prior[key]  # the plugin restored the prior: the hardware reads it now
             self.group_prior.pop(key, None)  # a failed release keeps it: the plugin still holds that prior
             self._held.pop(key, None)
             self._frozen.discard(key)

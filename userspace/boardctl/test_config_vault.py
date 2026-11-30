@@ -127,6 +127,16 @@ class ConfigLimitTests(unittest.TestCase):
             with self.assertRaisesRegex(config_mod.ConfigError, key):
                 config_mod.check({key: 0})
 
+    def test_pl1_w_must_be_above_zero(self):
+        with self.assertRaises(config_mod.ConfigError):
+            config_mod.check({"pl1_w": 0})
+        self.assertEqual(config_mod.check({"pl1_w": 1})["pl1_w"], 1)
+
+    def test_tick_s_under_10_ms_is_refused(self):
+        with self.assertRaises(config_mod.ConfigError):
+            config_mod.check({"tick_s": 0.005})
+        self.assertEqual(config_mod.check({"tick_s": 0.01})["tick_s"], 0.01)
+
     def test_defaults_are_the_stock_limits(self):
         cfg = config_mod.defaults()
         self.assertEqual((cfg["budget_w"], cfg["pl2_min_w"], cfg["pl2_max_w"]), (285, 90, 110))
@@ -377,6 +387,7 @@ class VaultFailureTests(unittest.TestCase):
         core = Core(os.path.join(self.tmp, "absent.json"), root=self.tmp, store=self.store)
         self.assertEqual(core.cfg["tick_s"], 0.2)
         self.fake.mode = "exit"
+        core._vault_checked = None  # no data file: vault_check_s has passed since the last full check
         core._reload()
         self.assertIn("cannot read", core.config_error)
         core.tick()

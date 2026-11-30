@@ -8,7 +8,7 @@ import unittest
 from . import budget as budget_mod
 from .budget import A_KEY, B_KEY, FALLBACK, KEYS, P1_KEY, P2_KEY, Budget
 from .core import Refused
-from .test_core import BudgetRig, MANAGE, NVML_SPEC, CPU_SPEC, put_conf
+from .test_core import BudgetRig, MANAGE, NVML_SPEC, CPU_SPEC, put_conf, set_card_min
 
 BOUNDS = {B_KEY: (60, 200), A_KEY: (60, 200), P1_KEY: (15, 125), P2_KEY: (15, 125)}
 LIM = {"budget_w": 285, "pl1_w": 90, "pl2_min_w": 90, "pl2_max_w": 110, "split_w": None}  # the config defaults
@@ -74,11 +74,13 @@ class SplitTests(unittest.TestCase):
         self.assertIsNone(why)
         self.assertEqual(split[B_KEY], 70)
 
-    def test_card_minimum_that_breaks_the_budget_keeps_the_last_passing_split(self):
+    def test_card_minimum_that_breaks_the_budget_lowers_from_the_split_in_force(self):
         self.conf(80, 80)
-        passed, _ = self.bud.refresh(BOUNDS, False, LIM)
+        self.bud.refresh(BOUNDS, False, LIM)  # passed: 80, 80, PL1 90, PL2 110
         split, why = self.bud.refresh(dict(BOUNDS, **{B_KEY: (150, 200)}), False, LIM)  # 150 + 80 + 110 > 285
-        self.assertEqual(split, passed)
+        # B is driven at its minimum 150 W; A gives the excess 35 W down to 60 W; PL2 is the 75 W left, under its 90 W floor
+        self.assertEqual(split, {B_KEY: 150, A_KEY: 60, P1_KEY: 75, P2_KEY: 75})
+        self.assertTrue(self.bud.infeasible)
         self.assertIn("breaks the 285 W budget", why)
 
     def test_no_split_when_no_split_ever_passed(self):
@@ -163,7 +165,7 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(split, {B_KEY: 65, A_KEY: 65, P1_KEY: 60, P2_KEY: 90})
         self.assertFalse(self.bud.infeasible)
 
-    def test_infeasible_floor_never_raises_a_held_b_under_a_risen_card_minimum(self):
+    def test_held_b_under_a_risen_card_minimum_is_driven_at_the_minimum(self):
         self.conf(70, 70)
         self.bud.refresh(BOUNDS, False, LIM)  # passed: 70, 70, PL1 90, PL2 110
         put_conf(self.tmp, "rtx-power.conf", None)
@@ -171,7 +173,52 @@ class SplitTests(unittest.TestCase):
         rising = dict(BOUNDS, **{B_KEY: (80, 200)})  # the card minimum of B rose to 80 W, above the 70 W held
         split, _ = self.bud.refresh(rising, False, dict(LIM, budget_w=150))
         self.assertTrue(self.bud.infeasible)
-        self.assertEqual(split[B_KEY], 70)  # the floor keeps B at the 70 W held: it never raises a key
+        self.assertEqual(split[B_KEY], 80)  # the device forces B to 80 W: the held value is clamped, never driven under
+
+    def test_card_minimum_rise_lowers_from_the_clamped_split(self):
+        self.conf(70, 70)
+        self.bud.refresh(BOUNDS, False, LIM)  # passed: 70, 70, PL1 90, PL2 110
+        put_conf(self.tmp, "rtx-power.conf", None)
+        put_conf(self.tmp, "rtx-power-ada.conf", None)
+        rising = dict(BOUNDS, **{B_KEY: (80, 200)})  # B's minimum rose to 80 W; the split in force is clamped to it
+        split, _ = self.bud.refresh(rising, False, dict(LIM, budget_w=235))
+        self.assertEqual(split, {B_KEY: 80, A_KEY: 65, P1_KEY: 90, P2_KEY: 90})
+        self.assertTrue(budget_mod.budget_ok(split, 235))
+        self.assertFalse(self.bud.infeasible)
+
+    def test_lowering_rounds_an_odd_excess_up_on_b(self):
+        self.conf(70, 70)
+        self.bud.refresh(BOUNDS, False, LIM)  # passed: 70, 70, PL1 90, PL2 110
+        put_conf(self.tmp, "rtx-power.conf", None)
+        put_conf(self.tmp, "rtx-power-ada.conf", None)
+        split, _ = self.bud.refresh(BOUNDS, False, dict(LIM, budget_w=225))  # excess 5 W: B gives 3 W, A gives 2 W
+        self.assertEqual(split, {B_KEY: 67, A_KEY: 68, P1_KEY: 90, P2_KEY: 90})
+
+    def test_lowering_keeps_pl2_at_its_card_minimum(self):
+        self.conf(70, 70)
+        self.bud.refresh(BOUNDS, False, LIM)  # passed: 70, 70, PL1 90, PL2 110
+        put_conf(self.tmp, "rtx-power.conf", None)
+        put_conf(self.tmp, "rtx-power-ada.conf", None)
+        split, _ = self.bud.refresh(dict(BOUNDS, **{P2_KEY: (100, 125)}), False, dict(LIM, budget_w=220))
+        # PL2's card minimum 100 W is the floor, so the excess 20 W falls on B and A: PL2 keeps 100 W
+        self.assertEqual(split, {B_KEY: 60, A_KEY: 60, P1_KEY: 90, P2_KEY: 100})
+
+    def test_lowering_never_raises_pl1_above_the_split_in_force(self):
+        self.conf(70, 70)
+        self.bud.refresh(BOUNDS, False, dict(LIM, pl1_w=60))  # passed: 70, 70, PL1 60, PL2 110
+        put_conf(self.tmp, "rtx-power.conf", None)
+        put_conf(self.tmp, "rtx-power-ada.conf", None)
+        split, _ = self.bud.refresh(BOUNDS, False, dict(LIM, budget_w=220, pl1_w=90))
+        self.assertEqual(split, {B_KEY: 65, A_KEY: 65, P1_KEY: 60, P2_KEY: 90})  # PL1 stays at 60 W, not raised to 90
+
+    def test_infeasible_floor_never_raises_pl1_above_the_split_in_force(self):
+        self.conf(70, 70)
+        self.bud.refresh(BOUNDS, False, dict(LIM, pl1_w=60))  # passed: 70, 70, PL1 60, PL2 110
+        put_conf(self.tmp, "rtx-power.conf", None)
+        put_conf(self.tmp, "rtx-power-ada.conf", None)
+        split, _ = self.bud.refresh(BOUNDS, False, dict(LIM, budget_w=200, pl1_w=90))
+        self.assertTrue(self.bud.infeasible)  # the floor PL2 80 W is under its 90 W minimum: PL1 holds 60 W, not 80 W
+        self.assertEqual(split, {B_KEY: 60, A_KEY: 60, P1_KEY: 60, P2_KEY: 80})
 
     def test_fits_refuses_a_split_with_pl1_above_pl1_w(self):
         limits = {"budget_w": 285, "pl1_w": 90, "pl2_min_w": 90, "pl2_max_w": 110}
@@ -238,10 +285,19 @@ def _fuzz_one(tmp, rng):
     rig.core.tick()  # a clean first claim; the counts below start after it
     base = rig.stats_total()
     problems, externals, limit_changes = [], 0, 0
+    card_mins, infeasible_ticks, held_restarts = 0, 0, 0
     for step in range(60):
         core = rig.core
         nv, cp = core.plugins["nvml-gpu"], core.plugins["cpu-power"]
+        was_enforcing = _enforcing(core) and not core._held  # a release already held is retried, not begun here
         op = rng.random()
+        # quiet: no set, trip, manage, enable or external write moves a key this step (conf, fault, restart, limit steps do)
+        quiet = 0.12 <= op < 0.26 or 0.31 <= op < 0.38 or 0.43 <= op < 0.45 or op >= 0.50
+        limits_only = False
+        if rng.random() < 0.03:
+            set_card_min(rig, rng.choice(MANAGE), rng.randint(15, 130))
+            card_mins += 1
+            quiet, op = False, 1.0  # a card-minimum change is the whole step
         if op < 0.08:
             try:
                 core.set(rng.choice(MANAGE), rng.randint(40, 210), "fuzz")
@@ -264,6 +320,7 @@ def _fuzz_one(tmp, rng):
         elif op < 0.43:
             core.plugin_enable(rng.choice(["nvml-gpu", "cpu-power"]), rng.random() < 0.7, "fuzz")
         elif op < 0.45:
+            held_restarts += bool(core._held)
             rig.restart()
         elif op < 0.48 and _enforcing(core) and not nv.faults and not cp.faults:
             key = rng.choice(MANAGE)
@@ -274,21 +331,37 @@ def _fuzz_one(tmp, rng):
             rig.external(key, value)  # behind boardctl's back, sometimes past the budget
             rig.grace = True
             externals += 1
+            quiet = False
         elif op < 0.50:
-            limits = {"budget_w": rng.randint(150, 320), "pl2_max_w": rng.randint(90, 130), "pl1_w": rng.randint(40, 130)}
+            limits = {"budget_w": rng.randint(100, 320), "pl2_max_w": rng.randint(90, 130), "pl1_w": rng.randint(40, 130)}
             limits["pl2_min_w"] = rng.randint(60, limits["pl2_max_w"])
             rig.write(**limits)
             rig.grace = True  # the tick that reads the new limits: per-call checks wait for its end
             limit_changes += 1
+            limits_only = True
+        pre = rig.watts()
         rig.core.tick()
         core = rig.core
         rig.grace = False
-        if _enforcing(core) and not core.budget.infeasible:  # infeasible: no split reaches the budget, so nothing is checked
-            if not budget_mod.budget_ok(rig.watts(), core.cfg["budget_w"]):
-                problems.append(f"step {step} hardware breaks the budget in force: {rig.watts()}")
-            # an empty split is a group the config no longer manages (a withheld release can outlive that): no split in force
-            if core.split and not budget_mod.fits(core.split, core.cfg):
-                problems.append(f"step {step} split does not fit the config in force: {core.split}")
+        post = rig.watts()
+        if was_enforcing and limits_only and not all(k in core.claims for k in MANAGE):
+            problems.append(f"step {step} a limits change released the group: {sorted(core.claims)}")
+        if _enforcing(core):
+            if core.budget.infeasible:
+                infeasible_ticks += 1
+                faulted = bool(nv.faults or cp.faults or core.tripped or core._frozen or core._held)
+                if core.split and not faulted:  # the floor split, driven: no key rose during the lowering
+                    want = {k: core.overrides[k][0] if k in core.overrides else v for k, v in core.split.items()}
+                    if post != want:  # an operator override in force is what its key drives, as the request
+                        problems.append(f"step {step} infeasible hardware {post} is not the floor {want}")
+                    if quiet and any(post[k] > pre[k] for k in post):
+                        problems.append(f"step {step} a key rose during the infeasible lowering: {pre} -> {post}")
+            else:
+                if not budget_mod.budget_ok(post, core.cfg["budget_w"]):
+                    problems.append(f"step {step} hardware breaks the budget in force: {post}")
+                # an empty split is a group the config no longer manages (a withheld release can outlive that)
+                if core.split and not budget_mod.fits(core.split, core.cfg):
+                    problems.append(f"step {step} split does not fit the config in force: {core.split}")
         held = [k for k in MANAGE if k in core.claims]
         # a frozen group keeps the failed key claimed; a withheld release keeps its increase claimed at the written value
         if len(held) not in (0, len(MANAGE)) and not core._frozen and not core._held:
@@ -300,13 +373,15 @@ def _fuzz_one(tmp, rng):
     post = {k: total[k] - base[k] for k in total}
     post["external"] = externals
     post["limits"] = limit_changes
+    post["card_min"], post["infeasible"], post["held_restart"] = card_mins, infeasible_ticks, held_restarts
     return problems, post
 
 
 class BudgetFuzzTests(unittest.TestCase):
     def test_fuzz_packet_invariant(self):
         seeds, failing = 0, []
-        totals = {"write": 0, "release": 0, "push": 0, "external": 0, "limits": 0}
+        totals = {"write": 0, "release": 0, "push": 0, "external": 0, "limits": 0,
+                  "card_min": 0, "infeasible": 0, "held_restart": 0}
         for seed in range(300):
             tmp = tempfile.mkdtemp(prefix="bz")
             try:
@@ -325,12 +400,17 @@ class BudgetFuzzTests(unittest.TestCase):
               f"{totals['release']} releases, {totals['push']} partner pushes, "
               f"{totals['external']} external writes, {totals['limits']} limits-change events, "
               f"{len(failing)} failing seeds")
+        print(f"fuzz_budget_counts: {totals['card_min']} card-minimum changes, {totals['infeasible']} infeasible ticks, "
+              f"{totals['held_restart']} restarts while a release was held")
         self.assertEqual(failing, [], f"first failure: {failing[:1]}")
         self.assertGreaterEqual(mean, 20)
         self.assertGreater(totals["release"], 0)
         self.assertGreater(totals["push"], 0)
         self.assertGreater(totals["external"], 0)
         self.assertGreater(totals["limits"], 0)
+        self.assertGreater(totals["card_min"], 0)
+        self.assertGreater(totals["infeasible"], 0)
+        self.assertGreater(totals["held_restart"], 0)
 
 
 if __name__ == "__main__":

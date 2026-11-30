@@ -87,9 +87,10 @@ def _lower(held, bounds, limits):
 
 def _floor(held, bounds, limits):
     """Rule 2 of the fallback: when no split fits, the lowest the keys reach without raising: B and A at their card
-    minimums (or the split in force when lower), PL2 at the budget's room under them, never above the split in force."""
-    b = min(held[B_KEY], bounds.get(B_KEY, (held[B_KEY],))[0])
-    a = min(held[A_KEY], bounds.get(A_KEY, (held[A_KEY],))[0])
+    minimums (held is already clamped to the bounds, so a held key is never below its minimum), PL2 at the budget's
+    room under them, never above the split in force."""
+    b = bounds.get(B_KEY, (held[B_KEY],))[0]
+    a = bounds.get(A_KEY, (held[A_KEY],))[0]
     p2 = min(held[P2_KEY], max(bounds.get(P2_KEY, (0,))[0], limits["budget_w"] - b - a))
     return {B_KEY: b, A_KEY: a, P1_KEY: min(held[P1_KEY], limits["pl1_w"], p2), P2_KEY: p2}
 
@@ -143,7 +144,9 @@ class Budget:
             self.passed = clamped
             return dict(clamped), refusal
         why = "; ".join(x for x in (refusal, _misfit(clamped, limits)) if x)
-        held = self.passed or clamped  # the split in force: the lowering starts here and never raises a key
+        # the split in force, at the bounds the device takes now: a key under its card minimum is driven at that minimum,
+        # so the lowering starts from what the hardware will hold and never raises a key
+        held = {k: _clamp(k, v, bounds) for k, v in (self.passed or clamped).items()}
         lowered = _lower(held, bounds, limits)
         if fits(lowered, limits):
             self.passed = lowered
