@@ -221,6 +221,17 @@ class NvmlGpuTests(unittest.TestCase):
         core.tick()
         self.assertEqual(fake.calls, [("reset", ADA)])  # holding the unlocked max never sets a lock
 
+    def test_under_core_a_bad_readback_waits_and_never_faults_the_plugin(self):
+        fake = FakeNvml(fake_cards(), offset_skew=60)  # every offset reads back 60 MHz off: a third value
+        key = PREFIX + "ada_gfx_offset_mhz"
+        core = Core(write_config(self.root, [key], {key: 100}))
+        core.plugins["nvml-gpu"] = self.plugin(fake)
+        core.plugin_enable("nvml-gpu", True, "test")
+        core.tick()
+        status = core.status()
+        self.assertEqual(status["plugins"]["nvml-gpu"]["state"], "running")  # Refused: retried, never a fault
+        self.assertIn(key, status["waits"])
+
     def test_claim_refused_while_powerguard_active(self):
         plugin = self.plugin(FakeNvml(fake_cards()), active=("ultra-powerguard.service",))
         with self.assertRaisesRegex(RuntimeError, "ultra-powerguard.service"):
