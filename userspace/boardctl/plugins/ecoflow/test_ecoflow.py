@@ -1049,7 +1049,10 @@ class EcoFlowTests(unittest.TestCase):
         self.assertLessEqual(len(plugin._drains), 1)
         plugin.claim(MAX)
         plugin.write(MAX, 90)
-        self.assertTrue(self.fake.wait_for_sets(7))  # three writes and three releases so far, all confirmed
+        deadline = time.monotonic() + 10  # a bound only: the write landing is a state, not a send count
+        while not (self.fake.value(MAX) == 90 and MAX not in plugin._intent) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual((self.fake.value(MAX), MAX in plugin._intent), (90, False))
         self.fake.mute = True
         plugin.release(MAX)  # fails: the entry stays and the release is pending
         self.assertTrue(plugin._drains[-1].wait(10))
