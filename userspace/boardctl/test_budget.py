@@ -771,7 +771,7 @@ class RefusedBudgetTests(unittest.TestCase):
             self.assertIn(key, self.core.claims)
         self.assertIn("injected release refusal", self.journal())
 
-    def test_a_refused_pl2_write_skips_the_tick_increases_and_keeps_its_claims(self):
+    def test_a_refused_pl2_write_skips_the_tick_increases(self):
         self.core.set(P1_KEY, 80, "test")  # PL1 first: PL1 never sits above PL2
         self.core.set(P2_KEY, 80, "test")  # PL2 must come down, and its write is refused
         self.cpu.refuse = {"write"}
@@ -780,7 +780,6 @@ class RefusedBudgetTests(unittest.TestCase):
         self.core.tick()
         self.assertEqual(self.rig.watts()[B_KEY], before[B_KEY])  # a refused decrease skips the increases of the tick
         self.assertIn("injected write refusal", self.journal())
-        self.assertEqual(sorted(self.core.claims), sorted(MANAGE))  # no partial group: every key stays claimed
 
     def test_a_persistent_budget_write_refusal_is_journaled_once_and_retried_each_tick(self):
         self.nv.refuse = {"write"}

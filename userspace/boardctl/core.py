@@ -292,7 +292,7 @@ class Core:
         | Good | signature ok, read ok, config.check ok: the config is applied | None | saved, as now |
         | Check-fail | text read, config.check (or JSON) fails | the error | store: not saved, in memory only; file: unchanged |
         | Read-fail | signature ok, then store.read raises (both read the entry text, so this is a failure between the two calls, such as the lock taken in between; a lock wait at the start of a check is a Signature-fail) (or, file mode, config.load raises with an OSError cause) | the error | store: not saved, in memory only; file: unchanged |
-        | Signature-fail | store.signature raises (vault unreadable) | the error | refused while the entry has never been read in this run (as now); after a good read, a persisted set or clear is tried and refused if the write fails, as now |
+        | Signature-fail | store.signature raises (vault unreadable); from Check-fail or Read-fail the state stays that one (only the error changes, and the text is read again at the next good signature) | the error | refused while the entry has never been read in this run (as now); after a good read, a persisted set or clear is tried and refused if the write fails, as now |
         | Absent | no entry (store) after a config was applied | "the entry is absent" | saved: writes the config in force plus the change (operator poll 1796069449111, as now). Changes unsaved when the entry was deleted stay in force and unsaved; the next saved set or clear writes them with its own change, and unsaved empties |
 
         Transitions (each a rule; each tested):
@@ -349,6 +349,9 @@ class Core:
         if self.config_error != str(exc):
             self._journal("config", reason=f"kept previous config: {exc}", source=source)
         self.config_error = str(exc)
+        if kind == "signature" and self._failure in ("check", "read"):
+            kind = self._failure  # an unreadable vault says nothing new about the entry: its bad state stands, so a set stays
+            # in memory; the text is read again at the next good signature (bad_sig is unset), which restores its own error
         self._failure, self._bad_sig = kind, bad_sig
 
     def _good(self, sig, cfg, doc):
@@ -487,14 +490,14 @@ class Core:
         if self.store is not None and not self._store_read:
             raise self._refuse(f"the {config.VAULT_ENTRY} vault entry has not been read yet (the vault is unreadable): "
                                "nothing is written over it", source, key=key)
-        if self.store is not None and self._failure in ("check", "read"):  # file mode: set and clear are unchanged
-            return self._unsaved_change(key, value, source)
         if self.store is None:
-            return None
+            return None  # file mode: set and clear are unchanged
         bucket = "overrides" if key in GROUP else "targets"
         table = dict(self.doc.get(bucket, {}))
         if value is None and key not in table:
-            return None
+            return None  # a clear of a key the entry does not hold changes nothing, saved or not
+        if self._failure in ("check", "read"):
+            return self._unsaved_change(key, value, source)
         doc = self._staged(key, value)
         self._commit(doc, key=key)
         if value is None:

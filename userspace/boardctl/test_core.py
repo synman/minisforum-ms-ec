@@ -3751,6 +3751,49 @@ class EntryStateTests(unittest.TestCase):
         self.assertEqual(kept_rows(self.journal) - before, 4)
         store.read = real_read
 
+    def test_a_signature_fail_keeps_a_check_or_read_fail_so_a_set_stays_in_memory(self):
+        for start in ("check", "read"):
+            with self.subTest(start=start):
+                store, core = self.store_core()
+                if start == "check":
+                    store.edit(self.bad_entry())
+                else:
+                    store.edit(dict(self.good_entry(), refresh_s=7.0))
+                    real_read = store.read
+
+                    def blocked():
+                        raise config_mod.ConfigError("the read failed between the calls") from OSError("lock")
+                    store.read = blocked
+                advance_vault_check(core)
+                core.tick()
+                self.assertEqual(core._failure, start)
+                bad_error = core.config_error
+                real_sig, flag = store.signature, [True]
+                store.signature = lambda: (_ for _ in ()).throw(config_mod.ConfigError("lock wait")) if flag[0] else real_sig()
+                advance_vault_check(core)
+                core.tick()  # a lock wait at the start of the next check
+                self.assertEqual(core._failure, start)
+                writes = len(store.writes)
+                self.assertIn("not saved", core.set(B, 70, "test"))
+                self.assertEqual(len(store.writes), writes)  # never written over the entry
+                flag[0] = False
+                if start == "read":
+                    store.read = real_read
+                advance_vault_check(core)
+                core.tick()  # the next good signature reads the text again
+                if start == "check":
+                    self.assertEqual((core._failure, core.config_error), ("check", bad_error))  # its own error is back
+                else:
+                    self.assertIsNone(core._failure)
+
+    def test_a_clear_of_a_key_the_entry_does_not_hold_is_not_listed_unsaved(self):
+        store, core = self.store_core()
+        store.edit(self.bad_entry())
+        advance_vault_check(core)
+        core.tick()
+        self.assertIsNone(core.clear(A, "test"))
+        self.assertNotIn("unsaved", core.status())
+
     def test_sequence_loaded_absent_bad_absent_reports_absent_again(self):
         store, core = self.store_core()
         store.doc, store.version = None, store.version + 1
@@ -3977,6 +4020,12 @@ def _entry_fuzz_one(tmp, rng, steps):
     for step in range(steps):
         state, err = core._failure, core.config_error
         writes, rows = len(store.writes), kept_rows(ctx.journal)
+        text_bad = False  # I1 keyed on the text in the store, not on the core's state: a set or clear never writes over a bad text
+        if store.doc is not None:
+            try:
+                config_mod.check(store.doc)
+            except config_mod.ConfigError:
+                text_bad = True
         roll, op, key, value, ok = rng.random(), "tick", None, None, True
         if roll < 0.30:
             op = "tick"
@@ -4023,6 +4072,8 @@ def _entry_fuzz_one(tmp, rng, steps):
             problems.append(f"step {step} I1 a write by {op}")
         if len(store.writes) > writes and op in ("set", "clear") and state in ("check", "read"):
             problems.append(f"step {step} I1 {op} wrote the entry while {state}")
+        if len(store.writes) > writes and op in ("set", "clear") and text_bad:
+            problems.append(f"step {step} I1 {op} wrote over a bad text (state {state})")
         checked = op in ("tick", "read fail", "sig fail") or (op in ("set", "clear", "put") and len(store.writes) > writes)
         # a load: a check that reached Good from a failure, or from a text other than the loaded one (I2 judges loads only)
         load = op in ("tick", "read fail", "sig fail") and state_after is None and (state is not None or store.version != loaded_version)
