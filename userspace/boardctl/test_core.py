@@ -1122,7 +1122,7 @@ class BudgetRig:
     def check(self):
         if self.grace:
             return
-        if not budget_mod.budget_ok(self.watts()):
+        if not budget_mod.budget_ok(self.watts(), self.core.cfg["budget_w"]):
             self.violations.append(self.watts())
 
     def write(self, **changes):
@@ -1136,6 +1136,64 @@ class BudgetRig:
 
     def notes(self, text):
         return [r for r in self.events("config") if text in r["reason"]]
+
+
+class VaultStatGateTests(unittest.TestCase):
+    """The vault data file's stat gates the decrypt: an unchanged stat costs no signature call until vault_check_s."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="vg")  # short path: AF_UNIX sockets have a length cap
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.store = FileStore(os.path.join(self.tmp, "vault.json"))
+        self.rig = BudgetRig(self.tmp, store=self.store)
+        self.now = [time.monotonic()]
+        self.rig.core.clock = lambda: self.now[0]
+
+    def test_unchanged_stat_makes_no_decrypt_until_vault_check_s(self):
+        base = self.store.signs
+        for _ in range(10):
+            self.now[0] += 1.0
+            self.rig.core.tick()
+        self.assertEqual(self.store.signs, base)
+        self.now[0] += 60.0
+        self.rig.core.tick()
+        self.assertEqual(self.store.signs, base + 1)
+
+    def test_stat_change_costs_one_decrypt_and_a_reload(self):
+        base_s, base_r = self.store.signs, self.store.reads
+        self.store.edit(dict(self.rig.core.doc, pl2_max_w=100))
+        self.rig.core.tick()
+        self.assertEqual((self.store.signs - base_s, self.store.reads - base_r), (1, 1))
+        self.assertEqual(self.rig.core.cfg["pl2_max_w"], 100)
+
+    def test_own_config_put_does_not_trigger_a_reread(self):
+        self.rig.core.config_put(dict(self.rig.core.doc, pl2_max_w=100), self.store.signature(), "test")
+        base_s, base_r = self.store.signs, self.store.reads
+        self.rig.core.tick()
+        self.assertEqual((self.store.signs - base_s, self.store.reads - base_r), (0, 0))
+        self.assertEqual(self.rig.core.cfg["pl2_max_w"], 100)
+
+    def test_same_size_same_mtime_rewrite_is_caught_by_the_full_check(self):
+        doc = self.rig.core.doc
+        self.store.edit(dict(doc, pl2_max_w=110))
+        self.rig.core.tick()
+        st = os.stat(self.store.path)
+        self.store.edit(dict(doc, pl2_max_w=100), stamp=st.st_mtime_ns)  # same size, same mtime, new content
+        self.rig.core.tick()
+        self.assertEqual(self.rig.core.cfg["pl2_max_w"], 110)  # the stat tuple is unchanged: not read yet
+        self.now[0] += 60.0
+        self.rig.core.tick()
+        self.assertEqual(self.rig.core.cfg["pl2_max_w"], 100)
+
+    def test_store_that_names_no_data_file_is_checked_every_tick(self):
+        tmp = tempfile.mkdtemp(prefix="vn")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        store = FileStore(os.path.join(tmp, "entry.json"), named=False)
+        rig = BudgetRig(tmp, store=store)
+        base = store.signs
+        for _ in range(3):
+            rig.core.tick()
+        self.assertEqual(store.signs - base, 3)
 
 
 class BudgetGroupTests(unittest.TestCase):
@@ -1291,6 +1349,27 @@ class BudgetGroupTests(unittest.TestCase):
         rig.core.tick()
         self.assertEqual(rig.watts(), {B: 90, A: 90, P1: 90, P2: 105})
         self.assertEqual(rig.violations, [])
+
+    def test_budget_w_from_the_entry_refuses_then_passes_after_a_live_edit(self):
+        store = FakeStore()
+        rig = BudgetRig(self.tmp, store=store, budget_w=200)
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(len(rig.notes("200 W")), 1)
+        store.edit(dict(store.doc, budget_w=285))
+        rig.core.tick()
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        self.assertEqual(rig.violations, [])
+
+    def test_pl2_max_from_the_config_shapes_the_split(self):
+        rig = BudgetRig(self.tmp, pl2_max_w=100)
+        rig.core.tick()
+        self.assertEqual(rig.watts()[P2], 100)
+
+    def test_split_w_in_the_config_overrides_the_confs(self):
+        rig = BudgetRig(self.tmp, split_w={budget_mod.B_KEY: 70, budget_mod.A_KEY: 75})
+        rig.core.tick()
+        self.assertEqual((rig.watts()[B], rig.watts()[A]), (70, 75))
 
     def test_fallback_before_any_good_split(self):
         rig = BudgetRig(self.tmp, b=None, a=None)
@@ -1526,7 +1605,7 @@ class RealBudgetTests(unittest.TestCase):
         core.shutdown()
         self.assertEqual(moves(states[start - 1:]), [(P2, -1), (B, 1)])  # decreases first on release too
         self.assertEqual(states[-1], {B: 90, A: 90, P1: 90, P2: 105})
-        self.assertEqual([s for s in states if not budget_mod.budget_ok(s)], [])
+        self.assertEqual([s for s in states if not budget_mod.budget_ok(s, 285)], [])
 
     def test_restart_releases_to_the_saved_prior_not_the_claim_reading(self):
         os.makedirs(os.path.join(self.tmp, "var", "lib", "boardctl"), exist_ok=True)
@@ -1536,7 +1615,7 @@ class RealBudgetTests(unittest.TestCase):
         self.assertEqual(set(core.claims), set(MANAGE))
         core.shutdown()
         self.assertEqual(states[-1][P1], 80)
-        self.assertEqual([s for s in states if not budget_mod.budget_ok(s)], [])
+        self.assertEqual([s for s in states if not budget_mod.budget_ok(s, 285)], [])
 
     def test_owner_active_holds_the_group_then_claims(self):
         self.active["on"] = True
@@ -1564,7 +1643,7 @@ class RealBudgetTests(unittest.TestCase):
         self.assertEqual(core.claims, {})
         self.assertEqual(core.status()["budget"]["state"], "inactive")
         self.assertEqual(states[-1], {B: 90, A: 90, P1: 90, P2: 105})
-        self.assertEqual([s for s in states if not budget_mod.budget_ok(s)], [])
+        self.assertEqual([s for s in states if not budget_mod.budget_ok(s, 285)], [])
 
 
 LATE_SPEC = {"name": "late"}
@@ -1880,6 +1959,9 @@ class FakeStore:
         self.version = 1
         self.writes = []
 
+    def data_path(self):
+        return None  # no data file: the core checks the entry in full every tick
+
     def signature(self):
         return None if self.doc is None else ("fake", self.version)
 
@@ -1898,6 +1980,42 @@ class FakeStore:
         """An operator edit made in the vault, behind the daemon's back."""
         self.doc = copy.deepcopy(doc)
         self.version += 1
+
+
+class FileStore(FakeStore):
+    """A FakeStore whose entry is also a file: the stat gate watches that file, each write rewrites it, and the calls
+    to signature and read are counted. named=False: the store names no data file."""
+
+    def __init__(self, path, named=True):
+        super().__init__()
+        self.path, self.named = path, named
+        self.signs = self.reads = 0
+        self._flush()
+
+    def _flush(self, stamp=None):
+        with open(self.path, "w") as handle:
+            handle.write(json.dumps(self.doc, sort_keys=True))
+        if stamp is not None:
+            os.utime(self.path, ns=(stamp, stamp))
+
+    def data_path(self):
+        return self.path if self.named else None
+
+    def signature(self):
+        self.signs += 1
+        return super().signature()
+
+    def read(self):
+        self.reads += 1
+        return super().read()
+
+    def write(self, doc):
+        super().write(doc)
+        self._flush()
+
+    def edit(self, doc, stamp=None):
+        super().edit(doc)
+        self._flush(stamp)
 
 
 def journal_rows(path, event):

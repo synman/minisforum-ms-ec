@@ -49,6 +49,21 @@ class VaultStoreTests(unittest.TestCase):
         self.assertIn("--notes", argv)
         self.assertEqual(kwargs["env"]["NVAULT_CONFIG"], self.path)
 
+    def test_data_path_is_the_vault_configs_vault_path(self):
+        """The stat gate watches the file the vault config names; the Ultra's /etc/boardctl/vault/config.json carries
+        exactly the keys master_key_file and vault_path. No config, bad JSON or no vault_path gives None."""
+        store = config_mod.VaultStore(vault_config=self.path, lib=self.tmp, runner=self.runner)
+        self.assertIsNone(store.data_path())  # no config file yet
+        with open(self.path, "w") as handle:
+            json.dump({"master_key_file": "/x/master.key", "vault_path": "/x/secrets.vault"}, handle)
+        self.assertEqual(store.data_path(), "/x/secrets.vault")
+        with open(self.path, "w") as handle:
+            handle.write("{not json")
+        self.assertIsNone(store.data_path())
+        with open(self.path, "w") as handle:
+            json.dump({"master_key_file": "/x/master.key"}, handle)
+        self.assertIsNone(store.data_path())
+
     def test_secret_named_key_is_refused_before_the_writer_runs(self):
         store = config_mod.VaultStore(vault_config=self.path, lib=self.tmp, runner=self.runner)
         with self.assertRaises(config_mod.ConfigError) as raised:
@@ -79,6 +94,36 @@ class VaultStoreTests(unittest.TestCase):
     def test_check_refuses_a_secret_named_key_at_any_depth(self):
         with self.assertRaises(config_mod.ConfigError):
             config_mod.check(dict(config_mod.defaults(), plugins={"x": {"api_key": "1"}}))
+
+
+class ConfigLimitTests(unittest.TestCase):
+    """The tick cap, the budget limits and the vault check interval are config values with defaults."""
+
+    def test_tick_above_the_cap_is_refused_and_a_raised_cap_lets_it_through(self):
+        with self.assertRaisesRegex(config_mod.ConfigError, "tick_cap_s"):
+            config_mod.check({"tick_s": 6.0})
+        self.assertEqual(config_mod.check({"tick_s": 6.0, "tick_cap_s": 10.0})["tick_s"], 6.0)
+
+    def test_pl2_min_above_max_is_refused(self):
+        with self.assertRaisesRegex(config_mod.ConfigError, "pl2_min_w"):
+            config_mod.check({"pl2_min_w": 120})
+
+    def test_split_w_needs_both_gpu_keys_as_positive_numbers(self):
+        ok = {"nvml-gpu/blackwell_power_limit_w": 70, "nvml-gpu/ada_power_limit_w": 75}
+        self.assertEqual(config_mod.check({"split_w": ok})["split_w"], ok)
+        for bad in ({"nvml-gpu/blackwell_power_limit_w": 70}, dict(ok, **{"nvml-gpu/ada_power_limit_w": 0})):
+            with self.assertRaisesRegex(config_mod.ConfigError, "split_w"):
+                config_mod.check({"split_w": bad})
+
+    def test_budget_w_and_vault_check_s_must_be_positive(self):
+        for key in ("budget_w", "vault_check_s"):
+            with self.assertRaisesRegex(config_mod.ConfigError, key):
+                config_mod.check({key: 0})
+
+    def test_defaults_are_the_stock_limits(self):
+        cfg = config_mod.defaults()
+        self.assertEqual((cfg["budget_w"], cfg["pl2_min_w"], cfg["pl2_max_w"]), (285, 90, 110))
+        self.assertEqual((cfg["tick_cap_s"], cfg["vault_check_s"], cfg["split_w"]), (5.0, 60, None))
 
 
 class ConfigCliTests(unittest.TestCase):

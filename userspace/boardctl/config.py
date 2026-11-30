@@ -11,8 +11,10 @@ import subprocess
 import sys
 import threading
 
+from . import budget as budget_mod
+
 DEFAULT_PATH = "/etc/boardctl/config.json"
-TICK_CAP_S = 5.0  # a budget key is put back within one tick, so the tick is capped: at most 5 s
+TICK_CAP_S = 5.0  # the default tick_cap_s: a budget key is put back within one tick, so the tick is capped
 VAULT_ENTRY = "boardctl-config"  # the board-center vault entry that holds the config
 VAULT_LIB = "/opt/node-vault-mcp/services"  # vault_secrets.core is imported from here; secrets.py sits beside it
 DEFAULT_VAULT_CONFIG = "/etc/boardctl/vault/config.json"  # NVAULT_CONFIG: the vault's signature is polled here
@@ -22,6 +24,13 @@ READ_TIMEOUT_S = 0.5  # a read past this is refused, and the last good config st
 WRITE_TIMEOUT_S = 10.0  # a write past this is killed, and nothing is stored
 DEFAULTS = {
     "tick_s": 1.0,
+    "tick_cap_s": TICK_CAP_S,
+    "vault_check_s": 60.0,  # the full vault check at most this often, between stat changes of the vault file
+    "budget_w": budget_mod.BUDGET_W,
+    "pl1_w": budget_mod.PL1_W,
+    "pl2_min_w": budget_mod.PL2_MIN_W,
+    "pl2_max_w": budget_mod.PL2_MAX_W,
+    "split_w": None,  # None: the GPU split is read from the budget confs
     "refresh_s": 5.0,
     "plugins_dir": os.path.join(os.path.dirname(os.path.abspath(__file__)), "plugins"),
     "plugins": {},
@@ -55,7 +64,15 @@ def _all(v, pred):
 
 
 CHECKS = {
-    "tick_s": lambda v: _is_num(v) and 0.01 <= v <= TICK_CAP_S,
+    "tick_s": lambda v: _is_num(v) and v >= 0.01,
+    "tick_cap_s": lambda v: _is_num(v) and v > 0,
+    "vault_check_s": lambda v: _is_num(v) and v > 0,
+    "budget_w": lambda v: _is_num(v) and v > 0,
+    "pl1_w": lambda v: _is_num(v) and v > 0,
+    "pl2_min_w": lambda v: _is_num(v) and v > 0,
+    "pl2_max_w": lambda v: _is_num(v) and v > 0,
+    "split_w": lambda v: v is None or (isinstance(v, dict) and set(v) == {budget_mod.B_KEY, budget_mod.A_KEY}
+                                       and all(_is_num(x) and x > 0 for x in v.values())),
     "refresh_s": lambda v: _is_num(v) and v >= 0,
     "plugins_dir": lambda v: isinstance(v, str),
     "plugins": lambda v: _all(v, lambda x: isinstance(x, dict)),
@@ -100,12 +117,14 @@ def check(raw):
         raise ConfigError("key(s) named like a secret: " + ", ".join(secret))
     cfg = defaults()
     cfg.update(raw)
-    if _is_num(cfg["tick_s"]) and cfg["tick_s"] > TICK_CAP_S:
-        raise ConfigError(f"tick_s {cfg['tick_s']} is above the {TICK_CAP_S:g} s cap: "
-                          "a budget key is put back within one tick")
     for key, ok in CHECKS.items():
         if not ok(cfg[key]):
             raise ConfigError(f"bad value for {key}")
+    if cfg["tick_s"] > cfg["tick_cap_s"]:
+        raise ConfigError(f"tick_s {cfg['tick_s']} is above the {cfg['tick_cap_s']:g} s cap (tick_cap_s): "
+                          "a budget key is put back within one tick")
+    if cfg["pl2_min_w"] > cfg["pl2_max_w"]:
+        raise ConfigError(f"pl2_min_w {cfg['pl2_min_w']} is above pl2_max_w {cfg['pl2_max_w']}")
     return cfg
 
 
@@ -167,6 +186,18 @@ class VaultStore:
         if "error" in result:  # the message names the failure, never a value
             raise ConfigError(f"cannot read the {VAULT_ENTRY} vault entry: {type(result['error']).__name__}")
         return result.get("text")
+
+    def data_path(self):
+        """The vault's data file, which the core's stat gate watches: the `vault_path` key of the vault config this store
+        names (a flat JSON object of strings, vault_secrets.settings). None when the config cannot be read or names no
+        vault_path, so the core checks the entry in full every tick."""
+        try:
+            with open(self.vault_config, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            return None
+        path = data.get("vault_path") if isinstance(data, dict) else None
+        return os.path.expanduser(path) if isinstance(path, str) and path else None
 
     def signature(self):
         """A digest of the entry text, or None when the entry is absent. The digest is taken from the entry, not from a

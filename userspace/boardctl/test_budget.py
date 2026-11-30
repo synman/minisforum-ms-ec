@@ -11,6 +11,7 @@ from .core import Refused
 from .test_core import BudgetRig, MANAGE, NVML_SPEC, CPU_SPEC, put_conf
 
 BOUNDS = {B_KEY: (60, 200), A_KEY: (60, 200), P1_KEY: (15, 125), P2_KEY: (15, 125)}
+LIM = {"budget_w": 285, "pl1_w": 90, "pl2_min_w": 90, "pl2_max_w": 110, "split_w": None}  # the config defaults
 
 
 class SplitTests(unittest.TestCase):
@@ -25,71 +26,99 @@ class SplitTests(unittest.TestCase):
 
     def test_split_arithmetic(self):
         self.conf(90, 95)
-        split, why = self.bud.refresh(BOUNDS, False)
+        split, why = self.bud.refresh(BOUNDS, False, LIM)
         self.assertIsNone(why)
         self.assertEqual(split, {B_KEY: 90, A_KEY: 95, P1_KEY: 90, P2_KEY: 100})
-        self.assertTrue(budget_mod.budget_ok(split))
+        self.assertTrue(budget_mod.budget_ok(split, 285))
 
     def test_pl2_is_capped_at_110(self):
         self.conf(60, 60)
-        split, _ = self.bud.refresh(BOUNDS, False)
+        split, _ = self.bud.refresh(BOUNDS, False, LIM)
         self.assertEqual(split[P2_KEY], 110)
 
     def test_gpu_watts_clamp_to_the_card_max(self):
         self.conf(300, 60)
-        split, why = self.bud.refresh(dict(BOUNDS, **{B_KEY: (60, 120)}), False)
+        split, why = self.bud.refresh(dict(BOUNDS, **{B_KEY: (60, 120)}), False, LIM)
         self.assertIsNone(why)
         self.assertEqual(split, {B_KEY: 120, A_KEY: 60, P1_KEY: 90, P2_KEY: 105})
 
     def test_refusal_below_pl2_min_keeps_the_last_good_split(self):
         self.conf(90, 90)
-        good, _ = self.bud.refresh(BOUNDS, False)
+        good, _ = self.bud.refresh(BOUNDS, False, LIM)
         self.assertEqual(good[P2_KEY], 105)
         self.conf(100, 100)
-        split, why = self.bud.refresh(BOUNDS, False)
+        split, why = self.bud.refresh(BOUNDS, False, LIM)
         self.assertEqual(split, good)
         self.assertIn("PL2 85 W under 90 W", why)
 
     def test_fallback_before_any_good_split(self):
         self.conf(100, 100)
-        split, why = self.bud.refresh(BOUNDS, False)
+        split, why = self.bud.refresh(BOUNDS, False, LIM)
         self.assertEqual(split, dict(zip(KEYS, FALLBACK)))
         self.assertIsNotNone(why)
 
     def test_unreadable_conf_is_refused_and_keeps_the_last_good(self):
         self.conf(90, 90)
-        good, _ = self.bud.refresh(BOUNDS, False)
+        good, _ = self.bud.refresh(BOUNDS, False, LIM)
         self.assertEqual(good[B_KEY], 90)
         put_conf(self.tmp, "rtx-power-ada.conf", None)
-        split, why = self.bud.refresh(BOUNDS, False)
+        split, why = self.bud.refresh(BOUNDS, False, LIM)
         self.assertEqual(split, good)
         self.assertIn("POWER_LIMIT_W", why)
 
     def test_mtime_change_is_reread(self):
         self.conf(90, 90)
-        self.bud.refresh(BOUNDS, False)
+        self.bud.refresh(BOUNDS, False, LIM)
         self.conf(70, 70)
-        split, why = self.bud.refresh(BOUNDS, False)
+        split, why = self.bud.refresh(BOUNDS, False, LIM)
         self.assertIsNone(why)
         self.assertEqual(split[B_KEY], 70)
 
     def test_card_minimum_that_breaks_the_budget_keeps_the_last_passing_split(self):
         self.conf(80, 80)
-        passed, _ = self.bud.refresh(BOUNDS, False)
-        split, why = self.bud.refresh(dict(BOUNDS, **{B_KEY: (150, 200)}), False)  # 150 + 80 + 110 > 285
+        passed, _ = self.bud.refresh(BOUNDS, False, LIM)
+        split, why = self.bud.refresh(dict(BOUNDS, **{B_KEY: (150, 200)}), False, LIM)  # 150 + 80 + 110 > 285
         self.assertEqual(split, passed)
         self.assertIn("breaks the 285 W budget", why)
 
     def test_no_split_when_no_split_ever_passed(self):
         self.conf(80, 80)
-        split, why = self.bud.refresh(dict(BOUNDS, **{B_KEY: (150, 200)}), False)
+        split, why = self.bud.refresh(dict(BOUNDS, **{B_KEY: (150, 200)}), False, LIM)
         self.assertIsNone(split)
         self.assertIn("breaks the 285 W budget", why)
         fresh = Budget(self.tmp)
         put_conf(self.tmp, "rtx-power.conf", None)  # no good split, and the FALLBACK's clamp breaks too
-        split, why = fresh.refresh(dict(BOUNDS, **{B_KEY: (150, 200)}), False)
+        split, why = fresh.refresh(dict(BOUNDS, **{B_KEY: (150, 200)}), False, LIM)
         self.assertIsNone(split)
         self.assertIsNotNone(why)
+
+    def test_budget_w_from_limits_refuses_and_names_it(self):
+        self.conf(90, 95)
+        split, why = self.bud.refresh(BOUNDS, False, dict(LIM, budget_w=200))  # PL2 would be 15 W
+        self.assertIsNone(split)
+        self.assertIn("200 W", why)
+
+    def test_pl2_limits_from_limits_shape_the_split(self):
+        self.conf(60, 60)
+        split, _ = self.bud.refresh(BOUNDS, False, dict(LIM, pl2_max_w=100))
+        self.assertEqual(split[P2_KEY], 100)
+
+    def test_pl1_w_from_limits_sets_pl1_held_at_or_under_pl2(self):
+        self.conf(60, 60)
+        split, _ = self.bud.refresh(BOUNDS, False, dict(LIM, pl1_w=70))
+        self.assertEqual((split[P1_KEY], split[P2_KEY]), (70, 110))
+        split, _ = self.bud.refresh(BOUNDS, False, dict(LIM, pl1_w=120))  # above PL2: held at PL2
+        self.assertEqual((split[P1_KEY], split[P2_KEY]), (110, 110))
+
+    def test_split_w_overrides_the_confs_and_needs_no_conf_files(self):
+        split, why = self.bud.refresh(BOUNDS, False, dict(LIM, split_w={B_KEY: 70, A_KEY: 75}))
+        self.assertIsNone(why)  # no conf files exist under this root: split_w is never read from them
+        self.assertEqual(split, {B_KEY: 70, A_KEY: 75, P1_KEY: 90, P2_KEY: 110})
+
+    def test_split_w_overrides_present_confs(self):
+        self.conf(90, 95)
+        split, _ = self.bud.refresh(BOUNDS, False, dict(LIM, split_w={B_KEY: 70, A_KEY: 75}))
+        self.assertEqual((split[B_KEY], split[A_KEY]), (70, 75))
 
 
 def _enforcing(core):
@@ -156,7 +185,7 @@ def _fuzz_one(tmp, rng):
         core = rig.core
         if rig.grace:  # the first tick after an external write: the invariant must hold by its end
             rig.grace = False
-            if not budget_mod.budget_ok(rig.watts()):
+            if not budget_mod.budget_ok(rig.watts(), rig.core.cfg["budget_w"]):
                 problems.append(f"step {step} invariant broken one tick after an external write")
         held = [k for k in MANAGE if k in core.claims]
         if len(held) not in (0, len(MANAGE)) and not core._frozen:  # a frozen group keeps the failed key claimed

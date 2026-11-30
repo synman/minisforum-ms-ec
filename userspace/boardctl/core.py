@@ -38,6 +38,11 @@ def _split(key):
     return name, aid
 
 
+def _stat_sig(path):
+    st = os.stat(path)
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 class Core:
     def __init__(self, config_path=None, root="/", store=None):
         self.lock = threading.RLock()
@@ -71,6 +76,9 @@ class Core:
         self._streak = {}  # plugin name -> faults in a row, reset by a clean tick
         self._retry_at = {}  # plugin name -> clock time of its next retry after a fault
         self._faulted_now = set()  # plugins that faulted during this tick
+        self._vault_stat = None  # store mode: the vault data file's stat at the last full check
+        self._vault_checked = None  # store mode: the clock time of the last full check of the entry
+        self._vault_stat_error = None  # store mode: why the vault data file cannot be stat'ed, while it cannot
         if self.store is not None:
             self._import_once(self.config_path)
         self._reload()
@@ -244,8 +252,29 @@ class Core:
         self._apply(new)
 
     def _reload_vault(self):
-        """Store mode: the config is the vault entry. Its signature is polled each tick; a change is read and checked,
-        and an invalid entry keeps the last good config and is reported."""
+        """Store mode: the config is the vault entry. The entry is decrypted (signature) only when the vault data file's
+        stat moved, or vault_check_s passed since the last full check, or the store names no data file. A change is
+        read and checked; an invalid entry keeps the last good config and is reported."""
+        now = self.clock()
+        path = self.store.data_path()
+        if path is not None:
+            try:
+                stat_sig = _stat_sig(path)
+            except OSError as exc:  # keeps the last good config; journaled once per change, retried next tick
+                reason = f"cannot stat the vault data file {path}: {exc.strerror}"
+                if self._vault_stat_error != reason:
+                    self._vault_stat_error = reason
+                    self._journal("config", reason=f"kept previous config: {reason}", source="vault")
+                self.config_error = reason
+                return
+            if self._vault_stat_error is not None:
+                if self.config_error == self._vault_stat_error:
+                    self.config_error = None
+                self._vault_stat_error = None
+            due = (stat_sig != self._vault_stat or self._vault_checked is None
+                   or now - self._vault_checked >= self.cfg["vault_check_s"])
+            if not due:
+                return
         try:
             sig = self.store.signature()
         except config.ConfigError as exc:
@@ -253,6 +282,9 @@ class Core:
                 self._journal("config", reason=f"kept previous config: {exc}", source="vault")
             self.config_error = str(exc)
             return
+        self._vault_checked = now
+        if path is not None:
+            self._vault_stat = stat_sig  # recorded only once the entry was checked, so a failed check retries
         if sig == self.sig:
             return
         self.sig = sig
@@ -329,7 +361,17 @@ class Core:
         except Exception as exc:
             raise self._refuse(f"not stored in the {config.VAULT_ENTRY} vault entry: {exc}", "vault", **where)
         self.doc, self.cfg, self.sig = doc, cfg, self.store.signature()
+        self._vault_checked, self._vault_stat = self.clock(), self._own_stat()  # our own write is not a re-read
         return cfg
+
+    def _own_stat(self):
+        path = self.store.data_path()
+        if path is None:
+            return None
+        try:
+            return _stat_sig(path)
+        except OSError:
+            return None  # no stat recorded: the next tick checks the entry once, and finds it unchanged
 
     def config_put(self, doc, expect, source):
         """The whole-entry write a CLI sends while the daemon runs. Refused unless the entry still has the signature the
@@ -427,7 +469,8 @@ class Core:
             act = self._act(key)
             if act is not None:
                 bounds[key] = (act.min, act.max)
-        split, refusal = self.budget.refresh(bounds, self._reloaded)
+        limits = {k: self.cfg[k] for k in ("budget_w", "pl1_w", "pl2_min_w", "pl2_max_w", "split_w")}
+        split, refusal = self.budget.refresh(bounds, self._reloaded, limits)
         self._reloaded = False
         self._note("split", refusal)
         if split is None:  # no split ever passed: nothing is claimed, and a held group is released
@@ -436,7 +479,7 @@ class Core:
             return
         self.split = split
         watts = {k: self.overrides[k][0] if k in self.overrides else self.split[k] for k in GROUP}
-        if not budget_mod.budget_ok(watts):
+        if not budget_mod.budget_ok(watts, self.cfg["budget_w"]):
             for key in GROUP:
                 if self.overrides.pop(key, None) is not None:
                     self._journal("clear", key=key, reason="override no longer fits the packet budget", source="budget")
@@ -548,7 +591,9 @@ class Core:
                 return
         # a release returns each key to its prior: the plugin's own prior when it keeps one, else the reading at claim
         priors = {key: self._prior_of(key, readings[key]) for key in GROUP}
-        if not (budget_mod.budget_ok({key: readings[key] for key in GROUP}) and budget_mod.budget_ok(priors)):
+        budget_w = self.cfg["budget_w"]
+        if not (budget_mod.budget_ok({key: readings[key] for key in GROUP}, budget_w)
+                and budget_mod.budget_ok(priors, budget_w)):
             return self._note("claim", "budget group not claimed: the readings, or a prior kept from a failed release, break the packet budget")
         for key in GROUP:
             name, aid = _split(key)
@@ -732,9 +777,10 @@ class Core:
         """A budget override must keep the packet budget against the other keys' current requests."""
         watts = {k: self.overrides[k][0] if k in self.overrides else self.split[k] for k in GROUP}
         watts[key] = value
-        if not budget_mod.budget_ok(watts):
-            raise self._refuse(f"{value} W for {key} would break the {budget_mod.BUDGET_W} W packet power budget "
-                               "(B + A + PL2 <= 285 W, PL1 <= PL2) against the other keys' requests", source, key=key)
+        budget_w = self.cfg["budget_w"]
+        if not budget_mod.budget_ok(watts, budget_w):
+            raise self._refuse(f"{value} W for {key} would break the {budget_w} W packet power budget "
+                               "(B + A + PL2 <= budget_w, PL1 <= PL2) against the other keys' requests", source, key=key)
 
     def set(self, key, value, source):
         with self.lock:
