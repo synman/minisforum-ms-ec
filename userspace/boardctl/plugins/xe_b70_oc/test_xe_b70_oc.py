@@ -319,6 +319,14 @@ class XeB70OcTests(unittest.TestCase):
         self.assertEqual([a.id for a in self.plugin.actuators()], ["mem_speed_mbps", "temp_limit_c", "vf0_mv", "vf1_mv", "vf2_mv"])
         self.assertTrue(self.plugin._oc_loaded)
 
+    def test_a_point_the_next_good_curve_read_no_longer_lists_reads_none_not_its_stale_value(self):
+        self.assertEqual(self.plugin.read()["vf2_mv"], 1035)  # the first-use load caches points 0 to 2
+        put(os.path.join(self.oc, "vf_curve"), "0 601\n1 700\n")  # the next good read lists only 0 and 1
+        self.now[0] += 2.0  # past CURVE_TTL_S, so the claim reads the curve again
+        self.plugin.claim("vf0_mv")
+        readings = self.plugin.read()
+        self.assertEqual((readings["vf0_mv"], readings["vf1_mv"], readings["vf2_mv"]), (601, 700, None))
+
     def test_a_retry_does_not_read_the_cached_mem_speed_and_temp_limit_again(self):
         self.fail_curve()
         seen = self.count_reads()
