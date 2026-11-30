@@ -22,9 +22,10 @@ CDEV_DIR = re.compile(r"cooling_device(\d+)$")
 ZONE_DIR = re.compile(r"thermal_zone(\d+)$")
 TRIP_FILE = re.compile(r"trip_point_(\d+)_temp$")
 CDEV_LINK = re.compile(r"cdev\d+$")
-# trip_point_<k>_temp: the sysfs ABI's signed 32-bit int, "Unit: millidegree Celsius" (Linux
-# Documentation/ABI/testing/sysfs-class-thermal, trip_point_[0-*]_temp). No sysfs file states a range, so the field's
-# width is the bound; a value the kernel driver does not take is refused by the device (Refused). The x86_pkg_temp driver
+# trip_point_<k>_temp: "Unit: millidegree Celsius" (Linux Documentation/ABI/testing/sysfs-class-thermal,
+# trip_point_Y_temp; fetched 2026-11-30). The ABI states no range, so the bound is a C int's width, the type the
+# kernel's trip store parses into (UNVERIFIED: from recall, not read in the kernel source); cooling-device cur_state is
+# "any integer numbers between 0 and max_state" (same document, cooling_deviceX/cur_state); a value the kernel driver does not take is refused by the device (Refused). The x86_pkg_temp driver
 # (Linux drivers/thermal/intel/x86_pkg_temp_thermal.c, sys_set_trip_temp) takes THERMAL_TEMP_INVALID (-274000) as 0 and
 # 0 as "disable the threshold", otherwise computes val = (tj_max - temp) / 1000 and refuses the write (-EINVAL) when
 # val < 0 || val > 0x7f: outside tj_max - 127000 .. tj_max. The field width stays the bound; a prior of -274000 is
