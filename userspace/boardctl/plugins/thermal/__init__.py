@@ -13,7 +13,7 @@ import os
 import re
 import stat
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, prior_goes_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 THERMAL = "sys/class/thermal"
@@ -24,7 +24,7 @@ TRIP_FILE = re.compile(r"trip_point_(\d+)_temp$")
 CDEV_LINK = re.compile(r"cdev\d+$")
 # trip_point_<k>_temp: "Unit: millidegree Celsius" (Linux Documentation/ABI/testing/sysfs-class-thermal,
 # trip_point_Y_temp; fetched 2026-11-30). The ABI states no range, so the bound is a C int's width, the type the
-# kernel's trip store parses into (UNVERIFIED: from recall, not read in the kernel source); cooling-device cur_state is
+# kernel's trip store parses into (drivers/thermal/thermal_sysfs.c trip_point_temp_store: kstrtoint, read 2026-11-30); cooling-device cur_state is
 # "any integer numbers between 0 and max_state" (same document, cooling_deviceX/cur_state); a value the kernel driver does not take is refused by the device (Refused). The x86_pkg_temp driver
 # (Linux drivers/thermal/intel/x86_pkg_temp_thermal.c, sys_set_trip_temp) takes THERMAL_TEMP_INVALID (-274000) as 0 and
 # 0 as "disable the threshold", otherwise computes val = (tj_max - temp) / 1000 and refuses the write (-EINVAL) when
@@ -202,7 +202,8 @@ class ThermalPlugin(Plugin):
     def _set(self, aid, path, value):
         """Write value unless the file already holds it, then read it back. The device refusing the write, or
         reading back another value, is Refused."""
-        if _num(path) == value:
+        prior = _num(path)
+        if prior == value:
             return
         try:
             _put(path, str(value))
@@ -210,7 +211,17 @@ class ThermalPlugin(Plugin):
             raise Refused(f"{aid}: the device refused {value} ({exc.strerror or exc})") from exc
         back = _num(path)
         if back != value:
-            raise Refused(f"{aid} reads back {back} after writing {value}")
+            note = ""
+            # thermal_sysfs.c cur_state_store refuses a state above max_state (-EINVAL), and trip_point_temp_store refuses or
+            # passes to set_trip_temp (x86_pkg_temp_thermal.c sys_set_trip_temp: -EINVAL outside 0..0x7f below Tjmax); none
+            # clamps (read 2026-11-30), so a bad readback is a third value: the
+            # prior goes back, a lowering never raises
+            if prior_goes_back(prior, value, back, clamps=False):
+                try:
+                    _put(path, str(prior))
+                except OSError as exc:
+                    note = f"; putting {prior} back failed: {exc}"
+            raise Refused(f"{aid} reads back {back} after writing {value}{note}")
 
     def write(self, aid, value):
         path, low, high, cdev = self._entry(aid)

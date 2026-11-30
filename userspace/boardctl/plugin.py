@@ -47,6 +47,20 @@ def prior_goes_back(prior, value, back, clamps):
     return not clamps or outside_interval(prior, value, back)
 
 
+def rolled_back(write, undo):
+    """Run write(); when it raises, run undo() (None: nothing to undo) and re-raise the original. A failing undo adds a
+    note to the original, never replaces it. Used to put a pushed partner back when the key's own write fails."""
+    try:
+        write()
+    except Exception as exc:
+        if undo is not None:
+            try:
+                undo()
+            except Exception as back:
+                exc.add_note(f"the partner push could not be undone: {back}")
+        raise
+
+
 class Plugin:
     """Override what the plugin owns. Every method may raise; the core then faults the plugin."""
 

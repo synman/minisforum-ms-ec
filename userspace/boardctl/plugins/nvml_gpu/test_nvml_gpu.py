@@ -159,6 +159,22 @@ class NvmlGpuTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "read back 73"):
             plugin.write("blackwell_power_limit_w", 75)
 
+    def test_a_bad_power_readback_puts_the_prior_back_on_a_raise_and_never_raises_a_lowering(self):
+        class Wrong(FakeNvml):  # a write of 90 W lands at 95 W, a write of 60 W at 55 W
+            def set_power_limit_w(self, uuid, watts):
+                super().set_power_limit_w(uuid, watts)
+                self.cards[uuid]["power"] = {90: 95, 60: 55}.get(watts, watts)
+        cards = fake_cards()
+        cards[BLACKWELL]["power"] = 70
+        fake = Wrong(cards)
+        with self.assertRaisesRegex(RuntimeError, "read back 95"):
+            self.plugin(fake).write("blackwell_power_limit_w", 90)
+        self.assertEqual(cards[BLACKWELL]["power"], 70)  # the prior is back
+        cards[BLACKWELL]["power"] = 80
+        with self.assertRaisesRegex(RuntimeError, "read back 55"):
+            self.plugin(fake).write("blackwell_power_limit_w", 60)
+        self.assertEqual(cards[BLACKWELL]["power"], 55)  # the 80 is never written back
+
     def test_locked_clock_min_is_lowest_supported_and_release_resets(self):
         fake = FakeNvml(fake_cards())
         plugin = self.plugin(fake)

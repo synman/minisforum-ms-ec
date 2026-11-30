@@ -10,7 +10,7 @@ import glob
 import json
 import os
 
-from userspace.boardctl.plugin import Actuator, Plugin
+from userspace.boardctl.plugin import Actuator, Plugin, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 B70_PCI = "0000:89:00.0"
@@ -105,21 +105,33 @@ class IgpuPlugin(Plugin):
         so a pair lowered or raised in either order never faults."""
         partner = PARTNER.get(aid)
         now = None if partner is None else self._value(partner)
+        undo = None
         if now is not None and ((aid == "rps_min_mhz" and value > now) or (aid == "rps_max_mhz" and value < now)):
             if partner in self._claimed:
                 self._put(partner, value)
+                if now < value:  # a raised partner goes back when the key's own write fails; a lowered one never does
+                    undo = lambda: self._put(partner, now)
             else:
                 value = now  # an unclaimed partner is never moved: the written key yields to it
-        self._put(aid, value)
+        rolled_back(lambda: self._put(aid, value), undo)
 
     def _put(self, aid, value):
         path = self._file(aid)
         if path is None:
             raise RuntimeError("no iGPU card with gt/gt0 outside the B70")
+        prior = self._value(aid)  # the reading just before the write
         _write_file(path, value)
         got = self._value(aid)
         if got is None or abs(got - value) > GT_STEP_MHZ:
-            raise RuntimeError(f"{aid} read back {got} after writing {value}")
+            note = ""
+            # i915 refuses an out-of-range value with -EINVAL and never clamps: intel_rps.c set_max_freq/set_min_freq and
+            # intel_guc_slpc.c intel_guc_slpc_set_max_freq/min_freq (SLPC, the Ultra's path), read 2026-11-30
+            if prior_goes_back(prior, value, got, clamps=False):  # no third value, and a lowering never raises a key
+                try:
+                    _write_file(path, prior)
+                except OSError as exc:
+                    note = f"; putting {prior} back failed: {exc}"
+            raise RuntimeError(f"{aid} read back {got} after writing {value}{note}")
 
     def release(self, aid):
         if aid not in self._saved:

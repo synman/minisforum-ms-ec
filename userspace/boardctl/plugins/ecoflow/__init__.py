@@ -4,7 +4,8 @@ The plugin speaks EcoFlow's app API itself, the route the EcoFlow app and ecoflo
 the NAS: appapi.py signs in with the app account (the board-center vault entry "ecoflow-app", read in-process), reads
 the device's quotas over MQTT, and sends each set in ecoflow-mcp's command format with a readback. mqtt.py is the TLS
 MQTT client it uses. The source is ecoflow-mcp (Go, src/ecoflow-mcp); each ported rule cites its file and line in
-appapi.py. The official open API refuses this model (code 1006).
+appapi.py. The official open API refuses this model (code 1006). A failed send is never written back: a set is queued and
+the device's own confirmation is its readback, with no stored value to compare.
 
 Actuators: max_charge_soc, min_discharge_soc and backup_reserve_soc, which keep min_discharge_soc + 5 <= backup_reserve_soc
 <= max_charge_soc; ac_charge_watts; the 0/1 switches ac_output, xboost, car_charger, dc_output and quiet_mode; and

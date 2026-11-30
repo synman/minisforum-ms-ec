@@ -13,7 +13,7 @@ import os
 import re
 import time
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, prior_goes_back
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 PSTATE = "sys/devices/system/cpu/intel_pstate"
@@ -72,6 +72,7 @@ class CpuFreqPlugin(Plugin):
     def __init__(self, root="/", sleep=time.sleep):
         self.root = root
         self._sleep = sleep
+        self._tries = READBACK_TRIES  # a release runs on one try, see release
         self._prior = {}  # memory copy of the saved prior values, by actuator id
         self._claimed = set()  # the keys this plugin holds: only these partners may be moved
         self._remembered = {}  # EPP keys: id -> (what was written, the text the file showed right after)
@@ -273,6 +274,14 @@ class CpuFreqPlugin(Plugin):
         except OSError as exc:
             raise Refused(f"{aid}: the device refused {text!r} ({exc.strerror or exc})") from exc
 
+    def _put_back(self, aid, path, text):
+        """Write the prior back after a bad readback; the note for the raised message when that write fails."""
+        try:
+            self._dev_put(aid, path, text)
+            return ""
+        except Refused as exc:
+            return f"; putting {text!r} back failed: {exc}"
+
     def _is_hint(self, aid, back):
         """Whether back is what the firmware's hint resolves to: a name the device lists, or a number."""
         return back is not None and (back.isdigit() or back in (self._options(aid) or ()))
@@ -283,11 +292,12 @@ class CpuFreqPlugin(Plugin):
         a write-only alias, so its readback is that hint, any listed name or a number. The plugin remembers it wrote
         "default" and does not write it again while the file still shows what it showed right after."""
         alias = name == "default" and aid.endswith("_epp")
-        if self._name(aid) == name or (alias and self._remembered.get(aid) == ("default", self._name(aid))):
+        prior = self._name(aid)
+        if prior == name or (alias and self._remembered.get(aid) == ("default", prior)):
             return
         self._dev_put(aid, self._enum_files(aid)[0], name)
         back = None
-        for _ in range(READBACK_TRIES):
+        for _ in range(self._tries):
             back = self._name(aid)
             if back == name or (alias and self._is_hint(aid, back)):
                 if alias:
@@ -296,7 +306,10 @@ class CpuFreqPlugin(Plugin):
                     self._remembered.pop(aid, None)
                 return
             self._sleep(READBACK_WAIT_S)
-        raise Refused(f"{aid} reads back {back!r} after writing {name!r}")
+        note = ""
+        if prior is not None and (back is None or back not in (self._options(aid) or ())):  # outside the device's own list
+            note = self._put_back(aid, self._enum_files(aid)[0], prior)
+        raise Refused(f"{aid} reads back {back!r} after writing {name!r}{note}")
 
     def _set_raw(self, aid, text):
         """Write the EPP number (or a saved prior's text) and read it back: the file must read the text, or, when the
@@ -308,13 +321,14 @@ class CpuFreqPlugin(Plugin):
             return
         self._dev_put(aid, path, text)
         back = None
-        for _ in range(READBACK_TRIES):
+        for _ in range(self._tries):
             back = _text(path)
             if back == text or (back is not None and not back.isdigit()):
                 self._remembered[aid] = (text, back)
                 return
             self._sleep(READBACK_WAIT_S)
-        raise Refused(f"{aid} reads back {back!r} after writing {text!r}")
+        note = self._put_back(aid, path, current) if back is None and current is not None else ""  # unreadable: the prior goes back
+        raise Refused(f"{aid} reads back {back!r} after writing {text!r}{note}")
 
     def write(self, aid, value):
         if self._raw_n(aid) is not None:
@@ -342,7 +356,7 @@ class CpuFreqPlugin(Plugin):
         prior = self._get(aid)  # the reading just before the write
         self._dev_put(aid, path, str(value * per_unit))
         tol = 0 if aid == HWP_BOOST else 1  # a flag reads back exactly; the others may round by one unit
-        for _ in range(READBACK_TRIES):
+        for _ in range(self._tries):
             back = self._get(aid)
             if back is not None and abs(back - value) <= tol:
                 return
@@ -350,16 +364,14 @@ class CpuFreqPlugin(Plugin):
         if back is None or abs(back - value) > tol:
             note = ""
             if prior_goes_back(prior, value, back, clamps=True):  # no third value: the prior goes back, a lowering never raises a key
-                try:
-                    self._dev_put(aid, path, str(prior * per_unit))
-                except Refused as exc:
-                    note = f"; putting {prior} back failed: {exc}"
+                note = self._put_back(aid, path, str(prior * per_unit))
             raise Refused(f"{aid} reads back {back} after writing {value}{note}")
 
     def _ordered(self, aid, value):
         """Write aid. When value would cross its partner's current value, first move the partner to value,
         so a pair lowered or raised in either order never faults."""
         partner, is_low = _partner(aid)
+        undo = None
         if partner is not None:
             other = self._get(partner)
             if other is None:
@@ -367,11 +379,23 @@ class CpuFreqPlugin(Plugin):
             if (is_low and value > other) or (not is_low and value < other):
                 if partner in self._claimed:
                     self._set(partner, value)
+                    if other < value:  # a raised partner goes back when the key's own write fails; a lowered one never does
+                        undo = lambda: self._set(partner, other)
                 else:
                     value = other  # an unclaimed partner is never moved: the written key yields to it
-        self._set(aid, value)
+        rolled_back(lambda: self._set(aid, value), undo)
 
     def release(self, aid):
+        """The shutdown pass releases every claimed key inside TimeoutStopSec=20: at the full READBACK_TRIES x
+        READBACK_WAIT_S (0.5 s) a failing readback, the 24 policies' 5 keys and 4 pstate keys (124) could wait 62 s, so a
+        release reads back once (one 0.01 s wait per key, 1.24 s in all); a limit that lands late is the next tick's."""
+        self._tries = 1
+        try:
+            self._release(aid)
+        finally:
+            self._tries = READBACK_TRIES
+
+    def _release(self, aid):
         if aid not in self._prior:
             raise RuntimeError(f"no saved prior value for {aid}")
         if self._raw_n(aid) is not None:

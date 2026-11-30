@@ -25,7 +25,7 @@ import json
 import os
 import re
 
-from userspace.boardctl.plugin import Actuator, Plugin, Refused, prior_goes_back
+from userspace.boardctl.plugin import Actuator, Plugin, Refused, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 PCI_NAME = "0000:89:00.0"
@@ -226,19 +226,28 @@ class XeB70PowerPlugin(Plugin):
             raise Refused(f"{aid}: the device refused {name!r}: {exc}") from exc
         after = self._profile(aid)
         if after is None or after[1] != name:  # the device changed or clamped the value
-            raise Refused(f"{aid} read back {None if after is None else after[1]} after writing {name}")
+            note = ""
+            if parsed[1] is not None and (after is None or after[1] not in after[0]):  # outside the device's own list, or unreadable
+                try:
+                    _write_file(self._profile_path(aid), parsed[1])
+                except OSError as exc:
+                    note = f"; putting {parsed[1]!r} back failed: {exc}"
+            raise Refused(f"{aid} read back {None if after is None else after[1]} after writing {name}{note}")
 
     def _ordered(self, aid, value):
         """Write aid. When value would cross the partner's current value, first move the partner to value,
         so a pair lowered or raised in either order never faults."""
         partner = PARTNER.get(aid)
         now = None if partner is None else self._value(partner)
+        undo = None
         if now is not None and ((aid == "gt_min_mhz" and value > now) or (aid == "gt_max_mhz" and value < now)):
             if partner in self._claimed:
                 self._put(partner, value)
+                if now < value:  # a raised partner goes back when the key's own write fails; a lowered one never does
+                    undo = lambda: self._put(partner, now)
             else:
                 value = now  # an unclaimed partner is never moved: the written key yields to it
-        self._put(aid, value)
+        rolled_back(lambda: self._put(aid, value), undo)
 
     def _put(self, aid, value):
         path = self._file(aid)

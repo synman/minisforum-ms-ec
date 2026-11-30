@@ -14,7 +14,7 @@ import json
 import os
 import subprocess
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, prior_goes_back
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 RAPL = "sys/class/powercap/intel-rapl:0"
@@ -161,17 +161,19 @@ class CpuPowerPlugin(Plugin):
         pl1, pl2 = self._watts("pl1_w"), self._watts("pl2_w")
         if pl1 is None or pl2 is None:
             raise RuntimeError("cannot read PL1 and PL2; refusing to write")
+        undo = None  # when the key's own write fails after a raised partner, the partner goes back (never a lowered one)
         if aid == "pl1_w" and value > pl2:
             if "pl2_w" in self._claimed:
                 self._set("pl2_w", value)
+                undo = lambda: self._set("pl2_w", pl2)
             else:
                 value = pl2  # an unclaimed partner is never moved: the written key yields to it
         if aid == "pl2_w" and value < pl1:
             if "pl1_w" in self._claimed:
-                self._set("pl1_w", value)
+                self._set("pl1_w", value)  # a lowering of PL1: never put back up
             else:
                 value = pl1
-        self._set(aid, value)
+        rolled_back(lambda: self._set(aid, value), undo)
 
     def release(self, aid):
         if aid not in self._prior:

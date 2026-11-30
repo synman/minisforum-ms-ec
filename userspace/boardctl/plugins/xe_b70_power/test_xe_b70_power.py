@@ -256,6 +256,24 @@ class XeB70PowerTests(unittest.TestCase):
         self.assertEqual(self.plugin.floor("power_cap_w", readings), 50)
         self.assertEqual(self.plugin.floor("gt_max_mhz", {"xe-b70-power/gt_max_mhz": 2800}), 400)  # the other keys keep theirs
 
+    def test_a_failed_key_write_puts_a_raised_partner_back_and_never_a_lowered_one(self):
+        def failing(name):
+            def write(path, value):
+                if os.path.basename(path) == name:
+                    raise OSError(5, "EIO")
+                REAL_WRITE(path, value)
+            return write
+        for aid in ("gt_min_mhz", "gt_max_mhz"):
+            self.plugin.claim(aid)
+        put(os.path.join(self.gt, "max_freq"), 1000)
+        with mock.patch.object(xe, "_write_file", failing("min_freq")), self.assertRaises(OSError):
+            self.plugin.write("gt_min_mhz", 1500)  # the max is pushed 1000 -> 1500, then the min write fails
+        self.assertEqual(self.value(os.path.join(self.gt, "max_freq")), 1000)
+        put(os.path.join(self.gt, "min_freq"), 900)
+        with mock.patch.object(xe, "_write_file", failing("max_freq")), self.assertRaises(OSError):
+            self.plugin.write("gt_max_mhz", 500)  # the min is pushed 900 -> 500, then the max write fails
+        self.assertEqual(self.value(os.path.join(self.gt, "min_freq")), 500)
+
     def test_power_cap_written_in_microwatts(self):
         self.plugin.write("power_cap_w", 300)
         self.assertEqual(self.value(os.path.join(self.hw, "power1_cap")), 300 * 1000000)
@@ -454,6 +472,13 @@ class XeB70SetterTests(unittest.TestCase):
         self.plugin.release("gt0_power_profile")
         self.assertEqual(self.text(self.profile(0)).split(), ["perf", "base", "[power_saving]"])
         self.assertEqual(self.saved(), {})
+
+    def test_a_profile_that_reads_back_unreadable_puts_the_prior_name_back(self):
+        self.plugin.claim("gt0_power_profile")
+        self.use(lambda path, value: put(path, "" if value == "power_saving" else profile_text(["base", "power_saving"], value)))
+        with self.assertRaisesRegex(Refused, "read back None after writing power_saving"):
+            self.plugin.write("gt0_power_profile", 1)
+        self.assertEqual(self.text(self.profile(0)).split(), ["[base]", "power_saving"])  # the prior name is back
 
     def test_profile_write_equal_to_current_makes_no_device_write_and_out_of_range_raises(self):
         self.plugin.claim("gt0_power_profile")

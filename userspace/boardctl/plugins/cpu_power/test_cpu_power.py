@@ -219,6 +219,39 @@ class CpuPowerTests(unittest.TestCase):
                         fake(self.root).write("pl2_w", 90)
                 self.assertEqual(puts, ["90000000"])  # the 110 W prior is not written back
 
+    def test_a_failed_key_write_puts_a_raised_partner_back_and_never_a_lowered_one(self):
+        def failing(name):
+            def put(path, text):
+                if os.path.basename(path) == name:
+                    raise OSError(5, "EIO")
+                REAL_PUT(path, text)
+            return put
+        p = fake(self.root)  # PL1 90, PL2 110
+        p.claim("pl1_w")
+        p.claim("pl2_w")
+        with mock.patch(f"{MODULE}._put", failing("constraint_0_power_limit_uw")), self.assertRaises(OSError):
+            p.write("pl1_w", 150)  # PL2 is pushed 110 -> 150, then PL1's write fails
+        self.assertEqual((limit(self.root, "pl1_w"), limit(self.root, "pl2_w")), (90, 110))
+        with mock.patch(f"{MODULE}._put", failing("constraint_1_power_limit_uw")), self.assertRaises(OSError):
+            p.write("pl2_w", 60)  # PL1 is pushed 90 -> 60, then PL2's write fails
+        self.assertEqual(limit(self.root, "pl1_w"), 60)
+
+    def test_a_failed_undo_keeps_the_original_error_and_notes_the_undo(self):
+        seen = []
+
+        def put(path, text):  # PL2's push lands, PL1 fails, then PL2's undo fails
+            name = os.path.basename(path)
+            seen.append(name)
+            if name == "constraint_0_power_limit_uw" or seen.count(name) > 1:
+                raise OSError(5, f"EIO {name}")
+            REAL_PUT(path, text)
+        p = fake(self.root)  # PL1 90, PL2 110
+        p.claim("pl1_w")
+        p.claim("pl2_w")
+        with mock.patch(f"{MODULE}._put", put), self.assertRaisesRegex(OSError, "EIO constraint_0") as ctx:
+            p.write("pl1_w", 150)
+        self.assertIn("could not be undone", " ".join(getattr(ctx.exception, "__notes__", [])))
+
     def test_an_unreadable_prior_is_never_written_back(self):
         os.remove(os.path.join(self.root, RAPL, "constraint_1_power_limit_uw"))
         puts = []

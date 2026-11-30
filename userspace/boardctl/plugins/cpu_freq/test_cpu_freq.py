@@ -683,6 +683,52 @@ class RefusalTests(unittest.TestCase):
                 quick(self.root).write("policy0_max_mhz", 5000)
         self.assertEqual(scaling(self.root, 0, "max"), 4000000)  # between the prior 3000 and the 5000 written: kept
 
+    def test_a_failed_key_write_puts_a_raised_partner_back_and_never_a_lowered_one(self):
+        def failing(name):
+            def put_(path, text):
+                if os.path.basename(path) == name:
+                    raise OSError(5, "EIO")
+                REAL_PUT(path, text)
+            return put_
+        put(os.path.join(self.root, PSTATE, "max_perf_pct"), 50)
+        p = quick(self.root)
+        p.claim("max_perf_pct")
+        p.claim("min_perf_pct")
+        with mock.patch(f"{MODULE}._put", failing("min_perf_pct")), self.assertRaises(Refused):
+            p.write("min_perf_pct", 70)  # the max is pushed 50 -> 70, then the min write fails
+        self.assertEqual(pstate(self.root, "max_perf_pct"), 50)
+        put(os.path.join(self.root, PSTATE, "min_perf_pct"), 40)
+        with mock.patch(f"{MODULE}._put", failing("max_perf_pct")), self.assertRaises(Refused):
+            p.write("max_perf_pct", 20)  # the min is pushed 40 -> 20, then the max write fails
+        self.assertEqual(pstate(self.root, "min_perf_pct"), 20)
+
+    def test_a_name_or_number_that_reads_back_outside_the_list_or_unreadable_puts_the_prior_back(self):
+        gov, epp = (os.path.join(self.root, POLICIES, "policy0", n) for n in ("scaling_governor", "energy_performance_preference"))
+        for shown in ("x", ""):  # a name outside the available list, and an unreadable file
+            with self.subTest(shown=shown):
+                with mock.patch(f"{MODULE}._put", lambda path, text: REAL_PUT(path, shown if text in ("performance", "10") else text)):
+                    with self.assertRaises(Refused):
+                        quick(self.root).write("policy0_governor", 0)  # powersave -> performance
+                    self.assertEqual(open(gov).read().strip(), "powersave")
+                    if not shown:  # only an unreadable raw EPP goes back: a name or number is a valid reading
+                        with self.assertRaises(Refused):
+                            quick(self.root).write("policy0_epp_raw", 10)
+                        self.assertEqual(open(epp).read().strip(), "balance_performance")
+
+    def test_a_release_reads_back_once_and_a_write_keeps_the_full_wait(self):
+        sleeps = []
+        p = CpuFreqPlugin(root=self.root, sleep=sleeps.append)
+        p.claim("policy0_max_mhz")
+        p.write("policy0_max_mhz", 3000)
+        with mock.patch(f"{MODULE}._put", lambda path, text: None):  # every write is dropped
+            with self.assertRaises(Refused):
+                p.write("policy0_max_mhz", 2000)
+            self.assertEqual(len(sleeps), 50)
+            del sleeps[:]
+            with self.assertRaises(Refused):
+                p.release("policy0_max_mhz")
+        self.assertEqual((len(sleeps), p._tries), (1, 50))  # one try in a release, the full wait restored after it
+
     def test_a_lowering_never_goes_back_up_whatever_the_bad_readback(self):
         for stored in ("2000000", "x"):  # 2000 MHz, and an unreadable file
             with self.subTest(stored=stored):

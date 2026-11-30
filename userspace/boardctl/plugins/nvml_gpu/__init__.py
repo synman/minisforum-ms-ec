@@ -11,7 +11,7 @@ import json
 import os
 import subprocess
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, prior_goes_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 CARDS = {"blackwell_": "GPU-3e3d4d5f-96df-5440-d10d-92e8d160445c",
@@ -214,14 +214,25 @@ class NvmlGpuPlugin(Plugin):
             self._locked[aid] = value
             return
         if kind == "power_limit_w":
-            api.set_power_limit_w(uuid, value)
-            got, step = api.power_limit_w(uuid), POWER_STEP_W
+            read, send, step = (lambda: api.power_limit_w(uuid)), (lambda v: api.set_power_limit_w(uuid, v)), POWER_STEP_W
         else:
             domain = OFFSET_DOMAIN[kind]
-            api.set_vf_offset(uuid, domain, value)
-            got, step = api.vf_offset(uuid, domain), OFFSET_STEP_MHZ
+            read, send, step = (lambda: api.vf_offset(uuid, domain)), (lambda v: api.set_vf_offset(uuid, domain, v)), OFFSET_STEP_MHZ
+        prior = read()  # the reading just before the write
+        send(value)
+        got = read()
         if abs(got - value) > step:
-            raise RuntimeError(f"{aid} read back {got} after writing {value}")
+            note = ""
+            # nvmlDeviceSetPowerManagementLimit returns NVML_ERROR_INVALID_ARGUMENT for a limit out of range and does not clamp
+            # (nvml.h, CUDA 13.4, on the Ultra, read 2026-11-30). nvmlDeviceSetGpcClkVfOffset and nvmlDeviceSetMemClkVfOffset document no
+            # range behaviour (same header: INVALID_ARGUMENT only for a bad device), so a clamp is not ruled out; clamps=False is the
+            # safe reading either way: a raise that lands short is undone, a lowering is never raised
+            if prior_goes_back(prior, value, got, clamps=False):
+                try:
+                    send(prior)
+                except Exception as exc:
+                    note = f"; putting {prior} back failed: {exc}"
+            raise RuntimeError(f"{aid} read back {got} after writing {value}{note}")
 
     def release(self, aid):
         uuid, kind = _split(aid)

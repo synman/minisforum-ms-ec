@@ -268,6 +268,21 @@ class ThermalTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "no saved prior value"):
             fake(self.root).release("cdev_fan_0_state")
 
+    def test_a_bad_readback_puts_the_prior_back_on_a_raise_and_never_raises_a_lowering(self):
+        aid, path = "cdev_processor_1_state", cdev_file(self.root, 2)
+
+        def stores(shown):  # a write of 2 or 1 is stored as `shown`
+            return lambda p, text: REAL_PUT(p, shown if text in ("2", "1") else text)
+        with mock.patch(f"{MODULE}._put", stores("3")):  # 0 -> 2 stored as 3: a third value
+            with self.assertRaisesRegex(Refused, "reads back 3"):
+                fake(self.root).write(aid, 2)
+        self.assertEqual(read_int(path), 0)  # the prior is back
+        for shown in ("0", "x"):  # 3 -> 1 stored as 0, or unreadable
+            put(path, 3)
+            with mock.patch(f"{MODULE}._put", stores(shown)), self.assertRaises(Refused):
+                fake(self.root).write(aid, 1)
+            self.assertEqual(open(path).read().strip(), shown)  # the 3 is never written back
+
     def test_write_readback_mismatch_raises(self):
         for aid, path in (("cdev_processor_1_state", cdev_file(self.root, 2)),
                           ("x86_pkg_temp_trip1_mc", trip_file(self.root, 5, 1))):
