@@ -771,7 +771,7 @@ class RefusedBudgetTests(unittest.TestCase):
             self.assertIn(key, self.core.claims)
         self.assertIn("injected release refusal", self.journal())
 
-    def test_a_refused_pl2_write_skips_the_increases_and_leaves_no_partial_group(self):
+    def test_a_refused_pl2_write_skips_the_tick_increases_and_keeps_its_claims(self):
         self.core.set(P1_KEY, 80, "test")  # PL1 first: PL1 never sits above PL2
         self.core.set(P2_KEY, 80, "test")  # PL2 must come down, and its write is refused
         self.cpu.refuse = {"write"}

@@ -297,7 +297,7 @@ class Core:
 
         Transitions (each a rule; each tested):
         1. A text that failed its check is not read again while its signature (or file stat) stays the same; a read-fail is
-           retried at the next due check (the next tick in file mode).
+           retried at the next tick (rule 9: its check is left unrecorded).
         2. Any check that reaches Good, Absent, or the loaded text again is a load of what is there now: re-read it, and
            re-apply it only when it differs from the config of the last good load (kept as self._loaded), so a load equal to it
            takes the config back without re-deciding plugin switches, errors or waits. Journal nothing new
@@ -363,7 +363,7 @@ class Core:
         self._failure, self._bad_sig, self.config_error = None, _UNSET, None
         self.unsaved = set()
         if same:
-            self.cfg = cfg  # _reloaded gates only the budget conf re-read, which no set, clear or take-back changes
+            self.cfg = cfg  # _reloaded only forces the rtx-power confs to be reparsed (budget._read); no set, clear or take-back changes them
         else:
             self._apply(cfg)
         if self.store is not None:
@@ -512,7 +512,7 @@ class Core:
         except config.ConfigError as exc:
             raise self._refuse(f"{key} refused: {exc}", source, key=key)
         error, state = self.config_error, self._failure
-        self.doc, self.cfg, self._reloaded = doc, cfg, True  # the change alone: plugin states and claims are not re-decided
+        self.doc, self.cfg = doc, cfg  # the change alone: plugin states and claims are not re-decided, and no budget conf is reread
         self.unsaved.add(key)
         where = f"the {config.VAULT_ENTRY} vault entry" if self.store is not None else self.config_path
         word = "unreadable" if state == "read" else "invalid"
