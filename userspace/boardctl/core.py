@@ -695,6 +695,9 @@ class Core:
         if res is _WAIT:  # the claim stays; the next tick retries the release
             return False
         if res is not _FAIL:
+            if isinstance(res, (list, tuple, set)) and res:  # the plugin says these keys are not restored yet
+                self._journal("release", key=key, reason=f"{reason}; not yet restored: {sorted(map(str, res))}",
+                              source="core")
             self.claims.pop(key, None)
             self.holds.pop(key, None)
             self.written.pop(key, None)

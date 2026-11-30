@@ -607,6 +607,13 @@ class BoardctlTests(unittest.TestCase):
         lines = [e for e in json_lines(os.path.join(self.tmp, "journal.jsonl")) if e.get("event") == "stop"]
         self.assertTrue(any("returned int, not a list" in e["reason"] for e in lines))
 
+    def test_a_release_that_reports_unrestored_keys_is_journaled(self):
+        core = hold_core(self.tmp, hw=60)
+        core.plugins["hold"].release = lambda aid: [aid]
+        core.shutdown()
+        lines = [e for e in json_lines(os.path.join(self.tmp, "journal.jsonl")) if e.get("event") == "release"]
+        self.assertTrue(any("not yet restored: ['hld']" in e.get("reason", "") for e in lines))
+
     def test_shutdown_journals_sends_a_plugin_left_unconfirmed(self):
         core = hold_core(self.tmp, hw=60)
         core.plugins["hold"].stop = lambda: ["hld"]
