@@ -112,7 +112,10 @@ ALLOWED = {"screen_timeout_seconds": (0, 10, 30, 60, 300, 1800),
            "ac_timeout_minutes": (0, 30, 60, 120, 240, 360, 720, 1440),
            "car_timeout_minutes": (0, 30, 60, 120, 240, 360, 720, 1440),
            "unit_timeout_minutes": (0, 30, 60, 120, 240, 360, 720, 1440)}
-RELEASE_WAIT_S = 15  # stop() runs restore passes for this long at most; the core's shutdown allows 20 s after SIGTERM
+# stop() runs restore passes for this long at most. Shutdown budget against TimeoutStopSec=20: cpu-freq release 3.72 s
+# (124 keys x 3 sleeps x 0.01 s) + xe-b70 restore 5 s (RESTORE_TIMEOUT_S) + this 10 s + 0.05 s pacing = 18.77 s, plus
+# unbounded sysfs and NVML I/O. A live release measured 4.6 s, so two sends still fit in 10 s.
+RELEASE_WAIT_S = 10
 MAX_CHARGE, MIN_DISCHARGE, BACKUP = "max_charge_soc", "min_discharge_soc", "backup_reserve_soc"
 PAIR = (MIN_DISCHARGE, BACKUP, MAX_CHARGE)  # the order downs are written in; ups go in reverse
 BELOW = {MIN_DISCHARGE: BACKUP, BACKUP: MAX_CHARGE}

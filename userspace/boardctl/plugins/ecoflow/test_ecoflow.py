@@ -846,6 +846,11 @@ class EcoFlowTests(unittest.TestCase):
         self.assertIn(("set_reply", eco.WRITE_TIMEOUT_S), seen)
         self.assertEqual((eco.READ_TIMEOUT_S, eco.WRITE_TIMEOUT_S), (10, 15))
 
+    def test_release_wait_fits_the_shutdown_budget(self):
+        """Shutdown terms against TimeoutStopSec=20: cpu-freq 3.72 s + xe-b70 restore 5 s + this wait + 0.05 s pacing."""
+        self.assertEqual(eco.RELEASE_WAIT_S, 10)
+        self.assertLessEqual(3.72 + 5 + eco.RELEASE_WAIT_S + 0.05, 20)
+
     def gated_plugin(self):
         """A plugin whose set calls block on a gate: the first set holds the send thread until the gate opens."""
         gate = threading.Event()

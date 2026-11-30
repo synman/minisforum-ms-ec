@@ -132,22 +132,49 @@ class XeB70Tests(unittest.TestCase):
             self.assertEqual(read_file(dev, "pwm1"), "202")
 
     def test_default_runner_passes_the_restore_timeout(self):
-        with mock.patch.object(xe_mod.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+        with mock.patch.object(xe_mod.subprocess, "Popen") as popen:
+            popen.return_value.wait.return_value = 0
             XeB70Plugin(root="/nonexistent").release("fan")
         self.assertEqual(xe_mod.RESTORE_TIMEOUT_S, 5)
-        self.assertEqual(run.call_args, mock.call(["/bin/bash", RESTORE], timeout=xe_mod.RESTORE_TIMEOUT_S))
+        popen.assert_called_once_with(["/bin/bash", RESTORE], start_new_session=True)
+        popen.return_value.wait.assert_called_once_with(timeout=xe_mod.RESTORE_TIMEOUT_S)
 
-    def test_an_expired_restore_raises_timeout_expired(self):
+    def test_an_expired_restore_kills_its_children_and_raises_timeout_expired(self):
         tmp = tempfile.mkdtemp(prefix="xeb70-timeout")
         self.addCleanup(shutil.rmtree, tmp, True)
+        pid_file = os.path.join(tmp, "child.pid")
         script = os.path.join(tmp, "slow-fanapply.sh")
         with open(script, "w") as f:
-            f.write("sleep 30\n")
-        with mock.patch.object(xe_mod, "RESTORE", script), mock.patch.object(xe_mod, "RESTORE_TIMEOUT_S", 0.5):
+            f.write(f"sleep 30 &\necho $! > {pid_file}\nsleep 30\n")
+        with mock.patch.object(xe_mod, "RESTORE", script), mock.patch.object(xe_mod, "RESTORE_TIMEOUT_S", 1.0):
             started = time.monotonic()
             with self.assertRaises(subprocess.TimeoutExpired):
                 XeB70Plugin(root="/nonexistent").release("fan")
             self.assertLess(time.monotonic() - started, 10)
+        with open(pid_file) as f:
+            child = int(f.read().strip())
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            self.assertLess(time.monotonic(), deadline, f"background sleep {child} survived the timeout")
+            time.sleep(0.05)
+
+    def test_a_group_that_will_not_die_still_fails_the_release_on_time(self):
+        class Stuck:  # a bash stuck in a kernel write: SIGKILL stays pending, wait never returns
+            pid = 999999
+
+            def wait(self, timeout=None):
+                if timeout is None:  # an unbounded wait would block for good on the live card
+                    raise AssertionError("waited with no timeout")
+                raise subprocess.TimeoutExpired("fanapply.sh", timeout)
+        with mock.patch.object(xe_mod.subprocess, "Popen", return_value=Stuck()), \
+                mock.patch.object(xe_mod.os, "killpg") as killpg:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                XeB70Plugin(root="/nonexistent").release("fan")
+        killpg.assert_called_once()
 
     def test_release_runs_fanapply_and_raises_on_failure(self):
         calls, rc = [], [0]

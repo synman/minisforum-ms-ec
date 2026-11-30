@@ -6,6 +6,7 @@ the operator's kept-table restore script, which hands the card back to that owne
 import glob
 import math
 import os
+import signal
 import subprocess
 from fractions import Fraction
 
@@ -13,8 +14,11 @@ from userspace.boardctl.plugin import Actuator, Plugin
 
 PCI = os.path.join("sys", "bus", "pci", "devices", "0000:89:00.0")
 RESTORE = "/data/b70-tune/fanapply.sh"
+REAP_S = 1  # how long a killed restore group is waited for before the release fails anyway
 RESTORE_TIMEOUT_S = 5  # fanapply.sh is ten sysfs writes and a log line; past this it is hung, and a release must finish inside
 # the 20 s TimeoutStopSec of the shutdown. An expired run raises TimeoutExpired, which the core faults as any failed release.
+# The script runs in its own process group, and an expired run kills that whole group: a bare kill would leave the
+# commands bash started (a hung write inside fanapply.sh) running after the release has failed.
 # Factory table captured 2026-11-29 (temp C : pwm). Interpolation is linear and rounded up, so
 # it sits at or above the firmware's own step-held curve.
 FACTORY = ((35, 38), (50, 51), (64, 77), (69, 128), (74, 204), (78, 255), (84, 255), (90, 255), (94, 255), (95, 255))
@@ -46,6 +50,23 @@ def _num(path):
         return None
 
 
+def _run_in_group(argv, timeout):
+    """Runs argv in its own process group. On expiry the whole group is SIGKILLed and reaped, then TimeoutExpired is raised."""
+    proc = subprocess.Popen(argv, start_new_session=True)
+    try:
+        return proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass  # the group already ended between the expiry and the kill
+        try:  # bash runs the sysfs writes itself (echo is a builtin): one stuck in the kernel takes SIGKILL only when the write
+            proc.wait(timeout=REAP_S)  # returns, so the reap is bounded too and the release fails on time either way
+        except subprocess.TimeoutExpired:
+            pass
+        raise
+
+
 def _hwmon(root):
     """The hwmon whose name reads exactly 'xe' (not xe_oc)."""
     for d in sorted(glob.glob(os.path.join(root, PCI, "hwmon", "hwmon*"))):
@@ -60,7 +81,7 @@ class XeB70Plugin(Plugin):
 
     def __init__(self, root="/", run=None):
         self.root = root
-        self._run = run or (lambda argv: subprocess.run(argv, timeout=RESTORE_TIMEOUT_S).returncode)
+        self._run = run or (lambda argv: _run_in_group(argv, RESTORE_TIMEOUT_S))
 
     def _attr(self, name):
         dev = _hwmon(self.root)
