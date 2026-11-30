@@ -520,11 +520,11 @@ class BadEntryDaemonUpTests(BadEntryFixMixin, unittest.TestCase):
         self.break_entry('{"tick_s": -1}')
         for argv in (["set", "x", "1"], ["clear", "x"]):
             with self.subTest(argv=argv):
-                reply = {"ok": True, "saved": False, "reason": "not saved: the entry is invalid (bad value for tick_s)"}
+                reply = {"ok": True, "saved": False, "reason": "not saved: the entry last read as invalid (now: bad value for tick_s)"}
                 with mock.patch.object(cli_mod, "_send", lambda path, req: reply):
                     code, _, err = self.cli(argv)
                 self.assertEqual(code, 0)
-                self.assertIn("not saved: the entry is invalid (bad value for tick_s)", err)
+                self.assertIn("not saved: the entry last read as invalid (now: bad value for tick_s)", err)
 
 
 class FakeVaultLibrary:

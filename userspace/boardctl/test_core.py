@@ -3999,7 +3999,9 @@ EXTRA_SPEC = {"name": "extra-fan", "acts": [["pwm", "pwm", 0, 255, "handback", "
 def _entry_fuzz_one(tmp, rng, steps):
     """One seed of fuzz_entry: edits to good, check-fail and back-to-loaded texts, deletes, one-shot read faults, signature
     faults, sets, clears and config_puts over a fake vault entry. After every step: I1 the store is written only by a saved
-    set, clear or config_put, and never by a set or clear in a check-fail or read-fail state; I2 after a good load the
+    set, clear or config_put, never by a set or clear in a check-fail or read-fail state, and never by a set or clear over a
+    stored text that fails its check once a check has read it (judged before the op by the fake's version, which the back
+    op reuses for the loaded text); I2 after a good load the
     overrides are the entry's and unsaved is empty; I3 in a not-saved state the config in force is config.check of the last
     loaded text with every unsaved change applied in order; I4 config_error matches the state; I5 one kept-previous row per
     distinct consecutive error. Returns (problems, counts of not-saved changes, returns to good, read-fails)."""

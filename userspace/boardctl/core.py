@@ -518,7 +518,7 @@ class Core:
         error, state = self.config_error, self._failure
         self.doc, self.cfg = doc, cfg  # the change alone: plugin states and claims are not re-decided, and no budget conf is reread
         self.unsaved.add(key)
-        where = f"the {config.VAULT_ENTRY} vault entry" if self.store is not None else self.config_path
+        where = f"the {config.VAULT_ENTRY} vault entry"  # store mode only: _persist returns before here in file mode
         word = "unreadable" if state == "read" else "invalid"  # the state names what the last read found; config_error is
         # the latest error, which after a signature failure is the vault's, not the entry's
         return f"not saved: {where} last read as {word} (now: {error}); in memory only until a good entry loads"
