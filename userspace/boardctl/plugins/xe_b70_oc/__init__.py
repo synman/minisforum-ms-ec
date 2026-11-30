@@ -9,6 +9,7 @@ answer ordinary errors (EPROTO when nothing is staged, a PCODE -71). A device th
 that fails during a claim or a write (any errno), or a readback that differs (the device changed or clamped the value) raises
 Refused: the core journals it once and retries, never a fault. A claim that cannot read its prior raises Refused too.
 The GT window, the power cap and the power profiles stay in xe-b70-power, which these errors cannot fault.
+A bad readback is never written back here: these writes are PCODE commits on a card a commit once wedged.
 
 Source facts. The cited source is /data/b70-oot/src as built on the board (xe_gt_oc.c; the lines named below are that
 file's). The loaded module is /data/b70-oot/xe-preferred/xe.ko, which is NOT proven to be that build.
@@ -20,7 +21,9 @@ read() returns the cached values, and a write equal to the cache does nothing. E
 transaction on a card that may be running inference, so the refresh_s rewrite of a claimed key must not become a read.
 Load retry: boardctl may start before b70-preferred.service inserts the patched xe, so the oc directory can be absent at
 first use. While it is absent actuators() lists no OC key and the load runs again on the next call; it is marked loaded
-only once the directory exists.
+only once the directory exists and the curve read has succeeded. A failed curve read is retried no sooner than LOAD_RETRY_S
+(30 s, the core's retry spacing for an empty actuator table) on the plugin's clock, so a curve that never answers costs one read
+per 30 s, not one per tick; a file already cached is not read again.
 Cost of a vf point. One store of one point is one driver call that reads the whole curve (one PCODE read per point), then
 begins, writes every point and ends (xe_gt_oc.c lines 144-182); our readback then reads the whole curve again. So a write
 of one point costs about two curve reads and N+2 PCODE writes for N points. A claim or release of a vf key reads the curve
@@ -39,6 +42,7 @@ from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 PCI_NAME = "0000:89:00.0"
 CURVE_TTL_S = 1.0
+LOAD_RETRY_S = 30.0  # after a failed load the next attempt waits this long
 # Bounds of the OC files, from the patched xe driver's xe_gt_oc.c as built on the board (lines of that file):
 OC_BOUNDS = {
     "mem_speed_mbps": (14000, 21500),  # OC_MEM_MIN_MBPS / OC_MEM_MAX_MBPS, lines 75-76; the store refuses outside, 217-218
@@ -91,6 +95,7 @@ class XeB70OcPlugin(Plugin):
         self._oc = {}  # cached OC values by key; refreshed only where the module docstring says
         self._oc_loaded = False
         self._curve_at = None  # clock time of the last curve read
+        self._load_failed_at = None  # clock time of the last failed load
 
     def _oc_dir(self):
         dev = _device(self.root)
@@ -133,10 +138,14 @@ class XeB70OcPlugin(Plugin):
         oc = self._oc_dir()
         if self._oc_loaded or oc is None or not os.path.isdir(oc):
             return  # the directory is absent: not loaded, so the next call tries again
-        self._oc_loaded = True
+        now = self._clock()
+        if self._load_failed_at is not None and now - self._load_failed_at < LOAD_RETRY_S:
+            return
         for aid in OC_FILE:
-            self._oc_refresh(aid)
-        self._oc_refresh("vf0_mv")
+            if aid not in self._oc:  # read once: a retry after a failed curve read does not repeat these PCODE reads
+                self._oc_refresh(aid)
+        self._oc_loaded = self._oc_refresh("vf0_mv")  # loaded only once the curve read has succeeded
+        self._load_failed_at = None if self._oc_loaded else now
 
     def _keys(self):
         return list(OC_FILE) + sorted((k for k in self._oc if VF_KEY.fullmatch(k)), key=lambda k: int(VF_KEY.fullmatch(k).group(1)))

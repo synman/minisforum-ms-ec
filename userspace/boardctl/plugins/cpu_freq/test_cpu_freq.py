@@ -312,7 +312,7 @@ class CpuFreqTests(unittest.TestCase):
     def test_readback_waits_for_a_late_cpufreq_update(self):
         sleeps = []
         p = CpuFreqPlugin(root=self.root, sleep=sleeps.append)
-        real, stale = p._get, {"left": 3}
+        real, stale = p._get, {"left": 4}  # the first stale read is the prior, taken just before the write
 
         def late(aid):  # the live kernel shows the old limit for a moment after the write
             if aid == "policy0_max_mhz" and stale["left"]:
@@ -667,6 +667,32 @@ class RefusalTests(unittest.TestCase):
             for aid, value in (("policy0_governor", 0), ("policy0_epp", 4), ("policy0_max_mhz", 3000)):
                 with self.subTest(aid=aid), self.assertRaises(Refused):
                     p.write(aid, value)
+
+    def test_a_write_the_device_stores_as_something_else_puts_the_prior_back(self):
+        p = quick(self.root)  # max_perf_pct reads 100
+        with mock.patch(f"{MODULE}._put", lambda path, text: REAL_PUT(path, "0" if text == "60" else text)):
+            with self.assertRaisesRegex(Refused, "reads back 0 after writing 60"):
+                p.write("max_perf_pct", 60)
+        self.assertEqual(pstate(self.root, "max_perf_pct"), 100)  # the prior, not the 0 the device stored
+
+    def test_a_percent_clamped_toward_the_request_is_left_in_place_and_raises(self):
+        # store_min_perf_pct stores clamp(input, min_perf_pct_min(), max_perf_pct); min_perf_pct_min() is 14 on the Ultra
+        def clamp(path, text):
+            REAL_PUT(path, str(max(int(text), 14)) if os.path.basename(path) == "min_perf_pct" else text)
+        put(os.path.join(self.root, PSTATE, "min_perf_pct"), 30)
+        p = quick(self.root)
+        with mock.patch(f"{MODULE}._put", clamp):
+            with self.assertRaisesRegex(Refused, "reads back 14 after writing 5"):
+                p.write("min_perf_pct", 5)
+        self.assertEqual(pstate(self.root, "min_perf_pct"), 14)  # between the prior 30 and the 5 written: a clamp, kept
+
+    def test_an_unreadable_prior_is_never_written_back(self):
+        os.remove(os.path.join(self.root, PSTATE, "max_perf_pct"))
+        puts = []
+        with mock.patch(f"{MODULE}._put", lambda path, text: (puts.append(text), REAL_PUT(path, "0"))):
+            with self.assertRaisesRegex(Refused, "reads back 0 after writing 60"):
+                quick(self.root).write("max_perf_pct", 60)
+        self.assertEqual(len(puts), 1)  # the write only: there is no prior to put back
 
     def test_a_claim_that_cannot_read_a_prior_is_refused(self):
         os.remove(epp_file(self.root))

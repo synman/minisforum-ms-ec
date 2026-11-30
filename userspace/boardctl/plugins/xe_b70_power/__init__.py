@@ -6,8 +6,9 @@ Claim saves the prior values in memory and in var/lib/boardctl/xe-b70-power-save
 keeps the first prior); release writes them back. A pair partner is moved only when it is claimed; an unclaimed partner
 is never moved, and the written key yields to it.
 The fan (pwm*) belongs to the xe_b70 plugin and is never opened here.
-UNVERIFIED: that a power_cap_w of 0 may disable the cap rather than set a 0 W limit. The bound is the device's own
-minimum (0 when power1_cap_min and power1_min are absent), so 0 is accepted; the effect of 0 on the card is unchecked.
+A power_cap_w of 0 disables the cap: Documentation/ABI/testing/sysfs-driver-intel-xe-hwmon, power1_cap: "A read value of 0
+means that the PL2 power limit is disabled, writing 0 disables the limit." The bound is the device's own minimum (0 when
+power1_cap_min and power1_min are absent), so 0 is accepted. The B70 is outside the packet budget.
 
 Further actuator, listed only when its file exists and its bounds are known:
   gt<N>_power_profile  ENUM, one per tile0/gt<N>/freq0/power_profile (N from the directory name). The file reads
@@ -23,7 +24,7 @@ import json
 import os
 import re
 
-from userspace.boardctl.plugin import Actuator, Plugin, Refused
+from userspace.boardctl.plugin import Actuator, Plugin, Refused, outside_interval
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 PCI_NAME = "0000:89:00.0"
@@ -240,11 +241,19 @@ class XeB70PowerPlugin(Plugin):
         path = self._file(aid)
         if path is None:
             raise RuntimeError("no xe device at 0000:89:00.0")
-        _write_file(path, value * 1000000 if aid == "power_cap_w" else value)
+        unit = 1000000 if aid == "power_cap_w" else 1
+        prior = self._value(aid)  # the reading just before the write
+        _write_file(path, value * unit)
         got = self._value(aid)
         step = POWER_STEP_W if aid == "power_cap_w" else GT_STEP_MHZ
         if got is None or abs(got - value) > step:
-            raise RuntimeError(f"{aid} read back {got} after writing {value}")
+            note = ""
+            if prior is not None and outside_interval(prior, value, got):  # no third value: the prior goes back
+                try:
+                    _write_file(path, prior * unit)
+                except OSError as exc:
+                    note = f"; putting {prior} back failed: {exc}"
+            raise RuntimeError(f"{aid} read back {got} after writing {value}{note}")
 
     def release(self, aid):
         if aid not in self._saved:

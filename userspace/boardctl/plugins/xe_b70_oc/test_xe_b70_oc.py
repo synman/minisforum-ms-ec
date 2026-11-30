@@ -266,6 +266,55 @@ class XeB70OcTests(unittest.TestCase):
         self.assertTrue(self.plugin._oc_loaded)
         self.assertEqual(self.plugin.read(), {"mem_speed_mbps": 21000, "temp_limit_c": 100, "vf0_mv": 601, "vf1_mv": 700, "vf2_mv": 1035})
 
+    def fail_curve(self):
+        curve = os.path.join(self.oc, "vf_curve")
+        os.remove(curve)
+        os.mkdir(curve)  # the curve read fails (EISDIR stands in for the PCODE error)
+        return curve
+
+    def heal_curve(self, curve):
+        os.rmdir(curve)
+        put(curve, "0 601\n1 700\n2 1035\n")  # the device answers
+
+    def count_reads(self):
+        seen = []
+        real = oc_mod._read
+
+        def spy(path):
+            seen.append(os.path.basename(path))
+            return real(path)
+        patch = mock.patch.object(oc_mod, "_read", side_effect=spy)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return seen
+
+    def test_a_failed_curve_read_is_retried_no_sooner_than_30_s_and_then_lists_the_vf_keys(self):
+        curve = self.fail_curve()
+        seen = self.count_reads()
+        for dt in (0, 10, 19.9):  # ticks inside 30 s of the failed load
+            self.now[0] = 100.0 + dt
+            self.assertEqual([a.id for a in self.plugin.actuators()], ["mem_speed_mbps", "temp_limit_c"])
+            self.plugin.read()
+        self.assertEqual(seen.count("vf_curve"), 1)
+        self.assertFalse(self.plugin._oc_loaded)
+        self.now[0] = 130.0
+        self.plugin.actuators()
+        self.assertEqual(seen.count("vf_curve"), 2)  # one more after 30 s
+        self.heal_curve(curve)
+        self.now[0] = 159.9
+        self.assertEqual(len(self.plugin.actuators()), 2)  # still inside the spacing
+        self.now[0] = 160.0
+        self.assertEqual([a.id for a in self.plugin.actuators()], ["mem_speed_mbps", "temp_limit_c", "vf0_mv", "vf1_mv", "vf2_mv"])
+        self.assertTrue(self.plugin._oc_loaded)
+
+    def test_a_retry_does_not_read_the_cached_mem_speed_and_temp_limit_again(self):
+        self.fail_curve()
+        seen = self.count_reads()
+        for now in (100.0, 130.0, 160.0):
+            self.now[0] = now
+            self.plugin.actuators()
+        self.assertEqual((seen.count("mem_speed"), seen.count("temp_limit"), seen.count("vf_curve")), (1, 1, 3))
+
     def test_claims_and_releases_of_many_vf_keys_share_one_curve_read(self):
         build_oc(self.root, curve=tuple((i, 500 + i) for i in range(84)))
         reads = self.spy_reads()

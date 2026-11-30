@@ -29,6 +29,12 @@ class Refused(OwnerActive):
     plugin's other keys keep running."""
 
 
+def outside_interval(prior, value, back):
+    """Whether a readback calls for putting the prior back: it is unreadable (None) or lies outside the closed interval
+    between the prior and the value written. A readback inside it is a clamp toward the request and is left in place."""
+    return back is None or not min(prior, value) <= back <= max(prior, value)
+
+
 class Plugin:
     """Override what the plugin owns. Every method may raise; the core then faults the plugin."""
 

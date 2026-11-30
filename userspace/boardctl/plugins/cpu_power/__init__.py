@@ -14,7 +14,7 @@ import json
 import os
 import subprocess
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, outside_interval
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 RAPL = "sys/class/powercap/intel-rapl:0"
@@ -29,6 +29,10 @@ MAX_CONSTRAINT = {aid: f"constraint_{INDEX[aid]}_max_power_uw" for aid in INDEX}
 # The max bound is UNBOUNDED_W: no powercap file states the range of the limit field. max_power_range_uw is not one: powercap.rst
 # says "max_power_range_uw (ro) Range of the above power value in micro-watts", and the "above power value" is power_uw,
 # the zone's power READING, so it bounds a measurement, never a limit. The write's own range is the only check.
+# The field does have a width: drivers/powercap/intel_rapl_common.c rapl_write_data_raw does
+# "bits = value / power_unit; bits <<= shift; bits &= mask;", so a limit past the field is silently masked: at the usual
+# 1/8 W unit the 15-bit PL1/PL2 field holds up to about 4095 W, and 4096 W is stored as 0 W. The unit lives in MSR 0x606,
+# unreadable here (no msr module), so the max bound stays UNBOUNDED_W and _set puts the prior back after a bad readback.
 UNBOUNDED_W = 10_000
 
 
@@ -139,10 +143,17 @@ class CpuPowerPlugin(Plugin):
         self._ordered(aid, value)
 
     def _set(self, aid, value):
+        prior = self._watts(aid)  # the reading just before the write
         _put(self._limit_path(aid), str(value * 1_000_000))
         back = self._watts(aid)
         if back is None or abs(back - value) > 1:
-            raise RuntimeError(f"{aid} reads back {back} W after writing {value} W")
+            note = ""
+            if prior is not None and outside_interval(prior, value, back):  # no third value: the prior goes back
+                try:
+                    _put(self._limit_path(aid), str(prior * 1_000_000))
+                except OSError as exc:
+                    note = f"; putting {prior} W back failed: {exc}"
+            raise RuntimeError(f"{aid} reads back {back} W after writing {value} W{note}")
 
     def _ordered(self, aid, value):
         """Write aid. When value would cross the partner's current watts, first move the partner to value,

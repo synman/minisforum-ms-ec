@@ -216,6 +216,28 @@ class XeB70PowerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "read back 2200"):
                 self.plugin.write("gt_max_mhz", 2000)
 
+    def test_a_cap_stored_as_something_else_puts_the_prior_back(self):
+        cap = os.path.join(self.hw, "power1_cap")
+        with mock.patch.object(xe, "_write_file", lambda path, value: REAL_WRITE(path, 0 if value == 600 * 1000000 else value)):
+            with self.assertRaisesRegex(RuntimeError, "read back 0 after writing 600"):
+                self.plugin.write("power_cap_w", 600)
+        self.assertEqual(self.value(cap), 275 * 1000000)  # the prior, not the 0 (cap disabled) the device stored
+
+    def test_a_cap_clamped_to_crit_is_left_in_place_and_raises(self):
+        cap = os.path.join(self.hw, "power1_cap")
+        with mock.patch.object(xe, "_write_file", lambda path, value: REAL_WRITE(path, min(value, 550 * 1000000))):
+            with self.assertRaisesRegex(RuntimeError, "read back 550 after writing 600"):
+                self.plugin.write("power_cap_w", 600)
+        self.assertEqual(self.value(cap), 550 * 1000000)  # between the prior 275 and the 600 written: a clamp, kept
+
+    def test_an_unreadable_prior_is_never_written_back(self):
+        os.remove(os.path.join(self.hw, "power1_cap"))
+        puts = []
+        with mock.patch.object(xe, "_write_file", lambda path, value: (puts.append(value), REAL_WRITE(path, 0))):
+            with self.assertRaisesRegex(RuntimeError, "read back 0 after writing 600"):
+                self.plugin.write("power_cap_w", 600)
+        self.assertEqual(len(puts), 1)  # the write only: there is no prior to put back
+
     def test_power_cap_written_in_microwatts(self):
         self.plugin.write("power_cap_w", 300)
         self.assertEqual(self.value(os.path.join(self.hw, "power1_cap")), 300 * 1000000)

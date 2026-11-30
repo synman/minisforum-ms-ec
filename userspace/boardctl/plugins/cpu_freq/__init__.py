@@ -13,7 +13,7 @@ import os
 import re
 import time
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, outside_interval
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 PSTATE = "sys/devices/system/cpu/intel_pstate"
@@ -187,8 +187,10 @@ class CpuFreqPlugin(Plugin):
         return out
 
     def actuators(self):
-        # max_perf_pct and min_perf_pct: 0-100 percent, the domain intel_pstate accepts for both
-        # (Linux Documentation/admin-guide/pm/intel_pstate.rst, "max_perf_pct ... min_perf_pct").
+        # max_perf_pct and min_perf_pct: 0-100 percent. intel_pstate store_max_perf_pct stores clamp(input, min_perf_pct,
+        # 100) and store_min_perf_pct stores clamp(input, min_perf_pct_min(), max_perf_pct), where min_perf_pct_min() is
+        # min_pstate * 100 / turbo_pstate (14 on the Ultra): 0-100 is accepted and clamped silently, so a clamped write
+        # reads back the clamp (_set leaves a clamp toward the request in place).
         # no_turbo: the 0/1 boolean switch, the device's own domain (same document, no_turbo attribute).
         table = [Actuator("max_perf_pct", "pct", 0, 100, "handback", untargeted="hold"),
                  Actuator("min_perf_pct", "pct", 0, 100, "handback", untargeted="hold", below="max_perf_pct"),
@@ -337,6 +339,7 @@ class CpuFreqPlugin(Plugin):
 
     def _set(self, aid, value):
         path, per_unit = self._file(aid)
+        prior = self._get(aid)  # the reading just before the write
         self._dev_put(aid, path, str(value * per_unit))
         tol = 0 if aid == HWP_BOOST else 1  # a flag reads back exactly; the others may round by one unit
         for _ in range(READBACK_TRIES):
@@ -345,7 +348,13 @@ class CpuFreqPlugin(Plugin):
                 return
             self._sleep(READBACK_WAIT_S)
         if back is None or abs(back - value) > tol:
-            raise Refused(f"{aid} reads back {back} after writing {value}")
+            note = ""
+            if prior is not None and outside_interval(prior, value, back):  # no third value: the prior goes back
+                try:
+                    self._dev_put(aid, path, str(prior * per_unit))
+                except Refused as exc:
+                    note = f"; putting {prior} back failed: {exc}"
+            raise Refused(f"{aid} reads back {back} after writing {value}{note}")
 
     def _ordered(self, aid, value):
         """Write aid. When value would cross its partner's current value, first move the partner to value,

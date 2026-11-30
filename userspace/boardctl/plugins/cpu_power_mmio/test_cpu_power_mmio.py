@@ -202,6 +202,32 @@ class MmioTests(unittest.TestCase):
         p.release("mmio_pl2_w")
         self.assertEqual(mmio_limit(self.root, "mmio_pl2_w"), 110)
 
+    def test_a_masked_write_puts_the_prior_back_instead_of_leaving_the_masked_value(self):
+        def masked(path, text):  # rapl_write_data_raw at 1/8 W: bits = value / unit & 0x7FFF
+            REAL_PUT(path, str((int(text) // 125000 & 0x7FFF) * 125000))
+        p = fake(self.root)  # PL1 90, PL2 110
+        with mock.patch(f"{MODULE}._put", masked):
+            with self.assertRaisesRegex(Refused, "reads back 0 W after writing 4096 W"):
+                p.write("mmio_pl2_w", 4096)
+        self.assertEqual(mmio_limit(self.root, "mmio_pl2_w"), 110)  # the prior, not the 0 W the mask stored
+
+    def test_a_readback_clamped_toward_the_request_is_left_in_place_and_raises(self):
+        def clamped(path, text):  # the device stores at most 150 W
+            REAL_PUT(path, str(min(int(text), 150_000_000)))
+        p = fake(self.root)
+        with mock.patch(f"{MODULE}._put", clamped):
+            with self.assertRaisesRegex(Refused, "reads back 150 W after writing 200 W"):
+                p.write("mmio_pl2_w", 200)
+        self.assertEqual(mmio_limit(self.root, "mmio_pl2_w"), 150)  # between the prior 110 and the 200 written: a clamp, kept
+
+    def test_an_unreadable_prior_is_never_written_back(self):
+        os.remove(os.path.join(self.root, MMIO, "constraint_1_power_limit_uw"))
+        puts = []
+        with mock.patch(f"{MODULE}._put", lambda path, text: (puts.append(text), REAL_PUT(path, "0"))):
+            with self.assertRaisesRegex(Refused, "reads back 0 W after writing 4096 W"):
+                fake(self.root).write("mmio_pl2_w", 4096)
+        self.assertEqual(len(puts), 1)  # the write only: there is no prior to put back
+
     def test_a_readback_one_watt_off_raises_refused(self):
         def off_by_one(path, text):
             REAL_PUT(path, str(int(text) + 1_000_000))
