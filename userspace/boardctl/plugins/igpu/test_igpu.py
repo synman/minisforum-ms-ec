@@ -233,6 +233,22 @@ class IgpuTests(unittest.TestCase):
             self.plugin.write("rps_max_mhz", 500)  # the min is pushed 900 -> 500, then the max write fails
         self.assertEqual(self.value("rps_min_freq_mhz"), 500)
 
+    def test_a_key_that_cannot_go_back_keeps_its_pushed_partner(self):
+        for aid in ("rps_min_mhz", "rps_max_mhz"):
+            self.plugin.claim(aid)
+        put(os.path.join(self.gt, "rps_max_freq_mhz"), 1000)
+        prior = self.value("rps_min_freq_mhz")
+
+        def write(path, value):  # the min's 1500 lands as 1200, and putting its prior back fails
+            if os.path.basename(path) == "rps_min_freq_mhz":
+                if value == prior:
+                    raise OSError(5, "EIO")
+                value = 1200 if value == 1500 else value
+            REAL_WRITE(path, value)
+        with mock.patch.object(igpu_mod, "_write_file", write), self.assertRaises(RuntimeError):
+            self.plugin.write("rps_min_mhz", 1500)
+        self.assertEqual((self.value("rps_max_freq_mhz"), self.value("rps_min_freq_mhz")), (1500, 1200))
+
     def test_core_run_lists_floors_and_claims_nothing(self):
         core = Core(write_config(self.root, []))
         core.plugins["igpu"] = self.plugin

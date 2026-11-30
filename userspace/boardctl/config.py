@@ -146,7 +146,8 @@ def load(path):
 
 class VaultStore:
     """The boardctl-config vault entry. Reads go in-process through vault_secrets.core; writes run secrets.py with the
-    JSON on stdin and --notes, never on argv. Tests pass a fake with the same four methods."""
+    JSON on stdin and --notes, never on argv. Tests pass a fake with the same methods; read_text is optional, since the
+    CLI uses it only for an entry that is not JSON."""
 
     def __init__(self, vault_config=None, lib=VAULT_LIB, runner=subprocess.run):
         self.vault_config = vault_config or os.environ.get("NVAULT_CONFIG", DEFAULT_VAULT_CONFIG)

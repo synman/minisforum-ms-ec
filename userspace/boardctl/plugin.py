@@ -47,15 +47,25 @@ def prior_goes_back(prior, value, back, clamps):
     return not clamps or outside_interval(prior, value, back)
 
 
-def rolled_back(write, undo):
-    """Run write(); when it raises, run undo() (None: nothing to undo) and re-raise the original. A failing undo adds a
-    note to the original, never replaces it. Used to put a pushed partner back when the key's own write fails."""
+def near(read, prior, tol):
+    """A check for rolled_back: True when read() is within tol of prior. An unreadable value, or no prior, is not near."""
+    return lambda: (lambda now: now is not None and prior is not None and abs(now - prior) <= tol)(read())
+
+
+def rolled_back(write, undo, unmoved):
+    """Run write(); when it raises, run undo() (None: nothing to undo) and re-raise the original. undo runs only while
+    unmoved() says the key still reads its prior: a key that moved (clamped part way, or landing late) keeps its pushed
+    partner, so the pair never crosses. A failing or skipped undo adds a note to the original, never replaces it. Used
+    to put a pushed partner back when the key's own write fails."""
     try:
         write()
     except Exception as exc:
         if undo is not None:
             try:
-                undo()
+                if unmoved():
+                    undo()
+                else:
+                    exc.add_note("the partner push stays: the key no longer reads its prior")
             except Exception as back:
                 exc.add_note(f"the partner push could not be undone: {back}")
         raise

@@ -667,6 +667,28 @@ class HeldGroupTests(unittest.TestCase):
         self.assertEqual(self.core.status()["budget"]["state"], "frozen")
         self.assertIsNone(self.core._held_infeasible)  # no stale reason is kept
 
+    def test_through_tick_a_failed_release_of_a_held_group_reads_frozen(self):
+        self.hold(200)
+        self.core.tick()
+        self.assertEqual(self.core.status()["budget"]["state"], "infeasible")
+        self.core.plugins[B_KEY.split("/", 1)[0]].faults = {"release"}
+        self.core.cfg = dict(self.core.cfg, budget_w=285)  # the held release now fits, is tried, and fails
+        self.core.tick()
+        self.assertTrue(self.core._frozen)  # the first failed release of the pass freezes the group
+        self.assertIn(B_KEY, self.core._held)  # still held: frozen outranks both infeasible and release held
+        self.assertIsNone(self.core._held_infeasible)
+        self.assertEqual(self.core.status()["budget"]["state"], "frozen")
+
+    def test_through_tick_a_released_group_keeps_no_infeasible_reason(self):
+        self.hold(200)
+        self.core.tick()
+        self.assertEqual(self.core.status()["budget"]["state"], "infeasible")
+        self.core.cfg = dict(self.core.cfg, budget_w=285)  # the held release now fits and lands
+        self.core.tick()
+        self.assertEqual(self.core._held, {})
+        self.assertIsNone(self.core._held_infeasible)
+        self.assertNotEqual(self.core.status()["budget"]["state"], "infeasible")
+
     def test_frozen_outranks_infeasible_in_status(self):
         self.hold(200)
         self.core.tick()

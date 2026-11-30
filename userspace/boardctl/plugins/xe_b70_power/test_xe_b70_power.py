@@ -274,6 +274,16 @@ class XeB70PowerTests(unittest.TestCase):
             self.plugin.write("gt_max_mhz", 500)  # the min is pushed 900 -> 500, then the max write fails
         self.assertEqual(self.value(os.path.join(self.gt, "min_freq")), 500)
 
+    def test_a_key_left_part_way_keeps_its_pushed_partner(self):
+        for aid in ("gt_min_mhz", "gt_max_mhz"):
+            self.plugin.claim(aid)
+        put(os.path.join(self.gt, "max_freq"), 1000)
+        put(os.path.join(self.gt, "min_freq"), 300)
+        clamp = lambda path, value: REAL_WRITE(path, 1200 if os.path.basename(path) == "min_freq" and value == 1500 else value)
+        with mock.patch.object(xe, "_write_file", clamp), self.assertRaises(RuntimeError):
+            self.plugin.write("gt_min_mhz", 1500)  # the max is pushed 1000 -> 1500; the min lands part way, at 1200
+        self.assertEqual((self.value(os.path.join(self.gt, "max_freq")), self.value(os.path.join(self.gt, "min_freq"))), (1500, 1200))
+
     def test_power_cap_written_in_microwatts(self):
         self.plugin.write("power_cap_w", 300)
         self.assertEqual(self.value(os.path.join(self.hw, "power1_cap")), 300 * 1000000)

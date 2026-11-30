@@ -2567,7 +2567,7 @@ class FaultRetryTests(unittest.TestCase):
 
 
 class FakeStore:
-    """The vault entry in memory: the four methods of config.VaultStore, a version for the signature, and every write."""
+    """The vault entry in memory: the methods of config.VaultStore the core uses (not read_text), a version for the signature, and every write."""
 
     def __init__(self):
         self.doc = None
@@ -2828,6 +2828,23 @@ class BootFallbackTests(unittest.TestCase):
         self.assertEqual(len(self.boot_rows()), 1)
         self.assertIn("last good config", self.boot_rows()[0]["reason"])
 
+    def test_a_file_read_that_fails_once_is_retried_on_the_next_tick(self):
+        rig = BudgetRig(self.tmp, tick_s=0.05)
+        put(rig.path, json.dumps(dict(rig.doc, tick_s=0.3)))  # a good edit: the stat moves
+        real, calls = config_mod.load, []
+
+        def flaky(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise config_mod.ConfigError("read failed: EIO")
+            return real(path)
+        with mock.patch.object(config_mod, "load", flaky):
+            rig.core.tick()
+            self.assertIsNotNone(rig.core.config_error)
+            rig.core.tick()  # the same stat: read again, and it loads
+        self.assertEqual(rig.core.cfg["tick_s"], 0.3)
+        self.assertIsNone(rig.core.config_error)
+
     def test_bad_file_config_without_a_last_good_file_boots_from_the_budget_defaults(self):
         core = self.boot()
         self.assertFalse(os.path.exists(self.good))
@@ -2996,6 +3013,25 @@ class BootFallbackTests(unittest.TestCase):
         core.tick()
         core.set(B, 70, "test")
         self.assertEqual(len(store.writes), 2)
+
+    def test_a_read_that_fails_once_after_a_good_signature_is_retried(self):
+        class Flaky(FakeStore):
+            fail = 1
+
+            def read(self):
+                if self.fail:
+                    self.fail -= 1
+                    raise config_mod.ConfigError("vault lock wait expired")
+                return super().read()
+        store = Flaky()
+        store.edit(self.good_entry())
+        core = self.boot(store=store, text=None)  # the read fails once at boot; the signature is unchanged after
+        self.assert_group_claimed(core)
+        core.clock = lambda later=time.monotonic() + 1000: later
+        core.tick()
+        self.assertIsNone(core.config_error)  # the same entry, read again, loads
+        core.set(B, 70, "test")  # and no invalid-entry refusal is left behind
+        self.assertEqual(len(store.writes), 1)
 
     def test_an_entry_that_is_not_json_is_refused_as_invalid_not_as_unread(self):
         class NotJson(FakeStore):

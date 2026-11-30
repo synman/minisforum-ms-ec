@@ -129,7 +129,8 @@ def config_main(args, store, runner, socket_path):
         sig = store.signature() if args.csub != "show" else None
         doc = store.read() or {}
     except config_mod.ConfigError as exc:
-        try:
+        try:  # the signature is taken before the text, as above, so an entry changed in between is refused as stale
+            sig = store.signature() if args.csub != "show" else None
             raw = store.read_text() if hasattr(store, "read_text") else None
         except config_mod.ConfigError:
             raw = None
@@ -137,7 +138,6 @@ def config_main(args, store, runner, socket_path):
             print(f"boardctl: refused: {exc}", file=sys.stderr)
             return 1
         doc = None
-        sig = store.signature() if args.csub != "show" else None
     if args.csub == "show":
         if doc is None:
             print(raw)

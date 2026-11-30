@@ -384,6 +384,12 @@ class BadEntryFixMixin:
     def fixed(self):
         self.assertEqual(json.loads(self.store.text)["tick_s"], 0.3)
 
+    def good_path(self):
+        path = os.path.join(self.tmp, "good.json")
+        with open(path, "w") as handle:
+            json.dump(self.good, handle)
+        return path
+
     def test_edit_fixes_each_entry(self):
         for label, text in self.texts.items():
             with self.subTest(label):
@@ -418,6 +424,20 @@ class BadEntryFixMixin:
         self.assertEqual(code, 0)
         self.assertIn("{not json", out)
         self.assertIn("not valid JSON", err)
+
+    def test_an_entry_changed_between_signature_and_text_is_refused_as_stale(self):
+        self.break_entry("{not json")
+        store, real = self.store, type(self.store).read_text
+
+        def racing(self_):  # the operator rewrites the entry just after the CLI took its signature
+            text = real(self_)
+            store.text = "{other not json"
+            store.version = getattr(store, "version", 1) + 1
+            return text
+        with mock.patch.object(type(self.store), "read_text", racing):
+            code, _, _ = self.cli(["config", "import", self.good_path()])
+        self.assertEqual(code, 1)
+        self.assertEqual(store.text, "{other not json")  # the operator's entry stands
 
     def test_set_on_a_non_json_entry_names_edit_or_import(self):
         self.break_entry("{not json")

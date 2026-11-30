@@ -10,7 +10,7 @@ import glob
 import json
 import os
 
-from userspace.boardctl.plugin import Actuator, Plugin, prior_goes_back, rolled_back
+from userspace.boardctl.plugin import Actuator, Plugin, near, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 B70_PCI = "0000:89:00.0"
@@ -105,15 +105,16 @@ class IgpuPlugin(Plugin):
         so a pair lowered or raised in either order never faults."""
         partner = PARTNER.get(aid)
         now = None if partner is None else self._value(partner)
-        undo = None
+        undo = before = None
         if now is not None and ((aid == "rps_min_mhz" and value > now) or (aid == "rps_max_mhz" and value < now)):
             if partner in self._claimed:
+                before = self._value(aid)  # read only when a partner is pushed: the key's prior, for the undo check
                 self._put(partner, value)
                 if now < value:  # a raised partner goes back when the key's own write fails; a lowered one never does
                     undo = lambda: self._put(partner, now)
             else:
                 value = now  # an unclaimed partner is never moved: the written key yields to it
-        rolled_back(lambda: self._put(aid, value), undo)
+        rolled_back(lambda: self._put(aid, value), undo, near(lambda: self._value(aid), before, GT_STEP_MHZ))
 
     def _put(self, aid, value):
         path = self._file(aid)

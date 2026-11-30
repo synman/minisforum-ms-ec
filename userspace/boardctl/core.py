@@ -259,7 +259,7 @@ class Core:
             state, reason = "frozen", f"a budget release failed; retrying {', '.join(sorted(self._frozen))}"
         elif self._held and self._held_infeasible:  # the claimed keys cannot lower the held group to the budget in force
             state, reason = "infeasible", self._held_infeasible
-        elif self._held:  # a release in progress reads as such, whatever the manage says
+        elif self._held:  # a release in progress, not frozen, reads as such, whatever the manage says
             state, reason = "release held", "; ".join(msg for _, msg in self._held.values()) + "; retried each tick"
         elif not self._group_on():
             state, reason = "inactive", "manage does not list all four budget keys"
@@ -288,17 +288,19 @@ class Core:
         if sig == self.sig:
             return
         startup = self.sig is _UNSET
-        self.sig = sig
         if startup and sig is None:  # no config file at boot is a failed first read too: the boot fallback
+            self.sig = sig
             self._boot_fallback()
             return
         try:
             new = config.load(self.config_path)
-        except config.ConfigError as exc:
-            self._boot_fallback()
+        except config.ConfigError as exc:  # the stat is not recorded: the next tick reads the file again, so a read that
+            self._boot_fallback()          # failed once never pins a good file as bad
+            if self.config_error != str(exc):  # journaled once per change, not on every retry
+                self._journal("config", reason=f"kept previous config: {exc}", source="reload")
             self.config_error = str(exc)
-            self._journal("config", reason=f"kept previous config: {exc}", source="reload")
             return
+        self.sig = sig
         self._apply(new)
 
     def _reload_vault(self):
@@ -341,17 +343,18 @@ class Core:
             self._vault_stat = stat_sig  # recorded only once the entry was checked, so a failed check retries
         if sig == self.sig:
             return
-        self.sig = sig
         self._entry_bad = False
         try:
             doc = self.store.read()
             new = None if doc is None else config.check(doc)
-        except config.ConfigError as exc:
-            self._entry_bad = True
+        except config.ConfigError as exc:  # the signature is not recorded: the next due check reads the entry again,
+            self._entry_bad = True         # so a read that failed once (a lock wait) never pins a good entry as invalid
             self._boot_fallback()
+            if self.config_error != str(exc):  # journaled once per change, not on every retry
+                self._journal("config", reason=f"kept previous config: {exc}", source="vault")
             self.config_error = str(exc)
-            self._journal("config", reason=f"kept previous config: {exc}", source="vault")
             return
+        self.sig = sig
         if new is None:  # no entry: the boot fallback at boot; once a config is applied, it stays in force (a missing
             if not self._applied:  # entry never turns the budget guard off), and the absence is reported
                 self._boot_fallback()
@@ -521,7 +524,7 @@ class Core:
         self.config_error = None
         self._reloaded = True
         if new["plugins_dir"] != self._discovered:
-            self._release_all("plugins_dir changed", force=True)
+            self._release_all("plugins_dir changed", force=True)  # an operator reload: every release tried once, none waits
             self._discovered = new["plugins_dir"]
             self.plugins, self.skipped = plugin_mod.discover(self._discovered)
             self.acts, self.state, self.errors = {}, {}, {}
@@ -844,7 +847,7 @@ class Core:
             if key in GROUP and budget_failed:
                 self._journal("skip", key=key, new=target, reason="a budget decrease failed this tick", source=source)
                 continue
-            self._write(key, target, source)
+            self._write(key, target, source)  # ordinary drive: may wait, except a trip's safe fallback
 
     def _held_lowering(self, readings):
         """A held group (not frozen) whose hardware breaks the budget in force: the keys still claimed on running plugins
@@ -961,7 +964,7 @@ class Core:
         its written value, the release is retried each tick, and the withheld hold is journaled once. A failed budget
         release stops the pass and freezes the group until that key releases."""
         if key not in GROUP:
-            return self._release_one(key, reason, force)
+            return self._release_one(key, reason, force)  # waits unless forced, as the caller says
         keys = [k for k in GROUP if k in self.claims]
         if reason == "safe handback":
             self._handed_back = True
@@ -992,7 +995,7 @@ class Core:
                         self._journal("release", key=k, reason=msg, source="core")
                     self._held[k] = (reason, msg)
                     continue
-            if not self._release_one(k, reason):
+            if not self._release_one(k, reason):  # budget keys never wait, forced or not
                 return
             view[k] = prior  # released: the key holds its prior from here on in this pass
             if partner in view:  # a release that raised its below partner (PL1 over PL2) left that partner at least its prior
@@ -1071,7 +1074,7 @@ class Core:
         """Release every key. force: a release inside its backoff is tried once anyway (shutdown, a plugin reload)."""
         for key in sorted(self.claims):
             if key in self.claims:
-                self._release(key, reason, force)
+                self._release(key, reason, force)  # waits unless forced, as the caller says
 
     # ----- requests ---------------------------------------------------------
 
@@ -1162,7 +1165,7 @@ class Core:
     def shutdown(self):
         """Release every key, then let each plugin finish its queued work in stop(); a failing stop is journaled."""
         with self.lock:
-            self._release_all("shutdown", force=True)
+            self._release_all("shutdown", force=True)  # shutdown: every release tried once, none waits
             for name in sorted(self.plugins):
                 left = self._run(name, lambda: self.plugins[name].stop())
                 if left is _FAIL:

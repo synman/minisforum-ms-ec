@@ -14,7 +14,7 @@ import json
 import os
 import subprocess
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, prior_goes_back, rolled_back
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, near, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 RAPL = "sys/class/powercap/intel-rapl:0"
@@ -173,7 +173,7 @@ class CpuPowerPlugin(Plugin):
                 self._set("pl1_w", value)  # a lowering of PL1: never put back up
             else:
                 value = pl1
-        rolled_back(lambda: self._set(aid, value), undo)
+        rolled_back(lambda: self._set(aid, value), undo, near(lambda: self._watts(aid), pl1 if aid == "pl1_w" else pl2, 0))
 
     def release(self, aid):
         if aid not in self._prior:

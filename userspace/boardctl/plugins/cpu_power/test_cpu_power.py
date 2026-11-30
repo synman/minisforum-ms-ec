@@ -236,6 +236,21 @@ class CpuPowerTests(unittest.TestCase):
             p.write("pl2_w", 60)  # PL1 is pushed 90 -> 60, then PL2's write fails
         self.assertEqual(limit(self.root, "pl1_w"), 60)
 
+    def test_a_key_that_cannot_go_back_keeps_its_pushed_partner(self):
+        def put(path, text):  # PL1's 150 W lands as 120 W, and putting its 90 W back fails
+            if os.path.basename(path) == "constraint_0_power_limit_uw":
+                if text == "90000000":
+                    raise OSError(5, "EIO")
+                text = "120000000" if text == "150000000" else text
+            REAL_PUT(path, text)
+        p = fake(self.root)  # PL1 90, PL2 110
+        p.claim("pl1_w")
+        p.claim("pl2_w")
+        with mock.patch(f"{MODULE}._put", put), self.assertRaises(RuntimeError) as ctx:
+            p.write("pl1_w", 150)
+        self.assertEqual((limit(self.root, "pl1_w"), limit(self.root, "pl2_w")), (120, 150))  # PL2 stays above PL1
+        self.assertIn("partner push stays", " ".join(getattr(ctx.exception, "__notes__", [])))
+
     def test_a_failed_undo_keeps_the_original_error_and_notes_the_undo(self):
         seen = []
 

@@ -702,6 +702,17 @@ class RefusalTests(unittest.TestCase):
             p.write("max_perf_pct", 20)  # the min is pushed 40 -> 20, then the max write fails
         self.assertEqual(pstate(self.root, "min_perf_pct"), 20)
 
+    def test_a_key_left_part_way_keeps_its_pushed_partner(self):
+        put(os.path.join(self.root, PSTATE, "max_perf_pct"), 50)
+        put(os.path.join(self.root, PSTATE, "min_perf_pct"), 20)
+        p = quick(self.root)
+        p.claim("max_perf_pct")
+        p.claim("min_perf_pct")
+        clamp = lambda path, text: REAL_PUT(path, "60" if os.path.basename(path) == "min_perf_pct" and text == "70" else text)
+        with mock.patch(f"{MODULE}._put", clamp), self.assertRaises(Refused):
+            p.write("min_perf_pct", 70)  # the max is pushed 50 -> 70; the min lands part way, at 60, and is left there
+        self.assertEqual((pstate(self.root, "max_perf_pct"), pstate(self.root, "min_perf_pct")), (70, 60))  # never crossed
+
     def test_a_name_or_number_that_reads_back_outside_the_list_or_unreadable_puts_the_prior_back(self):
         gov, epp = (os.path.join(self.root, POLICIES, "policy0", n) for n in ("scaling_governor", "energy_performance_preference"))
         for shown in ("x", ""):  # a name outside the available list, and an unreadable file

@@ -13,7 +13,7 @@ import os
 import re
 import time
 
-from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, prior_goes_back, rolled_back
+from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, near, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 PSTATE = "sys/devices/system/cpu/intel_pstate"
@@ -371,19 +371,20 @@ class CpuFreqPlugin(Plugin):
         """Write aid. When value would cross its partner's current value, first move the partner to value,
         so a pair lowered or raised in either order never faults."""
         partner, is_low = _partner(aid)
-        undo = None
+        undo = before = None
         if partner is not None:
             other = self._get(partner)
             if other is None:
                 raise RuntimeError(f"cannot read {partner}; refusing to write {aid}")
             if (is_low and value > other) or (not is_low and value < other):
                 if partner in self._claimed:
+                    before = self._get(aid)  # read only when a partner is pushed: the key's prior, for the undo check
                     self._set(partner, value)
                     if other < value:  # a raised partner goes back when the key's own write fails; a lowered one never does
                         undo = lambda: self._set(partner, other)
                 else:
                     value = other  # an unclaimed partner is never moved: the written key yields to it
-        rolled_back(lambda: self._set(aid, value), undo)
+        rolled_back(lambda: self._set(aid, value), undo, near(lambda: self._get(aid), before, 1))
 
     def release(self, aid):
         """The shutdown pass releases every claimed key inside TimeoutStopSec=20: at the full READBACK_TRIES x
