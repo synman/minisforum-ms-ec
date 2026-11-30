@@ -99,11 +99,13 @@ SPEC = {  # setting: (min, max, unit)
     "unit_timeout_minutes": (0, 1440, "min"),    # delta3settings.go:127-128, values in ALLOWED
 }
 CAR_CHOICES = (4000, 6000, 8000)
-# allowed values from ecoflow-mcp: screen (dp3settings.go:63 screenTimeoutValues), ac timeout (dp3settings.go:70
-# acTimeoutValues), car (dp3settings.go:70 acTimeoutValues minus the values below 720, delta3settings.go:82
-# d3CarTimeoutValues), unit (delta3settings.go:85 d3UnitTimeoutValues)
-ALLOWED = {"screen_timeout_seconds": (0, 10, 30, 60, 300, 1800), "ac_timeout_minutes": (0, 720, 1440),
-           "car_timeout_minutes": (0, 720, 1440), "unit_timeout_minutes": (0, 720, 1440)}
+# allowed values: the screen list from ecoflow-mcp (dp3settings.go:63 screenTimeoutValues). The three timeout lists are
+# the device's own option lists, from HA ecoflow_cloud custom_components/ecoflow_cloud/devices/const.py (read 2026-11-29
+# 23:00 EST): AC_TIMEOUT_OPTIONS, DC_TIMEOUT_OPTIONS and UNIT_TIMEOUT_OPTIONS, each 0, 30, 60, 120, 240, 360, 720, 1440
+ALLOWED = {"screen_timeout_seconds": (0, 10, 30, 60, 300, 1800),
+           "ac_timeout_minutes": (0, 30, 60, 120, 240, 360, 720, 1440),
+           "car_timeout_minutes": (0, 30, 60, 120, 240, 360, 720, 1440),
+           "unit_timeout_minutes": (0, 30, 60, 120, 240, 360, 720, 1440)}
 RELEASE_WAIT_S = 15  # stop() runs restore passes for this long at most; the core's shutdown allows 20 s after SIGTERM
 MAX_CHARGE, MIN_DISCHARGE, BACKUP = "max_charge_soc", "min_discharge_soc", "backup_reserve_soc"
 PAIR = (MIN_DISCHARGE, BACKUP, MAX_CHARGE)  # the order downs are written in; ups go in reverse

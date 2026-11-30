@@ -535,7 +535,7 @@ class Core:
         self.claims[key] = name
         if held is not None:
             self.holds[key] = held
-        self._journal("claim", key=key, reason="floor proven", source="core")
+        self._journal("claim", key=key, reason="claimed", source="core")
 
     def _plan_group(self, readings):
         """Claim the budget group all four or none, and only from readings that already keep the packet budget."""

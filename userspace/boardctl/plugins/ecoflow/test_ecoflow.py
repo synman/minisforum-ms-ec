@@ -930,9 +930,20 @@ class EcoFlowTests(unittest.TestCase):
         self.refresh_read()
         self.hold("ac_timeout_minutes")
         with self.assertRaises(OwnerActive) as refused:
-            self.plugin.write("ac_timeout_minutes", 30)
+            self.plugin.write("ac_timeout_minutes", 45)
         self.assertIn("not an allowed value", str(refused.exception))
         self.assertEqual(self.fake.set_calls, [])
+
+    def test_timeout_30_is_sent_as_written(self):
+        """The device's option lists include 30 for the AC, car and unit timeouts: each 30 is sent as written."""
+        self.refresh_read()
+        self.hold("ac_timeout_minutes", "car_timeout_minutes", "unit_timeout_minutes")
+        for setting, state_key in (("ac_timeout_minutes", "mppt.acStandbyMins"),
+                                   ("car_timeout_minutes", "mppt.carStandbyMin"),
+                                   ("unit_timeout_minutes", "pd.standbyMin")):
+            self.plugin.write(setting, 30)
+            self.assertEqual(self.sets(setting)[-1]["value"], 30, setting)
+            self.assertEqual(self.fake.quotas[state_key], 30, setting)
 
     def test_zero_and_one_switches_send_their_value_with_the_go_payload(self):
         """ac_output and the switches at delta3settings.go:98-104 take 0 or 1 as written; each send is the Go payload."""

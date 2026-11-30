@@ -198,8 +198,30 @@ class Rig:
         return [r for r in rows if event is None or r["event"] == event]
 
 
-def _invariant_problems(core):
-    """I1-I4 and I7 as they can be read from core state and the fake plugins."""
+def _value_problem(core, key, plug):
+    """I8, read after a tick: a claimed key holds its request clamped to its range. Budget-group keys and pair low sides
+    are left out, since the budget split and the pair rule set their values, not the request. A key whose input is
+    missing is left out too: it is in a safe fallback (max or released), not at its request."""
+    name, aid = key.split("/", 1)
+    act = core.acts[name][aid]
+    if key in core_mod.GROUP or act.below or any(core.readings.get(r) is None for r in core.cfg["inputs"].get(key, [])):
+        return []
+    if key in core.overrides:
+        request = core.overrides[key][0]
+    elif key in core.cfg["targets"]:
+        request = core.cfg["targets"][key]
+    elif key in core.holds:
+        request = core.holds[key]
+    else:
+        request = core.floors.get(key)
+    if request is None:
+        return [f"I8 claimed {key} has no request"]
+    want = min(max(request, act.min), act.max)
+    return [] if plug.hw[aid] == want else [f"I8 {key} holds {plug.hw[aid]}, want {want}"]
+
+
+def _invariant_problems(core, ticked=False):
+    """I1-I4, I7 and, after a tick only, I8 as they can be read from core state and the fake plugins."""
     out = []
     for name, plug in core.plugins.items():
         out += [f"{name}: {v}" for v in plug.violations]
@@ -219,6 +241,8 @@ def _invariant_problems(core):
             out.append(f"I7 claim without a floor or a request {key}")
         if core.tripped and plug.hw[aid] != plug.acts[aid].max:
             out.append(f"I4 tripped but not at max {key}")
+        if ticked and not core.tripped:
+            out += _value_problem(core, key, plug)
     return out
 
 
@@ -915,7 +939,7 @@ class BoardctlTests(unittest.TestCase):
                         problems.append(f"step {step} I8 {name} not read exactly once")
             if bad_cfg is not None and core.cfg is not bad_cfg:
                 problems.append(f"step {step} I5 invalid config changed behaviour")
-            problems += [f"step {step} {p}" for p in _invariant_problems(core)]
+            problems += [f"step {step} {p}" for p in _invariant_problems(core, ticked)]
             pos = _journal_delta(journal, pos, counts)
             writes = sum(p.attempts.get("write", 0) for p in core.plugins.values())
             releases = sum(p.attempts.get("release", 0) for p in core.plugins.values())
