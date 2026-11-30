@@ -713,7 +713,7 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.set_log(), [(BACKUP, 55), (MAX, 55)])
         for key in sorted([MAX, BACKUP, MIN_D]):  # the core releases in sorted key order
             self.plugin.release(key)
-        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX), self.fake.value(MIN_D)), (55, 100, 15))
+        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX), self.fake.value(MIN_D)), (60, 100, 15))
         self.assertEqual(self.plugin._claimed, set())
 
     # ----- failures: an unreachable or offline device is an owner's absence --
@@ -1072,8 +1072,8 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.plugin.retry_releases(), 1)
         self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (55, 55))
         self.assertEqual(self.sets(MAX)[-1]["value"], 55)  # MAX was never raised
-        self.assertEqual(self.load_saved(), {MAX: 100})
-        self.assertNotIn(BACKUP, self.plugin._due)
+        self.assertEqual(self.load_saved(), {MAX: 100, BACKUP: 60})  # bounded by the claimed MAX: BACKUP stays DUE
+        self.assertIn(BACKUP, self.plugin._due)
 
     def test_a_claim_again_drops_the_due_release_so_the_retry_cannot_overwrite_it(self):
         self.refresh_read()
@@ -1142,7 +1142,7 @@ class EcoFlowTests(unittest.TestCase):
         hold.set()
         self.settle(plugin)  # BACKUP's send lands and its done marker runs before stop() could re-plan it
         self.stop_threads(plugin)
-        self.assertEqual(self.fake.value(BACKUP), 50)
+        self.assertEqual(self.fake.value(BACKUP), 60)  # MAX at 70 now bounds the restore at the prior 60
         self.assertEqual(self.fake.value(MAX), 70)
         self.assertEqual(self.load_saved(), {MAX: 100})
         self.assertNotIn(BACKUP, plugin._claimed)
@@ -1466,7 +1466,7 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.plugin.retry_releases(), 1)
         self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (55, 55))
         self.assertEqual(self.sets(MAX)[-1]["value"], 55)  # MAX was never raised above its 55
-        self.assertEqual(self.load_saved(), {MAX: 100})
+        self.assertEqual(self.load_saved(), {MAX: 100, BACKUP: 60})  # bounded: BACKUP stays DUE until MAX is released
 
     def test_conflicting_partner_free_max_never_moves(self):
         self.fake.put(BACKUP, 60)
@@ -1477,7 +1477,52 @@ class EcoFlowTests(unittest.TestCase):
         self.plugin.refresh()
         self.plugin.release(BACKUP)
         self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (55, 55))
-        self.assertFalse(self.sets(MAX))
+        self.assertFalse(self.sets(MAX))  # the FREE max never moves; BACKUP finishes at the bound, which is the ruling
+        self.assertEqual(self.load_saved(), {})
+        self.assertNotIn(BACKUP, self.plugin._due)
+
+    def test_a_restore_bounded_by_a_free_partner_is_reported_restored_by_release(self):
+        """The ruling: BACKUP's prior 60 is bounded by the FREE MAX at 55, so release() finishes BACKUP at the bound and
+        returns no unrestored key, which is what the core journals as restored. The same release bounded by a CLAIMED MAX
+        returns BACKUP as still unrestored."""
+        self.fake.put(BACKUP, 60)
+        self.fake.put(MAX, 55)
+        self.refresh_read()
+        self.plugin.claim(BACKUP)
+        self.fake.put(BACKUP, 50)
+        self.plugin.refresh()
+        self.assertEqual(self.plugin.release(BACKUP), [])
+        self.assertEqual(self.fake.value(BACKUP), 55)
+        self.assertEqual(self.load_saved(), {})
+
+        self.fake.put(BACKUP, 60)
+        self.fake.put(MAX, 55)
+        self.plugin.refresh()
+        self.plugin.claim(BACKUP)
+        self.plugin.claim(MAX)
+        self.fake.put(BACKUP, 50)
+        self.plugin.refresh()
+        self.assertEqual(self.plugin.release(BACKUP), [BACKUP])  # bounded by the CLAIMED MAX: still DUE
+        self.assertIn(BACKUP, self.plugin._due)
+
+    def test_a_restore_finished_at_the_bound_on_a_retry_pass_is_counted(self):
+        """BACKUP (prior 60) is released while the cloud is down, and its bound is the FREE MAX at 55. The retry pass finishes
+        it at the bound: the restore is counted in restored_at_bound, which status reads from the plugin's readings."""
+        self.fake.put(BACKUP, 60)
+        self.fake.put(MAX, 55)
+        self.refresh_read()
+        self.plugin.claim(BACKUP)
+        self.fake.put(BACKUP, 50)
+        self.plugin.refresh()
+        self.fake.mute = True
+        self.assertEqual(self.plugin.release(BACKUP), [BACKUP])
+        self.assertEqual(self.plugin.read()["restored_at_bound"], 0)
+        self.fake.mute = False
+        self.clock.advance(400)
+        self.plugin.refresh()
+        self.assertEqual(self.plugin.retry_releases(), 1)
+        self.assertEqual(self.fake.value(BACKUP), 55)
+        self.assertEqual(self.plugin.read()["restored_at_bound"], 1)
         self.assertEqual(self.load_saved(), {})
 
     def test_conflicting_partner_with_max_due_restores_both_in_an_order_that_keeps_the_pair_rule(self):
@@ -1658,6 +1703,150 @@ class EcoFlowTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             plugin.write(MAX, 95)  # the unclaimed BACKUP would have to move
         self.assertEqual(self.fake.set_calls, [])
+
+    def test_core_unmanaging_three_claimed_pair_keys_in_one_config_change_lands_every_prior(self):
+        """Three pair keys are claimed, MAX is lowered by a target and BACKUP yields below it, then one config change manages
+        nothing. Every key returns to its prior: BACKUP is bounded while MAX is still claimed, and is restored with MAX."""
+        core_dir = os.path.join(self.root, "unmanage")
+        os.makedirs(core_dir)
+        keys = [PREFIX + MIN_D, PREFIX + BACKUP, PREFIX + MAX]
+        self.fake.put(MIN_D, 15)
+        self.fake.put(BACKUP, 60)
+        self.fake.put(MAX, 100)
+        config = write_config(core_dir, keys, {PREFIX + MAX: 55})
+        core = Core(config)
+        core.clock = self.clock
+        core.plugins["ecoflow"] = self.plugin
+        core.plugin_enable("ecoflow", True, "test")
+        for _ in range(6):
+            self.tick(core)
+        self.assertEqual(self.fake.value(MAX), 55)
+        with open(config) as f:  # one config change: nothing is managed any more
+            doc = json.load(f)
+        doc["manage"] = []
+        with open(config, "w") as f:
+            json.dump(doc, f)
+        for _ in range(6):
+            self.tick(core)
+        self.assertEqual((self.fake.value(MIN_D), self.fake.value(BACKUP), self.fake.value(MAX)), (15, 60, 100))
+        self.assertEqual(self.load_saved(), {})
+
+    def test_stop_with_a_stale_view_and_one_set_in_flight_returns_by_its_deadline(self):
+        """stop() reads nothing. The view is stale and one set is blocked in the device, so the restore waits on the queue
+        until the deadline. A read would wait behind that set (one lock in the app API), and a slow read is never called."""
+        self.fake.put("xboost", 1)
+        plugin, gate = self.gated_plugin()
+        plugin.claim("xboost")
+        plugin.write("xboost", 0)  # blocked in flight
+        self.assertTrue(self.fake.set_entered.wait(10))
+        plugin.release("xboost")  # its restore to 1 is queued behind the blocked set
+        self.clock.advance(400)  # the view is stale
+        calls = []
+        real_read = plugin.cloud.read_quotas
+
+        def slow_read(sn, timeout):
+            calls.append(timeout)
+            time.sleep(3.0)
+            return real_read(sn, timeout)
+
+        with mock.patch.object(plugin.cloud, "read_quotas", slow_read), \
+                mock.patch.object(eco, "RELEASE_WAIT_S", 0.5):
+            started = time.monotonic()
+            reported = plugin.stop()
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(calls, [])
+        self.assertEqual(reported, ["xboost"])
+        gate.set()
+
+    def test_a_saved_entry_no_claim_holds_is_due_after_a_restart_and_the_restore_pass_restores_it(self):
+        self.refresh_read()
+        self.plugin.claim(MAX)
+        self.plugin.write(MAX, 90)  # saved prior 100
+        restarted = self.make(self.root)  # the same saved file, and no claim
+        restarted.refresh()
+        self.assertEqual(restarted.retry_releases(), 1)
+        self.assertEqual(self.fake.value(MAX), 100)
+        self.assertEqual(self.load_saved(), {})
+
+    def test_forgetting_an_aid_drops_the_failures_its_writes_left(self):
+        self.refresh_read()
+        self.plugin.claim(MAX)
+        self.fake.mute = True
+        self.plugin.write(MAX, 90)  # its set fails and is recorded against MAX
+        self.fake.mute = False
+        self.plugin._store({MAX: 5})  # the saved prior is now outside the range: the release forgets the entry
+        self.plugin.release(MAX)
+        self.clock.advance(400)
+        self.plugin.refresh()
+        self.plugin.claim(MAX)
+        self.plugin.write(MAX, 80)  # the forgotten failure is not reported: this write is sent alone
+        self.assertEqual(self.fake.value(MAX), 80)
+
+    def test_a_voided_send_that_lands_updates_the_view_the_device_holds(self):
+        plugin, gate = self.gated_plugin()
+        plugin.claim(MAX)
+        plugin.write(MAX, 90)  # in flight, held by the gate
+        self.assertTrue(self.fake.set_entered.wait(10))
+        plugin.release(MAX)  # its restore queues behind the held set
+        plugin.claim(MAX)  # voids the in-flight write and the restore
+        gate.set()
+        self.settle(plugin)
+        self.assertEqual(self.fake.value(MAX), 90)
+        self.assertEqual(plugin.read()[MAX], 90)  # the view agrees with the device
+
+    def test_a_replaced_send_voids_the_rest_of_its_plan_and_the_pair_rule_holds_after_every_set(self):
+        """BACKUP (prior 60) and MAX (prior 100) are released while the app has moved MAX to 50. BACKUP's plan queues MAX at
+        60 and BACKUP at 60, and MAX's own plan replaces MAX's 60 with 100. The replaced plan is void, so BACKUP is never
+        sent 60 over MAX at 50. Every applied set is replayed against the pair rule."""
+        self.fake.put(BACKUP, 60)
+        self.fake.put(MAX, 100)
+        self.refresh_read()
+        self.plugin.claim(BACKUP)
+        self.plugin.claim(MAX)
+        self.fake.put(BACKUP, 40)
+        self.fake.put(MAX, 50)
+        self.plugin.refresh()
+        state = {MIN_D: self.fake.value(MIN_D), BACKUP: 40, MAX: 50}
+        start = len(self.fake.set_calls)
+        self.plugin.release(BACKUP)  # bounded by the claimed MAX at 50: BACKUP yields to 50 and stays DUE
+        self.plugin.release(MAX)
+        for call in self.fake.set_calls[start:]:  # the pair rule after every applied set, first
+            state[call["setting"]] = call["value"]
+            self.assertTrue(state[MIN_D] + 5 <= state[BACKUP] <= state[MAX], state)
+        self.assertEqual(self.set_log()[start:], [(BACKUP, 50), (MAX, 100), (BACKUP, 60)])
+        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (60, 100))
+        self.assertEqual(self.load_saved(), {})
+
+    def test_a_failed_send_voids_the_rest_of_its_plan(self):
+        """BACKUP (prior 60) and MAX (prior 60) are claimed; the app moves them to 40 and 50. BACKUP's release sets it to 50,
+        under MAX. MAX's release plans MAX to 60 then BACKUP to 60, and the first of them fails: the rest of that plan is
+        void, so BACKUP is never sent 60 over MAX at 50."""
+        self.fake.put(BACKUP, 60)
+        self.fake.put(MAX, 60)
+        self.refresh_read()
+        self.plugin.claim(BACKUP)
+        self.plugin.claim(MAX)
+        self.fake.put(BACKUP, 40)
+        self.fake.put(MAX, 50)
+        self.plugin.refresh()
+        self.plugin.release(BACKUP)
+        start = len(self.fake.set_calls)
+        real = self.plugin.cloud.set_setting
+        calls = []
+
+        def fail_first(sn, setting, value, timeout):
+            calls.append(setting)
+            if len(calls) == 1:
+                raise AppApiError("one send fails")  # MAX at 60: not applied
+            return real(sn, setting, value, timeout)
+
+        with mock.patch.object(self.plugin.cloud, "set_setting", fail_first):
+            self.plugin.release(MAX)
+        self.assertEqual(self.set_log()[start:], [])
+        self.assertEqual((self.fake.value(BACKUP), self.fake.value(MAX)), (50, 50))
+        self.assertIn(BACKUP, self.plugin._due)
+        self.assertIn(MAX, self.plugin._due)
 
     def test_release_retry_backs_off_5_seconds_doubling_to_300(self):
         delay, seen = eco.RELEASE_RETRY_START_S, []

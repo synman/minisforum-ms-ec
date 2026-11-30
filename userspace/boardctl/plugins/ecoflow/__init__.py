@@ -11,29 +11,48 @@ Actuators: max_charge_soc, min_discharge_soc and backup_reserve_soc, which keep 
 car_input_current_ma. The AC output switch is floored on: ac_output never sends 0, because its AC sockets power the
 MS-02 Ultra.
 
-STATE MODEL. Every send follows from this model and nothing else. Per aid:
+STATE MODEL (amended on e6f7639). Every send follows from this model and nothing else. Per aid:
 - FREE: no saved entry, not claimed.
 - CLAIMED: claimed; a saved entry holds the first prior.
 - DUE: released, not yet restored; the saved entry still holds the prior.
 Events:
 - claim(aid): FREE or DUE becomes CLAIMED. The first prior is kept (an existing entry is never overwritten). Claiming a
   DUE aid cancels its restore.
-- write(aid, v): CLAIMED only. Plans with _plan (a claimed partner may move, an unclaimed one never) and queues the
-  sends. Returns at once.
-- release(aid): CLAIMED becomes DUE and the call returns at once with the keys not yet restored. A prior outside its
-  range: the entry is removed, nothing is sent, the aid is FREE, and the key is returned as unrestored.
-- The restore pass (_restore): the only place a restore is planned. It runs right after each release() and again from
-  the retry thread with backoff, 5 s doubling to 300 s, while any aid is DUE. For each DUE aid in sorted order, it plans
-  from the saved prior and the current view. Partner rule: a restore may move a partner only when that partner is DUE
-  too; a CLAIMED or FREE partner never moves, and the restoring key yields to it as _plan does for an unclaimed partner.
-  It queues the sends with a done marker for the aid.
-- Send step: takes one queued send. A send whose aid was claimed since it was queued is void and sends nothing. A newer
-  queued send for the same key replaces an older one unsent. Success updates the cached view. A failure records nothing
-  but the aid staying DUE, or for a write, a failure the next write of that key reports as OwnerActive while sending its
-  own new value, never the old one.
-- Done: when every send of a restore landed and the aid is still DUE with no newer send queued for its own key, the entry
-  is removed and the aid is FREE. Otherwise it stays DUE for the next pass.
-- stop(): runs the pass until no aid is DUE or one RELEASE_WAIT_S deadline passes, then returns the aids still DUE.
+- write(aid, v): CLAIMED only. Plans with _plan (a claimed partner may move down, an unclaimed one never) and queues the
+  plan's sends. Returns at once.
+- release(aid): CLAIMED becomes DUE. Returns at once with [aid] while its own key is still unrestored. A prior outside
+  its range: the entry is removed, nothing is sent, the aid is FREE, and it is returned.
+- The restore pass (_restore): the only place a restore is planned. For each DUE aid in sorted order it plans from the
+  saved prior and the current view, as one plan. Partner rule: a restore may move a partner only when that partner is
+  DUE; a CLAIMED or FREE partner never moves, and the restoring key yields to it as _plan does. Unthreaded, the pass
+  repeats while it still changes the DUE set. Threaded, the retry thread runs it again with backoff (5 s doubling to 300
+  s) while any aid is DUE.
+- Done: an aid becomes FREE only when no send for it is pending and its own key reads its saved prior, or the pair rule
+  bounds that prior by a FREE partner and its own key reads that bound (next bullet). A restore bounded by a CLAIMED
+  partner reads the bound, so it stays DUE, and is restored when that partner is released and becomes DUE too.
+- Ruling, made alone: a restore bounded by a FREE partner finishes at the bound. Nobody will release a FREE partner, so
+  waiting would retry forever and keep the entry; the FREE partner's value is the operator's own setting and it wins. The
+  aid becomes FREE and its entry goes, and release() reports it restored (an empty list), so the core journals it. A
+  restore that finishes on a retry thread pass has no return path to the core, which is an open item.
+- Plans are chains. A plan is computed on top of the pending sends of its keys, so it is valid only while they hold. When
+  a pending send is replaced by a newer plan's send for its key, or fails, every pair-key send queued after that send and
+  not yet run is void, since each was planned on its value (a send of a key outside the pair stands): the planner cuts and plans again, and a failure cuts at once. A
+  void send is never sent. The aid stays DUE, or the write is reported at its key's next
+  write, and the next pass plans it again from the current view. Why: a later send was planned on the replaced or failed
+  value, so sending it could break the pair rule (BACKUP at 78 over a MAX that never moved to 78).
+- Send step: a send whose aid was claimed since it was queued is void, as is a send of a write whose aid is no longer
+  CLAIMED, a pair move whose moved key is no longer CLAIMED (for a write's move) or DUE (for a restore's move), and every
+  send cut by a replacement or a failure. A void send sends nothing. A send that lands updates the cached
+  view even when it is void, because the device holds that value now.
+- Failures: a write's failure is recorded against its key and reported by that key's next write; a restore's failure
+  records nothing. _forget drops the failures recorded for the aid it forgets.
+- Restart: an entry in the saved file that no claim holds is DUE. The restore pass restores it once the threads start
+  (or on the first pass of an unthreaded plugin). Ruling, made alone: a restart restores what the previous run left,
+  rather than holding it until someone claims it.
+- The core re-asserts every claimed key's last target through write() (core _drive_all, each refresh_s), so a write lost
+  to a cut send comes back on the core's next re-assert. This plugin does not replan writes itself.
+- stop() reads nothing. It plans from the view it has and waits on the queue, up to RELEASE_WAIT_S. The retry thread does
+  the reads: a read shares the AppApi lock with the sets, so a read inside stop() could wait behind a set's reply.
 
 State discipline: every read-modify-write of the saved file, the claims, the DUE set and the queues happens under the
 plugin's one lock. The send loop and the retry loop survive any exception: catch, keep the aid DUE, and continue. A loop
@@ -152,6 +171,33 @@ def _within(aid, value):
     return lo <= value <= hi
 
 
+def _limiter(aid, prior, dev):
+    """The partner whose reading bounds aid's prior under the pair rule, or None when the prior is reachable."""
+    mn, bk, mx = (_num(dev.get(k)) for k in PAIR)
+    if None in (mn, bk, mx):
+        return None
+    if aid == BACKUP:
+        if prior > mx:
+            return MAX_CHARGE
+        if prior < mn + 5:
+            return MIN_DISCHARGE
+    elif aid == MAX_CHARGE and prior < bk:
+        return BACKUP
+    elif aid == MIN_DISCHARGE and prior > bk - 5:
+        return BACKUP
+    return None
+
+
+def _bound(aid, prior, dev):
+    """The value the pair rule leaves aid at for its prior, given the readings in dev."""
+    mn, bk, mx = (_num(dev.get(k)) for k in PAIR)
+    if aid == BACKUP:
+        return min(max(prior, mn + 5), mx)
+    if aid == MAX_CHARGE:
+        return max(prior, bk)
+    return min(prior, bk - 5)
+
+
 def _is_write(origin):
     """True for a send a write queued: a write of its own key, or a pair move a write queued for its aid."""
     return origin[0] == "write" or (origin[0] == "pair" and origin[2] == "write")
@@ -159,12 +205,13 @@ def _is_write(origin):
 
 class _Send:
     """One queued set. aid and gen name the claim generation it was queued under: a claim since voids it. origin is
-    ("write", key), ("restore", aid) or ("pair", aid, "write" | "restore"); landed is set once the device confirmed it."""
+    ("write", key), ("restore", aid) or ("pair", aid, "write" | "restore"). seq orders it among the queued sends; a set
+    voided by a cut (see _cut_pending) is never sent. landed is set once the device confirmed the set."""
 
-    __slots__ = ("aid", "gen", "key", "target", "origin", "landed")
+    __slots__ = ("aid", "gen", "key", "target", "origin", "seq", "landed")
 
-    def __init__(self, aid, gen, key, target, origin):
-        self.aid, self.gen, self.key, self.target, self.origin = aid, gen, key, target, origin
+    def __init__(self, aid, gen, key, target, origin, seq):
+        self.aid, self.gen, self.key, self.target, self.origin, self.seq = aid, gen, key, target, origin, seq
         self.landed = False
 
 
@@ -188,18 +235,25 @@ class EcoFlowPlugin(Plugin):
         self._claimed = set()  # the aids this plugin holds: only these partners may be moved by a write
         self._due = set()      # the aids released and not yet restored
         self._gen = {}         # aid -> claim generation: a claim since a send was queued voids it
-        self._sends = queue.Queue()  # ("set", token) or ("done", aid, tokens), in order
+        self._sends = queue.Queue()  # ("set", token) or ("done", aid), in order
         self._pending = 0      # queued items not yet run
         self._latest = {}      # key -> its newest queued send, until it is run
         self._intent = {}      # key -> the target queued or sent but not yet confirmed
-        self._failed = {}      # key -> (target, text) of a write's set that did not land
-        self._sending = None   # the send last handed to the cloud: the fuzz reads its origin as the device applies it
+        self._failed = {}      # key -> (target, text, aid) of a write's set that did not land
+        self._booted = False   # the saved file has been read: an entry no claim holds is DUE (a restart)
+        self._seq = 0          # the count of queued sends
+        self._inflight = None  # the token the cloud is applying now: a cut never drops its intent
+        self._restored_at_bound = 0  # restores finished at a FREE partner's bound since start (a status reading)
 
     def actuators(self):
         return [Actuator(aid, unit, lo, hi, "handback", untargeted="hold", below=BELOW.get(aid, ""))
                 for aid, (lo, hi, unit) in SPEC.items()]
 
     def _ensure_threads(self):
+        self._boot()
+        with self._lock:
+            if self._due:
+                self._ensure_retry()  # a restart's DUE entries are restored once the threads start
         if not self._threaded or self._stop.is_set():
             return
         with self._lock:
@@ -215,6 +269,13 @@ class EcoFlowPlugin(Plugin):
         if self._threaded and (self._retry is None or not self._retry.is_alive()):
             self._retry = threading.Thread(target=self._retry_loop, name="ecoflow-restore", daemon=True)
             self._retry.start()
+
+    def _boot(self):
+        """Once per plugin: an entry in the saved file that no claim holds is DUE, so a restart restores it."""
+        with self._lock:
+            if not self._booted:
+                self._booted = True
+                self._due |= set(self._load()) - self._claimed
 
     def _loop(self):
         while True:
@@ -241,17 +302,15 @@ class EcoFlowPlugin(Plugin):
                 self._stop.wait(0.05)
 
     def stop(self):
-        """Runs restore passes until no aid is DUE or RELEASE_WAIT_S passes, then ends the threads. Returns the aids still
-        DUE, so this plugin never takes more than that from the core's 20 s shutdown."""
+        """Runs restore passes until no aid is DUE or RELEASE_WAIT_S passes, then ends the threads. It reads nothing: a
+        read shares the AppApi lock with the sets, so the retry thread does the reads. Returns the aids still DUE, so this
+        plugin never takes more than RELEASE_WAIT_S from the core's 20 s shutdown."""
         end = time.monotonic() + RELEASE_WAIT_S
         while time.monotonic() < end:
             with self._lock:
                 if not self._due:
                     break
-            if end - time.monotonic() >= READ_TIMEOUT_S:  # a refresh that could outlast the deadline is never started
-                self.retry_releases()
-            else:
-                self._restore()  # too little time for a read: plan from the view it has
+            self._restore()  # plans from the view it has; no read
             while time.monotonic() < end:
                 with self._lock:
                     if self._pending == 0:
@@ -292,7 +351,7 @@ class EcoFlowPlugin(Plugin):
     def read(self):
         self._ensure_threads()  # started by the first read, so a plugin that is off never polls the server
         dev, age = self._cached()
-        out = {"online": 0, "age_s": None if age is None else round(age, 1)}
+        out = {"online": 0, "age_s": None if age is None else round(age, 1), "restored_at_bound": self._restored_at_bound}
         if dev is None:
             out.update({aid: None for aid in SPEC})
             return out
@@ -315,6 +374,7 @@ class EcoFlowPlugin(Plugin):
         return self._saved.get(aid)
 
     def claim(self, aid):
+        self._boot()
         if not self.cloud.has_login():
             raise OwnerActive("no EcoFlow app login in the board-center vault")
         dev = self._fresh_cache()
@@ -340,6 +400,7 @@ class EcoFlowPlugin(Plugin):
         self._saved = saved
         self._claimed.discard(aid)
         self._due.discard(aid)
+        self._failed = {k: v for k, v in self._failed.items() if v[2] != aid}
 
     def write(self, aid, value):
         """Plan the writes and queue them for the send thread; returns at once."""
@@ -349,12 +410,16 @@ class EcoFlowPlugin(Plugin):
                 raise OwnerActive(f"{aid} is not claimed by boardctl; the write is refused")
             plan = self._plan(aid, _coerce(aid, value), self._claimed, False, dev)
             failed = [(k, self._failed.pop(k)) for k, _ in plan if k in self._failed]
-            for key, target in plan:
-                if self._view(dev, key) != target:
-                    self._enqueue(aid, key, target, ("write", key) if key == aid else ("pair", aid, "write"))
+            cut = self._replaced(dev, plan)
+            if cut is not None:
+                self._cut_from(cut + 1)  # the sends planned on the replaced value are void; the plan is made again
+                plan = self._plan(aid, _coerce(aid, value), self._claimed, False, dev)
+            todo = [(key, target) for key, target in plan if self._view(dev, key) != target]
+            for key, target in todo:
+                self._enqueue(aid, key, target, ("write", key) if key == aid else ("pair", aid, "write"))
         self._kick()
         if failed:
-            key, (target, text) = failed[0]
+            key, (target, text, _) = failed[0]
             raise OwnerActive(f"ecoflow set {key} = {target} failed ({text}); the newer value of {key} is queued")
 
     def release(self, aid):
@@ -376,6 +441,7 @@ class EcoFlowPlugin(Plugin):
     def retry_releases(self):
         """One restore pass, refreshing the device first when its view is stale (one read, as the refresh thread makes).
         Returns how many DUE aids it planned. The retry thread calls this, and so does stop() and a test."""
+        self._boot()
         with self._lock:
             if not self._due:
                 return 0
@@ -385,40 +451,59 @@ class EcoFlowPlugin(Plugin):
         return self._restore()
 
     def _restore(self):
-        """The restore pass, the only place a restore is planned: for each DUE aid in sorted order, plans from its saved
-        prior and the current view, and queues the sends with a done marker. Returns how many aids it planned."""
-        try:
-            dev = self._fresh_cache()
-        except OwnerActive:
-            return 0  # no current view: the DUE aids wait for the next pass
+        """The restore pass, the only place a restore is planned. For each DUE aid in sorted order it plans from the saved
+        prior and the current view, as one plan, and queues it with a done marker. Unthreaded, the pass repeats while it
+        still changes the DUE set, so a plan voided by a later one is planned again in the same call. Threaded, the retry
+        thread runs the next pass. Returns how many aids it planned."""
+        self._boot()
         planned = 0
-        with self._lock:
-            saved = self._load()
-            for aid in sorted(self._due):
-                if not _within(aid, saved.get(aid)):
-                    self._forget(aid)  # a prior out of range: the entry goes, nothing is sent
-                    continue
-                try:
-                    plan = self._plan(aid, _coerce(aid, saved[aid]), self._due, True, dev)
-                except (RuntimeError, OwnerActive):
-                    continue  # no reading to plan from yet: the next pass plans it
-                tokens = []  # the sends this pass waits for: its own, or a pending send that already sets the key
-                for k, v in plan:
-                    if self._view(dev, k) != v:
-                        tokens.append(self._enqueue(aid, k, v, ("restore", aid) if k == aid else ("pair", aid, "restore")))
-                    elif k in self._latest:
-                        tokens.append(self._latest[k])
-                self._put(("done", aid, tokens))
-                planned += 1
-        self._kick()
-        return planned
+        while True:
+            try:
+                dev = self._fresh_cache()
+            except OwnerActive:
+                return planned  # no current view: the DUE aids wait for the next pass
+            with self._lock:
+                before = set(self._due)
+                saved = self._load()
+                for aid in sorted(self._due):
+                    if not _within(aid, saved.get(aid)):
+                        self._forget(aid)  # a prior out of range: the entry goes, nothing is sent
+                        continue
+                    try:
+                        plan = self._plan(aid, _coerce(aid, saved[aid]), self._due, True, dev)
+                    except (RuntimeError, OwnerActive):
+                        continue  # no reading to plan from yet: the next pass plans it
+                    cut = self._replaced(dev, plan)
+                    if cut is not None:
+                        self._cut_from(cut + 1)
+                        plan = self._plan(aid, _coerce(aid, saved[aid]), self._due, True, dev)
+                    todo = [(k, v) for k, v in plan if self._view(dev, k) != v]
+                    for k, v in todo:
+                        self._enqueue(aid, k, v, ("restore", aid) if k == aid else ("pair", aid, "restore"))
+                    self._put(("done", aid))
+                    planned += 1
+            self._kick()
+            with self._lock:
+                if self._threaded or not self._due or self._due == before:
+                    return planned
 
-    def _done(self, aid, tokens):
-        """A restore's done marker: when every send landed and no newer send is queued for the aid's own key, the entry
-        and the claim go and the aid is FREE. Otherwise it stays DUE for the next pass."""
+    def _done(self, aid):
+        """A restore's done marker: the aid is FREE when no send for it is pending and its own key reads its saved prior,
+        or when a FREE partner bounds the prior and the own key reads that bound (the ruling in the docstring)."""
         with self._lock:
-            if aid in self._due and all(t.landed for t in tokens) and aid not in self._latest:
+            if aid not in self._due or aid in self._latest:
+                return
+            dev = self._dev or {}
+            reads, prior = _num(dev.get(aid)), self._load().get(aid)
+            limiter = _limiter(aid, prior, dev) if aid in PAIR and prior is not None else None
+            at_bound = limiter is not None and self._state(limiter) == "FREE" and reads == _bound(aid, prior, dev)
+            if reads == prior or at_bound:
+                if reads != prior:
+                    self._restored_at_bound += 1  # finished at a FREE partner's bound: counted, whichever pass finished it
                 self._forget(aid)
+
+    def _state(self, key):
+        return "CLAIMED" if key in self._claimed else "DUE" if key in self._due else "FREE"
 
     def _view(self, dev, key):
         """The value a key will hold: its newest queued or sent target, else the last confirmed reading."""
@@ -428,12 +513,27 @@ class EcoFlowPlugin(Plugin):
         return _num(dev.get(key))
 
     def _enqueue(self, aid, key, target, origin):
-        token = _Send(aid, self._gen.get(aid, 0), key, target, origin)
         with self._lock:
+            self._seq += 1
+            token = _Send(aid, self._gen.get(aid, 0), key, target, origin, self._seq)
             self._latest[key] = token
             self._intent[key] = target
             self._put(("set", token))
         return token
+
+    def _cut_from(self, seq):
+        """Voids every pending send of a pair key queued at or after seq, and drops its intent: each was planned on a pair
+        value that has just changed. A send of a key outside the pair was not planned on it and stands, as does a send in
+        flight. Called with the lock held."""
+        for key in list(self._latest):
+            if key in PAIR and self._latest[key].seq >= seq and self._latest[key] is not self._inflight:
+                del self._latest[key]
+                self._intent.pop(key, None)
+
+    def _replaced(self, dev, plan):
+        """The oldest pending send that a plan would replace with a new value, or None."""
+        seqs = [self._latest[k].seq for k, t in plan if k in self._latest and self._view(dev, k) != t]
+        return min(seqs) if seqs else None
 
     def _put(self, item):
         with self._lock:
@@ -469,37 +569,42 @@ class EcoFlowPlugin(Plugin):
 
     def _run(self, item):
         if item[0] == "done":
-            self._done(item[1], item[2])
+            self._done(item[1])
             return
         token = item[1]
         with self._lock:
             if self._latest.get(token.key) is not token:
-                return  # a later write of this key replaced it before it was sent
+                return  # a later send of this key replaced it before it was sent
             voided = self._gen.get(token.aid, 0) != token.gen  # a claim since it was queued voids it
-            if voided or (_is_write(token.origin) and token.aid not in self._claimed):  # a write needs a claim now
+            moved = token.origin[0] != "pair" or token.key in (self._claimed if token.origin[2] == "write" else self._due)
+            if voided or not moved or (_is_write(token.origin) and token.aid not in self._claimed):
                 del self._latest[token.key]
                 self._intent.pop(token.key, None)
+                self._cut_from(token.seq + 1)  # a void send was a premise of every send queued after it
                 return
-        self._sending = token
+        self._inflight = token
         try:
             result = self.cloud.set_setting(SN, token.key, token.target, WRITE_TIMEOUT_S)
             if result.get("confirmed") is not True:
                 raise AppApiError("the device did not confirm the value")
         except Exception as exc:
             with self._lock:
+                self._inflight = None
+                self._cut_from(token.seq + 1)  # a failed send voids every send planned on top of it
                 if self._latest.get(token.key) is token:
                     del self._latest[token.key]
                     self._intent.pop(token.key, None)
                     if token.origin[0] == "write" and self._gen.get(token.aid, 0) == token.gen:
-                        self._failed[token.key] = (token.target, str(exc))
+                        self._failed[token.key] = (token.target, str(exc), token.aid)
             return
         with self._lock:
+            self._inflight = None
             token.landed = True
             if self._latest.get(token.key) is token:
                 del self._latest[token.key]
                 self._intent.pop(token.key, None)
                 self._failed.pop(token.key, None)  # a confirmed send supersedes an earlier failure of its key
-            if self._dev is not None and self._gen.get(token.aid, 0) == token.gen:
+            if self._dev is not None:  # the device holds the value now, whether or not the send was void
                 self._dev[token.key] = token.target
 
     def _plan(self, aid, value, movers, releasing, dev):
