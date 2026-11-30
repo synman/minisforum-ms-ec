@@ -63,6 +63,7 @@ class Core:
         self.group_prior = {}    # budget key -> the reading taken at claim: the prior its release returns to
         self._notes = {}         # standing condition -> the reason last journaled (journaled once per change)
         self._untaken = {}       # managed key -> why it is not taken, journaled once per change
+        self._untaken_tick = {}
         self._reloaded = False   # the config changed since the budget confs were last read
         self._frozen = set()     # budget keys whose release failed: the group is frozen until they release
         self._handed_back = False  # a trip released the group; cleared when the group is claimed again
@@ -406,12 +407,11 @@ class Core:
             self._note("group", "budget needs all four keys" if self._partial() else None)
             self._set_split()
             self._plan_group(readings)
-            managed = self._managed()
-            self._untaken = {k: v for k, v in self._untaken.items()  # a key no longer managed, or whose plugin is
-                             if k in managed and self.state.get(_split(k)[0]) == "running"}  # not running, is not untaken
-            for key in sorted(managed):
+            self._untaken_tick = {}  # rebuilt every tick: a key is untaken only while _plan_key says so this tick
+            for key in sorted(self._managed()):
                 if key not in GROUP:
                     self._plan_key(key, readings)
+            self._untaken = self._untaken_tick
             self._release_unrunnable()
             self._drive_all(readings)
             self._release_unrunnable()
@@ -525,14 +525,13 @@ class Core:
                 reading = readings.get(key)
                 why = "no reading to hold at" if reading is None else \
                     f"reading {reading} is outside {act.min}..{act.max}; set a target to take it"
-                if self._untaken.get(key) != why:
-                    self._untaken[key] = why
+                if self._untaken.get(key) != why:  # journaled once per change, against last tick's list
                     self._journal("skip", key=key, reason=why, source="core")
+                self._untaken_tick[key] = why
                 return  # nothing to hold at and nothing asked: boardctl writes nothing it was not asked for
         if not self._claim_one(name, aid):
             return
         self.claims[key] = name
-        self._untaken.pop(key, None)
         if held is not None:
             self.holds[key] = held
         self._journal("claim", key=key, reason="floor proven", source="core")
@@ -810,8 +809,11 @@ class Core:
                 left = self._run(name, lambda: self.plugins[name].stop())
                 if left is _FAIL:
                     self._journal("stop", reason=f"{name} stop failed: {self.errors.get(name)}", source="core")
+                elif isinstance(left, (list, tuple, set)) and left:
+                    self._journal("stop", reason=f"{name} stopped with sends unconfirmed: {sorted(map(str, left))}",
+                                  source="core")
                 elif left:
-                    self._journal("stop", reason=f"{name} stopped with sends unconfirmed: {sorted(left)}", source="core")
+                    self._journal("stop", reason=f"{name} stop returned {type(left).__name__}, not a list", source="core")
 
 
 def store_for(config_path):

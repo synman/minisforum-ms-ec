@@ -585,6 +585,28 @@ class BoardctlTests(unittest.TestCase):
         core.tick()
         self.assertNotIn("hold/hld", core.status()["untaken"])
 
+    def test_an_untaken_key_leaves_status_once_it_is_taken(self):
+        core = hold_core(self.tmp, hw=200)
+        self.assertIn("hold/hld", core.status()["untaken"])
+        core.plugins["hold"].hw["hld"] = 60  # back in range: it is taken, and the stale reason goes
+        core.tick()
+        self.assertNotIn("hold/hld", core.status()["untaken"])
+
+    def test_an_untaken_key_leaves_status_when_its_plugin_stops_running(self):
+        core = hold_core(self.tmp, hw=200)
+        self.assertIn("hold/hld", core.status()["untaken"])
+        core.plugins["hold"].read = lambda: (_ for _ in ()).throw(RuntimeError("read fails"))  # the plugin faults
+        core.tick()
+        self.assertNotEqual(core.state["hold"], "running")
+        self.assertEqual(core.status()["untaken"], {})
+
+    def test_a_stop_that_returns_no_list_is_journaled_and_later_plugins_still_stop(self):
+        core = hold_core(self.tmp, hw=60)
+        core.plugins["hold"].stop = lambda: 5
+        core.shutdown()
+        lines = [e for e in json_lines(os.path.join(self.tmp, "journal.jsonl")) if e.get("event") == "stop"]
+        self.assertTrue(any("returned int, not a list" in e["reason"] for e in lines))
+
     def test_shutdown_journals_sends_a_plugin_left_unconfirmed(self):
         core = hold_core(self.tmp, hw=60)
         core.plugins["hold"].stop = lambda: ["hld"]
