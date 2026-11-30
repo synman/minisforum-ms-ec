@@ -588,6 +588,31 @@ class HeldGroupTests(unittest.TestCase):
         watts = self.rig.watts()
         self.assertEqual((watts[P2_KEY], watts[B_KEY], watts[A_KEY], watts[P1_KEY]), (90, 67, 68, 90))  # PL1 stays at its claimed 90 W, never above PL2
 
+    def lowering(self, budget_w, **cfg):
+        """What the held lowering asks for B 70, A 70, PL1 90 and PL2 91 W under a lowered budget (all four claimed)."""
+        self.core._held[B_KEY] = ("test", "release held: test")
+        self.core.cfg = dict(self.core.cfg, budget_w=budget_w, **cfg)
+        return self.core._held_lowering({B_KEY: 70, A_KEY: 70, P1_KEY: 90, P2_KEY: 91})
+
+    def test_pl2_stops_at_the_operators_90_w_floor(self):
+        out = self.lowering(225)  # 6 W over: PL2 may give 1 W only, to pl2_min_w 90 (not 6 W, to its card minimum)
+        self.assertEqual(out[P2_KEY], 90)
+
+    def test_pl1_is_pulled_down_with_a_lowered_pl2(self):
+        out = self.lowering(224, pl2_min_w=80)  # PL2 gives 7 W, to 84 W: PL1 (90 W) may not sit above it
+        self.assertEqual(out[P2_KEY], 84)
+        self.assertEqual(out[P1_KEY], 84)
+
+    def test_b_takes_the_rounded_up_half(self):
+        out = self.lowering(225)  # 6 W over: PL2 gives 1 W, the 5 W left is B 3 W and A 2 W
+        self.assertEqual((out[B_KEY], out[A_KEY]), (67, 68))
+
+    def test_the_cpu_gives_before_the_gpus(self):
+        out = self.lowering(229, pl2_min_w=80)  # 2 W over, and PL2 alone can give it
+        self.assertEqual(out[P2_KEY], 89)
+        self.assertNotIn(B_KEY, out)
+        self.assertNotIn(A_KEY, out)
+
     def test_an_overrun_the_keys_cannot_reach_is_reported_as_infeasible(self):
         self.hold(200)  # 60 + 60 + 91 = 211 W is the lowest the claimed keys reach
         self.core.tick()

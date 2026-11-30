@@ -3084,6 +3084,28 @@ class RefusedBackoffTests(unittest.TestCase):
         self.now[0] = 1.0
         self.assertEqual(self.run_ticks(1), [1])  # written at once, not after the 5 s wait
 
+    def test_a_plugin_a_config_reload_turns_off_starts_clean(self):
+        self.assertEqual(self.run_ticks(0), [0])
+        self.plug.refuse_release = True  # the claim stays across the switch
+        self.doc["plugins"] = {"taker": {"enabled": False}}
+        put(self.path, json.dumps(self.doc))
+        self.core.tick()  # applied: the plugin is off
+        self.doc["plugins"] = {"taker": {"enabled": True}}
+        put(self.path, json.dumps(self.doc))
+        self.now[0] = 2.0
+        self.assertEqual(self.run_ticks(2), [2])  # written at once, not after the 5 s wait
+
+    def test_a_plugins_dir_change_starts_clean(self):
+        self.assertEqual(self.run_ticks(0), [0])
+        self.plug.refuse_release = True  # the claim stays across the change
+        other = os.path.join(self.tmp, "plugins2")
+        shutil.copytree(self.doc["plugins_dir"], other)
+        self.doc["plugins_dir"] = other
+        put(self.path, json.dumps(self.doc))
+        self.now[0] = 1.0
+        self.core.tick()
+        self.assertEqual(len(self.core.plugins["taker"].writes), 1)  # the new plugin is written at once, not after the 5 s wait
+
     def test_a_budget_key_is_never_delayed(self):
         rig = BudgetRig(os.path.join(self.tmp, "budget"))
         now = [0.0]
