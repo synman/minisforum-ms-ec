@@ -2858,7 +2858,7 @@ class BootFallbackTests(unittest.TestCase):
         self.assertEqual(len(self.boot_rows()), 1)
 
     def test_a_persisted_set_or_clear_after_a_fallback_boot_writes_the_fallback_config_plus_that_change(self):
-        for label, entry in (("bad entry", {"tick_s": -1}), ("absent entry", None)):
+        for label, entry in (("absent entry", None),):  # a bad entry is never written over: see the refusal test below
             with self.subTest(label):
                 store = FakeStore()
                 if entry is not None:
@@ -2876,6 +2876,63 @@ class BootFallbackTests(unittest.TestCase):
                 cleared = config_mod.check(store.writes[-1])
                 self.assertEqual(cleared["manage"], list(core_mod.GROUP))
                 self.assertEqual(cleared["overrides"], {})
+
+    def test_a_set_or_clear_after_a_bad_entry_boot_is_refused_and_the_entry_is_untouched(self):
+        store = FileStore(os.path.join(self.tmp, "vault.json"))
+        store.edit({"tick_s": -1})
+        with open(store.path, "rb") as handle:
+            before = handle.read()
+        core = self.boot(store=store, text=None)
+        self.assert_group_claimed(core)
+        for call in (lambda: core.set(B, 70, "test"), lambda: core.clear(B, "test")):
+            with self.assertRaisesRegex(Refused, "boardctl config edit"):
+                call()
+        with open(store.path, "rb") as handle:
+            self.assertEqual(handle.read(), before)  # byte for byte
+        self.assertEqual(store.writes, [])
+        store.edit({"plugins_dir": os.path.join(self.tmp, "plugins"), "journal": self.journal,
+                    "socket": os.path.join(self.tmp, "b.sock"), "manage": list(core_mod.GROUP),
+                    "plugins": {"nvml-gpu": {"enabled": True}, "cpu-power": {"enabled": True}}})  # the operator fixes it
+        core.clock = lambda later=time.monotonic() + 1000: later
+        core.tick()
+        core.tick()
+        core.set(B, 70, "test")  # writes work again
+        self.assertEqual(len(store.writes), 1)
+
+    def test_an_unreadable_vault_for_one_tick_is_not_a_bad_entry(self):
+        class Flaky(FakeStore):
+            fail = False
+
+            def signature(self):
+                if self.fail:
+                    self.fail = False
+                    raise config_mod.ConfigError("vault locked")
+                return super().signature()
+        store = Flaky()
+        store.edit({"plugins_dir": os.path.join(self.tmp, "plugins"), "journal": self.journal,
+                    "socket": os.path.join(self.tmp, "b.sock"), "manage": list(core_mod.GROUP),
+                    "plugins": {"nvml-gpu": {"enabled": True}, "cpu-power": {"enabled": True}}})
+        core = self.boot(store=store, text=None)
+        self.assert_group_claimed(core)
+        core.clock = lambda later=time.monotonic() + 1000: later
+        store.fail = True
+        core.tick()  # one signature call raises
+        self.assertEqual(core.config_error, "vault locked")
+        core.clock = lambda later=time.monotonic() + 2000: later
+        core.tick()  # the next returns the same digest as before
+        core.set(B, 70, "test")  # the entry was never bad: the write is stored
+        self.assertEqual(len(store.writes), 1)
+
+    def test_an_invalid_entry_stays_refused_after_a_tick_with_an_unchanged_signature(self):
+        store = FakeStore()
+        store.edit({"tick_s": -1})
+        core = self.boot(store=store, text=None)
+        core.clock = lambda later=time.monotonic() + 1000: later
+        core.tick()
+        core.tick()
+        with self.assertRaisesRegex(Refused, "boardctl config edit"):
+            core.set(B, 70, "test")
+        self.assertEqual(store.writes, [])
 
     def test_a_fallback_boot_adopts_the_last_good_configs_overrides(self):
         pdir = os.path.join(self.tmp, "plugins")
@@ -3105,6 +3162,47 @@ class RefusedBackoffTests(unittest.TestCase):
         self.now[0] = 1.0
         self.core.tick()
         self.assertEqual(len(self.core.plugins["taker"].writes), 1)  # the new plugin is written at once, not after the 5 s wait
+
+    def refused_release_within_backoff(self):
+        self.run_ticks(0)
+        self.plug.refuse = False
+        self.plug.refuse_release = True
+        self.manage([])
+        self.now[0] = 1.0
+        self.core.tick()  # the release is refused: the next per-tick try is 5 s on
+        self.assertEqual(len(self.plug.releases), 1)
+
+    def test_shutdown_tries_a_release_inside_its_backoff(self):
+        self.refused_release_within_backoff()
+        self.now[0] = 2.0
+        self.core.tick()
+        self.assertEqual(len(self.plug.releases), 1)  # the per-tick retry waits
+        self.core.shutdown()
+        self.assertEqual(len(self.plug.releases), 2)
+
+    def test_a_plugins_dir_change_tries_a_release_inside_its_backoff(self):
+        self.refused_release_within_backoff()
+        old = self.plug
+        other = os.path.join(self.tmp, "plugins2")
+        shutil.copytree(self.doc["plugins_dir"], other)
+        self.doc["plugins_dir"] = other
+        put(self.path, json.dumps(self.doc))
+        self.now[0] = 2.0
+        self.core.tick()
+        self.assertEqual(len(old.releases), 2)
+
+    def test_an_operator_set_ends_the_waits_and_status_shows_them(self):
+        self.assertEqual(self.run_ticks(0), [0])
+        self.assertEqual(self.core.status()["waits"], {"taker/x": 4.0})  # seconds to the next try, at 1 s
+        self.core.set("taker/x", 10, "test")  # the same value as the target in force: it acts now
+        self.assertEqual(self.core.status()["waits"], {})
+        self.assertEqual(self.run_ticks(1), [1])
+
+    def test_an_operator_clear_ends_a_release_wait(self):
+        self.refused_release_within_backoff()
+        self.assertEqual(self.core.status()["waits"]["taker/x release"], 5.0)
+        self.core.clear("taker/x", "test")
+        self.assertNotIn("taker/x release", self.core.status()["waits"])
 
     def test_a_budget_key_is_never_delayed(self):
         rig = BudgetRig(os.path.join(self.tmp, "budget"))

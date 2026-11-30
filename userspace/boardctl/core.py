@@ -92,6 +92,7 @@ class Core:
         self._faulted_now = set()  # plugins that faulted during this tick
         self._wait = {}  # slot (a key for its write, (key, "release") for its release) -> (target, waits in a row, retry time)
         self._last_read = {}  # budget key -> its last reading, for a key whose plugin is off and cannot be read now
+        self._entry_bad = False  # store mode: the entry exists but is unreadable or invalid, so no write may replace it
         self._held_infeasible = None  # a held group's overrun the claimed keys cannot lower away: the reason, else None
         self._vault_stat = None  # store mode: the vault data file's stat at the last full check
         self._vault_checked = None  # store mode: the clock time of the last full check of the entry
@@ -326,7 +327,7 @@ class Core:
             return
         try:
             sig = self.store.signature()
-        except config.ConfigError as exc:
+        except config.ConfigError as exc:  # an unreadable vault is not a bad entry: nothing is known about the entry
             self._boot_fallback()
             if self.config_error != str(exc):  # journaled once per change, not every tick
                 self._journal("config", reason=f"kept previous config: {exc}", source="vault")
@@ -338,10 +339,12 @@ class Core:
         if sig == self.sig:
             return
         self.sig = sig
+        self._entry_bad = False
         try:
             doc = self.store.read()
             new = None if doc is None else config.check(doc)
         except config.ConfigError as exc:
+            self._entry_bad = True
             self._boot_fallback()
             self.config_error = str(exc)
             self._journal("config", reason=f"kept previous config: {exc}", source="vault")
@@ -392,11 +395,14 @@ class Core:
         self._journal("config", reason=f"imported {path} into the {config.VAULT_ENTRY} vault entry; {note}",
                       source="import")
 
-    def _persist(self, key, value):
+    def _persist(self, key, value, source):
         """Store an accepted set (value) or a clear (None) in the vault entry: a budget key in overrides, any other in
         targets. Memory keeps the new config only once the entry was written."""
         if self.store is None:
             return
+        if self._entry_bad:
+            raise self._refuse(f"the {config.VAULT_ENTRY} vault entry is invalid and boardctl never overwrites it: fix it "
+                               "with `boardctl config edit`, then set or clear again", source, key=key)
         bucket = "overrides" if key in GROUP else "targets"
         table = dict(self.doc.get(bucket, {}))
         if value is None and key not in table:
@@ -507,7 +513,7 @@ class Core:
         self.config_error = None
         self._reloaded = True
         if new["plugins_dir"] != self._discovered:
-            self._release_all("plugins_dir changed")
+            self._release_all("plugins_dir changed", force=True)
             self._discovered = new["plugins_dir"]
             self.plugins, self.skipped = plugin_mod.discover(self._discovered)
             self.acts, self.state, self.errors = {}, {}, {}
@@ -856,6 +862,9 @@ class Core:
             if key == budget_mod.P2_KEY:
                 p1 = self._act(budget_mod.P1_KEY)
                 floor = max(floor, self.cfg["pl2_min_w"], p1.min if p1 is not None else 0)
+                if budget_mod.P1_KEY not in self.claims:  # the plugin yields PL2 to a free PL1: it cannot go under its reading
+                    free = readings.get(budget_mod.P1_KEY)
+                    floor = max(floor, free if free is not None else self._last_read.get(budget_mod.P1_KEY, 0))
             return max(0, watts[key] - floor)
 
         out, rest = {}, over
@@ -936,13 +945,13 @@ class Core:
                 self._since_read[key] = value  # the hardware now holds the value written: a release judges it so
         return ok
 
-    def _release(self, key, reason):
+    def _release(self, key, reason, force=False):
         """Release one key. A budget key releases the whole group in one pass: decreases first, then increases. An
         increase to its prior is withheld when the budget in force would not hold with it: the key stays claimed at
         its written value, the release is retried each tick, and the withheld hold is journaled once. A failed budget
         release stops the pass and freezes the group until that key releases."""
         if key not in GROUP:
-            return self._release_one(key, reason)
+            return self._release_one(key, reason, force)
         keys = [k for k in GROUP if k in self.claims]
         if reason == "safe handback":
             self._handed_back = True
@@ -1006,13 +1015,13 @@ class Core:
         forced = [v for v in forced if v is not None]
         return max(forced) if forced else None
 
-    def _release_one(self, key, reason):
+    def _release_one(self, key, reason, force=False):
         """Release one key; True when the plugin released it. A failed budget release keeps the claim and freezes."""
         name, aid = _split(key)
         old = self.written.get(key, (None, 0))[0]
         slot = (key, "release")
         wait = self._wait_state(slot, None)
-        if wait is not None and self.clock() < wait[2]:
+        if wait is not None and self.clock() < wait[2] and not force:
             return False  # a refused release backs off like a refused write; a budget key's is retried every tick
         res = self._run_wait(name, lambda: self.plugins[name].release(aid), f"wait {key}")
         if res is _WAIT:  # the claim stays; retried once the backoff has passed
@@ -1048,10 +1057,11 @@ class Core:
         self.written.pop(key, None)
         return False
 
-    def _release_all(self, reason):
+    def _release_all(self, reason, force=False):
+        """Release every key. force: a release inside its backoff is tried once anyway (shutdown, a plugin reload)."""
         for key in sorted(self.claims):
             if key in self.claims:
-                self._release(key, reason)
+                self._release(key, reason, force)
 
     # ----- requests ---------------------------------------------------------
 
@@ -1079,13 +1089,15 @@ class Core:
                     raise self._refuse("the packet power budget is not in force: the config does not manage all four keys",
                                        source, key=key)
                 self._budget_check(key, value, source)
-            self._persist(key, value)
+            self._persist(key, value, source)
+            self._clear_waits(key=key)  # an operator command acts now
             self.overrides[key] = (value, source)
             self._journal("set", key=key, new=value, reason="accepted", source=source)
 
     def clear(self, key, source):
         with self.lock:
-            self._persist(key, None)
+            self._persist(key, None, source)
+            self._clear_waits(key=key)
             if self.overrides.pop(key, None) is not None:
                 self._journal("clear", key=key, reason="override dropped", source=source)
 
@@ -1113,7 +1125,13 @@ class Core:
                             for n, s in self.state.items()})
             return {"plugins": plugins, "tripped": self.tripped, "claims": dict(self.claims),
                     "config_error": self.config_error, "journal_error": self.journal_error,
-                    "budget": self._budget_status(), "untaken": dict(self._untaken)}
+                    "budget": self._budget_status(), "untaken": dict(self._untaken), "waits": self._waits()}
+
+    def _waits(self):
+        """Key (a release's with ' release') -> seconds until the next try of a write or release that was refused."""
+        now = self.clock()
+        return {(f"{slot[0]} release" if isinstance(slot, tuple) else slot): round(max(0.0, wait[2] - now), 3)
+                for slot, wait in self._wait.items()}
 
     def listing(self):
         with self.lock:
@@ -1134,7 +1152,7 @@ class Core:
     def shutdown(self):
         """Release every key, then let each plugin finish its queued work in stop(); a failing stop is journaled."""
         with self.lock:
-            self._release_all("shutdown")
+            self._release_all("shutdown", force=True)
             for name in sorted(self.plugins):
                 left = self._run(name, lambda: self.plugins[name].stop())
                 if left is _FAIL:

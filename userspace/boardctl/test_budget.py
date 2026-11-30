@@ -359,10 +359,13 @@ def _held_covered(core, post):
     PL1's card minimum)) to cover the overrun of the hardware over the budget in force."""
     if not core._held or core._frozen:
         return False
-    if any(core.state.get(k.split("/", 1)[0]) == "faulted" for k in (B_KEY, A_KEY, P2_KEY)):
-        return False  # a faulted plugin cannot be read: an overrun on its keys is one the core cannot see
     mins = {k: core._act(k).min for k in MANAGE}
     mins[P2_KEY] = max(mins[P2_KEY], core.cfg["pl2_min_w"], mins[P1_KEY])
+    # A faulted plugin cannot be read: the core judges its keys from their last reading. Only a key whose hardware moved
+    # after that reading (seed 175: PL2 92 W read, 110 W now, changed by the faulting call itself) is an overrun it cannot see.
+    if any(core.state.get(k.split("/", 1)[0]) == "faulted" and post[k] != core._last_read.get(k)
+           for k in (B_KEY, A_KEY, P2_KEY)):
+        return False
     over = post[B_KEY] + post[A_KEY] + post[P2_KEY] - core.cfg["budget_w"]
     room = sum(max(0, post[k] - mins[k]) for k in (B_KEY, A_KEY, P2_KEY)
                if k in core.claims and core.state.get(k.split("/", 1)[0]) == "running"
@@ -612,6 +615,40 @@ class HeldGroupTests(unittest.TestCase):
         self.assertEqual(out[P2_KEY], 89)
         self.assertNotIn(B_KEY, out)
         self.assertNotIn(A_KEY, out)
+
+    def test_a_free_pl1_keeps_pl2_above_its_reading_and_the_rest_is_asked_of_a_or_reported(self):
+        for key in (B_KEY, P1_KEY):
+            self.core.claims.pop(key)  # A and PL2 held; B and PL1 free, PL1 reading 100 W
+        self.core._held[A_KEY] = ("test", "release held: test")
+        self.core.cfg = dict(self.core.cfg, budget_w=220, pl2_min_w=80)
+        out = self.core._held_lowering({B_KEY: 70, A_KEY: 70, P1_KEY: 100, P2_KEY: 110})  # 250 W: 30 W over
+        self.assertEqual(out[P2_KEY], 100)  # the plugin yields PL2 to a free PL1, so PL2 cannot go under it
+        self.assertEqual(out[A_KEY], 60)
+        self.assertIn("10 W over", self.core._held_infeasible)  # what neither can reach is reported
+
+    def frozen_drive(self, split_p2, p2_hw, p2_written, p1_hw=90, free_p1=False):
+        """Drive a frozen group's PL2 from a given hardware value, last write and split request; returns PL2's hardware.
+        The frozen branch of _drive_all is called alone: the held lowering is not part of it, so these pin that branch."""
+        core, plug = self.core, self.core.plugins["cpu-power"]
+        plug.hw.update(pl1_w=p1_hw, pl2_w=p2_hw)
+        core.written[P2_KEY] = (p2_written, core.clock())
+        core.split = dict(core.split, **{P2_KEY: split_p2})
+        core._frozen = {B_KEY}
+        if free_p1:
+            core.claims.pop(P1_KEY)
+        readings = {B_KEY: 70, A_KEY: 70, P1_KEY: p1_hw, P2_KEY: p2_hw}
+        core._drive_all(readings)
+        return plug.hw["pl2_w"]
+
+    def test_a_frozen_group_lowers_a_key_to_the_budget_split(self):
+        self.assertEqual(self.frozen_drive(split_p2=100, p2_hw=110, p2_written=110), 100)
+
+    def test_a_frozen_group_never_asks_a_key_under_a_free_partners_reading(self):
+        self.assertEqual(self.frozen_drive(split_p2=90, p2_hw=110, p2_written=110, p1_hw=100, free_p1=True), 100)
+
+    def test_a_frozen_group_records_the_budget_write_of_a_key_already_at_its_target(self):
+        self.frozen_drive(split_p2=100, p2_hw=100, p2_written=110)  # reads 100 W, wrote 110 W, the split asks 100 W
+        self.assertEqual(self.core.written[P2_KEY][0], 100)
 
     def test_an_overrun_the_keys_cannot_reach_is_reported_as_infeasible(self):
         self.hold(200)  # 60 + 60 + 91 = 211 W is the lowest the claimed keys reach
