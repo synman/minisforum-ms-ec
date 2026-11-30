@@ -1338,6 +1338,15 @@ class BudgetGroupTests(unittest.TestCase):
         self.assertEqual(rig.core.status()["budget"]["state"], "enforcing")
         self.assertEqual(rig.violations, [])
 
+    def test_budget_group_claims_with_no_floor_known(self):
+        """Budget keys never fall back to a floor (their request is the split), so a budget key whose plugin
+        returns no floor still lets the group claim."""
+        rig = BudgetRig(self.tmp)
+        rig.core.plugins["cpu-power"].floor = lambda aid, readings: None
+        rig.core.tick()
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        self.assertEqual(rig.violations, [])
+
     def test_status_budget_reports_each_state(self):
         rig = BudgetRig(self.tmp, inputs={B: ["cpu-power/temp"]})
         rig.core.tick()

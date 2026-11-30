@@ -131,6 +131,26 @@ class NvmlFanTests(unittest.TestCase):
         nvml = FakeNvml({}, {}, bounds={BLACKWELL: gone, ADA: (25, 100)})
         self.assertEqual([a.id for a in plugin_for(nvml).actuators()], ["ada_fan"])
 
+    def test_a_card_whose_bounds_fail_at_start_gets_its_actuator_once_the_call_succeeds(self):
+        """A failed bounds call lists no actuator, so a managed fan is missing; the core re-reads a table that is short of
+        a managed key every TABLE_RETRY_S, and the fan comes back once NVML states its range."""
+        with tempfile.TemporaryDirectory(prefix="nvml") as tmp:
+            core = Core(write_config(tmp, ["nvml-fan/blackwell_fan"]))
+            now = [1000.0]
+            core.clock = lambda: now[0]
+            nvml = FakeNvml({BLACKWELL: 41, ADA: 50}, {BLACKWELL: 30, ADA: 48},
+                            bounds={BLACKWELL: RuntimeError("nvmlDeviceGetMinMaxFanSpeed rc=3"), ADA: (30, 100)})
+            core.plugins["nvml-fan"] = plugin_for(nvml)
+            core._load_acts("nvml-fan")
+            core.tick()
+            self.assertNotIn("blackwell_fan", core.acts["nvml-fan"])
+            nvml.bounds[BLACKWELL] = (30, 100)
+            now[0] += 31  # a literal past the core's 30 s table retry, so a change to that constant shows here
+            core.tick()
+            self.assertIn("blackwell_fan", core.acts["nvml-fan"])
+            self.assertEqual((core.acts["nvml-fan"]["blackwell_fan"].min, core.acts["nvml-fan"]["blackwell_fan"].max),
+                             (30, 100))
+
     def test_write_and_release_call_nvml_and_raise_on_rc(self):
         nvml = FakeNvml({}, {})
         plugin = plugin_for(nvml)
