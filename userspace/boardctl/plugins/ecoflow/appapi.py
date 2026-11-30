@@ -45,6 +45,7 @@ BACKOFF_START_S = 5                   # hub.go:46-47 connectBackoffBase and conn
 BACKOFF_MAX_S = 300
 LOGIN_BACKOFF_S = 60                  # a refused or failed sign-in: 60 s, doubling, capped at 1 h (the operator's rule)
 LOGIN_BACKOFF_MAX_S = 3600
+VAULT_READ_BOUND_S = 0.5              # a tick never waits longer than this on the vault, whose lock can block
 CLIENT_FROM = "HomeAssistant"         # hub.go:37 clientFrom
 MQTT_PORT = 8883                      # api.go:116: the only broker port accepted
 READBACK_TRIES = 3                    # commands.go readBack: re-read until the sent value shows
@@ -65,7 +66,7 @@ class AppApiError(RuntimeError):
         self.auth = auth
 
 
-def vault_credentials():
+def _read_vault_raw():
     """The app login {"email", "password"} from the board-center vault, or None. Every failure reads as None.
     NVAULT_CONFIG is the core's own store selector: it is set only when absent, and a value naming another path
     raises OwnerActive rather than being overwritten."""
@@ -85,6 +86,47 @@ def vault_credentials():
     except (Exception, SystemExit):  # no vault, no entry, a vault CLI exit or bad JSON: refused by name, nothing logged
         return None
     return None
+
+
+class BoundedCall:
+    """Runs fn in a worker thread and waits at most the bound. While a call is still blocked, the next call is refused
+    at once: a second read is never stacked behind a blocked one, so a stuck vault costs one thread, not one per tick."""
+
+    def __init__(self, fn):
+        self.fn = fn
+        self._thread = None
+
+    def __call__(self, bound):
+        if self._thread is not None and self._thread.is_alive():
+            raise TimeoutError("a vault read is still blocked")
+        box = {}
+
+        def run():
+            try:
+                box["value"] = self.fn()
+            except BaseException as exc:  # carried back to the caller and re-raised there
+                box["error"] = exc
+
+        self._thread = threading.Thread(target=run, name="ecoflow-vault-read", daemon=True)
+        self._thread.start()
+        self._thread.join(bound)
+        if self._thread.is_alive():
+            raise TimeoutError("the vault read did not finish within its bound")
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+
+_VAULT_READ = BoundedCall(lambda: _read_vault_raw())
+
+
+def vault_credentials():
+    """The app login from the vault, read with a bound of VAULT_READ_BOUND_S. A read that times out, or one still
+    blocked from an earlier tick, is OwnerActive: the tick is never held by the vault."""
+    try:
+        return _VAULT_READ(VAULT_READ_BOUND_S)
+    except TimeoutError:
+        raise OwnerActive("the board-center vault read timed out; the EcoFlow login is not available this tick") from None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -435,8 +477,7 @@ class AppApi:
             if not _is_ecoflow_host(host) or port != MQTT_PORT:  # api.go:115-120
                 raise AppApiError("EcoFlow MQTT certification returned an unexpected broker")
             self._broker = {"host": host, "port": port, "username": account, "password": password,
-                            "client_id": "BOARDCTL_" + secrets.token_hex(16).upper() + "_" + self._uid}  # hub.go:385 is ANDROID_<random>_<uid>
-            # for ecoflow-mcp on the same account: this client's own prefix means the two ids can never be equal.
+                            "client_id": "ANDROID_" + secrets.token_hex(16).upper() + "_" + self._uid}  # hub.go:385, randomHexUpper at hub.go:307-311
         return self._broker
 
     def _close(self):
@@ -479,8 +520,8 @@ class AppApi:
         mid = str(next(_IDS))
         session.publish(_topic(self._uid, sn, "get"), _envelope("1.1", 0, "latestQuotas", {}, mid))
         reply = session.wait_for(_topic(self._uid, sn, "get_reply"),
-                                 lambda doc: doc.get("operateType") == "latestQuotas" and str(doc.get("id")) == mid,
-                                 timeout)  # matched by id as well: a reply to an earlier request is not this one
+                                 lambda doc: doc.get("operateType") == "latestQuotas",
+                                 timeout)  # matched by operateType as hub.go:552-553 does, never by the request id
         data = reply.get("data") if isinstance(reply.get("data"), dict) else {}
         online = _truthy(data.get("online"))  # hub.go:559-562: an offline reply invalidates everything cached
         quota_map = data.get("quotaMap") if isinstance(data.get("quotaMap"), dict) else {}

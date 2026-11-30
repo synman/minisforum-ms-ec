@@ -17,6 +17,7 @@ from unittest import mock
 from userspace.boardctl.core import Core
 from userspace.boardctl.plugin import OwnerActive
 from userspace.boardctl.plugins import ecoflow as eco
+from userspace.boardctl.plugins.ecoflow import appapi
 from userspace.boardctl.plugins.ecoflow import SN, EcoFlowPlugin, mqtt
 from userspace.boardctl.plugins.ecoflow.appapi import (VAULT_CONFIG, AppApi, AppApiError, setting_command,
                                                        vault_credentials)
@@ -165,7 +166,8 @@ class FakeCloud:
         self.set_requests = 0  # set publishes the device has answered (counted under set_cond)
         self.set_cond = threading.Condition()
         self.set_entered = threading.Event()  # a set has reached the device and may be held there
-        self.stale_get = False  # the next get is answered after a reply to an earlier request, with another id
+        self.stale_get = False  # the next get is answered after a reply with another operateType, first on the wire
+        self.no_id_get = False  # get replies carry no request id
 
     def expire(self):
         self.token = None
@@ -221,9 +223,12 @@ class FakeCloud:
                 return []
             data = {"online": 1 if self.device_online else 0,
                     "quotaMap": dict(self.quotas) if self.device_online else {}}
-            replies = [(base + "get_reply", {"id": doc["id"], "operateType": "latestQuotas", "data": data})]
-            if self.stale_get:  # a reply to an earlier request, first on the wire, with another id and other values
-                stale = {"id": "stale-0", "operateType": "latestQuotas",
+            reply = {"operateType": "latestQuotas", "data": data}
+            if not self.no_id_get:
+                reply["id"] = doc["id"]  # the fixture in ecoflow_test.go:258 echoes the request id; hub.go:553 ignores it
+            replies = [(base + "get_reply", reply)]
+            if self.stale_get:  # an earlier reply with another operateType, first on the wire: ignored by operateType
+                stale = {"id": "stale-0", "operateType": "otherQuotas",
                          "data": {"online": 1, "quotaMap": {"bms_emsStatus.maxChargeSoc": 1}}}
                 replies.insert(0, (base + "get_reply", stale))
             return replies
@@ -485,7 +490,7 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(reading["online"], 1)
         self.assertEqual(reading["soc_percent"], 64)  # bms_emsStatus.lcdShowSoc
         self.assertEqual(reading["data_age_seconds"], 0)
-        self.assertIsNone(reading["backup_reserve_enabled"])  # pd.watchIsConfig 1 is outside its range 0..0
+        self.assertEqual(reading["backup_reserve_enabled"], 1)  # the real value of pd.watchIsConfig, outside its range
         self.assertEqual(reading["dc_output_enabled"], 0)
         self.assertIsNone(reading.get("remaining_minutes"))  # a key the device did not report is no reading
 
@@ -896,10 +901,10 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(self.fake.set_calls, [])
 
     def test_core_clamps_power_cut_targets_and_the_plugin_keeps_running(self):
-        """Two mechanisms hold the power-cut values: the actuator range (SPEC) and the plugin's POWER_SAFE refusal.
-        Here the live ac timeout is 720, outside its range, so the plugin reads no reading and the core takes no
-        hold: nothing is written. Mutating one of the two guards alone leaves this test green; both must go for it to
-        fail (the targets 1 and 30 then reach the device)."""
+        """Two mechanisms hold the power-cut values: the actuator range (SPEC, which the core clamps to) and the plugin's
+        POWER_SAFE refusal. The live ac timeout is 720 and the core takes the target 30 and clamps it to 0, so only 0
+        is sent. Mutating the range alone turns this red (30 is refused, not clamped); mutating POWER_SAFE alone
+        leaves it green, because the range still clamps. Both must go for 30 to reach the device."""
         self.fake.quotas.update({"mppt.acStandbyMins": 720, "pd.reserved.1": 0})
         core_dir = os.path.join(self.root, "clamp")
         os.makedirs(core_dir)
@@ -912,8 +917,8 @@ class EcoFlowTests(unittest.TestCase):
         self.tick(core)
         self.tick(core)
         sent = [c["value"] for c in self.fake.set_calls if c["setting"] in ("grid_bypass_disabled", "ac_timeout_minutes")]
-        self.assertEqual(sent, [])  # the live 720 is outside the range: no reading, no hold, nothing written
-        self.assertEqual(self.fake.quotas["mppt.acStandbyMins"], 720)
+        self.assertEqual(sent, [0])  # the target 30 is clamped to 0 and sent; grid 1 clamps to the 0 it already holds
+        self.assertEqual(self.fake.quotas["mppt.acStandbyMins"], 0)
         self.assertEqual(core.state["ecoflow"], "running")
         self.assertNotIn("ecoflow", core.errors)
 
@@ -1008,14 +1013,14 @@ class EcoFlowTests(unittest.TestCase):
         return sum(1 for topic, _ in self.fake.published if topic.endswith("/set"))
 
     def test_claim_and_read_send_nothing_from_a_live_value_outside_its_range(self):
-        """Two guards hold this: the core clamps to the actuator range, and the plugin reads an out-of-range value as
-        no reading, so the core's untargeted hold takes nothing (core.py:519). This test checks the claim and read
-        side only: a claim saves the prior and sends nothing, and read() reports None for each key."""
+        """A claim saves the prior and sends nothing, whatever the live value. read() reports the real live value for
+        each key (status shows what the device holds). The core sends nothing for these keys without a target; that is
+        checked by test_untargeted_hold_sends_nothing_for_those_keys."""
         self._start_out_of_range()
         reading = self.refresh_read()
         for aid in self.OUT_OF_RANGE:
             self.plugin.claim(aid)
-            self.assertIsNone(reading[aid], aid)
+            self.assertEqual(reading[aid], self.OUT_OF_RANGE[aid][1], aid)  # the real value is reported
         self.assertEqual(self.fake.set_calls, [])
         self.assertEqual(self._sets_sent(), 0)
 
@@ -1068,22 +1073,108 @@ class EcoFlowTests(unittest.TestCase):
             api.read_quotas(SN)
         self.assertEqual(api._login_retry_at - self.clock.now, 3600)  # capped at an hour
 
-    def test_client_id_is_never_the_ecoflow_mcp_form(self):
-        """hub.go:385 gives ecoflow-mcp ANDROID_<random>_<uid> for this account. This client uses BOARDCTL_, so the two
-        ids cannot be equal, and one client cannot knock the other's session off the broker."""
+    def test_client_id_has_the_source_form(self):
+        """hub.go:385: "ANDROID_" + randomHexUpper(16) + "_" + uid, randomHexUpper at hub.go:307-311. The 16 random
+        bytes make a collision with ecoflow-mcp's id on the same account a non-event."""
         self.refresh_read()
-        client_id = self.fake.connects[0][0]
-        self.assertTrue(client_id.startswith("BOARDCTL_"))
-        self.assertTrue(client_id.endswith("_" + UID))
-        self.assertFalse(client_id.startswith("ANDROID_"))
+        self.assertRegex(self.fake.connects[0][0], r"^ANDROID_[0-9A-F]{32}_4242$")
 
-    def test_a_get_reply_with_another_id_is_not_taken_for_this_request(self):
-        """The set path matches its reply by id (hub.go:575-577); this matches get replies by id too, so a reply to
-        an earlier request, first on the wire, is ignored. (ecoflow-mcp's own get path matches by operateType only,
-        hub.go:553; this is a deliberate stricter rule.)"""
+    def test_get_replies_are_matched_by_operatetype_as_the_source_does(self):
+        """hub.go:552-553 matches a get reply by operateType and never reads the request id. A reply with another
+        operateType, first on the wire, is ignored."""
         self.fake.stale_get = True
         self.refresh_read()
         self.assertEqual(self.plugin.read()[MAX], 100)
+
+    def test_a_get_reply_without_a_request_id_is_accepted(self):
+        """So a device that does not echo the request id cannot make a live read time out (hub.go:553)."""
+        self.fake.no_id_get = True
+        self.assertEqual(self.refresh_read()[MAX], 100)
+
+    # ----- round 5: real values, queued releases, one drain deadline, a bounded vault ---
+
+    def test_core_sends_an_explicit_target_over_an_out_of_range_live_value(self):
+        """The device holds 720 on ac_timeout_minutes, outside its range 0..0. status (the reading) shows 720 before
+        the core acts; with an explicit target of 0 the core sends 0."""
+        self.fake.quotas["mppt.acStandbyMins"] = 720
+        self.refresh_read()
+        self.assertEqual(self.plugin.read()["ac_timeout_minutes"], 720)
+        core_dir = os.path.join(self.root, "explicit")
+        os.makedirs(core_dir)
+        key = PREFIX + "ac_timeout_minutes"
+        core = Core(write_config(core_dir, [key], {key: 0}))
+        core.clock = self.clock
+        core.plugins["ecoflow"] = self.plugin
+        core.plugin_enable("ecoflow", True, "test")
+        self.tick(core)
+        self.tick(core)
+        self.assertIn(0, [c["value"] for c in self.fake.set_calls if c["setting"] == "ac_timeout_minutes"])
+        self.assertEqual(self.fake.quotas["mppt.acStandbyMins"], 0)
+        self.assertEqual(core.state["ecoflow"], "running")
+
+    def test_three_queued_releases_return_at_once_and_stop_reports_them_within_one_deadline(self):
+        """A dead cloud holds every send. Each release queues and returns at once; stop() waits one deadline shared by
+        all of them (RELEASE_WAIT_S, 0.5 s here) and reports the three unconfirmed keys. Waiting inside release, or
+        one wait per release, each turns this red by time."""
+        keys = ["xboost", "car_charger", "dc_output"]
+        with mock.patch.object(eco, "RELEASE_WAIT_S", 0.5):
+            plugin, gate = self.gated_plugin()
+            for key in keys:
+                plugin.claim(key)
+            plugin.write("xboost", 0)
+            plugin.write("car_charger", 1)
+            plugin.write("dc_output", 1)
+            self.assertTrue(self.fake.set_entered.wait(10))  # the first send is held inside the device
+            started = time.monotonic()
+            returned = {key: plugin.release(key) for key in keys}
+            self.assertLess(time.monotonic() - started, 0.4)  # three releases, none of them waited
+            self.assertEqual(returned, {key: [key] for key in keys})
+            started = time.monotonic()
+            reported = plugin.stop()
+            self.assertLess(time.monotonic() - started, 1.0)  # one shared deadline, not one per release
+            self.assertEqual(sorted(reported), sorted(keys))
+            gate.set()
+
+    def test_a_blocked_vault_read_is_owner_active_within_its_bound_and_never_stacks(self):
+        """vault_credentials reads in a worker thread bounded at VAULT_READ_BOUND_S. A read still blocked refuses the
+        next call at once, so the tick never waits on the vault and never starts a second read."""
+        blocker = threading.Event()
+        calls = []
+
+        def blocked_read():
+            calls.append(1)
+            blocker.wait(5)  # stands for the vault lock; the test releases it at the end
+            return None
+
+        with mock.patch.object(appapi, "_read_vault_raw", blocked_read), \
+                mock.patch.object(appapi, "VAULT_READ_BOUND_S", 0.05):
+            with self.assertRaises(OwnerActive) as first:
+                appapi.vault_credentials()
+            self.assertIn("timed out", str(first.exception))
+            with self.assertRaises(OwnerActive):
+                appapi.vault_credentials()
+            self.assertEqual(len(calls), 1)  # the second call did not start a second read
+        blocker.set()
+        appapi._VAULT_READ._thread.join(5)
+        self.assertIsNone(appapi.vault_credentials())  # once the read returns, the vault is usable again
+
+    def test_a_blocked_vault_never_holds_a_claim_on_the_tick(self):
+        blocker = threading.Event()
+
+        def blocked_read():
+            blocker.wait(5)
+            return None
+
+        with mock.patch.object(appapi, "_read_vault_raw", blocked_read), \
+                mock.patch.object(appapi, "VAULT_READ_BOUND_S", 0.05):
+            plugin = EcoFlowPlugin(root=self.root, threaded=False, clock=self.clock, cloud=AppApi(
+                credentials=appapi.vault_credentials, http=self.fake.http, opener=self.fake.open,
+                clock=self.clock, sleep=self.sleep))
+            with self.assertRaises(OwnerActive) as refused:
+                plugin.claim(MAX)
+            self.assertIn("vault", str(refused.exception))
+        blocker.set()
+        appapi._VAULT_READ._thread.join(5)
 
     # ----- the vault store the core reads: NVAULT_CONFIG is never overwritten --------
 

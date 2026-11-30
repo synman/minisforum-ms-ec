@@ -140,6 +140,7 @@ class EcoFlowPlugin(Plugin):
         self._latest = {}  # key -> the token of its newest queued set; an older one is dropped unsent
         self._intent = {}  # key -> the target queued or sent but not yet confirmed
         self._failed = {}  # key -> (target, failure) of a set that did not land
+        self._drains = []  # the done events of queued releases: stop() waits for them, once, under one deadline
 
     def actuators(self):
         return [Actuator(aid, unit, lo, hi, "handback", untargeted="hold", below=BELOW.get(aid, ""))
@@ -162,8 +163,18 @@ class EcoFlowPlugin(Plugin):
                 return
 
     def stop(self):
+        """Ends the threads and waits for the queued releases to drain, under one deadline of RELEASE_WAIT_S shared by
+        every queued release, so this plugin never takes more than that from the core's 20 s shutdown. Returns the
+        keys whose sends are still unconfirmed."""
         self._stop.set()
-        self._sends.put(None)
+        self._sends.put(None)  # the sender runs the queued sends in order, then exits
+        end = time.monotonic() + RELEASE_WAIT_S
+        with self._lock:
+            drains, self._drains = list(self._drains), []
+        for drained in drains:
+            drained.wait(max(0.0, end - time.monotonic()))
+        with self._lock:
+            return sorted(set(self._intent) | set(self._failed))
 
     def refresh(self):
         """One latestQuotas read over MQTT. A failure keeps the last good result, which goes stale."""
@@ -198,9 +209,8 @@ class EcoFlowPlugin(Plugin):
         for key, value in dev.items():
             if key != "online":
                 out[key] = _num(value) if fresh else None
-        for aid in SPEC:  # a value outside the range reads None: the core takes no hold of it, so it writes nothing
-            value = _num(dev.get(aid)) if fresh else None
-            out[aid] = value if _within(aid, value) else None
+        for aid in SPEC:  # the real value, even outside its range: status shows what the device holds
+            out[aid] = _num(dev.get(aid)) if fresh else None
         return out
 
     def floor(self, aid, readings):
@@ -258,9 +268,9 @@ class EcoFlowPlugin(Plugin):
         plan = self._plan(aid, _coerce(aid, saved[aid]), True, dev)
         keys = [k for k, _ in plan]
         drained = threading.Event()
-        self._queue(plan, dev, done=(aid, keys, drained))
-        if self._threaded:
-            drained.wait(RELEASE_WAIT_S)
+        with self._lock:
+            self._drains.append(drained)
+        self._queue(plan, dev, done=(aid, keys, drained))  # queued: returns at once; stop() waits for the drain
         with self._lock:
             return [k for k in keys if k in self._intent or k in self._failed]
 
