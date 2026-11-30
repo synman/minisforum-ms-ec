@@ -465,7 +465,9 @@ Holds: the core holds a key at an in-range reading, and takes a key whose readin
 
 The five keys `grid_bypass_disabled`, `ac_always_on`, `ac_output`, `ac_timeout_minutes` and `unit_timeout_minutes` take the device's full range: the three switches 0 or 1, and the two timeouts the device's values `0, 30, 60, 120, 240, 360, 720 and 1440` minutes. A value outside those lists is refused as not an allowed value.
 
-Release and shutdown: `release()` queues its sends and returns at once, with the keys not yet confirmed. A failed release send is not dropped: the plugin's own retry thread queues it again, backing off 5 s doubling to 300 s, and the entry stays saved until every send lands or `stop()` ends the plugin. At shutdown the core releases every key, then calls `stop()` once. `stop()` waits for the queued releases under one deadline of 15 s, shared by all of them, so this plugin never takes more than that from the core's 20 s. The source is ecoflow-mcp (Go); each ported rule cites its file and line in `appapi.py`.
+Release and shutdown: each key is FREE, CLAIMED or DUE. `release()` makes a claimed key DUE, queues its sends and returns at once with the keys not yet restored. One restore pass is the only place a restore is planned. It runs after each release and again from the plugin's retry thread, backing off 5 s doubling to 300 s, while any key is DUE. A restore never moves a partner unless that partner is DUE too. A restore bounded by a FREE partner finishes at that bound and counts as restored; one bounded by a CLAIMED partner stays DUE until that partner is released. A claim voids sends queued under an earlier claim, and a newer send for the same key replaces an older one not yet sent. A restart treats a saved entry that no claim holds as DUE and restores it.
+
+`stop()` reads nothing. It runs restore passes for up to 15 s, waits on the queue, and returns the keys still DUE, so this plugin never takes more than that from the core's 20 s shutdown. The source is ecoflow-mcp (Go); each ported rule cites its file and line in `appapi.py`.
 
 ## License
 
