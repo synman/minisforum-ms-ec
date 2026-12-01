@@ -1,0 +1,444 @@
+"""Policy module tests: one test per rule, and a seeded fuzz. All in process, against a fake daemon."""
+import contextlib
+import copy
+import io
+import random
+import unittest
+
+from . import policy as pol
+from .policy import ClientError, ConfigError, Policy, check_config, clear_transient, curve_value, serve
+
+CFG = {"profile": "balanced", "period_s": 2, "dwell_s": 10, "profiles": {
+    "quiet": {"ec/pwm1": {"input": "ec/temp_cpu", "points": [[50, 51], [70, 102], [85, 179], [95, 255]],
+                          "hysteresis": 4}},
+    "balanced": {"ec/pwm1": {"input": "ec/temp_cpu", "points": [[45, 77], [60, 128], [72, 191], [82, 255]],
+                             "hysteresis": 4}},
+    "max": {"ec/pwm1": {"input": "ec/temp_cpu", "points": [[0, 255], [1, 255]], "hysteresis": 0}}}}
+
+
+class FakeDaemon:
+    """Stands in for the daemon: readings, actuators, requests, clients, tripped. Records each accepted write as
+    (op, key, value, kind at write, tripped at write, readings at write). A refusal raises ClientError, as Client does."""
+
+    def __init__(self):
+        self.readings = {"ec/temp_cpu": 60, "ec/temp_gpu": 60}
+        self.actuators = {"ec/pwm1": {"min": 0, "max": 255}, "ec/pwm2": {"min": 20, "max": 200}}
+        self.requests = {"ec/pwm1": {"kind": "none", "value": None}}  # a key absent here is not managed
+        self.clients = {"policy": copy.deepcopy(CFG)}
+        self.tripped = False
+        self.refuse = set()
+        self.down = False
+        self.writes = []
+
+    def call(self, req):
+        if self.down:
+            raise ClientError("socket unreachable")
+        op = req["op"]
+        if op == "status":
+            return {"ok": True, "tripped": self.tripped, "requests": copy.deepcopy(self.requests),
+                    "clients": copy.deepcopy(self.clients)}
+        if op == "list":
+            return {"ok": True, "readings": dict(self.readings), "actuators": copy.deepcopy(self.actuators)}
+        key = req["key"]
+        if key in self.refuse:
+            raise ClientError("refused: test")
+        self.writes.append((op, key, req.get("value"), self.requests.get(key, {}).get("kind"), self.tripped,
+                            dict(self.readings)))
+        if op == "set":
+            self.requests[key] = {"kind": "transient", "value": req["value"]}
+        elif self.requests.get(key, {}).get("kind") == "transient":
+            self.requests[key] = {"kind": "none", "value": None}
+        return {"ok": True}
+
+
+class StopAfter:
+    """A stop event that is set after n waits, recording each wait."""
+
+    def __init__(self, n):
+        self.n, self.waits = n, []
+
+    def is_set(self):
+        return self.n <= 0
+
+    def wait(self, secs):
+        self.waits.append(secs)
+        self.n -= 1
+
+
+class Rig(unittest.TestCase):
+    def setUp(self):
+        self.d = FakeDaemon()
+        self.t = [0.0]
+        self.p = Policy(self.d, clock=lambda: self.t[0])
+
+    def loop(self):
+        self.p.step(self.d.call({"op": "status"}), self.d.call({"op": "list"}))
+
+    def sets(self):
+        return [(w[1], w[2]) for w in self.d.writes if w[0] == "set"]
+
+
+class P1Config(Rig):
+    def test_P1_refusal_keeps_last_good_config(self):
+        bad_edits = {
+            "profile missing": lambda c: c.update(profile="nope"),
+            "profile not a string": lambda c: c.update(profile=["balanced"]),
+            "period_s too small": lambda c: c.update(period_s=0.1),
+            "dwell_s negative": lambda c: c.update(dwell_s=-1),
+            "profiles not an object": lambda c: c.update(profiles=[]),
+            "one point": lambda c: c["profiles"]["balanced"]["ec/pwm1"].update(points=[[45, 77]]),
+            "x not increasing": lambda c: c["profiles"]["balanced"]["ec/pwm1"].update(points=[[45, 77], [45, 128]]),
+            "y not int": lambda c: c["profiles"]["balanced"]["ec/pwm1"].update(points=[[45, 77.5], [60, 128]]),
+            "hysteresis negative": lambda c: c["profiles"]["balanced"]["ec/pwm1"].update(hysteresis=-1),
+            "extra curve field": lambda c: c["profiles"]["balanced"]["ec/pwm1"].update(gain=2),
+            "key without slash": lambda c: c["profiles"]["balanced"].update(pwm1=c["profiles"]["balanced"].pop("ec/pwm1")),
+            "input without slash": lambda c: c["profiles"]["balanced"]["ec/pwm1"].update(input="temp_cpu"),
+        }
+        for name, edit in bad_edits.items():
+            with self.subTest(name):
+                self.setUp()
+                self.loop()  # 128
+                self.d.readings["ec/temp_cpu"] = 80
+                self.loop()  # 243
+                cfg = copy.deepcopy(CFG)
+                edit(cfg)
+                with self.assertRaises(ConfigError):
+                    check_config(cfg)
+                self.d.clients["policy"] = cfg
+                self.t[0] = 100
+                self.d.readings["ec/temp_cpu"] = 50
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.loop()  # the last good config still drives: 94
+                self.assertEqual(self.p.good["profile"], "balanced")
+                self.assertEqual(self.sets()[-1], ("ec/pwm1", 94))
+
+    def test_P1_absent_config_drives_nothing_and_clears_ours(self):
+        del self.d.clients["policy"]
+        self.loop()
+        self.assertEqual(self.d.writes, [])
+        self.d.clients["policy"] = copy.deepcopy(CFG)
+        self.loop()
+        self.assertEqual(self.sets(), [("ec/pwm1", 128)])
+        del self.d.clients["policy"]
+        self.loop()
+        self.assertEqual(self.d.writes[-1][:2], ("clear", "ec/pwm1"))
+
+
+class C1Curve(Rig):
+    POINTS = [[45, 77], [60, 128], [72, 191], [82, 255]]
+
+    def test_C1_below_first_between_above_at_point(self):
+        self.assertEqual(curve_value(self.POINTS, 40), 77)
+        self.assertEqual(curve_value(self.POINTS, 90), 255)
+        self.assertEqual(curve_value(self.POINTS, 60), 128)
+        self.assertEqual(curve_value(self.POINTS, 50), 94)  # 77 + 51 * 5 / 15, exact
+
+    def test_C1_between_rounds_up_to_exact_int(self):
+        value = curve_value(self.POINTS, 46)  # 77 + 51 / 15 = 80.4, rounded up
+        self.assertEqual(value, 81)
+        self.assertIsInstance(value, int)
+        self.d.readings["ec/temp_cpu"] = 46
+        self.loop()
+        self.assertEqual(self.sets(), [("ec/pwm1", 81)])
+
+    def test_C1_clamped_to_actuator_max(self):
+        self.d.actuators["ec/pwm1"]["max"] = 200
+        self.d.readings["ec/temp_cpu"] = 90  # the curve says 255
+        self.loop()
+        self.assertEqual(self.sets(), [("ec/pwm1", 200)])
+
+
+class C2Hysteresis(Rig):
+    def test_C2_rise_at_once_small_fall_held_big_fall_lowers(self):
+        self.d.clients["policy"]["dwell_s"] = 0
+        self.loop()  # 60 -> 128
+        self.d.readings["ec/temp_cpu"] = 64  # rise: e = 64, 149
+        self.loop()
+        self.d.readings["ec/temp_cpu"] = 62  # fall of 2 is under hysteresis 4: e holds at 64, value unchanged
+        self.loop()
+        self.assertEqual(self.sets(), [("ec/pwm1", 128), ("ec/pwm1", 149)])
+        self.d.readings["ec/temp_cpu"] = 59  # fall of 5: e = 59, 77 + 14 * 51 / 15 = 124.6 -> 125
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 125))
+
+
+class C3Dwell(Rig):
+    def test_C3_lower_held_until_dwell_raise_at_once(self):
+        self.loop()  # t=0: 128
+        self.d.readings["ec/temp_cpu"] = 50  # e = 50, target 94, lower
+        self.t[0] = 5
+        self.loop()
+        self.assertEqual(len(self.d.writes), 1)
+        self.t[0] = 10
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 94))
+        self.d.readings["ec/temp_cpu"] = 80  # target 243, a raise goes at once
+        self.t[0] = 11
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 243))
+
+
+class C4WhoseKey(Rig):
+    def test_C4_foreign_kind_left_alone_and_never_cleared(self):
+        self.loop()  # 128
+        for kind in ("override", "target", "hold", "budget"):
+            with self.subTest(kind=kind):
+                n = len(self.d.writes)
+                self.d.requests["ec/pwm1"] = {"kind": kind, "value": 200}
+                self.d.readings["ec/temp_cpu"] = 90  # would drive 255
+                self.loop()
+                self.assertEqual(len(self.d.writes), n)
+        self.assertNotIn("clear", [w[0] for w in self.d.writes])
+        self.d.requests["ec/pwm1"] = {"kind": "none", "value": None}  # returning to none resumes
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 255))
+
+    def test_C4_unmanaged_key_skipped_and_logged_once(self):
+        del self.d.requests["ec/pwm1"]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.loop()
+            self.loop()
+        self.assertEqual(self.d.writes, [])
+        self.assertEqual(err.getvalue().count("not managed"), 1)
+
+
+class R1StaleInput(Rig):
+    def test_R1_missing_input_clears_and_never_guesses(self):
+        self.loop()  # 128
+        self.d.readings["ec/temp_cpu"] = None
+        self.loop()
+        self.assertEqual(self.d.writes[-1][:2], ("clear", "ec/pwm1"))
+        n = len(self.d.writes)
+        for bad in ("59", True, None):
+            self.d.readings["ec/temp_cpu"] = bad
+            self.loop()
+        self.assertEqual(len(self.d.writes), n)
+        self.d.readings["ec/temp_cpu"] = 60
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 128))
+
+
+class R2Trip(Rig):
+    def test_R2_trip_sends_nothing(self):
+        self.loop()  # 128
+        self.d.tripped = True
+        n = len(self.d.writes)
+        self.d.readings["ec/temp_cpu"] = 90
+        self.loop()
+        self.loop()
+        self.assertEqual(len(self.d.writes), n)
+        self.d.tripped = False
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 255))
+
+
+class R3Reassert(Rig):
+    def test_R3_dropped_set_is_sent_again(self):
+        self.loop()  # 128
+        self.d.requests["ec/pwm1"] = {"kind": "none", "value": None}  # a release dropped our set
+        self.loop()
+        self.assertEqual(self.sets(), [("ec/pwm1", 128), ("ec/pwm1", 128)])
+        self.d.requests["ec/pwm1"] = {"kind": "transient", "value": 200}  # someone else's transient replaced ours
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 128))
+
+
+class R4Profile(Rig):
+    def test_R4_profile_switch_and_key_removal(self):
+        self.loop()  # balanced: 128
+        self.d.clients["policy"]["profile"] = "max"
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 255))
+        self.d.clients["policy"]["profiles"]["empty"] = {}
+        self.d.clients["policy"]["profile"] = "empty"
+        self.loop()
+        self.assertEqual(self.d.writes[-1][:2], ("clear", "ec/pwm1"))
+        self.assertEqual(self.p.state, {})
+
+
+class R5Errors(Rig):
+    def test_R5_refusal_logged_once_and_retried(self):
+        self.d.refuse.add("ec/pwm1")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.loop()
+            self.loop()
+        self.assertEqual(len(err.getvalue().splitlines()), 1)  # one line, however many loops refused
+        self.assertEqual(self.d.writes, [])
+        self.d.refuse.clear()
+        self.loop()
+        self.assertEqual(self.sets(), [("ec/pwm1", 128)])
+
+    def test_R5_unreachable_socket_does_not_crash_the_loop(self):
+        self.d.down = True
+        stop, err = StopAfter(3), io.StringIO()
+        with contextlib.redirect_stderr(err):
+            serve(self.p, stop)
+        self.assertEqual(err.getvalue().count("unreachable"), 1)
+        self.assertEqual(stop.waits, [2, 2, 2])
+        self.d.down = False
+        serve(self.p, StopAfter(1))
+        self.assertEqual(self.sets(), [("ec/pwm1", 128)])
+
+
+class P7CleanStop(Rig):
+    def test_P7_clears_only_transient_keys(self):
+        self.d.requests = {"ec/pwm1": {"kind": "transient", "value": 128},
+                           "ec/pwm2": {"kind": "override", "value": 200},
+                           "ec/pwm3": {"kind": "none", "value": None}}
+        self.assertTrue(clear_transient(self.d))
+        self.assertEqual([(w[0], w[1]) for w in self.d.writes], [("clear", "ec/pwm1")])
+
+    def test_P7_refused_clear_is_reported(self):
+        self.d.requests = {"ec/pwm1": {"kind": "transient", "value": 128}}
+        self.d.refuse.add("ec/pwm1")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(clear_transient(self.d))
+
+
+FUZZ_SEEDS, FUZZ_LOOPS = 300, 60
+FOREIGN_OR_DRIVEN = ("none", "transient", "override", "target", "hold", "budget")
+PROFILE_CHOICES = ("balanced", "quiet", "max", "gone")
+
+
+def fuzz_config():
+    def curves(a, b):
+        return {"ec/pwm1": {"input": "ec/temp_cpu", "points": a, "hysteresis": 4},
+                "ec/pwm2": {"input": "ec/temp_gpu", "points": b, "hysteresis": 2}}
+    return {"profile": "balanced", "period_s": 2, "dwell_s": 10, "profiles": {
+        "quiet": curves([[50, 51], [70, 102], [85, 179], [95, 255]], [[50, 30], [90, 200]]),
+        "balanced": curves([[45, 77], [60, 128], [72, 191], [82, 255]], [[40, 25], [80, 180]]),
+        "max": curves([[0, 255], [1, 255]], [[0, 200], [1, 200]])}}
+
+
+def fuzz_readings(rng, current):
+    r = rng.random()
+    if r < 0.6:
+        return rng.randint(20, 100)
+    if r < 0.7:
+        return round(rng.uniform(20, 100), 1)
+    if r < 0.8:
+        return None
+    if r < 0.85:
+        return rng.choice(["hot", True])
+    return current
+
+
+def fuzz_seed(seed):
+    """Runs one seed; returns its loop count. Raises AssertionError on any invariant break."""
+    rng = random.Random(seed)
+    d = FakeDaemon()
+    d.actuators = {"ec/pwm1": {"min": 0, "max": 255}, "ec/pwm2": {"min": 20, "max": 200}}
+    d.requests = {"ec/pwm1": {"kind": "none", "value": None}, "ec/pwm2": {"kind": "none", "value": None}}
+    d.clients["policy"] = fuzz_config()
+    t = [0.0]
+    p = Policy(d, clock=lambda: t[0])
+    dwell_in_force = 10
+    inputs = {"ec/pwm1": "ec/temp_cpu", "ec/pwm2": "ec/temp_gpu"}
+    for loop in range(FUZZ_LOOPS):
+        n0 = len(d.writes)
+        before = {k: dict(v) for k, v in p.state.items()}  # the dwell memory the policy holds entering this loop
+        d.readings = {k: fuzz_readings(rng, v) for k, v in d.readings.items()}
+        for key in d.actuators:
+            kind = rng.choice(FOREIGN_OR_DRIVEN + (None,))
+            if kind is None:
+                d.requests.pop(key, None)
+            else:
+                d.requests[key] = {"kind": kind, "value": None if kind == "none" else rng.randint(0, 255)}
+        d.tripped = rng.random() < 0.1
+        r = rng.random()
+        if r < 0.1:
+            d.clients.setdefault("policy", fuzz_config())["profile"] = rng.choice(PROFILE_CHOICES)
+        elif r < 0.15:
+            d.clients.pop("policy", None)
+        elif r < 0.25:
+            d.clients["policy"] = fuzz_config()
+        elif r < 0.3:
+            d.clients.setdefault("policy", fuzz_config())["period_s"] = 0.1
+        elif r < 0.35:
+            d.clients.setdefault("policy", fuzz_config())["dwell_s"] = rng.randint(0, 20)
+        if (r := rng.random()) < 0.05:
+            d.refuse.add(rng.choice(list(d.actuators)))
+        elif r < 0.3:
+            d.refuse.clear()
+        t[0] += rng.choice([0, 0.5, 1, 3, 7])
+        try:
+            raw = d.clients.get("policy")
+            if raw is not None:
+                dwell_in_force = check_config(raw).get("dwell_s", 10)  # mirrors the policy's last good config
+        except ConfigError:
+            pass
+        p.step(d.call({"op": "status"}), d.call({"op": "list"}))
+        for op, key, value, kind, tripped, readings in d.writes[n0:]:
+            where = f"seed {seed} loop {loop} {op} {key} {value}"
+            if op == "clear":
+                continue
+            assert kind in ("none", "transient"), f"{where}: set on a foreign kind {kind}"
+            assert not tripped, f"{where}: set while tripped"
+            assert pol._num(readings[inputs[key]]), f"{where}: set with a missing input"
+            act = d.actuators[key]
+            assert act["min"] <= value <= act["max"], f"{where}: outside the actuator range"
+            prev = before.get(key)
+            if prev and prev["sent"] is not None and value < prev["sent"]:
+                assert t[0] - prev["changed_at"] >= dwell_in_force, f"{where}: lowered before the dwell passed"
+    return FUZZ_LOOPS
+
+
+class Fuzz(unittest.TestCase):
+    def test_fuzz_invariants_over_seeds(self):
+        failing, loops = [], 0
+        for seed in range(FUZZ_SEEDS):
+            try:
+                loops += fuzz_seed(seed)
+            except AssertionError as exc:
+                failing.append(f"{exc}")
+        print(f"\nfuzz_policy: {FUZZ_SEEDS} seeds, {loops} loops, {len(failing)} failing seeds")
+        self.assertEqual(failing, [], failing[:3])
+
+class ReviewFixTests(unittest.TestCase):
+    """Main-agent review round 1: a curve with no hysteresis field, a NaN reading and a bad reply shape."""
+
+    def test_c2_a_curve_without_hysteresis_uses_zero(self):
+        from userspace.boardctl import policy as P
+        cfg = {"profile": "b", "dwell_s": 0, "profiles": {"b": {"ec/pwm1": {"input": "ec/t", "points": [[40, 50], [80, 250]]}}}}
+        sent = []
+        class C:
+            def call(self, req):
+                sent.append(req); return {"ok": True}
+        pol = P.Policy(C(), clock=lambda: 0.0)
+        acts = {"ec/pwm1": {"min": 0, "max": 255}}
+        pol.step({"clients": {"policy": cfg}, "requests": {"ec/pwm1": {"kind": "none", "value": None}}, "tripped": False},
+                 {"readings": {"ec/t": 60}, "actuators": acts})
+        pol.step({"clients": {"policy": cfg}, "requests": {"ec/pwm1": {"kind": "transient", "value": 150}}, "tripped": False},
+                 {"readings": {"ec/t": 59}, "actuators": acts})  # a fall with no hysteresis field lowers at once
+        self.assertEqual([r.get("value") for r in sent if r["op"] == "set"], [150, 145])
+
+    def test_r1_a_nan_reading_is_a_missing_input(self):
+        from userspace.boardctl import policy as P
+        cfg = {"profile": "b", "profiles": {"b": {"ec/pwm1": {"input": "ec/t", "points": [[40, 50], [80, 250]]}}}}
+        sent = []
+        class C:
+            def call(self, req):
+                sent.append(req); return {"ok": True}
+        pol = P.Policy(C(), clock=lambda: 0.0)
+        status = {"clients": {"policy": cfg}, "requests": {"ec/pwm1": {"kind": "none", "value": None}}, "tripped": False}
+        pol.step(status, {"readings": {"ec/t": float("nan")}, "actuators": {"ec/pwm1": {"min": 0, "max": 255}}})
+        self.assertEqual([r for r in sent if r["op"] == "set"], [])
+
+    def test_r5_a_bad_reply_shape_does_not_end_the_loop(self):
+        import threading
+        from userspace.boardctl import policy as P
+        calls = []
+        class C:
+            def call(self, req):
+                calls.append(req)
+                return {"ok": True, "clients": "not an object"}
+        stop = threading.Event()
+        pol = P.Policy(C())
+        pol.period = lambda: 0.01
+        t = threading.Thread(target=P.serve, args=(pol, stop)); t.start()
+        import time as _t; _t.sleep(0.1); stop.set(); t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertGreater(len(calls), 2)
+

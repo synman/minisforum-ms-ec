@@ -1,0 +1,17 @@
+# boardctl policy module (Feature). Installed DISABLED; enabling it needs the operator's word.
+# Removable alone: the core does not know this module exists.
+[Unit]
+Description=boardctl policy module (fan curves as transient sets)
+After=boardctl.service
+Requires=boardctl.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/boardctl
+ExecStart=/usr/bin/python3 -m userspace.boardctl.policy
+ExecStopPost=/usr/bin/python3 -m userspace.boardctl.policy --clear
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
