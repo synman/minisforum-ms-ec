@@ -38,6 +38,11 @@ class ClientError(Exception):
     """The socket is unreachable, the reply is malformed, or the daemon refused the request."""
 
 
+def _kind(req):
+    """The kind of one request entry, None for an entry that is not an object (a broken daemon reply)."""
+    return req.get("kind") if isinstance(req, dict) else None
+
+
 def _num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
@@ -196,14 +201,14 @@ class Policy:
         """A transient on a key outside the active profile that this run does not track (left by an earlier run whose
         stop clear failed) is cleared every loop; only the policy makes transient sets today."""
         for key, req in requests.items():
-            if (req or {}).get("kind") == "transient" and key not in curves and key not in self.state and key not in self.owed:
+            if _kind(req) == "transient" and key not in curves and key not in self.state and key not in self.owed:
                 self._write(key, None)
 
     def _retry_owed(self, requests):
         """F1: every clear still owed is retried first, each loop. A key whose request is no longer transient leaves the
         set with no send: the core no longer holds this run's value for it."""
         for key in sorted(self.owed):
-            if (requests.get(key) or {}).get("kind") == "transient":
+            if _kind(requests.get(key)) == "transient":
                 self._write(key, None)
             else:
                 self.owed.discard(key)
@@ -225,6 +230,7 @@ class Policy:
             return
         x = listing.get("readings", {}).get(curve["input"])
         if not _num(x) or not math.isfinite(x):  # R1: a missing input is never a guessed value
+            self.log_once(f"policy: {key}: input {curve['input']} missing; handing the fan back")
             self._drop(key)
             return
         st = self.state.setdefault(key, {"e": None, "sent": None, "changed_at": None})
@@ -248,7 +254,7 @@ class Policy:
     def _drop(self, key):
         """Forget a key this run drives; a value this run set is cleared first, and a clear that fails is owed."""
         st = self.state.pop(key, None)
-        transient = (self.requests.get(key) or {}).get("kind") == "transient"
+        transient = _kind(self.requests.get(key)) == "transient"
         if (st is not None and st["sent"] is not None) or transient:  # a set whose reply was lost still shows as transient
             self._write(key, None)
 
