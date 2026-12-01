@@ -79,11 +79,12 @@ EC duty is 0-200, hwmon pwm is 0-255. The MS-A1 has no pwm attributes.
 The mode byte takes `0` firmware Auto, `1` Manual Curve or `2` Fixed PWM. The EC runs the fixed duty (0-200) only
 in mode 2. The mode byte cannot be read back.
 
-`pwmN_enable`: `1` is MANUAL, `2` is FIRMWARE (the start state). Writing `1` saves the live duty, writes fixed duty 200
+`pwmN_enable`: `1` is MANUAL, `2` is FIRMWARE (the start state). Writing `1` writes fixed duty 200
 and mode 2, then checks the live duty reads 200 within `verify_ms`. Writing `pwmN` in MANUAL writes only the fixed duty
 and checks the live duty follows it. If a write or check fails, the channel goes back to firmware and the write fails
-with EIO. Going back to firmware writes the `release_mode` entry for that fan (default 0, firmware Auto), after the
-saved duty if that entry is 2. If that release write itself fails, the channel stays MANUAL and
+with EIO. Going back to firmware writes one mode byte: the `release_mode` entry for that fan (default 0, firmware Auto).
+A release never writes a duty, because the EC's fixed duty byte cannot be read back. So a fan that the BIOS holds in
+Fixed PWM returns to Auto on release until the next boot. If that release write itself fails, the channel stays MANUAL and
 pending: `pwmN` and `pwmN_enable` 1 return EBUSY, `pwmN_enable` 2 retries the restore, and the watchdog retries it every 10 s (`pwmN_enable` 2 retries at once while `allow_write` is 1; writing `allow_write` 0 retries every pending restore at once). The failure is warned once when
 the channel enters this state, and logged once more when the restore finally succeeds, not on every retry. `pwmN` then takes 0-255. The module is lean on purpose: it keeps
 no speed floor and no temperature limit. Those are policy and live in userspace (`ms_ec_ctl.py` below, or your own
@@ -98,9 +99,10 @@ always 0644; a write with `allow_write` 0 returns EPERM. `allow_write` is off by
 | `allow_write` | 0 | 0 refuses every pwm write with EPERM. Setting it to 0 first returns every MANUAL channel to firmware, then stores 0 |
 | `watchdog_s` | 30 | 5-300; a MANUAL channel with no `pwmN` write (or `pwmN_enable` 1) for this long returns to firmware |
 | `verify_ms` | 3000 | 500-10000; how long a fan's live duty register gets to follow a write before EIO |
-| `release_mode` | 0 0 0 0 | per pwm1-pwm4: the EC mode a fan gets when it returns to firmware: 0 Auto, 1 Manual Curve, 2 Fixed PWM; other values read as 0 |
+| `release_mode` | 0 0 0 0 | per pwm1-pwm4: the EC mode a fan gets when it returns to firmware: 0 Auto, 1 Manual Curve; other values, 2 included, read as 0 |
 
-Set a `release_mode` entry to 1 or 2 when BIOS holds that fan in Manual Curve or Fixed PWM and it should return there.
+Set a `release_mode` entry to 1 when BIOS holds that fan in Manual Curve and it should return there. Fixed PWM is not a
+release target: its duty byte cannot be read back, so a fan BIOS holds in Fixed PWM returns to Auto on release until the next boot.
 
 The watchdog runs every second while any channel is MANUAL, so a curve daemon that dies or hangs never leaves a fan
 low. Module unload, shutdown and suspend return every channel to firmware through `release_mode`; after resume every

@@ -74,6 +74,7 @@ dkms-uninstall:
 	-sudo dkms remove -m $(PKG_NAME) -v $(PKG_VER) --all
 	-sudo rm -rf /usr/src/$(PKG_NAME)-$(PKG_VER)
 	-sudo rm -f /etc/dkms/framework.conf.d/ms-ec.conf
+	-sudo rm -f /etc/modprobe.d/ms_ec.conf
 
 status:
 	@echo "=== Kernel ==="

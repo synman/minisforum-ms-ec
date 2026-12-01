@@ -52,13 +52,12 @@ class Driver:
     def __init__(self, ec, allow_write=True, watchdog_s=30, verify_ms=3000, release_mode=(0, 0, 0, 0)):
         self.ec, self.allow_write, self.watchdog_s, self.verify_ms = ec, allow_write, watchdog_s, verify_ms
         self.release_mode, self.fw_mode = list(release_mode), list(ec.modes)
-        self.manual, self.orig, self.last_write = [False] * 4, [0] * 4, [0] * 4
+        self.manual, self.last_write = [False] * 4, [0] * 4
         self.armed = self.down = self.gone = False
         self.pending, self.warns, self.errs, self.nr_writes = [False] * 4, [], [], 0
         self.retry_at = [0] * 4
-    def rel_mode(self, ch):
-        m = self.release_mode[ch]
-        return m if m in (0, 1, FIXED) else 0
+    def rel_mode(self, ch):  # the mode a release writes: 1 for release_mode 1, else 0; never a duty
+        return 1 if self.release_mode[ch] == 1 else 0
     def put(self, sub, value, top, restore=False):  # the only EC write path
         if not restore and not self.allow_write:
             return -EPERM
@@ -78,11 +77,8 @@ class Driver:
     def release(self, ch):
         if not self.manual[ch]:
             return 0
-        m, ret = self.rel_mode(ch), 0
-        if m == FIXED:
-            ret = self.put(DUTY_SUBS[ch], self.orig[ch], FULL, restore=True)
-        if not ret:
-            ret = self.put(MODE_SUBS[ch], m, FIXED, restore=True)
+        m = self.rel_mode(ch)
+        ret = self.put(MODE_SUBS[ch], m, FIXED, restore=True)
         if ret:
             if not self.pending[ch]:  # one warning per entry into pending
                 self.warns.append(f"pwm{ch + 1}: restoring the firmware value failed ({ret}), retrying every 10 s")
@@ -103,8 +99,7 @@ class Driver:
         return ret
     def go_manual(self, ch):
         self.pending[ch] = False
-        self.orig[ch] = self.ec.live[ch]
-        if self.orig[ch] > FULL:
+        if self.ec.live[ch] > FULL:
             return -EIO
         self.manual[ch] = True
         ret = self.put(DUTY_SUBS[ch], FULL, FULL) or self.put(MODE_SUBS[ch], FIXED, FIXED) or self.verify(ch, FULL)
@@ -186,7 +181,7 @@ class Logic(unittest.TestCase):
     def test_fan_manual_no_floor_in_the_module(self):
         ec, d = mk()
         self.assertEqual(d.write("enable", 1, 1), 0)
-        self.assertEqual((d.orig[1], d.read("enable", 1), d.read("pwm", 1)), (22, 1, 255))
+        self.assertEqual((d.read("enable", 1), d.read("pwm", 1)), (1, 255))
         for val, want in ((180, 141), (0, 0), (255, 200), (1, 1)):
             self.assertEqual((d.write("pwm", 1, val), ec.log[-1]), (0, (0x31, want)))
     def test_takeover_from_auto_writes_duty_then_mode_on_every_channel(self):
@@ -206,11 +201,16 @@ class Logic(unittest.TestCase):
         self.assertEqual((d.write("enable", 1, 2), ec.log[n:]), (0, [(0x30, 0)]))
         ec.sleep(100)
         self.assertEqual(ec.live[1], 22)
-    def test_release_mode_2_restores_the_duty_then_the_mode(self):
+    def test_release_mode_2_reads_as_0_and_writes_only_the_mode(self):
         ec, d = mk(release_mode=(0, 2, 0, 0))
         d.write("enable", 1, 1)
         n = len(ec.log)
-        self.assertEqual((d.write("enable", 1, 2), ec.log[n:]), (0, [(0x31, 22), (0x30, 2)]))
+        self.assertEqual((d.write("enable", 1, 2), ec.log[n:]), (0, [(0x30, 0)]))
+    def test_release_mode_1_writes_mode_1_only(self):
+        ec, d = mk(release_mode=(0, 1, 0, 0))
+        d.write("enable", 1, 1)
+        n = len(ec.log)
+        self.assertEqual((d.write("enable", 1, 2), ec.log[n:]), (0, [(0x30, 1)]))
     def test_release_mode_out_of_range_reads_as_0(self):
         ec, d = mk(release_mode=(0, -1, 5, 3))
         d.write("enable", 1, 1)
@@ -258,13 +258,13 @@ class Logic(unittest.TestCase):
         self.assertEqual(d.warns[-1], f"pwm2: restoring the firmware value failed ({-ETIMEDOUT}), retrying every 10 s")
         ec, d = mk(FakeEC(auto_duty=(41, 255, 38, 40)))
         self.assertEqual((d.write("enable", 1, 1), ec.log), (-EIO, []))
-    def test_failed_restore_keeps_orig(self):
+    def test_failed_restore_retry_writes_mode_only(self):
         ec, d = mk()
         self.assertEqual((d.write("enable", 1, 1), d.write("pwm", 1, 100)), (0, 0))
         ec.fail.add(0x30)
         self.assertEqual((d.write("enable", 1, 2), d.manual[1], d.pending[1], d.read("enable", 1)), (-ETIMEDOUT, True, True, 1))
         ec.fail.clear()
-        self.assertEqual((d.write("enable", 1, 1), d.orig[1]), (-EBUSY, 22))
+        self.assertEqual(d.write("enable", 1, 1), -EBUSY)
         self.assertEqual((d.write("enable", 1, 2), ec.log[-1], d.manual[1]), (0, (0x30, 0), False))
     def test_watchdog_retries_failed_restore(self):
         ec, d = mk()
@@ -356,7 +356,7 @@ class Logic(unittest.TestCase):
     def test_put_gate_and_restore_flag(self):  # held redundantly with the gate in write(): pinned on its own here
         ec, d = mk(allow_write=False)
         self.assertEqual((d.put(0x31, 100, FULL), ec.log), (-EPERM, []))
-        d.manual[1], d.orig[1] = True, 60
+        d.manual[1] = True
         self.assertEqual((d.release(1), ec.log, d.manual[1]), (0, [(0x30, 0)], False))
     def test_restore_paths(self):
         for name in ("remove", "shutdown", "suspend"):
@@ -378,14 +378,16 @@ def fuzz_seed(seed):
     rng = random.Random(seed)
     ec, d = mk(FakeEC(stuck=[c for c in range(4) if rng.random() < 0.2]), allow_write=rng.random() < 0.8,
                watchdog_s=rng.choice([1, 5, 30, 400]), verify_ms=rng.choice([1, 700, 3000, 99999]),
-               release_mode=[rng.choice([0, 1, 2, 2, 5, -1]) for _ in range(4)])
+               release_mode=[rng.choice([0, 1, 2, 7]) for _ in range(4)])
     for _ in range(200):
-        n0, was, orig0, lw0, allow0, nr0 = len(ec.log), d.manual[:], d.orig[:], d.last_write[:], d.allow_write, d.nr_writes
+        n0, was, lw0, allow0, nr0 = len(ec.log), d.manual[:], d.last_write[:], d.allow_write, d.nr_writes
         ec.now += rng.choice([0, 0, 500, 2000, 10000, 40000, 400000])
         op = rng.choice(["enable"] * 4 + ["pwm"] * 5 + ["tick"] * 3 + ["suspend"] * 2 + ["allow"] * 2 + ["fault"] * 2 + ["end"] * (rng.random() < 0.02))
         ch, on = rng.randrange(4), rng.random() < 0.5
+        val = None
         if op in ("enable", "pwm"):
-            d.write(op, ch, rng.choice([1, 1, 2, 2, 0, 3, -1] if op == "enable" else [0, 1, 101, 102, 150, 255, 256, -5]))
+            val = rng.choice([1, 1, 2, 2, 0, 3, -1] if op == "enable" else [0, 1, 101, 102, 150, 255, 256, -5])
+            d.write(op, ch, val)
         elif op == "tick":
             d.tick()
         elif op == "suspend":
@@ -401,9 +403,10 @@ def fuzz_seed(seed):
                 return f"op {op}: write {sub:#x}={v}"
         if not allow0 and d.nr_writes != nr0:  # I5: nothing but a restore is written while allow_write is 0
             return f"op {op}: write while allow_write was 0"
+        releasing = op in ("suspend", "tick", "end") or (op == "enable" and val == 2) or (op == "allow" and not on)
+        if releasing and any(sub in DUTY_SUBS for sub, _ in ec.log[n0:]):  # I6: a release writes the mode sub only
+            return f"op {op}: a release wrote a fixed duty sub"
         for c in range(4):
-            if was[c] and d.orig[c] != orig0[c]:  # orig moves only on a FIRMWARE -> MANUAL takeover
-                return f"op {op}: pwm{c + 1} orig overwritten while MANUAL"
             if d.pending[c] and not d.manual[c]:
                 return f"op {op}: pwm{c + 1} pending but not MANUAL"
             if d.manual[c] and not d.pending[c] and ec.modes[c] != FIXED:  # I3

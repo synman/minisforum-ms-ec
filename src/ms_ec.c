@@ -167,7 +167,7 @@ MODULE_PARM_DESC(watchdog_s, "Seconds, 5-300 (default 30), without a pwm write a
 
 static int release_mode[MS_EC_PWMS] = { 0, 0, 0, 0 };
 module_param_array(release_mode, int, NULL, 0644);
-MODULE_PARM_DESC(release_mode, "MS-02 Ultra: EC mode written when pwm1-pwm4 return to the firmware: 0 Auto (default), 1 Manual Curve, 2 Fixed PWM; other values read as 0");
+MODULE_PARM_DESC(release_mode, "MS-02 Ultra: EC mode written when pwm1-pwm4 return to the firmware: 0 Auto (default), 1 Manual Curve; other values, 2 included, read as 0. A fan the BIOS holds in Fixed PWM returns to Auto on release until the next boot");
 
 /* ---- state ---------------------------------------------------------- */
 
@@ -175,7 +175,6 @@ struct ms_ec_chan {
 	bool manual;			/* false: FIRMWARE, true: MANUAL */
 	bool pending;			/* MANUAL and a restore is owed: the last restore write failed */
 	unsigned long retry_at;		/* jiffies: the watchdog retries a pending restore from here on */
-	u8 orig;			/* the live duty at takeover: restored on release when release_mode is 2 */
 	unsigned long last_write;	/* jiffies of the last successful write or MANUAL entry */
 };
 
@@ -351,12 +350,11 @@ static const u16 ms_ec_duty_reg[MS_EC_PWMS] = { 0x1803, 0x1804, 0x1805, 0x1806 }
 static u8 ms_ec_to_ec(int pwm) { return clamp(DIV_ROUND_CLOSEST(pwm * MS_EC_DUTY_FULL, 255), 0, MS_EC_DUTY_FULL); }
 static long ms_ec_to_hw(int duty) { return clamp(DIV_ROUND_CLOSEST(duty * 255, MS_EC_DUTY_FULL), 0, 255); }
 
-/* The mode a release writes: release_mode for the channel when it is 0, 1 or 2, else 0. */
+/* The mode a release writes: 1 when release_mode for the channel is 1, else 0 (Auto).  The EC's fixed duty
+ * byte cannot be read back, so a release never writes one. */
 static u8 ms_ec_release_mode(int ch)
 {
-	int m = READ_ONCE(release_mode[ch]);
-
-	return m == 0 || m == 1 || m == MS_EC_MODE_FIXED ? m : 0;
+	return READ_ONCE(release_mode[ch]) == 1 ? 1 : 0;
 }
 
 /* Caller holds ec->lock.  Sends 0xD5, sub, value, each after IBF clears. */
@@ -407,20 +405,16 @@ static int ms_ec_verify(struct ms_ec *ec, int ch, u8 v)
 	}
 }
 
-/* Caller holds fan_lock.  Back to the firmware: the mode release_mode names, after orig when that is Fixed PWM.
- * If a write fails the channel stays MANUAL and pending, orig untouched, and the watchdog retries every second. */
+/* Caller holds fan_lock.  Back to the firmware: one write, the mode release_mode names, never a duty.
+ * If the write fails the channel stays MANUAL and pending, and the watchdog retries every second. */
 static int ms_ec_release(struct ms_ec *ec, int ch)
 {
 	struct ms_ec_chan *c = &ec->chan[ch];
-	u8 m = ms_ec_release_mode(ch);
-	int ret = 0;
+	int ret;
 
 	if (!c->manual)
 		return 0;
-	if (m == MS_EC_MODE_FIXED)
-		ret = ms_ec_put(ec, ms_ec_fan_sub[ch], c->orig, MS_EC_DUTY_FULL, true);
-	if (!ret)
-		ret = ms_ec_put(ec, ms_ec_mode_sub[ch], m, MS_EC_MODE_FIXED, true);
+	ret = ms_ec_put(ec, ms_ec_mode_sub[ch], ms_ec_release_mode(ch), MS_EC_MODE_FIXED, true);
 	if (ret) {
 		if (!c->pending)	/* one warning per entry into pending, not one per retry */
 			dev_warn(ec->dev, "pwm%d: restoring the firmware value failed (%d), retrying every %d s\n",
@@ -461,15 +455,17 @@ static int ms_ec_drive(struct ms_ec *ec, int ch, u8 v)
 	return 0;
 }
 
-/* Caller holds fan_lock.  FIRMWARE -> MANUAL: the fixed duty at full, then Fixed PWM mode, confirmed; or stay FIRMWARE. */
+/* Caller holds fan_lock.  FIRMWARE -> MANUAL: the fixed duty at full, then Fixed PWM mode, confirmed; or stay FIRMWARE.
+ * The live duty is read first only as a plausibility check: above full, the takeover is refused. */
 static int ms_ec_manual(struct ms_ec *ec, int ch)
 {
 	struct ms_ec_chan *c = &ec->chan[ch];
+	u8 live;
 	int ret;
 
 	c->pending = false;
-	ret = ms_ec_xram_rd(ec, &ms_ec_duty_reg[ch], &c->orig, 1);
-	if (!ret && c->orig > MS_EC_DUTY_FULL)
+	ret = ms_ec_xram_rd(ec, &ms_ec_duty_reg[ch], &live, 1);
+	if (!ret && live > MS_EC_DUTY_FULL)
 		ret = -EIO;
 	if (ret)
 		return ret;
