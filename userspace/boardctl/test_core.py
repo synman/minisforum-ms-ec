@@ -1395,6 +1395,19 @@ class FirmwareKeyTests(unittest.TestCase):
         self.assertEqual(rig.core.state["fw"], "running")
 
 
+    def test_f5_a_clear_during_a_trip_keeps_the_firmware_key_claimed_at_max(self):
+        rig = self.rig(manage=["fw/pwm1"], trips={"fw/temp_a": 80})
+        plug = rig.core.plugins["fw"]
+        rig.core.set("fw/pwm1", 60, "test")
+        rig.core.tick()
+        plug.sensors["temp_a"] = 85
+        rig.core.tick()
+        rig.core.clear("fw/pwm1", "test")
+        self.assertIn("fw/pwm1", rig.core.claims)
+        rig.core.tick()
+        self.assertIn("fw/pwm1", rig.core.claims)
+        self.assertEqual(plug.hw["pwm1"], 255)
+
     def test_a_trip_claims_an_unowned_full_firmware_key_and_writes_max(self):
         rig = self.rig(manage=["fw/pwm1"], trips={"fw/temp_a": 80})
         plug = rig.core.plugins["fw"]
@@ -3776,13 +3789,13 @@ class TransientTests(unittest.TestCase):
         install(self.pdir, HOLD)
         self.journal = os.path.join(self.tmp, "journal.jsonl")
         self.store = FakeStore()
-        self.store.edit(self.entry(30))
+        self.store.edit(self.entry(None))  # no stored target: a transient set is refused over one (F4)
         self.core = Core(os.path.join(self.tmp, "config.json"), root=self.tmp, store=self.store)
         self.settle()
 
     def entry(self, target, manage=("hold/hld",)):
         return {"plugins_dir": self.pdir, "journal": self.journal, "socket": os.path.join(self.tmp, "b.sock"),
-                "tick_s": 0.05, "manage": list(manage), "targets": {"hold/hld": target},
+                "tick_s": 0.05, "manage": list(manage), "targets": {} if target is None else {"hold/hld": target},
                 "plugins": {"hold": {"enabled": True}}}
 
     def tick(self):
@@ -3797,7 +3810,7 @@ class TransientTests(unittest.TestCase):
         return self.core.plugins["hold"].hw["hld"]
 
     def test_t1_transient_set_leaves_the_vault_entry_byte_equal_and_the_actuator_takes_it(self):
-        self.assertEqual(self.hw(), 30)
+        self.assertEqual(self.hw(), 15)  # no stored target: the hold actuator sits at its own reading
         before, writes = copy.deepcopy(self.store.doc), len(self.store.writes)
         self.assertIsNone(self.core.set("hold/hld", 60, "test", persist=False))
         self.assertEqual(self.store.doc, before)
@@ -3824,14 +3837,25 @@ class TransientTests(unittest.TestCase):
         self.assertEqual(self.hw(), 50)
         self.assertEqual(self.store.doc["targets"]["hold/hld"], 50)
 
-    def test_t3_a_later_transient_set_rides_over_a_stored_target(self):
-        self.assertIsNone(self.core.set("hold/hld", 50, "test"))
+    def test_t3_a_transient_set_over_a_stored_target_is_refused_and_the_target_stands(self):
+        self.store.edit(self.entry(30))
         self.settle()
         stored = copy.deepcopy(self.store.doc)
-        self.core.set("hold/hld", 60, "test", persist=False)
+        with self.assertRaisesRegex(Refused, "stored target"):
+            self.core.set("hold/hld", 60, "test", persist=False)
+        self.assertNotIn("hold/hld", self.core.overrides)
         self.settle()
-        self.assertEqual(self.hw(), 60)
+        self.assertEqual(self.hw(), 30)
         self.assertEqual(self.store.doc, stored)
+
+    def test_f4_a_transient_set_never_replaces_a_persisted_set_and_the_value_stands(self):
+        self.assertIsNone(self.core.set("hold/hld", 50, "test"))
+        with self.assertRaisesRegex(Refused, "persisted set"):
+            self.core.set("hold/hld", 60, "test", persist=False)
+        self.assertEqual(self.core.overrides["hold/hld"], (50, "test"))
+        self.assertNotIn("hold/hld", self.core.transient)
+        self.settle()
+        self.assertEqual(self.hw(), 50)
 
     def test_t4_a_transient_clear_drops_a_transient_set_and_leaves_the_entry(self):
         self.core.set("hold/hld", 60, "test", persist=False)
@@ -3840,7 +3864,7 @@ class TransientTests(unittest.TestCase):
         self.assertNotIn("hold/hld", self.core.overrides)
         self.assertNotIn("hold/hld", self.core.transient)
         self.settle()
-        self.assertEqual(self.hw(), 30)
+        self.assertEqual(self.hw(), 15)
         self.assertEqual(self.store.doc, before)
 
     def test_t4_a_transient_clear_on_a_key_with_no_transient_set_changes_nothing(self):
@@ -3927,6 +3951,10 @@ class TransientTests(unittest.TestCase):
         self.assertFalse(bad["ok"])
         self.assertIn("persist must be true or false", bad["error"])
         self.assertNotIn("hold/hld", self.core.transient)
+        for req in ({"op": "plugin", "name": "hold", "enabled": True, "persist": False},
+                    {"op": "config_put", "doc": {}, "expect": [], "reason": "x"}):
+            with self.subTest(op=req["op"]):
+                self.assertFalse(ask(req)["ok"])
 
 
 TAKER_SPEC = {"name": "taker"}
@@ -5215,6 +5243,7 @@ class ClientsConfigTests(unittest.TestCase):
         self.assertEqual(self.requests(), {"kind": "override", "value": 50})
 
     def test_k3_transient_kind_for_a_set_kept_in_memory_only(self):
+        self.put(targets={})  # a transient set is refused over a stored target (F4)
         self.core.set("hold/hld", 50, "test", persist=False)
         self.assertEqual(self.requests(), {"kind": "transient", "value": 50})
 

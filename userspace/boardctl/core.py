@@ -496,6 +496,8 @@ class Core:
         if key not in self.claims or key in GROUP or key in self.overrides or key in self.cfg["targets"] or key in self.holds:
             return
         act = self._act(key)
+        if act is not None and act.untargeted == "firmware" and act.safe == "full" and self._unsafe(key, self.readings):
+            return  # a trip or a missing input: the tick holds it at max, so it is not released here (F5)
         if act is not None and act.untargeted == "firmware":
             self._release(key, "no target: firmware", force=True)
         elif self.floors.get(key) is None:
@@ -1444,6 +1446,9 @@ class Core:
         with self.lock:
             if not persist and key in GROUP:
                 raise self._refuse(f"{key} is a budget key: a transient set is refused, the split stays in the vault", source, key=key)
+            if not persist and (key in self.cfg["targets"] or (key in self.overrides and key not in self.transient)):
+                raise self._refuse(f"{key} holds a stored target or a persisted set: a transient set never replaces it",
+                                   source, key=key)
             unconfirmed = self._entry_in_force(key, source)  # first: the checks below see the entry in force, not the one last read
             name, aid = _split(key)
             act = self.acts.get(name, {}).get(aid)

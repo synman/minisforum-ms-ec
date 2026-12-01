@@ -6,13 +6,15 @@ Run: python3 -m userspace.boardctl.policy [--socket PATH] [--clear]
 
 It is an API client of the boardctl daemon. It reads its config from status["clients"]["policy"] every
 loop and sends transient sets only, never persisted ones. Per driven key it keeps in memory only:
-e (the effective input), sent (the last value sent) and changed_at (monotonic time of the last sent
-change). A key is driven only while its request kind is none or transient. Rules P1 to P7 are in
+e (the effective input), sent (the last value sent), changed_at (monotonic time of the last sent
+change), and the set of owed clears (a clear that was refused or lost, retried every loop until it
+lands). A key is driven only while its request kind is none or transient. Rules P1 to P7 are in
 README.md, section "Policy module".
 """
 import argparse
 import json
 import math
+import os
 import signal
 import socket
 import sys
@@ -24,6 +26,8 @@ TIMEOUT_S = 5.0
 DEFAULT_PERIOD_S, DEFAULT_DWELL_S = 2, 10
 DRIVEN_KINDS = ("none", "transient")
 CURVE_FIELDS = {"input", "points", "hysteresis"}
+LOG_CAP = 256  # the most distinct log lines remembered; the oldest is forgotten first
+WATCHDOG_SLICE_S = 10  # a wait is cut into slices no longer than this, each one a WATCHDOG ping (the unit's WatchdogSec is 30)
 
 
 class ConfigError(Exception):
@@ -130,13 +134,17 @@ class Policy:
         self.clock = clock
         self.good = None  # the last config that passed P1
         self.state = {}  # key -> {"e", "sent", "changed_at"}, only for keys this run drives
-        self.logged = set()
+        self.owed = set()  # keys whose clear was refused or lost: retried every loop until it lands (F1)
+        self.logged = {}  # the log lines printed, oldest first, at most LOG_CAP
         self.reason = "policy"
 
     def log_once(self, line):
-        if line not in self.logged:
-            self.logged.add(line)
-            print(line, file=sys.stderr)
+        if line in self.logged:
+            return
+        self.logged[line] = None
+        if len(self.logged) > LOG_CAP:
+            del self.logged[next(iter(self.logged))]
+        print(line, file=sys.stderr)
 
     def period(self):
         return self.good.get("period_s", DEFAULT_PERIOD_S) if self.good else DEFAULT_PERIOD_S
@@ -154,6 +162,8 @@ class Policy:
                 self.log_once(f"policy: config refused, keeping the last good one: {exc}")
         if status.get("tripped"):
             return  # R2: the core's trip owns the fans
+        requests = status.get("requests") or {}
+        self._retry_owed(requests)
         if self.good is None:
             for key in list(self.state):
                 self._drop(key)
@@ -165,9 +175,20 @@ class Policy:
             if key not in curves:
                 self._drop(key)  # R4: no longer in the active profile
         for key, curve in curves.items():
-            self._drive(key, curve, status.get("requests") or {}, listing)
+            self._drive(key, curve, requests, listing)
+
+    def _retry_owed(self, requests):
+        """F1: every clear still owed is retried first, each loop. A key whose request is no longer transient leaves the
+        set with no send: the core no longer holds this run's value for it."""
+        for key in sorted(self.owed):
+            if (requests.get(key) or {}).get("kind") == "transient":
+                self._write(key, None)
+            else:
+                self.owed.discard(key)
 
     def _drive(self, key, curve, requests, listing):
+        if key in self.owed:
+            return  # its clear has not landed: nothing new is driven on the key until it does
         req = requests.get(key)
         if req is None or req.get("kind") not in DRIVEN_KINDS:
             if req is None:
@@ -203,14 +224,15 @@ class Policy:
             st["sent"] = value
 
     def _drop(self, key):
-        """Forget a key this run drives; a value this run set is cleared first."""
+        """Forget a key this run drives; a value this run set is cleared first, and a clear that fails is owed."""
         st = self.state.pop(key, None)
         if st is not None and st["sent"] is not None:
             self._write(key, None)
 
     def _write(self, key, value):
-        """A transient set (value) or clear (None). R5: a refusal or a lost socket is logged once per key and
-        reason, and the key is forgotten so the next loop retries it. Returns True when the core took it."""
+        """A transient set (value) or clear (None). R5: a refusal or a lost socket is logged once per key and reason.
+        A failed set keeps the key's state, so its sent value and dwell memory stand and the next loop retries it. A
+        failed clear is owed (F1). Returns True when the core took it."""
         verb = "clear" if value is None else "set"
         req = {"op": verb, "key": key, "persist": False, "reason": self.reason}
         if value is not None:
@@ -219,13 +241,33 @@ class Policy:
             self.client.call(req)
         except ClientError as exc:
             self.log_once(f"policy: {verb} {key} refused: {exc}")
-            self.state.pop(key, None)
+            if value is None:
+                self.owed.add(key)
             return False
+        if value is None:
+            self.owed.discard(key)
         return True
 
 
+def notify(state, report):
+    """sd_notify with the stdlib: a datagram to $NOTIFY_SOCKET, which systemd sets for a Type=notify unit. A send that
+    fails is reported through report and never ends the loop."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(state.encode(), addr)
+    except OSError as exc:
+        report(f"policy: notify {state} failed: {exc}")
+
+
 def serve(policy, stop):
-    """Loop until stop is set. R5: a lost socket or a malformed reply is logged once and retried after period_s."""
+    """Loop until stop is set. R5: a lost socket or a malformed reply is logged once and retried after period_s. The
+    wait is cut into slices, each one a WATCHDOG ping, so a long period never looks like a stalled loop."""
+    notify("READY=1", policy.log_once)
     while not stop.is_set():
         try:
             policy.step(policy.client.call({"op": "status"}), policy.client.call({"op": "list"}))
@@ -233,7 +275,12 @@ def serve(policy, stop):
             policy.log_once(f"policy: daemon: {exc}")
         except Exception as exc:  # R5: a malformed reply shape never ends the loop
             policy.log_once(f"policy: bad reply: {type(exc).__name__}: {exc}")
-        stop.wait(policy.period())
+        left = policy.period()
+        while left > 0 and not stop.is_set():
+            notify("WATCHDOG=1", policy.log_once)
+            step = min(left, WATCHDOG_SLICE_S)
+            stop.wait(step)
+            left -= step
 
 
 def clear_transient(client):

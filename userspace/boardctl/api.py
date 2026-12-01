@@ -84,6 +84,10 @@ class Api:
             raise Refused(f"unknown op {op!r}")
         if not self.allowed(uid, gid):
             raise Refused("refused: this peer may not write (not uid 0 or in the write group)")
+        if "persist" in req and op not in ("set", "clear"):
+            raise Refused("refused: persist is only for set and clear")
+        if op == "config_put" and "reason" in req:
+            raise Refused("refused: config_put takes no reason")
         source = f"uid {uid}"
         persist, note = req.get("persist", True), req.get("reason")  # malformed options are refused before anything changes
         if not isinstance(persist, bool):

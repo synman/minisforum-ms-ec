@@ -6,7 +6,11 @@ After=boardctl.service
 Requires=boardctl.service
 
 [Service]
-Type=simple
+# Type=notify: each loop pings systemd (WATCHDOG=1), so a stalled policy is killed and ExecStopPost hands the fans back.
+# Runs as root on purpose: it reads no secret, and the socket's write group may not exist on every node. The daemon's
+# SO_PEERCRED check is the write boundary, not this unit's user.
+Type=notify
+WatchdogSec=30
 WorkingDirectory=/opt/boardctl
 ExecStart=/usr/bin/python3 -m userspace.boardctl.policy
 ExecStopPost=/usr/bin/python3 -m userspace.boardctl.policy --clear

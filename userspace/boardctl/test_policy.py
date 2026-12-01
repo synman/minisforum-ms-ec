@@ -2,8 +2,12 @@
 import contextlib
 import copy
 import io
+import os
 import random
+import socket
+import tempfile
 import unittest
+from unittest import mock
 
 from . import policy as pol
 from .policy import ClientError, ConfigError, Policy, check_config, clear_transient, curve_value, serve
@@ -18,7 +22,8 @@ CFG = {"profile": "balanced", "period_s": 2, "dwell_s": 10, "profiles": {
 
 class FakeDaemon:
     """Stands in for the daemon: readings, actuators, requests, clients, tripped. Records each accepted write as
-    (op, key, value, kind at write, tripped at write, readings at write). A refusal raises ClientError, as Client does."""
+    (op, key, value, kind at write, tripped at write, readings at write). A refusal or a lost socket raises ClientError,
+    as Client does, and the write is not recorded."""
 
     def __init__(self):
         self.readings = {"ec/temp_cpu": 60, "ec/temp_gpu": 60}
@@ -27,6 +32,7 @@ class FakeDaemon:
         self.clients = {"policy": copy.deepcopy(CFG)}
         self.tripped = False
         self.refuse = set()
+        self.lost = set()  # keys whose set or clear loses the socket
         self.down = False
         self.writes = []
 
@@ -42,6 +48,8 @@ class FakeDaemon:
         key = req["key"]
         if key in self.refuse:
             raise ClientError("refused: test")
+        if key in self.lost:
+            raise ClientError("socket lost: test")
         self.writes.append((op, key, req.get("value"), self.requests.get(key, {}).get("kind"), self.tripped,
                             dict(self.readings)))
         if op == "set":
@@ -282,6 +290,73 @@ class R5Errors(Rig):
         self.assertEqual(self.sets(), [("ec/pwm1", 128)])
 
 
+class F1Owed(Rig):
+    """F1 and F2: a refused or lost clear is owed and retried each loop until it lands."""
+
+    def test_R1_refused_clear_is_retried_and_lands_next_loop(self):
+        self.loop()  # 128
+        self.d.readings["ec/temp_cpu"] = None
+        self.d.refuse.add("ec/pwm1")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.loop()
+        self.assertEqual(self.p.owed, {"ec/pwm1"})
+        self.d.refuse.clear()
+        self.loop()
+        self.assertEqual(self.d.writes[-1][:2], ("clear", "ec/pwm1"))
+        self.assertEqual(self.p.owed, set())
+        self.assertEqual(self.d.requests["ec/pwm1"]["kind"], "none")
+
+    def test_R1_lost_clear_is_retried_and_lands_next_loop(self):
+        self.loop()  # 128
+        self.d.readings["ec/temp_cpu"] = None
+        self.d.lost.add("ec/pwm1")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.loop()
+        self.assertEqual(self.p.owed, {"ec/pwm1"})
+        self.d.lost.clear()
+        self.loop()
+        self.assertEqual(self.d.writes[-1][:2], ("clear", "ec/pwm1"))
+        self.assertEqual(self.p.owed, set())
+
+    def test_R4_refused_clear_on_profile_removal_is_retried_and_lands(self):
+        self.loop()  # 128
+        self.d.clients["policy"]["profiles"]["empty"] = {}
+        self.d.clients["policy"]["profile"] = "empty"
+        self.d.refuse.add("ec/pwm1")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.loop()
+        self.assertEqual(self.p.owed, {"ec/pwm1"})
+        self.d.refuse.clear()
+        self.loop()
+        self.assertEqual(self.d.writes[-1][:2], ("clear", "ec/pwm1"))
+        self.assertEqual(self.p.owed, set())
+
+    def test_P1_refused_clear_on_config_removal_is_retried_and_lands(self):
+        self.loop()  # 128
+        del self.d.clients["policy"]
+        self.d.refuse.add("ec/pwm1")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.loop()
+        self.assertEqual(self.p.owed, {"ec/pwm1"})
+        self.d.refuse.clear()
+        self.loop()
+        self.assertEqual(self.d.writes[-1][:2], ("clear", "ec/pwm1"))
+        self.assertEqual(self.p.owed, set())
+
+    def test_F1_an_owed_key_whose_kind_left_transient_leaves_owed_without_a_send(self):
+        self.loop()  # 128
+        self.d.readings["ec/temp_cpu"] = None
+        self.d.refuse.add("ec/pwm1")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.loop()
+        self.d.refuse.clear()
+        self.d.requests["ec/pwm1"] = {"kind": "override", "value": 200}
+        n = len(self.d.writes)
+        self.loop()
+        self.assertEqual(len(self.d.writes), n)
+        self.assertEqual(self.p.owed, set())
+
+
 class P7CleanStop(Rig):
     def test_P7_clears_only_transient_keys(self):
         self.d.requests = {"ec/pwm1": {"kind": "transient", "value": 128},
@@ -362,6 +437,10 @@ def fuzz_seed(seed):
             d.refuse.add(rng.choice(list(d.actuators)))
         elif r < 0.3:
             d.refuse.clear()
+        if (r := rng.random()) < 0.08:  # F2: a socket lost on a set or a clear
+            d.lost.add(rng.choice(list(d.actuators)))
+        elif r < 0.3:
+            d.lost.clear()
         t[0] += rng.choice([0, 0.5, 1, 3, 7])
         try:
             raw = d.clients.get("policy")
@@ -370,7 +449,10 @@ def fuzz_seed(seed):
         except ConfigError:
             pass
         p.step(d.call({"op": "status"}), d.call({"op": "list"}))
-        for op, key, value, kind, tripped, readings in d.writes[n0:]:
+        loop_writes = d.writes[n0:]
+        g = p.good
+        curves = g["profiles"][g["profile"]] if g else {}
+        for op, key, value, kind, tripped, readings in loop_writes:
             where = f"seed {seed} loop {loop} {op} {key} {value}"
             if op == "clear":
                 continue
@@ -380,8 +462,27 @@ def fuzz_seed(seed):
             act = d.actuators[key]
             assert act["min"] <= value <= act["max"], f"{where}: outside the actuator range"
             prev = before.get(key)
-            if prev and prev["sent"] is not None and value < prev["sent"]:
+            held_high = prev["sent"] if prev else None
+            if held_high is not None and value < held_high:
                 assert t[0] - prev["changed_at"] >= dwell_in_force, f"{where}: lowered before the dwell passed"
+            # F3: the value is the target the curve gives at the policy's kept e, or, while a lower waits out the dwell,
+            # the held value above it
+            target = min(max(pol.curve_value(curves[key]["points"], p.state[key]["e"]), act["min"]), act["max"])
+            assert value == target or (value == held_high and held_high is not None and held_high > target), \
+                f"{where}: value is neither the target {target} nor a held higher value"
+        # F1 and F2: a held key, or an owed one, whose policy is driving now and not tripped is cleared or owed
+        held = {k for k, v in before.items() if v["sent"] is not None}  # a key the policy held a value for entering the loop
+        for key in sorted(held):
+            kind = (d.requests.get(key) or {}).get("kind")
+            if d.tripped or kind not in ("none", "transient"):
+                continue  # R2 sends nothing while tripped; a foreign kind is left alone (C4)
+            where = f"seed {seed} loop {loop} {key}"
+            cleared = any(w[0] == "clear" and w[1] == key for w in loop_writes)
+            unsafe = g is None or key not in curves or not pol._num(d.readings.get(inputs[key]))
+            if unsafe:
+                assert cleared or key in p.owed, f"{where}: no good config, curve or input, yet neither cleared nor owed"
+        for key in sorted(p.owed):  # an owed clear exists only because the daemon refused or lost it this loop
+            assert key in d.refuse or key in d.lost or d.tripped, f"seed {seed} loop {loop} {key}: owed while the daemon accepts"
     return FUZZ_LOOPS
 
 
@@ -395,6 +496,7 @@ class Fuzz(unittest.TestCase):
                 failing.append(f"{exc}")
         print(f"\nfuzz_policy: {FUZZ_SEEDS} seeds, {loops} loops, {len(failing)} failing seeds")
         self.assertEqual(failing, [], failing[:3])
+
 
 class ReviewFixTests(unittest.TestCase):
     """Main-agent review round 1: a curve with no hysteresis field, a NaN reading and a bad reply shape."""
@@ -427,18 +529,48 @@ class ReviewFixTests(unittest.TestCase):
         self.assertEqual([r for r in sent if r["op"] == "set"], [])
 
     def test_r5_a_bad_reply_shape_does_not_end_the_loop(self):
-        import threading
         from userspace.boardctl import policy as P
         calls = []
         class C:
             def call(self, req):
                 calls.append(req)
                 return {"ok": True, "clients": "not an object"}
-        stop = threading.Event()
-        pol = P.Policy(C())
-        pol.period = lambda: 0.01
-        t = threading.Thread(target=P.serve, args=(pol, stop)); t.start()
-        import time as _t; _t.sleep(0.1); stop.set(); t.join(2)
-        self.assertFalse(t.is_alive())
-        self.assertGreater(len(calls), 2)
+        class StopAfterTwoLoops:  # a stop that is set once two loops have asked the daemon twice each; no thread, no sleep
+            def is_set(self):
+                return len(calls) >= 4
+            def wait(self, secs):
+                pass
+        with contextlib.redirect_stderr(io.StringIO()):
+            P.serve(P.Policy(C()), StopAfterTwoLoops())
+        self.assertEqual(len(calls), 4)
 
+    def test_F9_log_once_is_capped_and_forgets_the_oldest_line(self):
+        p = Policy(FakeDaemon())
+        with contextlib.redirect_stderr(io.StringIO()):
+            for i in range(300):
+                p.log_once(f"line {i}")
+        self.assertEqual(len(p.logged), 256)
+        self.assertNotIn("line 0", p.logged)
+        self.assertIn("line 299", p.logged)
+
+
+class F7Notify(unittest.TestCase):
+    def test_F7_notify_sends_to_the_notify_socket(self):
+        tmp = tempfile.mkdtemp(prefix="pol-n")
+        self.addCleanup(os.rmdir, tmp)
+        path = os.path.join(tmp, "n.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(srv.close)
+        srv.bind(path)
+        self.addCleanup(os.unlink, path)
+        reported = []
+        with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": path}):
+            pol.notify("READY=1", reported.append)
+        self.assertEqual(srv.recv(64), b"READY=1")
+        self.assertEqual(reported, [])
+
+    def test_F7_a_failed_notify_is_reported_and_never_raises(self):
+        reported = []
+        with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": "/nonexistent-dir-for-test/n.sock"}):
+            pol.notify("WATCHDOG=1", reported.append)
+        self.assertEqual(len(reported), 1)
