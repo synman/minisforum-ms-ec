@@ -15,7 +15,7 @@ class Actuator:
     min: int
     max: int
     safe: str  # "full": write max on fallback; "handback": release to firmware
-    untargeted: str = "floor"  # no target set: "floor" drives to the floor; "hold" keeps the reading taken at claim
+    untargeted: str = "floor"  # no target set: "floor" drives to the floor; "hold" keeps the reading taken at claim; "firmware" is never claimed without a target or override, and a claimed key that loses its target is released to the firmware
     below: str = ""  # id of the partner actuator in this plugin that bounds this key from above; the low side yields
 
 

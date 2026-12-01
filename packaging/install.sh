@@ -95,6 +95,13 @@ echo "Installing..."
 dkms install --force -m "$PKG" -v "$VER"
 
 # -------------------------------------------------------------------------
+# Boot option: boardctl needs ms_ec fan writes on at boot
+# -------------------------------------------------------------------------
+
+install -m 0644 "$SRC_ROOT/packaging/ms_ec-modprobe.conf" /etc/modprobe.d/ms_ec.conf
+echo "Wrote /etc/modprobe.d/ms_ec.conf"
+
+# -------------------------------------------------------------------------
 # Smoke test
 # -------------------------------------------------------------------------
 

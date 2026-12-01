@@ -109,7 +109,7 @@ def _floor(held, bounds, limits, readings):
     a = capped(A_KEY, bounds.get(A_KEY, (held[A_KEY],))[0])
     p1_min = bounds.get(P1_KEY, (0,))[0]
     p2_floor = max(limits["pl2_min_w"], bounds.get(P2_KEY, (0,))[0], p1_min)
-    p2 = capped(P2_KEY, max(p1_min, min(held[P2_KEY], max(p2_floor, limits["budget_w"] - b - a))))
+    p2 = max(p1_min, capped(P2_KEY, max(p1_min, min(held[P2_KEY], max(p2_floor, limits["budget_w"] - b - a)))))
     return {B_KEY: b, A_KEY: a, P1_KEY: capped(P1_KEY, max(p1_min, min(held[P1_KEY], limits["pl1_w"], p2))), P2_KEY: p2}
 
 
@@ -134,25 +134,33 @@ class Budget:
             self._conf[key] = cached
         return cached[1], cached[2]
 
-    def refresh(self, bounds, reload, limits, readings):
+    def refresh(self, bounds, reload, limits, readings, absent=()):
         """Return (split, refusal). split is the request for each key, clamped to bounds (key -> (min, max) watts
         the actuator takes now). refusal is why this read was refused, or None when it was accepted. A refused read
         keeps the last good split; before any good split exists the split is FALLBACK. limits is the config's
         budget_w, pl1_w, pl2_min_w, pl2_max_w and split_w (PL1 is pl1_w, held at or under PL2): a split_w of None means the GPU watts are read from the confs.
         readings is key -> the watts the hardware reads now, or None. With no split ever passed and a candidate that
         does not fit, the split lowered from is the candidate, never above its reading (a start never raises a key);
-        None is returned only then when a reading is missing."""
+        None is returned only then when a reading is missing. absent is the keys with no actuator now: each counts 0 W
+        (bounds 0 to 0, reading 0), and its conf is not read."""
+        absent = set(absent)
+        bounds = dict(bounds, **{k: (0, 0) for k in absent})
+        readings = dict(readings, **{k: 0 for k in absent})
         budget_w, pl2_hi, pl1 = limits["budget_w"], limits["pl2_max_w"], limits["pl1_w"]
         p1_min = bounds.get(P1_KEY, (0,))[0]  # PL1's card minimum: the card forces PL1 up to it, and PL2 never sits under PL1
         pl2_lo = max(limits["pl2_min_w"], bounds.get(P2_KEY, (0,))[0], p1_min)
         raw, reasons = {}, []
         if limits["split_w"] is None:
             for key in (B_KEY, A_KEY):
+                if key in absent:
+                    continue
                 raw[key], reason = self._read(key, reload)
                 if reason:
                     reasons.append(reason)
         else:
             raw = dict(limits["split_w"])
+        for key in absent:
+            raw[key] = 0
         refusal = "; ".join(reasons) or None
         if refusal is None:
             b, a = _clamp(B_KEY, raw[B_KEY], bounds), _clamp(A_KEY, raw[A_KEY], bounds)

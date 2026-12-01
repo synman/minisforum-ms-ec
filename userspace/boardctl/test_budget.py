@@ -8,7 +8,7 @@ import unittest
 from . import budget as budget_mod
 from .budget import A_KEY, B_KEY, FALLBACK, KEYS, P1_KEY, P2_KEY, Budget
 from .core import Refused
-from .test_core import BudgetRig, MANAGE, NVML_SPEC, CPU_SPEC, put_conf, set_card_min
+from .test_core import BudgetRig, MANAGE, NVML_SPEC, CPU_SPEC, put_conf, set_card_min, drop_act
 
 BOUNDS = {B_KEY: (60, 200), A_KEY: (60, 200), P1_KEY: (15, 125), P2_KEY: (15, 125)}
 LIM = {"budget_w": 285, "pl1_w": 90, "pl2_min_w": 90, "pl2_max_w": 110, "split_w": None}  # the config defaults
@@ -31,6 +31,12 @@ class SplitTests(unittest.TestCase):
         self.assertIsNone(why)
         self.assertEqual(split, {B_KEY: 90, A_KEY: 95, P1_KEY: 90, P2_KEY: 100})
         self.assertTrue(budget_mod.budget_ok(split, 285))
+
+    def test_an_absent_key_counts_zero_watts_in_the_split(self):
+        self.conf(90, 95)
+        split, why = self.bud.refresh(BOUNDS, False, LIM, HI, absent={P1_KEY})  # PL1 has no actuator: its bounds are 0 to 0
+        self.assertIsNone(why)
+        self.assertEqual(split[P1_KEY], 0)
 
     def test_pl2_is_capped_at_110(self):
         self.conf(60, 60)
@@ -288,6 +294,15 @@ class SplitTests(unittest.TestCase):
         self.assertTrue(self.bud.infeasible)
         self.assertEqual(split, {B_KEY: 60, A_KEY: 60, P1_KEY: 80, P2_KEY: 80})
 
+    def test_floor_split_never_puts_pl2_under_the_pl1_card_minimum(self):
+        # PL1's card minimum 125 W is forced; PL2's reading 99 W would cap PL2 under it, so PL2 is raised to 125 W
+        bounds = dict(BOUNDS, **{P1_KEY: (125, 125)})
+        held = {B_KEY: 70, A_KEY: 70, P1_KEY: 125, P2_KEY: 110}
+        readings = {B_KEY: 70, A_KEY: 70, P1_KEY: 125, P2_KEY: 99}
+        split = budget_mod._floor(held, bounds, dict(LIM, pl2_max_w=90), readings)
+        self.assertEqual(split, {B_KEY: 60, A_KEY: 60, P1_KEY: 125, P2_KEY: 125})
+        self.assertLessEqual(split[P1_KEY], split[P2_KEY])
+
     def test_fits_refuses_a_split_with_pl1_above_pl1_w(self):
         limits = {"budget_w": 285, "pl1_w": 90, "pl2_min_w": 90, "pl2_max_w": 110}
         self.assertFalse(budget_mod.fits({B_KEY: 70, A_KEY: 70, P1_KEY: 100, P2_KEY: 110}, limits))
@@ -349,8 +364,18 @@ class SplitTests(unittest.TestCase):
         self.assertIsNotNone(why)
 
 
+def _present(core):
+    """The budget keys with an actuator in the core's table: a card out of the chassis has none, and counts 0 W."""
+    return [k for k in MANAGE if core._act(k) is not None]
+
+
+def _live(core):
+    """The budget keys whose plugin lists an actuator now, the table a test edits; _present reads it after a tick."""
+    return [k for k in MANAGE if k.split("/", 1)[1] in core.plugins[k.split("/", 1)[0]].acts]
+
+
 def _enforcing(core):
-    return all(k in core.claims for k in MANAGE) and not core._frozen
+    return all(k in core.claims for k in _present(core)) and not core._frozen
 
 
 def _held_covered(core, post):
@@ -359,7 +384,7 @@ def _held_covered(core, post):
     PL1's card minimum)) to cover the overrun of the hardware over the budget in force."""
     if not core._held or core._frozen:
         return False
-    mins = {k: core._act(k).min for k in MANAGE}
+    mins = {k: core._act(k).min for k in _present(core)}
     mins[P2_KEY] = max(mins[P2_KEY], core.cfg["pl2_min_w"], mins[P1_KEY])
     if P1_KEY not in core.claims:
         mins[P2_KEY] = max(mins[P2_KEY], post[P1_KEY])  # the plugin yields PL2 to a free PL1: its reading is PL2's floor
@@ -397,7 +422,8 @@ def _fuzz_one(tmp, rng, seed=0):
                     a=rng.choice([None, rng.randint(0, 300)]), refresh_s=0.0)
     rig.core.tick()  # a clean first claim; the counts below start after it
     base = rig.stats_total()
-    problems, externals, limit_changes = [], 0, 0
+    problems, externals, limit_changes, absent_steps = [], 0, 0, 0
+    removed = {}  # budget card key -> its actuator while the card is out of the chassis (no actuator)
     card_mins, infeasible_ticks, held_restarts, faulted_calls, free_pl1_floor = 0, 0, 0, 0, 0
     prev_limits = False  # the previous step wrote a limits change, which a tick may apply one tick late
     refused = 0  # budget writes or releases the plugins refused this seed (Refused, a readback mismatch)
@@ -416,7 +442,7 @@ def _fuzz_one(tmp, rng, seed=0):
         quiet = 0.12 <= op < 0.26 or 0.31 <= op < 0.38 or 0.43 <= op < 0.45 or op >= 0.50
         limits_only = False
         if rng.random() < 0.03:
-            set_card_min(rig, rng.choice(MANAGE), rng.randint(15, 130))
+            set_card_min(rig, rng.choice(_live(core)), rng.randint(15, 130))
             card_mins += 1
             quiet, op = False, 1.0  # a card-minimum change is the whole step
         if op < 0.08:
@@ -447,8 +473,10 @@ def _fuzz_one(tmp, rng, seed=0):
             if rig.doc.get("budget_w", 285) < core.cfg["budget_min_w"]:  # a refused budget_w in the file would start on defaults
                 rig.write(**{k: core.cfg[k] for k in ("budget_w", "pl1_w", "pl2_min_w", "pl2_max_w")})
             rig.restart()
+            for card in removed:  # a restart lists every actuator again: the cards still out stay out
+                rig.core.plugins[card.split("/", 1)[0]].acts.pop(card.split("/", 1)[1], None)
         elif op < 0.48 and _enforcing(core) and not nv.faults and not cp.faults:
-            key = rng.choice(MANAGE)
+            key = rng.choice(_live(core))
             plug = core.plugins[key.split("/", 1)[0]]
             aid = key.split("/", 1)[1]
             act = plug.acts[aid]
@@ -467,11 +495,21 @@ def _fuzz_one(tmp, rng, seed=0):
             rig.grace = True  # the tick that reads the new limits: per-call checks wait for its end
             limit_changes += 1
             limits_only = True
+        elif op < 0.53:  # a card leaves the chassis or comes back: its actuator goes away or returns, between ticks
+            card = rng.choice([B_KEY, A_KEY])
+            plug = core.plugins[card.split("/", 1)[0]]
+            if card in removed:
+                plug.acts[card.split("/", 1)[1]] = removed.pop(card)
+            else:
+                removed[card] = drop_act(rig, card)
+            quiet = False
+            rig.grace = True  # the card's watts appear or vanish with no call: the tick's per-call checks wait for its end
+            rig._total, rig._prev = None, {}
         if _enforcing(core) and not nv.faults and not cp.faults and rng.random() < 0.08:
             # a release started in the same step as an external write: it must judge the hardware reading, not the written value.
             # The write is set against the key's written value, so a judgement from the written values misses a raise the
             # hardware cannot take, and the budget breaks on the hardware (a stale judgement raises a key)
-            key = rng.choice(MANAGE)
+            key = rng.choice(_live(core))
             plug = core.plugins[key.split("/", 1)[0]]
             aid = key.split("/", 1)[1]
             act = plug.acts[aid]
@@ -502,7 +540,12 @@ def _fuzz_one(tmp, rng, seed=0):
         refused_down += refused_step
         rig.grace = False
         post = rig.watts()
-        if was_enforcing and limits_only and not switched and not all(k in core.claims for k in MANAGE):
+        absent_steps += bool(removed)
+        stale = [k for k in MANAGE if k in core.claims and core._act(k) is None and core.state.get(k.split("/", 1)[0]) == "running"]
+        if stale:
+            problems.append(f"step {step} absent key still claimed: {stale}")
+        if (was_enforcing and limits_only and not switched and set(MANAGE) <= set(core.cfg["manage"])
+                and not all(k in core.claims for k in _present(core))):
             problems.append(f"step {step} a limits change released the group: {sorted(core.claims)}")
         if limit_edit is not None:
             cfg_before, refused, drawn = limit_edit
@@ -517,9 +560,9 @@ def _fuzz_one(tmp, rng, seed=0):
         if (all(k in core.cfg["manage"] for k in MANAGE) and core.split and not switched and not prev_limits and not was_held
                 and not nv.faults and not cp.faults
                 and core.state.get("nvml-gpu") == "running" and core.state.get("cpu-power") == "running"
-                and all(core.readings.get(k) is not None for k in MANAGE)
+                and all(core.readings.get(k) is not None for k in _present(core))
                 and not core.tripped and not core._frozen and not core._held
-                and not all(k in core.claims for k in MANAGE)):
+                and not all(k in core.claims for k in _present(core))):
             problems.append(f"step {step} group claimable but not claimed: {sorted(core.claims)}")
         if _enforcing(core):
             if core.budget.infeasible:
@@ -534,13 +577,17 @@ def _fuzz_one(tmp, rng, seed=0):
                     if post != want:  # an operator override in force is what its key drives, as the request
                         problems.append(f"step {step} infeasible hardware {post} is not the floor {want}")
                     # the tick after a limits change may apply it (the reload is one tick late), so that tick is not quiet
-                    if quiet and not prev_limits and any(post[k] > pre[k] for k in post):
+                    # a rise up to a key's card minimum is forced by the card; PL2's minimum is max(PL2's, PL1's) card minimum
+                    card_lo = {k: (core._act(k).min if core._act(k) else 0) for k in post}
+                    card_lo[P2_KEY] = max(card_lo[P2_KEY], card_lo[P1_KEY])
+                    if quiet and not prev_limits and any(post[k] > pre[k] and post[k] > card_lo[k] for k in post):
                         problems.append(f"step {step} a key rose during the infeasible lowering: {pre} -> {post}")
             else:
                 # narrowed, with the reason: while a plugin faults the group is frozen in place, and when the card minimums
                 # of B, A and PL2 alone break the budget in force no drive reaches it. The per-call R5 check still covers
                 # every call of such a tick, so neither state is left unchecked.
-                mins = {k: core.plugins[k.split("/", 1)[0]].acts[k.split("/", 1)[1]].min for k in (B_KEY, A_KEY, P1_KEY, P2_KEY)}
+                mins = {k: (core.plugins[k.split("/", 1)[0]].acts[k.split("/", 1)[1]].min if k in _live(core) else 0)
+                        for k in (B_KEY, A_KEY, P1_KEY, P2_KEY)}
                 card_floor = mins[B_KEY] + mins[A_KEY] + max(mins[P1_KEY], mins[P2_KEY])  # PL2 is never below PL1's minimum
                 # a key whose plugin is faulted or off cannot be written by anyone, so a reading above its last write is not one this tick can take back
                 stuck_high = any(core.state.get(k.split("/", 1)[0]) != "running" and k in core.written
@@ -557,6 +604,11 @@ def _fuzz_one(tmp, rng, seed=0):
                 # an empty split is a group the config no longer manages (a withheld release can outlive that)
                 if core.split and not budget_mod.fits(core.split, core.cfg, core._act(P1_KEY).min):
                     problems.append(f"step {step} split does not fit the config in force: {core.split}")
+                # the limits written to the present keys (an absent card writes nothing and counts 0 W) stay within budget_w
+                # whenever the bounds allow it: the fixed-point of this check is the split, read over the keys present
+                written = {k: core.overrides[k][0] if k in core.overrides else core.split.get(k, 0) for k in (B_KEY, A_KEY, P2_KEY)}
+                if core.split and card_floor <= core.cfg["budget_w"] and not core.budget.infeasible and sum(written.values()) > core.cfg["budget_w"]:
+                    problems.append(f"step {step} limits written to present keys {written} exceed budget_w")
         elif _held_covered(core, post) and not budget_mod.budget_ok(post, core.cfg["budget_w"]):
             # a held group lowers the keys it still holds: the claimed keys could reach the budget, so it is not left over it
             problems.append(f"step {step} held group left the hardware over the budget in force: {post}")
@@ -566,7 +618,11 @@ def _fuzz_one(tmp, rng, seed=0):
                 free_pl1_floor += 1
         held = [k for k in MANAGE if k in core.claims]
         # a frozen group keeps the failed key claimed; a withheld release keeps its increase claimed at the written value
-        if len(held) not in (0, len(MANAGE)) and not core._frozen and not core._held:
+        # a present key that joined late may wait unclaimed (its plugin is not running or it reads no value yet): the claimed
+        # keys hold until it can join, so a partial claim is allowed only while such a key is waiting
+        joining = any(k not in core.claims and (core.state.get(k.split("/", 1)[0]) != "running" or core.readings.get(k) is None
+                                               or core._input_unsafe(k, core.readings)) for k in _present(core))
+        if len(held) not in (0, len(_present(core))) and not core._frozen and not core._held and not joining:
             problems.append(f"step {step} group not all-or-none: {held}")
         if rig.violations:
             problems.append(f"step {step} packet invariant broken: {rig.violations[0]}")
@@ -579,6 +635,7 @@ def _fuzz_one(tmp, rng, seed=0):
     post["card_min"], post["infeasible"], post["held_restart"] = card_mins, infeasible_ticks, held_restarts
     post["faulted_calls"] = faulted_calls
     post["free_pl1_floor"] = free_pl1_floor
+    post["absent_steps"] = absent_steps
     post["refused"] = refused
     post["refused_down"] = refused_down
     return problems, post
@@ -854,7 +911,7 @@ class BudgetFuzzTests(unittest.TestCase):
         seeds, failing = 0, []
         totals = {"write": 0, "release": 0, "push": 0, "external": 0, "limits": 0,
                   "card_min": 0, "infeasible": 0, "held_restart": 0, "faulted_calls": 0, "free_pl1_floor": 0,
-                  "refused": 0, "refused_down": 0}
+                  "refused": 0, "refused_down": 0, "absent_steps": 0}
         for seed in range(300):
             tmp = tempfile.mkdtemp(prefix="bz")
             try:
@@ -877,7 +934,8 @@ class BudgetFuzzTests(unittest.TestCase):
               f"{totals['held_restart']} restarts while a release was held, "
               f"{totals['faulted_calls']} R5-checked hardware calls in faulted infeasible ticks, "
               f"{totals['free_pl1_floor']} held ticks with PL1 free and PL2 at its floor, "
-              f"{totals['refused']} refused budget writes or releases, {totals['refused_down']} of them refused decreases (the excuse)")
+              f"{totals['refused']} refused budget writes or releases, {totals['refused_down']} of them refused decreases (the excuse), "
+              f"{totals['absent_steps']} steps with a card out of the chassis")
         self.assertEqual(failing, [], f"first failure: {failing[:1]}")
         self.assertGreaterEqual(mean, 20)
         self.assertGreater(totals["release"], 0)

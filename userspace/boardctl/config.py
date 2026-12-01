@@ -27,6 +27,7 @@ DEFAULTS = {
     "tick_s": 1.0,
     "tick_cap_s": TICK_CAP_S,
     "vault_check_s": 60.0,  # the full vault check at most this often, between stat changes of the vault file
+    "journal_max_bytes": 10485760,  # the journal becomes journal.1 (replacing an older one) once it reaches this size
     "budget_w": budget_mod.BUDGET_W,
     "budget_min_w": budget_mod.BUDGET_MIN_W,  # the floor budget_w may not go under
     "pl1_w": budget_mod.PL1_W,
@@ -69,6 +70,7 @@ CHECKS = {
     "tick_s": lambda v: _is_num(v) and v >= 0.01,
     "tick_cap_s": lambda v: _is_num(v) and v > 0,
     "vault_check_s": lambda v: _is_num(v) and v > 0,
+    "journal_max_bytes": lambda v: _is_int(v) and v > 0,
     "budget_w": lambda v: _is_num(v) and v > 0,
     "budget_min_w": lambda v: _is_num(v) and v > 0,
     "pl1_w": lambda v: _is_num(v) and v > 0,

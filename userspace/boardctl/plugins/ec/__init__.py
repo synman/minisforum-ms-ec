@@ -1,8 +1,11 @@
 """boardctl ec plugin: the MS-02 Ultra EC fans, driven through the ms_ec driver's hwmon files.
 
 Actuators: pwm1 CPU, pwm2 SYS Fan 1, pwm3 SYS Fan 2 (full on fallback), pwm4 PCIE header
-(no fan, handed back to firmware). The EC 0.19 factory tables and floor math are ported from
-scratchpad/power/fanhold.py; that file is not imported.
+(no fan, handed back to firmware). With no target set, a managed fan stays on the EC firmware's
+Auto curve: boardctl claims nothing. A `set` gives it a fixed duty, and a `clear` hands it back to
+the firmware. The tables in this file are only the shown stock value, never a curve boardctl drives.
+The EC 0.19 factory tables and floor math are ported from scratchpad/power/fanhold.py; that file is
+not imported.
 """
 import json
 import math
@@ -37,10 +40,10 @@ SYS1 = [(25, 0, 0), (51, 20, 22), (55, 48, 34), (91, 52, 50), (100, 90, 66), (25
 ACTUATORS = {
     # pwm1-pwm4 0-255: the 8-bit register width of the hwmon pwmN ABI (Linux Documentation/ABI/testing/sysfs-class-hwmon:
     # "pwmY ... Pulse width modulation fan control. Integer value in the range 0 to 255"). The device's width, not a tuning choice.
-    "pwm1": Actuator("pwm1", "pwm", 0, 255, "full"),
-    "pwm2": Actuator("pwm2", "pwm", 0, 255, "full"),
-    "pwm3": Actuator("pwm3", "pwm", 0, 255, "full"),
-    "pwm4": Actuator("pwm4", "pwm", 0, 255, "handback"),
+    "pwm1": Actuator("pwm1", "pwm", 0, 255, "full", untargeted="firmware"),
+    "pwm2": Actuator("pwm2", "pwm", 0, 255, "full", untargeted="firmware"),
+    "pwm3": Actuator("pwm3", "pwm", 0, 255, "full", untargeted="firmware"),
+    "pwm4": Actuator("pwm4", "pwm", 0, 255, "handback", untargeted="firmware"),
 }
 
 

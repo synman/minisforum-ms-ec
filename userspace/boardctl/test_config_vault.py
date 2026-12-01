@@ -218,6 +218,13 @@ class ConfigLimitTests(unittest.TestCase):
             with self.assertRaisesRegex(config_mod.ConfigError, key):
                 config_mod.check({key: 0})
 
+    def test_journal_max_bytes_must_be_a_positive_int(self):
+        self.assertEqual(config_mod.defaults()["journal_max_bytes"], 10485760)
+        for bad in (0, -5, "10", True, 1.5):
+            with self.assertRaisesRegex(config_mod.ConfigError, "journal_max_bytes"):
+                config_mod.check({"journal_max_bytes": bad})
+        self.assertEqual(config_mod.check({"journal_max_bytes": 1})["journal_max_bytes"], 1)
+
     def test_budget_w_under_the_floor_is_refused_naming_both_values(self):
         with self.assertRaisesRegex(config_mod.ConfigError, "170.*180"):
             config_mod.check({"budget_w": 170})

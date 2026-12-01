@@ -482,10 +482,11 @@ class EcTests(unittest.TestCase):
                 c.tick()
                 for key in ("ec/pwm1", "ec/pwm2", "ec/pwm3"):
                     self.assertIsNotNone(c.floors.get(key), f"seed {seed}: no floor for {key}")
-                for key, value in log:
-                    self.assertGreaterEqual(value, c.floors[key], f"seed {seed}: {key} written {value}")
+                # the fans have no target, so the firmware owns them: nothing is claimed or written, floors are still read
+                self.assertEqual(log, [], f"seed {seed}: a firmware-owned fan with no target was written")
+                self.assertEqual(c.claims, {}, f"seed {seed}: a firmware-owned fan with no target was claimed")
                 writes += len(log)
-        self.assertGreater(writes, 200)
+        self.assertEqual(writes, 0)
 
     def test_core_tests_use_private_plugins_dir(self):
         seen = []
@@ -502,6 +503,13 @@ class EcTests(unittest.TestCase):
                     EcTests(name).run(unittest.TestResult())
         self.assertTrue(seen, "no Core was built, so the guard is vacuous")
         self.assertNotIn(os.path.realpath(PLUGINS), seen)
+
+
+class FirmwareOwnedFanTests(unittest.TestCase):
+    def test_all_four_fan_actuators_are_firmware_owned_when_untargeted(self):
+        acts = EcPlugin().actuators()
+        self.assertEqual([(a.id, a.untargeted) for a in acts],
+                         [("pwm1", "firmware"), ("pwm2", "firmware"), ("pwm3", "firmware"), ("pwm4", "firmware")])
 
 
 class LiveFloorTests(unittest.TestCase):
