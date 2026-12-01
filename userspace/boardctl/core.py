@@ -90,7 +90,6 @@ class Core:
         self._held = {}          # budget key -> (release reason, message): an increase a release withheld, retried
         self._absent_now = set()  # budget keys their plugin reports absent, probed once per tick (_probe_absent)
         self._handed_back = False  # a trip released the group; cleared when the group is claimed again
-        self._split_waiting = False  # the last tick's split read waited on an unlisted key: the split in force is stale
         self._table_read = {}  # plugin name -> when its actuator table was last re-read
         self._streak = {}  # plugin name -> faults in a row, reset by a clean tick
         self._retry_at = {}  # plugin name -> clock time of its next retry after a fault
@@ -297,8 +296,9 @@ class Core:
             state, reason = "inactive", "both cpu-power keys are absent: the budget guard does nothing"
         elif self.budget.infeasible:
             state, reason = "infeasible", self._notes.get("split", "no split reaches the budget")
-        elif unlisted:
-            state, reason = "inactive", f"waiting: {unlisted[0]} has no actuator and is not reported absent"
+        elif unlisted:  # an unlisted key is named whether or not keys are claimed; a claimed group is not inactive
+            state = "waiting" if any(k in self.claims for k in GROUP) else "inactive"
+            reason = f"waiting: {unlisted[0]} has no actuator and is not reported absent"
         elif all(k in self.claims for k in GROUP if k not in absent):
             if absent:
                 state, reason = "active", f"all present budget keys claimed; absent: {', '.join(sorted(absent))}"
@@ -324,7 +324,7 @@ class Core:
         | Good | signature ok, read ok, config.check ok: the config is applied | None | saved, as now |
         | Check-fail | text read, config.check (or JSON) fails | the error | store: not saved, in memory only; file: unchanged |
         | Read-fail | signature ok, then store.read raises (both read the entry text, so this is a failure between the two calls, such as the lock taken in between; a lock wait at the start of a check is a Signature-fail) (or, file mode, config.load raises with an OSError cause) | the error | store: not saved, in memory only; file: unchanged |
-        | Signature-fail | store.signature raises (vault unreadable); from Check-fail or Read-fail the state stays that one (only the error changes, and the text is read again at the next good signature) | the error | refused while the entry has never been read in this run (as now); after a good read, a persisted set or clear is tried and refused if the write fails, as now |
+        | Signature-fail | store.signature raises (vault unreadable); from Check-fail or Read-fail the state stays that one (only the error changes, and the text is read again at the next good signature) | the error | refused while the entry has never been read in this run (as now); once the entry has been read, a set or clear made while the signature cannot be read is not saved (the Check-fail and Read-fail rule: in memory only, written nowhere) |
         | Absent | no entry (store) after a config was applied | "the entry is absent" | saved: writes the config in force plus the change (operator poll 1796069449111, as now). Changes unsaved when the entry was deleted stay in force and unsaved; the next saved set or clear writes them with its own change, and unsaved empties |
 
         Transitions (each a rule; each tested):
@@ -341,7 +341,9 @@ class Core:
            refused the same way), make it the config in force (doc and cfg, targets and overrides alike), write nothing to the
            store, and add the key to an unsaved set. A clear of a key the entry does not hold changes nothing, in every
            state, and is not listed. The reply, journal and CLI carry the not-saved reason as now. So a clear
-           of a non-budget key held in targets stops driving it at once, through tick().
+           of a non-budget key held in targets stops driving it at once, through tick(). A set or clear first compares the
+           entry's signature with the loaded one (whatever the last load found, except in Check-fail and Read-fail, where
+           nothing is written): a changed entry is loaded as a check, and the change follows the state that load reaches.
         5. status carries unsaved (sorted keys) while it is non-empty, and cli status prints an unsaved: line, as it prints
            waits:.
         6. Our own write (_commit, config_put) is a good load of the written text: it ends any failure and empties unsaved.
@@ -517,10 +519,11 @@ class Core:
             table[key] = value
         return dict(self.doc, **{bucket: table})
 
-    def _persist(self, key, value, source):
-        """Store an accepted set (value) or a clear (None) in the vault entry. In a check-fail or read-fail state the change
-        is not saved: it is made the config in force in memory only (state table on _reload). Returns None when the change
-        is stored (or nothing is stored in file mode), else the reason it is not."""
+    def _persist(self, key, value, source, unconfirmed=False):
+        """Store an accepted set (value) or a clear (None) in the vault entry. In a check-fail or read-fail state, or when
+        the entry's signature could not be read to confirm it is unchanged (unconfirmed), the change is not saved: it is
+        made the config in force in memory only (state table on _reload). Returns None when the change is stored (or
+        nothing is stored in file mode), else the reason it is not."""
         if self.store is not None and not self._store_read:
             raise self._refuse(f"the {config.VAULT_ENTRY} vault entry has not been read yet (the vault is unreadable): "
                                "nothing is written over it", source, key=key)
@@ -530,7 +533,7 @@ class Core:
         table = dict(self.doc.get(bucket, {}))
         if value is None and key not in table:
             return None  # a clear of a key the entry does not hold changes nothing, saved or not
-        if self._failure in ("check", "read"):
+        if unconfirmed or self._failure in ("check", "read"):
             return self._unsaved_change(key, value, source)
         doc = self._staged(key, value)
         self._commit(doc, key=key)
@@ -542,23 +545,31 @@ class Core:
 
     def _entry_in_force(self, key, source):
         """Load a changed vault entry before a set or clear runs any check: every check runs against the entry in force,
-        and a load that fails refuses the change. Nothing is written here."""
-        if self.store is not None and self._failure is None and self.sig is not _UNSET:
-            self._take_changed_entry(key, source)
+        and a load that fails refuses the change. Nothing is written here. Returns True when the entry's signature could
+        not be read: the change cannot be confirmed to leave an edit alone, so it takes the not-saved path (_persist).
+        Checked once the entry has been read in this run, whatever the last load found, except in a check-fail or read-fail
+        state: a set or clear there is never written (_persist), so there is no unread edit for it to overwrite."""
+        if self.store is None or not self._store_read or self._failure in ("check", "read"):
+            return False
+        if self.sig is _UNSET:  # our own write stands but its signature could not be read: nothing to compare until a check reads it
+            return True
+        return self._take_changed_entry(key, source)
 
     def _take_changed_entry(self, key, source):
         """A set or clear that would stage over an entry it has not read: when the vault signature moved, the entry is
-        loaded now through the reload path, forced past the stat and clock gates. A load that fails refuses the change,
-        and nothing is written."""
+        loaded now through the reload path, forced past the stat and clock gates, and the change then follows the state
+        that load reached (state table on _reload): saved after a good or absent load, in memory only after a check-fail
+        or read-fail. A signature that cannot be read is a Signature-fail and so is a vault data file that cannot be
+        stat'd: nothing says the entry is unchanged, so this returns True and the change is kept in memory only."""
         try:
             sig = self.store.signature()
-        except config.ConfigError:
-            return  # the vault cannot be read now: the write is tried as before, and the store refuses it if it cannot confirm
+        except config.ConfigError as exc:
+            self._fail("signature", exc, _UNSET, "vault")
+            return True
         if sig == self.sig or sig is None:  # unchanged, or no entry: there is no unread edit to overwrite
-            return
+            return False
         self._reload_vault(force=True)
-        if self.config_error is not None and self._failure != "absent":  # an absent entry writes the config in force
-            raise self._refuse(f"the config entry changed and could not be read: {self.config_error}", source, key=key)
+        return self._failure == "signature" or (self._failure is None and self.sig != sig)  # the entry was not loaded
 
     def _unsaved_change(self, key, value, source):
         """Not saved (rule 4): the change goes through the document path a saved one takes, is checked, becomes the config in
@@ -572,7 +583,7 @@ class Core:
         self.doc, self.cfg = doc, cfg  # the change alone: plugin states and claims are not re-decided, and no budget conf is reread
         self.unsaved.add(key)
         where = f"the {config.VAULT_ENTRY} vault entry"  # store mode only: _persist returns before here in file mode
-        word = "unreadable" if state == "read" else "invalid"  # the state names what the last read found; config_error is
+        word = "unreadable" if state in ("read", "signature") else "invalid"  # the state names what the last read found; config_error is
         # the latest error, which after a signature failure is the vault's, not the entry's
         return f"not saved: {where} last read as {word} (now: {error}); in memory only until a good entry loads"
 
@@ -584,12 +595,18 @@ class Core:
             self.store.write(doc)
         except Exception as exc:
             raise self._refuse(f"not stored in the {config.VAULT_ENTRY} vault entry: {exc}", "vault", **where)
-        self.doc, self.cfg, self.sig = doc, cfg, self.store.signature()
+        self.doc, self.cfg = doc, cfg
         self._loaded = cfg  # our own write is a good load of the written text
         self._failure, self._bad_sig, self.config_error = None, _UNSET, None  # our own write is a good load (rule 6)
         self.unsaved = set()
         self._store_read = True  # the signature was just read and the entry written: the vault is readable
         self._vault_checked, self._vault_stat = self.clock(), self._own_stat()  # our own write is not a re-read
+        try:
+            self.sig = self.store.signature()
+        except Exception as exc:  # the write stands; its signature is unknown, so the next due check reads the entry again
+            self.sig = _UNSET
+            self._fail("signature", exc, _UNSET, "vault")
+            self._vault_checked, self._vault_stat = None, None
         return cfg
 
     def _vault_full_check_due(self, now):
@@ -734,9 +751,16 @@ class Core:
         return out
 
     def _unlisted(self, absent):
-        """Budget keys whose running plugin lists no actuator for them and does not report them absent: unreadable, so the
-        group waits for them."""
+        """Budget keys whose running plugin lists no actuator for them and does not report them absent: present in the
+        chassis but not writable. Named in status. A group that is not yet claimed is not claimed while one lacks its
+        actuator (_plan_group). While one exists the split still follows the config and every lowering is still written,
+        but no present key is raised (_drive_all), and the key counts at its last hardware reading in every sum that
+        judges whether the packet fits (_set_split, _release, _held_lowering)."""
         return [k for k in GROUP if k not in absent and self._act(k) is None and self.state.get(_split(k)[0]) == "running"]
+
+    def _last_hardware(self, key, readings):
+        """The last watts the hardware read for a budget key: this tick's reading, else the last one taken."""
+        return readings.get(key) if readings.get(key) is not None else self._last_read.get(key)
 
     def _drop_absent(self, key):
         """Drop an absent key's per-key state without a release: there is no device to hand it back to. Its frozen and
@@ -798,11 +822,11 @@ class Core:
     def _set_split(self):
         """Read this tick's budget split. Budget overrides that no longer fit the split are dropped. An absent key counts
         0 W in the split and is dropped from its per-key state first, without a release. A key that lists no actuator and
-        is not reported absent is unreadable: the group waits, and the split in force stays."""
+        is not reported absent is read like any other key, but it holds its last hardware reading in the split (it cannot be
+        written), and the group is not claimed while it lacks its actuator (_plan_group)."""
         absent = self._absent()
         for key in sorted(absent):
             self._drop_absent(key)
-        self._split_waiting = False
         if not self._group_on():
             self.split = {}
             return
@@ -812,21 +836,21 @@ class Core:
                 self._release(GROUP[0], "both cpu-power keys are absent")  # budget keys never wait
             return
         unlisted = self._unlisted(absent)
-        if unlisted:
-            self._note("split", f"waiting: {unlisted[0]} has no actuator and is not reported absent")
-            self._split_waiting = True  # the split in force is stale: no budget key rises on it this tick
-            return
         self.split = {}
         bounds = {}
         for key in GROUP:
             act = self._act(key)
             if act is not None:
                 bounds[key] = (act.min, act.max)
+        for key in unlisted:  # a key boardctl cannot write holds what the hardware reads: the others are split around it
+            watts = self._last_hardware(key, self.readings)
+            if watts is not None:
+                bounds[key] = (watts, watts)
         limits = {k: self.cfg[k] for k in ("budget_w", "pl1_w", "pl2_min_w", "pl2_max_w", "split_w")}
         readings = {k: self.readings.get(k) for k in GROUP}
         split, refusal = self.budget.refresh(bounds, self._reloaded, limits, readings, absent=absent)
         self._reloaded = False
-        self._note("split", refusal)
+        self._note("split", f"waiting: {unlisted[0]} has no actuator and is not reported absent" if unlisted else refusal)
         if split is None:  # no split ever passed: nothing is claimed yet
             if any(k in self.claims for k in GROUP):
                 self._release(GROUP[0], f"no budget split in force: {refusal}")  # budget keys never wait
@@ -967,8 +991,6 @@ class Core:
         absent = self._absent()
         if set(CPU_KEYS) <= absent:
             return  # both CPU keys absent: the guard does nothing, and status says so
-        if self._unlisted(absent):
-            return  # a key that lists no actuator and is not reported absent: the group waits
         missing = [k for k in GROUP if k not in absent and k not in self.claims]
         if not missing:
             return
@@ -1074,21 +1096,40 @@ class Core:
 
         down = [p for p in plans if current(p[0]) is not None and p[1] < current(p[0])]
         up = [p for p in plans if p not in down]
+        unlisted = self._unlisted(self._absent())  # a key boardctl cannot write: nothing in its group may rise past its reading
+        raise_held = None
         budget_failed = False
         for key, target, source in down:
-            if self.state.get(_split(key)[0]) != "running":
-                continue
+            if key not in self.claims or self.state.get(_split(key)[0]) != "running":
+                continue  # a key a hand-back released earlier in this tick is not written
             if not self._write(key, target, source) and key in GROUP:  # ordinary drive: may wait, except a trip's safe fallback
                 budget_failed = True
         for key, target, source in up:
-            if self.state.get(_split(key)[0]) != "running":
-                continue
-            if key in GROUP and self._split_waiting:
-                continue  # a card's minimum may have moved under the split in force: a budget raise waits for a split
+            if key not in self.claims or self.state.get(_split(key)[0]) != "running":
+                continue  # a key a hand-back released earlier in this tick is not written
             if key in GROUP and budget_failed:
                 self._journal("skip", key=key, new=target, reason="a budget decrease failed this tick", source=source)
                 continue
+            if key in GROUP and unlisted:  # held at its reading, or at what the card itself forces it up to, until none is unlisted
+                reading = current(key)
+                if reading is None or target > reading:
+                    cap = None if reading is None else max(reading, self._forced_min(key))
+                    if cap is None or target > cap:
+                        raise_held = f"a budget raise waits: {unlisted[0]} has no actuator and is not reported absent"
+                    if cap is None or cap <= reading:
+                        continue
+                    target = min(target, cap)
             self._write(key, target, source)  # ordinary drive: may wait, except a trip's safe fallback
+        self._note("raise", raise_held)
+
+    def _forced_min(self, key):
+        """The lowest watts the card holds a budget key at: its own minimum, and PL2 never under PL1's."""
+        act = self._act(key)
+        low = act.min if act is not None else 0
+        if key == budget_mod.P2_KEY:
+            p1 = self._act(budget_mod.P1_KEY)
+            low = max(low, p1.min if p1 is not None else 0)
+        return low
 
     def _held_lowering(self, readings):
         """A held group (not frozen) whose hardware breaks the budget in force: the keys still claimed on running plugins
@@ -1223,6 +1264,10 @@ class Core:
             judged[k] = max(judged[k], v) if k in judged else v
         view = {k: judged[k] if k in judged else self.written[k][0]
                 for k in GROUP if k in judged or k in self.written}
+        for k in self._unlisted(self._absent()):  # a key that cannot be written holds its last hardware reading, whatever was written
+            watts = self._last_hardware(k, judged)
+            if watts is not None:
+                view[k] = watts
         for k in self._absent():  # an absent key counts 0 W in every sum, whatever it reads or was written
             view[k] = 0
 
@@ -1342,7 +1387,7 @@ class Core:
 
     def set(self, key, value, source):
         with self.lock:
-            self._entry_in_force(key, source)  # first: the checks below see the entry in force, not the one last read
+            unconfirmed = self._entry_in_force(key, source)  # first: the checks below see the entry in force, not the one last read
             name, aid = _split(key)
             act = self.acts.get(name, {}).get(aid)
             if key not in self.claims and (key in GROUP or key not in self._managed()):
@@ -1358,7 +1403,7 @@ class Core:
                     raise self._refuse("the packet power budget is not in force: the config does not manage all four keys",
                                        source, key=key)
                 self._budget_check(key, value, source)
-            reason = self._persist(key, value, source)
+            reason = self._persist(key, value, source, unconfirmed)
             self._clear_waits(key=key)  # an operator command acts now
             self.overrides[key] = (value, source)
             self._journal("set", key=key, new=value, reason=reason or "accepted", source=source)
@@ -1366,8 +1411,8 @@ class Core:
 
     def clear(self, key, source):
         with self.lock:
-            self._entry_in_force(key, source)
-            reason = self._persist(key, None, source)
+            unconfirmed = self._entry_in_force(key, source)
+            reason = self._persist(key, None, source, unconfirmed)
             self._clear_waits(key=key)
             if self.overrides.pop(key, None) is not None or reason is not None:
                 self._journal("clear", key=key, reason=reason or "override dropped", source=source)

@@ -389,7 +389,8 @@ def _held_covered(core, post):
     PL1's card minimum)) to cover the overrun of the hardware over the budget in force."""
     if not core._held or core._frozen:
         return False
-    mins = {k: core._act(k).min for k in _present(core)}
+    # a present key with no actuator cannot be lowered: its room is nothing, so its floor is the hardware as it stands
+    mins = {k: (core._act(k).min if core._act(k) is not None else post[k]) for k in _present(core)}
     mins[P2_KEY] = max(mins[P2_KEY], core.cfg["pl2_min_w"], mins[P1_KEY])
     if P1_KEY not in core.claims:
         mins[P2_KEY] = max(mins[P2_KEY], post[P1_KEY])  # the plugin yields PL2 to a free PL1: its reading is PL2's floor
@@ -567,17 +568,26 @@ def _fuzz_one(tmp, rng, seed=0):
                  and (k in core._frozen or k in core._held)]
         if stuck:
             problems.append(f"step {step} absent key still frozen or held: {stuck}")
-        if not unlisted:
-            unlist_total = None
-        elif unlist_total is not None and not (quiet and not switched and limit_edit is None and calm):
-            unlist_total = sum(post[k] for k in (B_KEY, A_KEY, P2_KEY))  # a step that moved the hardware by design: re-baseline
         # a fault, a refusal or a frozen or held group releases keys back to their priors, judged against budget_w: those
         # raises are the release rules, not the unlisted key, so the bound is read on the steps that release nothing
         calm = not (nv.faults or cp.faults or refused_step or core._frozen or core._held or core.state.get("nvml-gpu") != "running"
                     or core.state.get("cpu-power") != "running")
-        if (waiting_now and unlist_total is not None and quiet and not switched and limit_edit is None and calm
+        # a lowering limits edit (not refused) keeps the bound: the sum may only come down across it
+        lowers = limit_edit is not None and not limit_edit[1] and limit_edit[2] < limit_edit[0]["budget_w"]
+        bound_quiet = quiet and not switched and calm and (limit_edit is None or lowers)
+        if not unlisted:
+            unlist_total = None
+        elif unlist_total is not None and not bound_quiet:
+            unlist_total = sum(post[k] for k in (B_KEY, A_KEY, P2_KEY))  # a step that moved the hardware by design: re-baseline
+        if (waiting_now and unlist_total is not None and bound_quiet
                 and sum(post[k] for k in (B_KEY, A_KEY, P2_KEY)) > unlist_total):
             problems.append(f"step {step} hardware sum rose above {unlist_total} W while a key was unlisted: {post}")
+        if waiting_now and quiet and not switched and calm:  # U5: while a key is unlisted no key of the group is raised, limits edit or not
+            card_lo = {k: (core._act(k).min if core._act(k) is not None else 0) for k in post}
+            card_lo[P2_KEY] = max(card_lo[P2_KEY], card_lo[P1_KEY])  # a rise up to the card's own minimum is forced by the card
+            rose = [k for k in post if post[k] > pre[k] and post[k] > card_lo[k]]
+            if rose:
+                problems.append(f"step {step} a key rose while {waiting_now} was unlisted: {pre} -> {post}")
         stale = [k for k in MANAGE if k in core.claims and _gone(core, k) and core.state.get(k.split("/", 1)[0]) == "running"]
         if stale:
             problems.append(f"step {step} absent key still claimed: {stale}")
@@ -605,7 +615,7 @@ def _fuzz_one(tmp, rng, seed=0):
             if core.budget.infeasible:
                 infeasible_ticks += 1
                 # a faulted plugin cannot be written, so its keys cannot reach the floor: the floor is not asserted, the per-call check still runs
-                faulted = bool(nv.faults or cp.faults or core.tripped or core._frozen or core._held or refused_step or waiting_now)
+                faulted = bool(nv.faults or cp.faults or core.tripped or core._frozen or core._held or refused_step)
                 if faulted:
                     faulted_calls += rig.calls - calls0
                 if core.split and not faulted:  # the floor split, driven: no key rose during the lowering
@@ -635,19 +645,19 @@ def _fuzz_one(tmp, rng, seed=0):
                 # refused key. Seeds 23, 39 and 255 are such ticks (round 1 trace: a refused write of B or A reading 110-130 W,
                 # then "a budget decrease failed this tick" on every increase). Refused increases and refused releases are not
                 # excused: a refused increase leaves the hardware under its target, which keeps the budget.
-                frozen_by_fault = bool(nv.faults or cp.faults or stuck_high or refused_step or waiting_now)
+                frozen_by_fault = bool(nv.faults or cp.faults or stuck_high or refused_step)
                 if card_floor <= core.cfg["budget_w"] and not frozen_by_fault and not budget_mod.budget_ok(post, core.cfg["budget_w"]):
                     problems.append(f"step {step} hardware breaks the budget in force: {post}")
                 # an empty split is a group the config no longer manages (a withheld release can outlive that)
-                if core.split and not waiting_now and not budget_mod.fits(core.split, core.cfg, core._act(P1_KEY).min):
+                if core.split and not budget_mod.fits(core.split, core.cfg, core._act(P1_KEY).min):
                     problems.append(f"step {step} split does not fit the config in force: {core.split}")
                 # the limits written to the present keys (an absent card writes nothing and counts 0 W) stay within budget_w
                 # whenever the bounds allow it: the fixed-point of this check is the split, read over the keys present
                 written = {k: core.overrides[k][0] if k in core.overrides else core.split.get(k, 0) for k in (B_KEY, A_KEY, P2_KEY)}
-                if (core.split and not waiting_now and card_floor <= core.cfg["budget_w"] and not core.budget.infeasible
+                if (core.split and card_floor <= core.cfg["budget_w"] and not core.budget.infeasible
                         and sum(written.values()) > core.cfg["budget_w"]):
                     problems.append(f"step {step} limits written to present keys {written} exceed budget_w")
-        elif not waiting_now and _held_covered(core, post) and not budget_mod.budget_ok(post, core.cfg["budget_w"]):
+        elif _held_covered(core, post) and not budget_mod.budget_ok(post, core.cfg["budget_w"]):
             # a held group lowers the keys it still holds: the claimed keys could reach the budget, so it is not left over it
             problems.append(f"step {step} held group left the hardware over the budget in force: {post}")
         if core._held and P1_KEY not in core.claims and P2_KEY in core.claims:

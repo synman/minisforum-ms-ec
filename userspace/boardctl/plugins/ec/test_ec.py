@@ -549,7 +549,7 @@ class EcTests(unittest.TestCase):
 
 class FirmwareOwnedFanTests(unittest.TestCase):
     def test_the_ec_plugin_offers_a_fresh_read_to_get(self):
-        self.assertIs(ec_mod.EcPlugin.fresh_read, True) if False else self.assertTrue(getattr(__import__("userspace.boardctl.plugins.ec", fromlist=["EcPlugin"]).EcPlugin, "fresh_read", False))
+        self.assertIs(EcPlugin.fresh_read, True)
 
     def test_all_four_fan_actuators_are_firmware_owned_when_untargeted(self):
         acts = EcPlugin().actuators()

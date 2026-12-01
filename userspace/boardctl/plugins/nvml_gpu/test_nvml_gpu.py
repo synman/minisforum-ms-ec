@@ -25,6 +25,8 @@ BOUNDS = {"blackwell_power_limit_w": (60, 100), "ada_power_limit_w": (30, 70),
           "blackwell_gfx_offset_mhz": (-300, 200), "ada_gfx_offset_mhz": (-300, 200),
           "blackwell_mem_offset_mhz": (-500, 1000), "ada_mem_offset_mhz": (-500, 1000)}
 OFFSET = {"GpcClk": "gpc", "MemClk": "mem_off"}
+BUS_IDS = {BLACKWELL: "00000000:01:00.0", ADA: "00000000:02:00.0"}  # NVML's busId form
+SYSFS_NAMES = {BLACKWELL: "0000:01:00.0", ADA: "0000:02:00.0"}  # the same address as its sysfs directory name
 
 
 def card(power, bounds):
@@ -60,6 +62,11 @@ class FakeNvml:
 
     def device_uuids(self):
         return list(self.cards)  # NVML's enumeration: a card removed from the chassis is no longer listed
+
+    def bus_id(self, uuid):
+        if uuid not in self.cards:  # NVML cannot name the PCI address of a card it does not list
+            raise RuntimeError("nvmlDeviceGetPciInfo_v3 rc=12")
+        return BUS_IDS[uuid]
 
     def clock_mhz(self, uuid, kind):
         return self.cards[uuid]["gfx" if kind == 0 else "mem"]
@@ -255,10 +262,77 @@ class NvmlGpuTests(unittest.TestCase):
                 raise RuntimeError("nvmlDeviceGetCount_v2 rc=999")
         self.assertEqual(self.plugin(Broken(fake_cards())).absent(), [])
 
-    def test_nvml_enumerating_without_a_card_names_its_keys_absent(self):
+    def sysfs_card(self, uuid):
+        os.makedirs(os.path.join(self.root, "sys", "bus", "pci", "devices", SYSFS_NAMES[uuid]), exist_ok=True)
+
+    def test_a_card_whose_pci_directory_is_gone_names_its_keys_absent(self):
+        cards = fake_cards()
+        plugin = self.plugin(FakeNvml(cards))
+        self.sysfs_card(BLACKWELL)
+        self.sysfs_card(ADA)
+        plugin.actuators()  # NVML lists both cards: their PCI addresses are learned
+        self.assertEqual(plugin.absent(), [])
+        os.rmdir(os.path.join(self.root, "sys", "bus", "pci", "devices", SYSFS_NAMES[ADA]))
+        del cards[ADA]
+        self.assertEqual(sorted(plugin.absent()), sorted("ada_" + k for k in KEYS))
+
+    def test_a_card_nvml_does_not_list_but_whose_pci_directory_exists_is_not_absent(self):
+        cards = fake_cards()
+        plugin = self.plugin(FakeNvml(cards))
+        self.sysfs_card(BLACKWELL)
+        self.sysfs_card(ADA)
+        plugin.actuators()
+        del cards[ADA]  # bound to another driver or failed: NVML no longer enumerates it, the chassis still holds it
+        self.assertEqual(plugin.absent(), [])
+
+    def test_a_card_with_no_known_pci_address_is_not_absent(self):
+        cards = fake_cards()
+        del cards[ADA]  # NVML never listed it, so its address was never learned
+        plugin = self.plugin(FakeNvml(cards))
+        self.sysfs_card(BLACKWELL)
+        plugin.actuators()
+        self.assertEqual(plugin.absent(), [])  # no stable address: reported present, and the group waits for it
+
+    def bus_ids_file(self):
+        return os.path.join(self.root, "var", "lib", "boardctl", "nvml-gpu-bus-ids.json")
+
+    def test_a_new_plugin_over_a_saved_address_file_names_a_card_absent_with_nvml_never_answering(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # a run that saw both cards writes the file
+        self.sysfs_card(BLACKWELL)  # the Ada card's PCI directory is missing: it is out of the chassis at this boot
+        class Dead(FakeNvml):
+            def bus_id(self, uuid):
+                raise AssertionError("NVML must not be asked")
+            def device_uuids(self):
+                raise AssertionError("NVML must not be asked")
+        restarted = self.plugin(Dead({}))  # no actuators() call: NVML never answers
+        self.assertEqual(sorted(restarted.absent()), sorted("ada_" + k for k in KEYS))
+
+    def test_a_malformed_saved_address_file_names_nothing_absent_and_raises_nothing(self):
+        os.makedirs(os.path.dirname(self.bus_ids_file()))
+        for text in ("{not json", "[1, 2]", '{"x": 5}', ""):
+            with open(self.bus_ids_file(), "w") as f:
+                f.write(text)
+            self.assertEqual(self.plugin(FakeNvml(fake_cards())).absent(), [])
+
+    def test_a_known_address_is_not_asked_for_again_and_a_new_one_is_written(self):
+        class Counting(FakeNvml):
+            asked = 0
+            def bus_id(self, uuid):
+                Counting.asked += 1
+                return super().bus_id(uuid)
         cards = fake_cards()
         del cards[ADA]
-        self.assertEqual(sorted(self.plugin(FakeNvml(cards)).absent()), sorted("ada_" + k for k in KEYS))
+        plugin = self.plugin(Counting(cards))
+        plugin.actuators()
+        plugin.actuators()
+        self.assertEqual(Counting.asked, 3)  # Blackwell once, Ada (not listed) on each call
+        with open(self.bus_ids_file()) as f:
+            self.assertEqual(json.load(f), {BLACKWELL: SYSFS_NAMES[BLACKWELL]})
+        cards[ADA] = card(70, (30, 70))  # the card is seen later: its address is new
+        plugin.actuators()
+        self.assertEqual(Counting.asked, 4)
+        with open(self.bus_ids_file()) as f:
+            self.assertEqual(json.load(f), SYSFS_NAMES)
 
     def test_nvml_enumerating_every_card_names_none_absent(self):
         self.assertEqual(self.plugin(FakeNvml(fake_cards())).absent(), [])

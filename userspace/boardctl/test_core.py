@@ -2499,6 +2499,8 @@ def real_rig(tmp, b, a, active, fake):
                         ignore=shutil.ignore_patterns("test_*.py", "__pycache__"))
     put_conf(tmp, "rtx-power.conf", b)
     put_conf(tmp, "rtx-power-ada.conf", a)
+    for address in ("0000:01:00.0", "0000:02:00.0"):  # the cards' PCI directories: a card present in sysfs is not absent
+        os.makedirs(os.path.join(tmp, "sys", "bus", "pci", "devices", address), exist_ok=True)
     path = os.path.join(tmp, "config.json")
     put(path, json.dumps({"plugins_dir": pdir, "journal": os.path.join(tmp, "journal.jsonl"),
                           "socket": os.path.join(tmp, "b.sock"), "tick_s": 0.05, "refresh_s": 0.0,
@@ -3173,15 +3175,17 @@ class JournalRotationTests(unittest.TestCase):
         self.assertEqual(store.writes[-1]["refresh_s"], 9.0)
         self.assertNotIn("fan/pwm2", store.writes[-1]["targets"])
 
-    def test_a_changed_entry_that_fails_its_check_refuses_the_set_and_writes_nothing(self):
+    def test_a_changed_entry_that_fails_its_check_keeps_the_set_in_memory_and_writes_nothing(self):
         store = FakeStore()
         rig = Rig(self.tmp, store=store, manage=["fan/pwm2"])
         rig.core.tick()
         writes = len(store.writes)
         store.edit(dict(store.doc, tick_s=-1))
-        with self.assertRaisesRegex(Refused, "the config entry changed and could not be read: "):
-            rig.core.set("fan/pwm2", 60, "test")
+        reason = rig.core.set("fan/pwm2", 60, "test")  # the set's own check finds Check-fail: the state table says not saved
+        self.assertIn("not saved", reason)
         self.assertEqual(len(store.writes), writes)
+        self.assertEqual(store.doc["tick_s"], -1)  # the operator's edit is intact
+        self.assertEqual(rig.core.unsaved, {"fan/pwm2"})
 
     def test_a_matching_signature_writes_as_before(self):
         store = FakeStore()
@@ -4017,6 +4021,210 @@ class RefusedBackoffTests(unittest.TestCase):
         self.assertEqual(len(calls), 5)
 
 
+class ReworkRoundFourTests(unittest.TestCase):
+    """Round 4: an unlisted budget key is read like any key, a vault set is confirmed before it writes, and a write
+    follows the claim it is made under."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="r4")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_a_budget_lowered_while_a_key_is_unlisted_is_applied_to_the_claimed_keys(self):
+        rig = BudgetRig(self.tmp, budget_w=300)
+        rig.core.tick()
+        rig.core.tick()
+        unlist_act(rig, A)  # the card's actuator is gone but it is not reported absent: unreadable
+        rig.write(budget_w=260)  # the operator lowers the packet budget while A is unlisted
+        for _ in range(3):
+            rig.core.tick()
+        watts = rig.watts()
+        self.assertLessEqual(watts[B] + watts[A] + watts[P2], 260)
+        self.assertEqual(rig.violations, [])
+
+    def test_an_unlisted_key_on_a_claimed_group_reads_waiting_not_inactive(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        unlist_act(rig, A)
+        rig.core.tick()
+        budget = rig.core.status()["budget"]
+        self.assertEqual(budget["state"], "waiting")
+        self.assertEqual(budget["reason"], f"waiting: {A} has no actuator and is not reported absent")
+
+    def test_a_set_when_the_entry_signature_cannot_be_read_is_not_saved_and_the_store_is_never_written(self):
+        class Busy(FakeStore):
+            busy = False
+
+            def signature(self):
+                if self.busy:
+                    self.busy = False  # the lock wait ends after one try: a later write would have gone through
+                    raise config_mod.ConfigError("the vault read did not finish in 0.5 s")
+                return super().signature()
+        store = Busy()
+        rig = BudgetRig(self.tmp, store=store)
+        core = rig.core
+        core.tick()
+        core.tick()
+        budget, p2 = core.cfg["budget_w"], core.split[P2]
+        store.edit(dict(store.doc, overrides={A: 100}))  # an operator edit lands; its writer still holds the lock
+        edited = copy.deepcopy(store.doc)
+        writes = len(store.writes)
+        store.busy = True
+        reason = core.set(B, budget - 100 - p2, "api")  # fits the edited entry's A=100
+        self.assertIn("not saved", reason)
+        self.assertEqual(len(store.writes), writes)  # the store's write is never called
+        self.assertIn(B, core.unsaved)
+        self.assertEqual(store.doc, edited)  # the operator's edit is intact
+        advance_vault_check(core)
+        core.tick()  # the next good signature loads the entry the operator left
+        self.assertEqual(core.unsaved, set())
+        self.assertEqual(core.doc["overrides"], {A: 100})  # the entry in force is the operator's, not the dropped set
+        self.assertEqual(store.doc, edited)
+
+    def test_a_recreated_entry_is_loaded_before_a_set_writes(self):
+        store = FakeStore()
+        rig = BudgetRig(self.tmp, store=store)
+        core = rig.core
+        core.tick()
+        doc = copy.deepcopy(store.doc)
+        store.doc, store.version = None, store.version + 1  # the entry is deleted: the core finds it absent
+        advance_vault_check(core)
+        core.tick()
+        doc["overrides"], doc["budget_w"] = {A: 100}, 250  # the operator re-creates it, not yet read
+        store.edit(doc)
+        with contextlib.suppress(Refused):
+            core.set(B, 70, "api")
+        self.assertEqual(store.doc["budget_w"], 250)  # the recreated entry was loaded first: its edit is not overwritten
+        self.assertEqual(store.doc["overrides"][A], 100)
+
+    def test_a_key_released_by_a_hand_back_in_the_same_tick_is_not_written(self):
+        rig = BudgetRig(self.tmp, inputs={P2: ["cpu-power/temp"]})
+        rig.core.tick()
+        nv, cpu = rig.core.plugins["nvml-gpu"], rig.core.plugins["cpu-power"]
+        nv.refuse.add("release")
+        cpu.no_temp = True  # a missing input hands the group back on this tick
+        n = len(rig.events())
+        rig.core.tick()
+        rows = rig.events()[n:]
+        released = {r["key"] for r in rows if r["event"] == "release"}
+        self.assertTrue(released, "the hand-back must release keys on this tick")
+        written_after = [r["key"] for r in rows if r["event"] == "write" and r["key"] in released]
+        self.assertEqual(written_after, [])
+        self.assertEqual(rig.violations, [])
+
+
+class ReworkRoundFiveTests(unittest.TestCase):
+    """Round 5: an unlisted budget key holds its reading and nothing in its group is raised; a set or clear that cannot
+    confirm the entry is unchanged stays in memory; a write whose signature cannot be read stands."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="r5")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_a_raise_is_held_at_the_reading_while_a_key_is_unlisted_and_goes_through_when_it_is_listed_again(self):
+        rig = BudgetRig(self.tmp, b=70, a=70)
+        core = rig.core
+        core.tick()
+        core.tick()
+        act = unlist_act(rig, B)  # the card is still there but its actuator is gone
+        rig.write(budget_w=320, pl2_max_w=120)  # the split now asks PL2 for 120 W, a raise from its 110 W reading
+        for _ in range(3):
+            core.tick()
+        self.assertGreater(core.split[P2], 110)
+        self.assertEqual(rig.watts()[P2], 110)  # held at its reading while B has no actuator
+        self.assertEqual(rig.violations, [])
+        add_act(rig, B, act)
+        core.tick()
+        core.tick()
+        self.assertEqual(rig.watts()[P2], 120)  # the raise goes through once no key is unlisted
+        self.assertEqual(rig.violations, [])
+
+    def test_an_unlisted_key_counts_at_its_reading_so_the_writable_keys_come_down_and_none_rises(self):
+        rig = BudgetRig(self.tmp)  # B 80, A 80, PL1 90, PL2 110: 270 W of 285 W
+        core = rig.core
+        core.tick()
+        core.tick()
+        rig.external(B, 102)  # the card draws more than its split, and boardctl cannot write it
+        rig.grace = True
+        unlist_act(rig, B)
+        before = rig.watts()
+        for _ in range(3):
+            core.tick()
+            rig.grace = False
+        after = rig.watts()
+        self.assertEqual(after[B], 102)  # counted at its reading, never at its 80 W split share
+        self.assertLessEqual(after[B] + after[A] + after[P2], 285)  # the writable keys came down to fit around it
+        self.assertTrue(all(after[k] <= before[k] for k in (A, P1, P2)))  # and none rose
+        self.assertEqual(rig.violations, [])
+
+    def test_a_release_counts_an_unlisted_key_at_its_last_reading_not_at_what_was_last_written(self):
+        rig = BudgetRig(self.tmp, inputs={P2: ["cpu-power/temp"]})
+        core = rig.core
+        core.tick()
+        core.tick()
+        nv, cpu = core.plugins["nvml-gpu"], core.plugins["cpu-power"]
+        rig.external(B, 120)  # the card draws 120 W; it was written 80 W
+        rig.grace = True
+        unlist_act(rig, B)
+        core.tick()
+        rig.grace = False
+        self.assertEqual(core._last_read[B], 120)
+        read = nv.read
+        nv.read = lambda: {k: v for k, v in read().items() if k != "blackwell_power_limit_w"}  # and now it reads nothing
+        core.group_prior[B] = 150  # a prior B's own release cannot take back, so the release of A is judged around it
+        cpu.no_temp = True  # a missing input hands the group back on this tick
+        core.tick()
+        self.assertEqual(rig.watts()[A], 75)  # not raised to its prior 80 W: 120 + 80 + 90 W breaks the 285 W budget
+        self.assertEqual(rig.violations, [])
+        self.assertIn(A, core._held)
+
+    def test_a_recreated_entry_that_fails_its_check_is_not_written_over_and_the_set_stays_in_memory(self):
+        store = FakeStore()
+        rig = BudgetRig(self.tmp, store=store)
+        core = rig.core
+        core.tick()
+        doc = copy.deepcopy(store.doc)
+        store.doc, store.version = None, store.version + 1  # deleted: the core finds it absent
+        advance_vault_check(core)
+        core.tick()
+        self.assertEqual(core._failure, "absent")
+        store.edit(dict(doc, tick_s=-1))  # re-created by the operator with a text that fails its check, not yet read
+        edited, writes = copy.deepcopy(store.doc), len(store.writes)
+        reason = core.set(B, 70, "api")
+        self.assertIn("not saved", reason)
+        self.assertEqual(len(store.writes), writes)
+        self.assertEqual(store.doc, edited)
+        self.assertIn(B, core.unsaved)
+
+    def test_a_write_that_stands_whose_signature_cannot_be_read_is_recorded_and_read_again(self):
+        class Late(FakeStore):
+            fail_after_write = False
+
+            def write(self, doc):
+                super().write(doc)
+                self.fail_next = self.fail_after_write
+
+            fail_next = False
+
+            def signature(self):
+                if self.fail_next:
+                    self.fail_next = False
+                    raise config_mod.ConfigError("the vault signature timed out after the write")
+                return super().signature()
+        store = Late()
+        rig = BudgetRig(self.tmp, store=store)
+        core = rig.core
+        core.tick()
+        store.fail_after_write = True
+        self.assertIsNone(core.set(B, 70, "api"))  # no raw error escapes; the write stands
+        self.assertEqual(store.doc["overrides"][B], 70)
+        self.assertIn("timed out after the write", core.config_error)
+        store.fail_after_write = False
+        core.tick()  # the next due check reads the entry again
+        self.assertIsNone(core.config_error)
+        self.assertEqual(core.overrides[B][0], 70)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -4468,7 +4676,7 @@ def _entry_fuzz_one(tmp, rng, steps):
                 config_mod.check(store.doc)
             except config_mod.ConfigError:
                 text_bad = True
-        roll, op, key, value, ok = rng.random(), "tick", None, None, True
+        roll, op, key, value, ok, blind = rng.random(), "tick", None, None, True, 0
         if roll < 0.30:
             op = "tick"
         elif roll < 0.40:
@@ -4492,16 +4700,20 @@ def _entry_fuzz_one(tmp, rng, steps):
         elif roll < 0.80:
             op, key = "set", rng.choice(keys)
             value = rng.randint(60, 100) if key in (B, A) else rng.randint(15, 110)
+            blind = store.sig_faults = 1 if step % 4 == 1 else 0  # this set cannot read the entry's signature (by step: the seed's draws are unchanged)
             try:
                 core.set(key, value, "fuzz")
             except Refused:
                 ok = False
+            store.sig_faults = 0
         elif roll < 0.88:
             op, key = "clear", rng.choice(keys)
+            blind = store.sig_faults = 1 if step % 4 == 3 else 0
             try:
                 core.clear(key, "fuzz")
             except Refused:  # a clear of an entry changed under the daemon and unreadable is refused, nothing written
                 ok = False
+            store.sig_faults = 0
         elif roll < 0.93:
             op = "put"
             try:
@@ -4520,6 +4732,8 @@ def _entry_fuzz_one(tmp, rng, steps):
             problems.append(f"step {step} I1 a write by {op}")
         if len(store.writes) > writes and op in ("set", "clear") and state in ("check", "read"):
             problems.append(f"step {step} I1 {op} wrote the entry while {state}")
+        if len(store.writes) > writes and op in ("set", "clear") and blind:
+            problems.append(f"step {step} I1 {op} wrote the entry whose signature it could not read")
         if len(store.writes) > writes and op in ("set", "clear") and text_bad and text_read:
             problems.append(f"step {step} I1 {op} wrote over a bad text a check had read (state {state})")
         # a set or clear reads the entry before it stages (_take_changed_entry), so it is a check even when it writes nothing
@@ -4541,7 +4755,8 @@ def _entry_fuzz_one(tmp, rng, steps):
             expected = copy.deepcopy(store.doc)
             loaded = copy.deepcopy(store.doc)
             loaded_version = store.version
-        elif state_after in ("check", "read") and op in ("set", "clear") and state in ("check", "read") and ok:
+        elif state_after in ("check", "read", "signature") and op in ("set", "clear") and ok and len(store.writes) == writes:
+            # a set that finds the entry bad (its own check), or cannot read its signature, is not saved: kept in memory
             expected = _staged(expected, key, value)
             counts["not_saved"] += 1
             if key == EXTRA_KEY:
@@ -4625,18 +4840,6 @@ class ReworkRound3bTests(unittest.TestCase):
         self.assertEqual(rig.core.acts["nvml-gpu"]["blackwell_power_limit_w"].min, 90)
         self.assertEqual(rig.core.split[B], 90)
         self.assertEqual(len([e for e in rig.events("plugin") if "actuator table changed" in e.get("reason", "")]), 0)
-
-    def test_a_budget_raise_waits_while_the_split_in_force_is_stale(self):
-        rig = BudgetRig(self.tmp, b=70, a=70, refresh_s=0.0)
-        rig.core.tick()
-        plug = rig.core.plugins["cpu-power"]
-        before = plug.hw["pl2_w"]
-        unlist_act(rig, B)  # the card's actuator is gone but not reported absent: the group waits on the split it has
-        set_card_min(rig, P1, 95)  # a card minimum that moved: PL1 and PL2 would rise past the split
-        rig.core.tick()
-        self.assertTrue(rig.core._split_waiting)
-        self.assertEqual(plug.hw["pl2_w"], before)
-        self.assertEqual(rig.violations, [])
 
     def test_a_set_after_the_entry_vanished_under_a_moved_signature_writes_the_change(self):
         class Vanished(FakeStore):
