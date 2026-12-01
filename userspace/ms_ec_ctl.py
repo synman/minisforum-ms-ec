@@ -23,7 +23,7 @@ NO_RETRY_MSG = ("allow_write is 0, so this did not retry the restore; the module
 ERRNO_MSG = {
     errno.EPERM: "refused by the module: allow_write is 0",
     errno.EBUSY: "the channel is in firmware control; switch it to manual first",
-    errno.EIO: "fan did not follow, check BIOS User Mode (Fixed PWM for SYS/PCIE, Manual Curve for CPU)",
+    errno.EIO: "fan did not follow the fixed duty; back to the firmware",
     errno.EACCES: "permission denied; run as root",
     errno.ENODEV: "the module is shutting down",
     errno.EINVAL: "the module rejected the value",

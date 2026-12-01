@@ -15,67 +15,74 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ms_ec_ctl as ctl  # noqa: E402
 
 EPERM, EIO, EBUSY, ENODEV, EINVAL, ETIMEDOUT = 1, 5, 16, 19, 22, 110
-FULL = 200
-CPU_SUBS = (0x23, 0x25, 0x27, 0x29)
-FAN_SUBS = {1: 0x31, 2: 0x41, 3: 0x51}
-SUBS = {0: CPU_SUBS, **{c: (s,) for c, s in FAN_SUBS.items()}}
-WARN = "pwm%d: fan did not follow; set BIOS User Mode to Fixed PWM (SYS/PCIE) or Manual Curve (CPU)"
+FULL, FIXED = 200, 2
+MODE_SUBS = (0x20, 0x30, 0x40, 0x50)
+DUTY_SUBS = (0x21, 0x31, 0x41, 0x51)
+ALL_SUBS = MODE_SUBS + DUTY_SUBS
+WARN = "pwm%d: fan did not follow the fixed duty; back to firmware"
 to_ec = lambda p: min(FULL, max(0, (p * FULL + 127) // 255))
 to_hw = lambda e: min(255, max(0, (e * 255 + 100) // 200))
 
 
 class FakeEC:
-    """Duty registers follow the fixed byte on the next sleep, except fans in `auto`; writes to `fail` subs time out."""
-    def __init__(self, auto=(), fail=(), cpu=(100, 120, 150, 180), fans=(60, 70, 80)):
-        self.cpu, self.fixed = dict(zip(CPU_SUBS, cpu)), dict(zip(FAN_SUBS.values(), fans))
-        self.duty, self.auto, self.fail = dict(zip(FAN_SUBS, fans)), set(auto), set(fail)
+    """One mode byte and one fixed duty byte per channel. The live duty follows the fixed byte in mode 2, else
+    auto_duty, on the next sleep; a stuck channel never changes. A write to a sub in fail times out, stores nothing."""
+    def __init__(self, modes=(0, 0, 0, 0), fixed=(60, 70, 80, 90), auto_duty=(41, 22, 38, 40), stuck=(), fail=()):
+        self.modes, self.fixed, self.auto_duty = list(modes), list(fixed), list(auto_duty)
+        self.stuck, self.fail = set(stuck), set(fail)
+        self.live = [self.fixed[c] if m == FIXED else self.auto_duty[c] for c, m in enumerate(self.modes)]
         self.log, self.now = [], 0  # now: fake clock, ms
     def write(self, sub, v):
         self.log.append((sub, v))
         if sub in self.fail:
             return -ETIMEDOUT
-        if sub in self.cpu:
-            self.cpu[sub] = v
+        if sub in MODE_SUBS:
+            self.modes[MODE_SUBS.index(sub)] = v
         else:
-            self.fixed[sub] = v
+            self.fixed[DUTY_SUBS.index(sub)] = v
         return 0
     def sleep(self, ms):
         self.now += ms
-        self.duty.update({c: self.fixed[s] for c, s in FAN_SUBS.items() if c not in self.auto})
+        for c in range(4):
+            if c not in self.stuck:
+                self.live[c] = self.fixed[c] if self.modes[c] == FIXED else self.auto_duty[c]
 
 
 class Driver:
-    def __init__(self, ec, allow_write=True, watchdog_s=30, verify_ms=3000):
+    def __init__(self, ec, allow_write=True, watchdog_s=30, verify_ms=3000, release_mode=(0, 0, 0, 0)):
         self.ec, self.allow_write, self.watchdog_s, self.verify_ms = ec, allow_write, watchdog_s, verify_ms
-        self.manual, self.orig, self.last_write = [False] * 4, [[0] * 4 for _ in range(4)], [0] * 4
+        self.release_mode, self.fw_mode = list(release_mode), list(ec.modes)
+        self.manual, self.orig, self.last_write = [False] * 4, [0] * 4, [0] * 4
         self.armed = self.down = self.gone = False
         self.pending, self.warns, self.errs, self.nr_writes = [False] * 4, [], [], 0
         self.retry_at = [0] * 4
-    def put(self, ch, vals, restore=False):  # the only EC write path
+    def rel_mode(self, ch):
+        m = self.release_mode[ch]
+        return m if m in (0, 1, FIXED) else 0
+    def put(self, sub, value, top, restore=False):  # the only EC write path
         if not restore and not self.allow_write:
             return -EPERM
-        if any(v > FULL for v in vals[:len(SUBS[ch])]):
+        if value > top:
             return -EINVAL
         self.nr_writes += not restore
-        ret = 0
-        for sub, v in zip(SUBS[ch], vals):
-            ret = ret or self.ec.write(sub, v)
-        return ret
-    def saved(self, ch):
-        return [self.ec.cpu[s] for s in CPU_SUBS] if ch == 0 else [self.ec.duty[ch]]
+        return self.ec.write(sub, value)
     def verify(self, ch, v):
         limit, t = min(10000, max(500, self.verify_ms)), 0
         while True:
-            if self.saved(ch) == [v] * (4 if ch == 0 else 1):
+            if self.ec.live[ch] == v:
                 return 0
-            if ch == 0 or t >= limit:  # the CPU curve points are read once
+            if t >= limit:
                 return -EIO
             self.ec.sleep(100)
             t += 100
     def release(self, ch):
         if not self.manual[ch]:
             return 0
-        ret = self.put(ch, self.orig[ch], restore=True)
+        m, ret = self.rel_mode(ch), 0
+        if m == FIXED:
+            ret = self.put(DUTY_SUBS[ch], self.orig[ch], FULL, restore=True)
+        if not ret:
+            ret = self.put(MODE_SUBS[ch], m, FIXED, restore=True)
         if ret:
             if not self.pending[ch]:  # one warning per entry into pending
                 self.warns.append(f"pwm{ch + 1}: restoring the firmware value failed ({ret}), retrying every 10 s")
@@ -84,9 +91,10 @@ class Driver:
         if self.pending[ch]:
             self.warns.append(f"pwm{ch + 1}: the firmware value is restored")
         self.manual[ch] = self.pending[ch] = False
+        self.fw_mode[ch] = m
         return 0
     def drive(self, ch, v):
-        ret = self.put(ch, [v] * 4) or self.verify(ch, v)
+        ret = self.put(DUTY_SUBS[ch], v, FULL) or self.verify(ch, v)
         if ret:
             self.release(ch)
             self.warns.append(WARN % (ch + 1))
@@ -95,11 +103,16 @@ class Driver:
         return ret
     def go_manual(self, ch):
         self.pending[ch] = False
-        self.orig[ch] = (self.saved(ch) + [0] * 3)[:4]
-        if max(self.orig[ch]) > FULL:
+        self.orig[ch] = self.ec.live[ch]
+        if self.orig[ch] > FULL:
             return -EIO
         self.manual[ch] = True
-        ret = self.drive(ch, FULL)
+        ret = self.put(DUTY_SUBS[ch], FULL, FULL) or self.put(MODE_SUBS[ch], FIXED, FIXED) or self.verify(ch, FULL)
+        if ret:
+            self.release(ch)
+            self.warns.append(WARN % (ch + 1))
+        else:
+            self.last_write[ch] = self.ec.now
         self.armed = self.armed or not ret
         return ret
     def write(self, attr, ch, val):
@@ -125,7 +138,7 @@ class Driver:
     def read(self, attr, ch):
         if attr == "enable":
             return 1 if self.manual[ch] else 2
-        return to_hw(self.ec.duty[ch] if ch else self.ec.cpu[0x23])
+        return to_hw(self.ec.live[ch])
     def tick(self):  # the watchdog work, every second while armed
         wd = min(300, max(5, self.watchdog_s)) * 1000
         if self.armed:
@@ -145,6 +158,7 @@ class Driver:
                     self.ec.sleep(100)
                 else:
                     self.manual[c] = self.pending[c] = False
+                    self.fw_mode[c] = None  # given up: the EC keeps whatever mode it holds
                     self.errs.append(f"pwm{c + 1}: left at its manual value, the firmware restore failed")
         self.armed = False
 
@@ -160,7 +174,7 @@ class Logic(unittest.TestCase):
                          [0, 80, 141, 200, 200, 0, 77, 128, 255, 255])
     def test_start_state_and_eperm(self):
         ec, d = mk(allow_write=False)
-        self.assertEqual([d.read("enable", c) for c in range(4)] + [d.read("pwm", 1)], [2] * 4 + [77])
+        self.assertEqual([d.read("enable", c) for c in range(4)] + [d.read("pwm", 1)], [2] * 4 + [28])
         self.assertEqual([d.write("enable", 1, 1), d.write("pwm", 1, 150), d.write("enable", 1, 7)], [-EPERM] * 3)
         self.assertEqual(ec.log, [])
     def test_errors_and_noops(self):
@@ -168,47 +182,94 @@ class Logic(unittest.TestCase):
         self.assertEqual([d.write("enable", 1, v) for v in (0, 3)], [-EINVAL] * 2)
         self.assertEqual([d.write("pwm", 1, 150), d.write("pwm", 1, 999), d.write("enable", 1, 2)], [-EBUSY, -EBUSY, 0])
         self.assertEqual([d.write("enable", 1, 1), d.write("enable", 1, 1)], [0, 0])
-        self.assertEqual((ec.log, d.write("pwm", 1, 256), d.write("pwm", 1, -1)), ([(0x31, 200)], -EINVAL, -EINVAL))
+        self.assertEqual((ec.log, d.write("pwm", 1, 256), d.write("pwm", 1, -1)), ([(0x31, 200), (0x30, 2)], -EINVAL, -EINVAL))
     def test_fan_manual_no_floor_in_the_module(self):
         ec, d = mk()
         self.assertEqual(d.write("enable", 1, 1), 0)
-        self.assertEqual((d.orig[1][0], d.read("enable", 1), d.read("pwm", 1)), (60, 1, 255))
+        self.assertEqual((d.orig[1], d.read("enable", 1), d.read("pwm", 1)), (22, 1, 255))
         for val, want in ((180, 141), (0, 0), (255, 200), (1, 1)):
             self.assertEqual((d.write("pwm", 1, val), ec.log[-1]), (0, (0x31, want)))
-    def test_cpu_writes_four_points_and_restores_in_order(self):
+    def test_takeover_from_auto_writes_duty_then_mode_on_every_channel(self):
+        for ch in range(4):
+            ec, d = mk()
+            self.assertEqual((d.write("enable", ch, 1), ec.log), (0, [(DUTY_SUBS[ch], FULL), (MODE_SUBS[ch], FIXED)]))
+            self.assertEqual(ec.live[ch], FULL)
+    def test_drive_writes_only_the_fixed_sub(self):
         ec, d = mk()
-        self.assertEqual((d.write("enable", 0, 1), ec.log), (0, [(s, 200) for s in CPU_SUBS]))
-        d.write("pwm", 0, 150)
-        self.assertEqual(ec.log[-4:], [(s, 118) for s in CPU_SUBS])
-        self.assertEqual(d.write("enable", 0, 2), 0)
-        self.assertEqual(ec.log[-4:], list(zip(CPU_SUBS, (100, 120, 150, 180))))
+        d.write("enable", 2, 1)
+        n = len(ec.log)
+        self.assertEqual((d.write("pwm", 2, 150), ec.log[n:]), (0, [(0x41, to_ec(150))]))
+    def test_release_writes_only_the_mode_by_default(self):
+        ec, d = mk()
+        d.write("enable", 1, 1)
+        n = len(ec.log)
+        self.assertEqual((d.write("enable", 1, 2), ec.log[n:]), (0, [(0x30, 0)]))
+        ec.sleep(100)
+        self.assertEqual(ec.live[1], 22)
+    def test_release_mode_2_restores_the_duty_then_the_mode(self):
+        ec, d = mk(release_mode=(0, 2, 0, 0))
+        d.write("enable", 1, 1)
+        n = len(ec.log)
+        self.assertEqual((d.write("enable", 1, 2), ec.log[n:]), (0, [(0x31, 22), (0x30, 2)]))
+    def test_release_mode_out_of_range_reads_as_0(self):
+        ec, d = mk(release_mode=(0, -1, 5, 3))
+        d.write("enable", 1, 1)
+        n = len(ec.log)
+        self.assertEqual((d.write("enable", 1, 2), d.pending[1], ec.log[n:]), (0, False, [(0x30, 0)]))
+        d.write("enable", 2, 1)
+        n = len(ec.log)
+        self.assertEqual((d.write("enable", 2, 2), d.pending[2], ec.log[n:]), (0, False, [(0x40, 0)]))
+    def test_stuck_fan_takeover_releases_and_returns_eio(self):
+        ec, d = mk(FakeEC(stuck=[2]))
+        self.assertEqual((d.write("enable", 2, 1), d.manual[2], d.armed, d.warns, ec.modes[2]), (-EIO, False, False, [WARN % 3], 0))
+    def test_failed_mode_write_on_takeover_releases(self):
+        ec, d = mk()
+        real = ec.write
+        def once(sub, v):
+            if (sub, v) == (0x40, 2):
+                ec.log.append((sub, v))
+                return -ETIMEDOUT
+            return real(sub, v)
+        ec.write = once
+        self.assertEqual((d.write("enable", 2, 1), d.manual[2], d.pending[2], d.warns, ec.log[-2:]),
+                         (-ETIMEDOUT, False, False, [WARN % 3], [(0x40, 2), (0x40, 0)]))
+    def test_no_cpu_curve_sub_is_ever_written(self):
+        ec, d = mk(release_mode=(2, 1, 2, 0))
+        for ch in range(4):
+            d.write("enable", ch, 1)
+            d.write("pwm", ch, 150)
+            d.write("enable", ch, 2)
+        self.assertTrue(ec.log)
+        self.assertTrue({s for s, _ in ec.log} <= set(ALL_SUBS))
+        self.assertFalse({0x23, 0x25, 0x27, 0x29} & {s for s, _ in ec.log})
     def test_verify_failures_restore(self):
-        ec, d = mk(FakeEC(auto=[2]))
+        ec, d = mk(FakeEC(stuck=[2]))
         self.assertEqual(d.write("enable", 2, 1), -EIO)
-        self.assertEqual((d.manual[2], ec.fixed[0x41], d.warns, d.armed), (False, 70, [WARN % 3], False))
+        self.assertEqual((d.manual[2], ec.modes[2], d.warns, d.armed), (False, 0, [WARN % 3], False))
+        ec, d = mk()
         d.write("enable", 1, 1)
-        ec.auto.add(1)
+        ec.stuck.add(1)
         self.assertEqual(d.write("pwm", 1, 150), -EIO)
-        self.assertEqual((d.manual[1], ec.fixed[0x31], d.warns[1:]), (False, 60, [WARN % 2]))
-        ec.auto.clear()
+        self.assertEqual((d.manual[1], ec.modes[1], ec.fixed[1], d.warns), (False, 0, to_ec(150), [WARN % 2]))
+        ec.stuck.clear()
         d.write("enable", 1, 1)
-        ec.fail.add(0x31)
+        ec.fail.add(0x30)
         self.assertEqual((d.write("enable", 1, 2), d.read("enable", 1)), (-ETIMEDOUT, 1))
         self.assertEqual(d.warns[-1], f"pwm2: restoring the firmware value failed ({-ETIMEDOUT}), retrying every 10 s")
-        ec, d = mk(FakeEC(fans=(255, 70, 80)))
+        ec, d = mk(FakeEC(auto_duty=(41, 255, 38, 40)))
         self.assertEqual((d.write("enable", 1, 1), ec.log), (-EIO, []))
     def test_failed_restore_keeps_orig(self):
         ec, d = mk()
         self.assertEqual((d.write("enable", 1, 1), d.write("pwm", 1, 100)), (0, 0))
-        ec.fail.add(0x31)
+        ec.fail.add(0x30)
         self.assertEqual((d.write("enable", 1, 2), d.manual[1], d.pending[1], d.read("enable", 1)), (-ETIMEDOUT, True, True, 1))
         ec.fail.clear()
-        self.assertEqual((d.write("enable", 1, 1), d.orig[1][0]), (-EBUSY, 60))
-        self.assertEqual((d.write("enable", 1, 2), ec.log[-1], d.manual[1]), (0, (0x31, 60), False))
+        self.assertEqual((d.write("enable", 1, 1), d.orig[1]), (-EBUSY, 22))
+        self.assertEqual((d.write("enable", 1, 2), ec.log[-1], d.manual[1]), (0, (0x30, 0), False))
     def test_watchdog_retries_failed_restore(self):
         ec, d = mk()
         d.write("enable", 1, 1)
-        ec.fail.add(0x31)
+        ec.fail.add(0x30)
         d.write("enable", 1, 2)
         ec.now += 10000
         d.tick()
@@ -216,11 +277,11 @@ class Logic(unittest.TestCase):
         ec.fail.clear()
         ec.now += 10000
         d.tick()
-        self.assertEqual((d.manual[1], d.pending[1], ec.log[-1], d.armed), (False, False, (0x31, 60), False))
+        self.assertEqual((d.manual[1], d.pending[1], ec.log[-1], d.armed), (False, False, (0x30, 0), False))
     def test_pending_retry_waits_ten_seconds(self):
         ec, d = mk()
         d.write("enable", 1, 1)
-        ec.fail.add(0x31)
+        ec.fail.add(0x30)
         d.write("enable", 1, 2)
         n = len(ec.log)
         d.tick()
@@ -229,13 +290,13 @@ class Logic(unittest.TestCase):
         self.assertEqual(ec.log[n:], [])
         ec.now += 1
         d.tick()
-        self.assertEqual(ec.log[n:], [(0x31, 60)])
+        self.assertEqual(ec.log[n:], [(0x30, 0)])
         self.assertEqual(d.write("enable", 1, 2), -ETIMEDOUT)  # enable=2 retries at once
         self.assertEqual(len(ec.log) - n, 2)
     def test_pending_warns_once_and_logs_the_restore(self):
         ec, d = mk()
         d.write("enable", 1, 1)
-        ec.fail.add(0x31)
+        ec.fail.add(0x30)
         d.write("enable", 1, 2)
         for _ in range(3):
             ec.now += 10000
@@ -248,7 +309,7 @@ class Logic(unittest.TestCase):
     def test_pending_refuses_drive_and_takeover(self):
         ec, d = mk()
         d.write("enable", 1, 1)
-        ec.fail.add(0x31)
+        ec.fail.add(0x30)
         d.write("enable", 1, 2)
         n = len(ec.log)
         self.assertEqual((d.write("pwm", 1, 150), d.write("enable", 1, 1), ec.log[n:], d.read("enable", 1)), (-EBUSY, -EBUSY, [], 1))
@@ -256,15 +317,15 @@ class Logic(unittest.TestCase):
         ec, d = mk()
         d.write("enable", 1, 1)
         d.write("enable", 2, 1)
-        ec.fail.add(0x31)
+        ec.fail.add(0x30)
         n = len(ec.log)
         d.restore_all(True, True)
         self.assertEqual(d.manual, [False] * 4)
-        self.assertEqual([w for w in ec.log[n:] if w[0] == 0x31], [(0x31, 60)] * 3)
-        self.assertEqual((d.errs, ec.fixed[0x41]), (["pwm2: left at its manual value, the firmware restore failed"], 70))
+        self.assertEqual([w for w in ec.log[n:] if w[0] == 0x30], [(0x30, 0)] * 3)
+        self.assertEqual((d.errs, ec.modes[2]), (["pwm2: left at its manual value, the firmware restore failed"], 0))
     def test_verify_ms_is_runtime_and_clamped(self):
         for param, waited in ((1, 500), (700, 700), (3000, 3000), (10**6, 10000)):
-            ec, d = mk(FakeEC(auto=[1]), verify_ms=param)
+            ec, d = mk(FakeEC(stuck=[1]), verify_ms=param)
             self.assertEqual((d.write("enable", 1, 1), ec.now), (-EIO, waited))
     def test_watchdog(self):
         ec, d = mk(watchdog_s=30)
@@ -277,10 +338,10 @@ class Logic(unittest.TestCase):
         self.assertEqual(d.manual[1:3], [True, True])  # about 29 s old: not yet over the limit
         ec.now += 1500
         d.tick()
-        self.assertEqual((d.manual[1:3], d.armed, ec.fixed[0x31]), ([False, True], True, 60))
+        self.assertEqual((d.manual[1:3], d.armed, ec.modes[1]), ([False, True], True, 0))
         ec.now += 31000
         d.tick()
-        self.assertEqual((d.manual, d.armed, ec.fixed[0x41]), ([False] * 4, False, 70))
+        self.assertEqual((d.manual, d.armed, ec.modes[2]), ([False] * 4, False, 0))
     def test_allow_write_off_restores_first(self):
         ec, d = mk()
         for ch in (0, 1, 3):
@@ -288,22 +349,22 @@ class Logic(unittest.TestCase):
         n = len(ec.log)
         d.set_allow_write(False)
         self.assertEqual((d.manual, d.allow_write), ([False] * 4, False))
-        self.assertEqual(ec.log[n:], list(zip(CPU_SUBS, (100, 120, 150, 180))) + [(0x31, 60), (0x51, 80)])  # restore bypasses allow_write
+        self.assertEqual(ec.log[n:], [(0x20, 0), (0x30, 0), (0x50, 0)])  # restore bypasses allow_write
         self.assertEqual((d.write("enable", 1, 1), d.write("pwm", 1, 5)), (-EPERM, -EPERM))
         d.set_allow_write(True)
         self.assertEqual(d.write("enable", 1, 1), 0)
     def test_put_gate_and_restore_flag(self):  # held redundantly with the gate in write(): pinned on its own here
         ec, d = mk(allow_write=False)
-        self.assertEqual((d.put(1, [100]), ec.log), (-EPERM, []))
-        d.manual[1], d.orig[1] = True, [60, 0, 0, 0]
-        self.assertEqual((d.release(1), ec.log, d.manual[1]), (0, [(0x31, 60)], False))
+        self.assertEqual((d.put(0x31, 100, FULL), ec.log), (-EPERM, []))
+        d.manual[1], d.orig[1] = True, 60
+        self.assertEqual((d.release(1), ec.log, d.manual[1]), (0, [(0x30, 0)], False))
     def test_restore_paths(self):
         for name in ("remove", "shutdown", "suspend"):
             ec, d = mk()
             for ch in range(4):
                 d.write("enable", ch, 1)
             {"remove": lambda: d.restore_all(True, True), "shutdown": lambda: d.restore_all(True), "suspend": lambda: d.restore_all(False)}[name]()
-            self.assertEqual((d.manual, d.armed, ec.fixed[0x51]), ([False] * 4, False, 80), name)
+            self.assertEqual((d.manual, d.armed, ec.modes[3]), ([False] * 4, False, 0), name)
             self.assertEqual(d.write("enable", 1, 1), 0 if name == "suspend" else -ENODEV, name)
     def test_fuzz(self):
         seeds = range(500)
@@ -315,11 +376,11 @@ class Logic(unittest.TestCase):
 def fuzz_seed(seed):
     """200 random operations; a failure description, or None when the invariants held throughout."""
     rng = random.Random(seed)
-    ec, d = mk(FakeEC(auto=[c for c in (1, 2, 3) if rng.random() < 0.2]), allow_write=rng.random() < 0.8,
-               watchdog_s=rng.choice([1, 5, 30, 400]), verify_ms=rng.choice([1, 700, 3000, 99999]))
+    ec, d = mk(FakeEC(stuck=[c for c in range(4) if rng.random() < 0.2]), allow_write=rng.random() < 0.8,
+               watchdog_s=rng.choice([1, 5, 30, 400]), verify_ms=rng.choice([1, 700, 3000, 99999]),
+               release_mode=[rng.choice([0, 1, 2, 2, 5, -1]) for _ in range(4)])
     for _ in range(200):
-        n0, was, orig0, lw0, allow0 = len(ec.log), d.manual[:], [o[:] for o in d.orig], d.last_write[:], d.allow_write
-        nr0, errs0 = d.nr_writes, len(d.errs)
+        n0, was, orig0, lw0, allow0, nr0 = len(ec.log), d.manual[:], d.orig[:], d.last_write[:], d.allow_write, d.nr_writes
         ec.now += rng.choice([0, 0, 500, 2000, 10000, 40000, 400000])
         op = rng.choice(["enable"] * 4 + ["pwm"] * 5 + ["tick"] * 3 + ["suspend"] * 2 + ["allow"] * 2 + ["fault"] * 2 + ["end"] * (rng.random() < 0.02))
         ch, on = rng.randrange(4), rng.random() < 0.5
@@ -332,28 +393,29 @@ def fuzz_seed(seed):
         elif op == "allow":
             d.set_allow_write(on)
         elif op == "fault":
-            ec.fail ^= {rng.choice(CPU_SUBS + tuple(FAN_SUBS.values()))}
+            ec.fail ^= {rng.choice(ALL_SUBS)}
         else:
             d.restore_all(True, on)
-        for sub, v in ec.log[n0:]:  # invariant 1: only the seven subcommands, and no XRAM write exists in the fake
-            if not any(sub in s for s in SUBS.values()) or v > FULL:
+        for sub, v in ec.log[n0:]:  # I1, I2: only the eight subs; mode values 0-2, duty values 0-200
+            if sub not in ALL_SUBS or v < 0 or v > (FIXED if sub in MODE_SUBS else FULL):
                 return f"op {op}: write {sub:#x}={v}"
-        if not allow0 and d.nr_writes != nr0:  # invariant 4: nothing but a restore is written while allow_write is 0
+        if not allow0 and d.nr_writes != nr0:  # I5: nothing but a restore is written while allow_write is 0
             return f"op {op}: write while allow_write was 0"
-        for c in range(4):  # invariant 5: leaving MANUAL writes orig
-            now = [ec.cpu[s] for s in CPU_SUBS] if c == 0 else [ec.fixed[FAN_SUBS[c]]]
-            if was[c] and not d.manual[c] and now != orig0[c][:len(now)] and len(d.errs) == errs0:  # I3
-                return f"op {op}: pwm{c + 1} left MANUAL without writing orig"
-            if was[c] and d.orig[c] != orig0[c]:  # I5: orig moves only on a FIRMWARE -> MANUAL takeover
+        for c in range(4):
+            if was[c] and d.orig[c] != orig0[c]:  # orig moves only on a FIRMWARE -> MANUAL takeover
                 return f"op {op}: pwm{c + 1} orig overwritten while MANUAL"
             if d.pending[c] and not d.manual[c]:
                 return f"op {op}: pwm{c + 1} pending but not MANUAL"
+            if d.manual[c] and not d.pending[c] and ec.modes[c] != FIXED:  # I3
+                return f"op {op}: pwm{c + 1} MANUAL, not pending, EC mode {ec.modes[c]}"
+            if not d.manual[c] and d.fw_mode[c] is not None and ec.modes[c] != d.fw_mode[c]:  # I4
+                return f"op {op}: pwm{c + 1} FIRMWARE with EC mode {ec.modes[c]}, expected {d.fw_mode[c]}"
         if op in ("suspend", "end") and any(d.manual):
             return f"op {op}: a channel is still MANUAL"
-        if op == "allow" and not d.allow_write and any(m and not q for m, q in zip(d.manual, d.pending)):  # invariant 8: only a failed restore stays
+        if op == "allow" and not d.allow_write and any(m and not q for m, q in zip(d.manual, d.pending)):  # only a failed restore stays
             return "allow_write off left a channel MANUAL"
         wd = min(300, max(5, d.watchdog_s)) * 1000
-        if op == "tick" and any(d.manual[c] and not d.pending[c] and was[c] and ec.now > lw0[c] + wd for c in range(4)):  # invariant 7
+        if op == "tick" and any(d.manual[c] and not d.pending[c] and was[c] and ec.now > lw0[c] + wd for c in range(4)):
             return "a stale MANUAL channel survived the watchdog tick"
         if any(d.manual) and not d.armed:
             return f"op {op}: MANUAL with no watchdog armed"
@@ -482,7 +544,7 @@ class CtlTests(unittest.TestCase):
             def boom(s, p, x):
                 raise OSError(no, os.strerror(no))
             return self.t.ctl(type("Boom", (ctl.Ctl,), {"_put_raw": boom}))
-        want = {errno.EPERM: "allow_write is 0", errno.EBUSY: "firmware control", errno.EIO: "check BIOS User Mode",
+        want = {errno.EPERM: "allow_write is 0", errno.EBUSY: "firmware control", errno.EIO: "back to the firmware",
                 errno.EACCES: "run as root", errno.ENODEV: "shutting down"}
         for no, text in want.items():
             self.refused(failing(no).set, "sys1", "200", text=text)

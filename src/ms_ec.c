@@ -33,8 +33,9 @@
  *     reads 0x55xx.
  *
  * Fan control (MS-02 Ultra only; writes need allow_write=1, settable at runtime): pwm1-pwm4
- * write 0xD5 subcommands 0x23/0x25/0x27/0x29 (CPU curve), 0x31, 0x41 and 0x51.  Policy such
- * as a speed floor or a temperature limit lives in userspace; README has the rules.
+ * take a fan to Fixed PWM with the EC mode subcommands 0x20/0x30/0x40/0x50 and set its duty
+ * with 0x21/0x31/0x41/0x51.  Policy such as a speed floor or a temperature limit lives in
+ * userspace; README has the rules.
  *
  * Every board is DMI-gated through ms_ec_dmi[].  force=1 skips the gate and
  * uses the MS-A1 layout.  On other hardware that pokes unknown ports.
@@ -81,8 +82,8 @@
 
 /* Fan control: pwm1 CPU, pwm2 SYS Fan 1, pwm3 SYS Fan 2, pwm4 PCIE. */
 #define MS_EC_PWMS		4
-#define MS_EC_CPU_POINTS	4
 #define MS_EC_DUTY_FULL		200	/* EC duty scale is 0-200, hwmon pwm is 0-255 */
+#define MS_EC_MODE_FIXED	2	/* EC fan mode: 0 firmware Auto, 1 Manual Curve, 2 Fixed PWM */
 #define MS_EC_TICK_MS		1000
 #define MS_EC_RETRY_S		10	/* a pending restore is retried this often */
 #define MS_EC_VERIFY_STEP_MS	100
@@ -164,13 +165,17 @@ static int watchdog_s = 30;
 module_param(watchdog_s, int, 0644);
 MODULE_PARM_DESC(watchdog_s, "Seconds, 5-300 (default 30), without a pwm write after which a MANUAL fan returns to the firmware; clamped to range");
 
+static int release_mode[MS_EC_PWMS] = { 0, 0, 0, 0 };
+module_param_array(release_mode, int, NULL, 0644);
+MODULE_PARM_DESC(release_mode, "MS-02 Ultra: EC mode written when pwm1-pwm4 return to the firmware: 0 Auto (default), 1 Manual Curve, 2 Fixed PWM; other values read as 0");
+
 /* ---- state ---------------------------------------------------------- */
 
 struct ms_ec_chan {
 	bool manual;			/* false: FIRMWARE, true: MANUAL */
 	bool pending;			/* MANUAL and a restore is owed: the last restore write failed */
 	unsigned long retry_at;		/* jiffies: the watchdog retries a pending restore from here on */
-	u8 orig[MS_EC_CPU_POINTS];	/* CPU: its four curve points; others: orig[0] is the duty */
+	u8 orig;			/* the live duty at takeover: restored on release when release_mode is 2 */
 	unsigned long last_write;	/* jiffies of the last successful write or MANUAL entry */
 };
 
@@ -338,15 +343,21 @@ static int ms_ec_xram_rd(struct ms_ec *ec, const u16 *addr, u8 *val, int n)
 
 /* ---- MS-02 Ultra fan control ------------------------------------------ */
 
-/* The only subcommands ever written: the CPU curve points, then SYS Fan 1, SYS Fan 2 and PCIE. */
-static const u8 ms_ec_cpu_sub[MS_EC_CPU_POINTS] = { 0x23, 0x25, 0x27, 0x29 };
-static const u8 ms_ec_fan_sub[MS_EC_PWMS] = { 0, 0x31, 0x41, 0x51 };
-/* Read-only XRAM: the saved CPU curve points, and each fan's live duty register. */
-static const u16 ms_ec_cpu_saved[MS_EC_CPU_POINTS] = { 0x0695, 0x0696, 0x0697, 0x0698 };
+/* Per channel: the EC fan mode subcommand, the fixed duty subcommand, and the live duty register (XRAM, read only). */
+static const u8 ms_ec_mode_sub[MS_EC_PWMS] = { 0x20, 0x30, 0x40, 0x50 };
+static const u8 ms_ec_fan_sub[MS_EC_PWMS] = { 0x21, 0x31, 0x41, 0x51 };
 static const u16 ms_ec_duty_reg[MS_EC_PWMS] = { 0x1803, 0x1804, 0x1805, 0x1806 };
 
 static u8 ms_ec_to_ec(int pwm) { return clamp(DIV_ROUND_CLOSEST(pwm * MS_EC_DUTY_FULL, 255), 0, MS_EC_DUTY_FULL); }
 static long ms_ec_to_hw(int duty) { return clamp(DIV_ROUND_CLOSEST(duty * 255, MS_EC_DUTY_FULL), 0, 255); }
+
+/* The mode a release writes: release_mode for the channel when it is 0, 1 or 2, else 0. */
+static u8 ms_ec_release_mode(int ch)
+{
+	int m = READ_ONCE(release_mode[ch]);
+
+	return m == 0 || m == 1 || m == MS_EC_MODE_FIXED ? m : 0;
+}
 
 /* Caller holds ec->lock.  Sends 0xD5, sub, value, each after IBF clears. */
 static int ms_ec_pmc2_set(u8 sub, u8 value)
@@ -365,56 +376,51 @@ static int ms_ec_pmc2_set(u8 sub, u8 value)
 	return ms_ec_wait(MS_EC_IBF, 0, MS_EC_TIMEOUT_US);
 }
 
-/* The only EC write path.  v[0] is a fan's duty; the CPU takes v[0..3], one per curve point.
- * restore (ms_ec_release only) writes orig even while allow_write is being turned off. */
-static int ms_ec_put(struct ms_ec *ec, int ch, const u8 *v, bool restore)
+/* The only EC write path.  Writes one value to sub, at most max.  restore (ms_ec_release only) writes
+ * even while allow_write is being turned off. */
+static int ms_ec_put(struct ms_ec *ec, u8 sub, u8 value, u8 max, bool restore)
 {
-	int i, n = ch ? 1 : MS_EC_CPU_POINTS, ret = 0, r;
+	int ret;
 
 	if (!restore && !READ_ONCE(allow_write))
 		return -EPERM;
-	for (i = 0; i < n; i++)
-		if (v[i] > MS_EC_DUTY_FULL)
-			return -EINVAL;
+	if (value > max)
+		return -EINVAL;
 	mutex_lock(&ec->lock);
-	for (i = 0; i < n; i++) {
-		r = ms_ec_pmc2_set(ch ? ms_ec_fan_sub[ch] : ms_ec_cpu_sub[i], v[i]);
-		if (r && !ret)
-			ret = r;
-	}
+	ret = ms_ec_pmc2_set(sub, value);
 	mutex_unlock(&ec->lock);
 	return ret;
 }
 
-/* Caller holds fan_lock, not ec->lock.  Confirms the write took: -EIO if it did not. */
+/* Caller holds fan_lock, not ec->lock.  Confirms the live duty reads v within verify_ms: -EIO if not. */
 static int ms_ec_verify(struct ms_ec *ec, int ch, u8 v)
 {
-	u8 d[MS_EC_CPU_POINTS];
-	int i, n = ch ? 1 : MS_EC_CPU_POINTS, t, limit = clamp(READ_ONCE(verify_ms), 500, 10000);
+	u8 d;
+	int t, limit = clamp(READ_ONCE(verify_ms), 500, 10000);
 
 	for (t = 0; ; t += MS_EC_VERIFY_STEP_MS) {
-		if (!ms_ec_xram_rd(ec, ch ? &ms_ec_duty_reg[ch] : ms_ec_cpu_saved, d, n)) {
-			for (i = 0; i < n && d[i] == v; i++)
-				;
-			if (i == n)
-				return 0;
-		}
-		if (!ch || t >= limit)	/* the CPU curve points are read once */
+		if (!ms_ec_xram_rd(ec, &ms_ec_duty_reg[ch], &d, 1) && d == v)
+			return 0;
+		if (t >= limit)
 			return -EIO;
 		msleep(MS_EC_VERIFY_STEP_MS);
 	}
 }
 
-/* Caller holds fan_lock.  Back to the firmware, writing orig.  If that write fails the channel stays MANUAL
- * and pending, orig untouched, and the watchdog retries every second. */
+/* Caller holds fan_lock.  Back to the firmware: the mode release_mode names, after orig when that is Fixed PWM.
+ * If a write fails the channel stays MANUAL and pending, orig untouched, and the watchdog retries every second. */
 static int ms_ec_release(struct ms_ec *ec, int ch)
 {
 	struct ms_ec_chan *c = &ec->chan[ch];
-	int ret;
+	u8 m = ms_ec_release_mode(ch);
+	int ret = 0;
 
 	if (!c->manual)
 		return 0;
-	ret = ms_ec_put(ec, ch, c->orig, true);
+	if (m == MS_EC_MODE_FIXED)
+		ret = ms_ec_put(ec, ms_ec_fan_sub[ch], c->orig, MS_EC_DUTY_FULL, true);
+	if (!ret)
+		ret = ms_ec_put(ec, ms_ec_mode_sub[ch], m, MS_EC_MODE_FIXED, true);
 	if (ret) {
 		if (!c->pending)	/* one warning per entry into pending, not one per retry */
 			dev_warn(ec->dev, "pwm%d: restoring the firmware value failed (%d), retrying every %d s\n",
@@ -439,44 +445,48 @@ static void ms_ec_release_all(struct ms_ec *ec)
 		ms_ec_release(ec, i);
 }
 
-/* Caller holds fan_lock, channel MANUAL.  Writes v and confirms it; on failure back to the firmware. */
+/* Caller holds fan_lock, channel MANUAL.  Writes the fixed duty v and confirms it; on failure back to the firmware. */
 static int ms_ec_drive(struct ms_ec *ec, int ch, u8 v)
 {
-	u8 buf[MS_EC_CPU_POINTS];
-	int ret;
+	int ret = ms_ec_put(ec, ms_ec_fan_sub[ch], v, MS_EC_DUTY_FULL, false);
 
-	memset(buf, v, sizeof(buf));
-	ret = ms_ec_put(ec, ch, buf, false);
 	if (!ret)
 		ret = ms_ec_verify(ec, ch, v);
 	if (ret) {
 		ms_ec_release(ec, ch);
-		dev_warn(ec->dev, "pwm%d: fan did not follow; set BIOS User Mode to Fixed PWM (SYS/PCIE) or Manual Curve (CPU)\n", ch + 1);
+		dev_warn(ec->dev, "pwm%d: fan did not follow the fixed duty; back to firmware\n", ch + 1);
 		return ret;
 	}
 	ec->chan[ch].last_write = jiffies;
 	return 0;
 }
 
-/* Caller holds fan_lock.  FIRMWARE -> MANUAL at full duty, or stay FIRMWARE. */
+/* Caller holds fan_lock.  FIRMWARE -> MANUAL: the fixed duty at full, then Fixed PWM mode, confirmed; or stay FIRMWARE. */
 static int ms_ec_manual(struct ms_ec *ec, int ch)
 {
 	struct ms_ec_chan *c = &ec->chan[ch];
-	int i, n = ch ? 1 : MS_EC_CPU_POINTS, ret;
+	int ret;
 
 	c->pending = false;
-	memset(c->orig, 0, sizeof(c->orig));
-	ret = ms_ec_xram_rd(ec, ch ? &ms_ec_duty_reg[ch] : ms_ec_cpu_saved, c->orig, n);
-	for (i = 0; !ret && i < n; i++)
-		if (c->orig[i] > MS_EC_DUTY_FULL)
-			ret = -EIO;
+	ret = ms_ec_xram_rd(ec, &ms_ec_duty_reg[ch], &c->orig, 1);
+	if (!ret && c->orig > MS_EC_DUTY_FULL)
+		ret = -EIO;
 	if (ret)
 		return ret;
 	c->manual = true;	/* so a failed write is undone through ms_ec_release */
-	ret = ms_ec_drive(ec, ch, MS_EC_DUTY_FULL);
+	ret = ms_ec_put(ec, ms_ec_fan_sub[ch], MS_EC_DUTY_FULL, MS_EC_DUTY_FULL, false);
 	if (!ret)
-		queue_delayed_work(system_dfl_wq, &ec->watchdog, msecs_to_jiffies(MS_EC_TICK_MS));
-	return ret;
+		ret = ms_ec_put(ec, ms_ec_mode_sub[ch], MS_EC_MODE_FIXED, MS_EC_MODE_FIXED, false);
+	if (!ret)
+		ret = ms_ec_verify(ec, ch, MS_EC_DUTY_FULL);
+	if (ret) {
+		ms_ec_release(ec, ch);
+		dev_warn(ec->dev, "pwm%d: fan did not follow the fixed duty; back to firmware\n", ch + 1);
+		return ret;
+	}
+	c->last_write = jiffies;
+	queue_delayed_work(system_dfl_wq, &ec->watchdog, msecs_to_jiffies(MS_EC_TICK_MS));
+	return 0;
 }
 
 /* Every second while a channel is MANUAL: one with a restore owed, or no write for watchdog_s seconds, goes back to the firmware. */
@@ -830,4 +840,4 @@ MODULE_AUTHOR("Shell M. Shrader (synman)");
 MODULE_AUTHOR("germinii (msa1_ec, the original MS-A1 driver)");
 MODULE_DESCRIPTION("Minisforum MS-02 Ultra / MS-A1 embedded controller hwmon driver");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("1.1.0");
+MODULE_VERSION("1.2.0");

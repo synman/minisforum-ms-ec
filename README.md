@@ -34,9 +34,8 @@ chip, and the ACPI EC RAM window holds no tach bytes.
 
 `0xD5` answers only offsets `0x14`-`0x19`; `0xDD` answers `0x20`-`0x22` (`0x22` reads 100, meaning
 unknown). The fan labels were matched against the BIOS Hardware Monitor. The PCIE fan header has no
-tach. Fan control is off by default (see Fan control (1.1.0)); fan modes are set in BIOS (Advanced > Hardware Monitor:
-FAN Mode, then per fan User Mode Auto / Manual Curve with 4 temperature and 4 PWM points, PWM 0-200 /
-Fixed PWM 0-200).
+tach. Fan control is off by default (see Fan control (1.2.0)). BIOS may stay on Auto: the driver takes each fan
+with the EC mode command, so no BIOS setting is needed for a fan to follow a write.
 
 ### XRAM window (MS-02 Ultra only, read-only)
 
@@ -65,23 +64,26 @@ Which ADC channel feeds which temperature is not known yet. ACPI EC RAM byte `0x
 board thermistor: about 39 C idle and 47 C under load. The DSDT declares only `MSST` (`0x53`) and `CMDR`,
 `DBG0`-`DBG3` (`0x60`-`0x64`) in EC RAM, and no SSDT has an EC region, so ACPI gives it no name.
 
-## Fan control (1.1.0)
+## Fan control (1.2.0)
 
 MS-02 Ultra only. `pwm1`-`pwm4` use the vendor command `0xD5`; the live duty is read through the XRAM window.
 EC duty is 0-200, hwmon pwm is 0-255. The MS-A1 has no pwm attributes.
 
-| hwmon | fan | write (subcommand) | live duty (XRAM) | BIOS User Mode needed |
+| hwmon | fan | mode (subcommand) | fixed duty (subcommand) | live duty (XRAM) |
 |---|---|---|---|---|
-| `pwm1` | CPU | `0x23` `0x25` `0x27` `0x29` (all four curve points) | `0x1803` | Manual Curve |
-| `pwm2` | SYS Fan 1 | `0x31` | `0x1804` | Fixed PWM |
-| `pwm3` | SYS Fan 2 | `0x41` | `0x1805` | Fixed PWM |
-| `pwm4` | PCIE | `0x51` | `0x1806` | Fixed PWM |
+| `pwm1` | CPU | `0x20` | `0x21` | `0x1803` |
+| `pwm2` | SYS Fan 1 | `0x30` | `0x31` | `0x1804` |
+| `pwm3` | SYS Fan 2 | `0x40` | `0x41` | `0x1805` |
+| `pwm4` | PCIE | `0x50` | `0x51` | `0x1806` |
 
-`pwmN_enable`: `1` is MANUAL, `2` is FIRMWARE (the start state). Writing `1` saves the firmware value, drives full
-duty and checks the write took (SYS Fan 1, SYS Fan 2 and PCIE against their live duty registers `0x1804`-`0x1806`; a
-CPU write against the four saved curve points `0x0695`-`0x0698`, while the CPU's live duty `0x1803` then slews
-toward the curve); if it did not, the saved value is written back and the write fails
-with EIO (`dmesg` names the BIOS mode to set). If that restore write itself fails, the channel stays MANUAL and
+The mode byte takes `0` firmware Auto, `1` Manual Curve or `2` Fixed PWM. The EC runs the fixed duty (0-200) only
+in mode 2. The mode byte cannot be read back.
+
+`pwmN_enable`: `1` is MANUAL, `2` is FIRMWARE (the start state). Writing `1` saves the live duty, writes fixed duty 200
+and mode 2, then checks the live duty reads 200 within `verify_ms`. Writing `pwmN` in MANUAL writes only the fixed duty
+and checks the live duty follows it. If a write or check fails, the channel goes back to firmware and the write fails
+with EIO. Going back to firmware writes the `release_mode` entry for that fan (default 0, firmware Auto), after the
+saved duty if that entry is 2. If that release write itself fails, the channel stays MANUAL and
 pending: `pwmN` and `pwmN_enable` 1 return EBUSY, `pwmN_enable` 2 retries the restore, and the watchdog retries it every 10 s (`pwmN_enable` 2 retries at once while `allow_write` is 1; writing `allow_write` 0 retries every pending restore at once). The failure is warned once when
 the channel enters this state, and logged once more when the restore finally succeeds, not on every retry. `pwmN` then takes 0-255. The module is lean on purpose: it keeps
 no speed floor and no temperature limit. Those are policy and live in userspace (`ms_ec_ctl.py` below, or your own
@@ -94,10 +96,14 @@ always 0644; a write with `allow_write` 0 returns EPERM.
 |---|---|---|
 | `allow_write` | 0 | 0 refuses every pwm write with EPERM. Setting it to 0 first returns every MANUAL channel to firmware, then stores 0 |
 | `watchdog_s` | 30 | 5-300; a MANUAL channel with no `pwmN` write (or `pwmN_enable` 1) for this long returns to firmware |
-| `verify_ms` | 3000 | 500-10000; how long a SYS/PCIE duty register gets to follow a write before EIO |
+| `verify_ms` | 3000 | 500-10000; how long a fan's live duty register gets to follow a write before EIO |
+| `release_mode` | 0 0 0 0 | per pwm1-pwm4: the EC mode a fan gets when it returns to firmware: 0 Auto, 1 Manual Curve, 2 Fixed PWM; other values read as 0 |
+
+Set a `release_mode` entry to 1 or 2 when BIOS holds that fan in Manual Curve or Fixed PWM and it should return there.
 
 The watchdog runs every second while any channel is MANUAL, so a curve daemon that dies or hangs never leaves a fan
-low. Module unload, shutdown and suspend write the saved values back; after resume every channel is FIRMWARE.
+low. Module unload, shutdown and suspend return every channel to firmware through `release_mode`; after resume every
+channel is FIRMWARE.
 
 ```bash
 sudo modprobe ms_ec   # then:
