@@ -574,3 +574,31 @@ class F7Notify(unittest.TestCase):
         with mock.patch.dict(os.environ, {"NOTIFY_SOCKET": "/nonexistent-dir-for-test/n.sock"}):
             pol.notify("WATCHDOG=1", reported.append)
         self.assertEqual(len(reported), 1)
+
+
+class Round3Tests(unittest.TestCase):
+    """Final review round 2: a set whose reply was lost is still handed back; NaN never passes P1."""
+
+    def test_r1_a_lost_set_reply_is_still_cleared_when_the_input_vanishes(self):
+        cfg = {"profile": "b", "profiles": {"b": {"ec/pwm1": {"input": "ec/t", "points": [[40, 50], [80, 250]]}}}}
+        calls = []
+        class C:
+            def call(self, req):
+                calls.append((req["op"], req.get("value")))
+                if req["op"] == "set":
+                    raise ClientError("timed out")  # the core took it, the reply was lost
+                return {"ok": True}
+        p = Policy(C(), clock=lambda: 0.0)
+        acts = {"ec/pwm1": {"min": 0, "max": 255}}
+        p.step({"clients": {"policy": cfg}, "requests": {"ec/pwm1": {"kind": "none", "value": None}}, "tripped": False},
+               {"readings": {"ec/t": 72}, "actuators": acts})
+        p.step({"clients": {"policy": cfg}, "requests": {"ec/pwm1": {"kind": "transient", "value": 210}}, "tripped": False},
+               {"readings": {}, "actuators": acts})
+        self.assertIn(("clear", None), calls)
+
+    def test_p1_refuses_a_nan_point_or_hysteresis(self):
+        nan = float("nan")
+        for curve in ({"input": "ec/t", "points": [[nan, 64], [60, 255]]},
+                      {"input": "ec/t", "points": [[40, 64], [60, 255]], "hysteresis": nan}):
+            with self.assertRaises(ConfigError):
+                check_config({"profile": "b", "profiles": {"b": {"ec/pwm1": curve}}})

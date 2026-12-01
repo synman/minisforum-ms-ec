@@ -53,14 +53,14 @@ def _check_curve(name, key, curve):
     points = curve["points"]
     if not isinstance(points, list) or not 2 <= len(points) <= 16:
         raise ConfigError(f"{where}: points must be 2 to 16 pairs")
-    if not all(isinstance(p, list) and len(p) == 2 and _num(p[0]) and isinstance(p[1], int) and not isinstance(p[1], bool)
+    if not all(isinstance(p, list) and len(p) == 2 and _num(p[0]) and math.isfinite(p[0]) and isinstance(p[1], int) and not isinstance(p[1], bool)
                for p in points):
         raise ConfigError(f"{where}: each point is [x number, y int]")
     xs = [p[0] for p in points]
     if any(b <= a for a, b in zip(xs, xs[1:])):
         raise ConfigError(f"{where}: x must strictly increase")
     hyst = curve.get("hysteresis", 0)
-    if not _num(hyst) or hyst < 0:
+    if not _num(hyst) or not math.isfinite(hyst) or hyst < 0:
         raise ConfigError(f"{where}: hysteresis must be a number >= 0")
 
 
@@ -70,9 +70,9 @@ def check_config(cfg):
         raise ConfigError("config must be an object")
     period = cfg.get("period_s", DEFAULT_PERIOD_S)
     dwell = cfg.get("dwell_s", DEFAULT_DWELL_S)
-    if not _num(period) or not 0.5 <= period <= 60:
+    if not _num(period) or not math.isfinite(period) or not 0.5 <= period <= 60:
         raise ConfigError("period_s must be a number from 0.5 to 60")
-    if not _num(dwell) or not 0 <= dwell <= 600:
+    if not _num(dwell) or not math.isfinite(dwell) or not 0 <= dwell <= 600:
         raise ConfigError("dwell_s must be a number from 0 to 600")
     profiles = cfg.get("profiles")
     if not isinstance(profiles, dict):
@@ -137,6 +137,7 @@ class Policy:
         self.owed = set()  # keys whose clear was refused or lost: retried every loop until it lands (F1)
         self.logged = {}  # the log lines printed, oldest first, at most LOG_CAP
         self.reason = "policy"
+        self.requests = {}  # this loop's request view, read by _drop
 
     def log_once(self, line):
         if line in self.logged:
@@ -163,6 +164,7 @@ class Policy:
         if status.get("tripped"):
             return  # R2: the core's trip owns the fans
         requests = status.get("requests") or {}
+        self.requests = requests
         self._retry_owed(requests)
         if self.good is None:
             for key in list(self.state):
@@ -226,7 +228,8 @@ class Policy:
     def _drop(self, key):
         """Forget a key this run drives; a value this run set is cleared first, and a clear that fails is owed."""
         st = self.state.pop(key, None)
-        if st is not None and st["sent"] is not None:
+        transient = (self.requests.get(key) or {}).get("kind") == "transient"
+        if (st is not None and st["sent"] is not None) or transient:  # a set whose reply was lost still shows as transient
             self._write(key, None)
 
     def _write(self, key, value):
