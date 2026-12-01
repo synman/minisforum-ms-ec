@@ -497,6 +497,26 @@ class NvmlGpuTests(unittest.TestCase):
         self.assertTrue(plugin._names_a_card(SYSFS_NAMES[ADA]))  # S2 holds the slot as present
         self.assertEqual(plugin.absent(), [])  # and the R5 scan blocks every absence as well
 
+    def test_a_vacated_card_listed_again_is_no_longer_vacated(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # Blackwell at 01, Ada at 02
+        self.plugin(BusIds({BLACKWELL: fake_cards()[BLACKWELL]}, {BLACKWELL: BUS_IDS[ADA]})).actuators()  # Blackwell takes 02: Ada vacated
+        self.plugin(BusIds({BLACKWELL: fake_cards()[BLACKWELL]}, {BLACKWELL: BUS_IDS[BLACKWELL]})).actuators()  # Blackwell back at 01
+        self.plugin(BusIds({ADA: fake_cards()[ADA]}, {ADA: BUS_IDS[ADA]})).actuators()  # Ada listed again at her own address 02
+        self.sysfs_card(BLACKWELL)
+        self.sysfs_card(ADA)
+        self.assertEqual(self.plugin(RaisingNvml({})).absent(), [])  # both directories present, nothing unaccounted
+        with open(self.bus_ids_file()) as f:
+            doc = json.load(f)
+        self.assertNotIn(ADA, doc.get("_vacated", {}))
+
+    def test_a_vacated_card_stays_absent_across_a_restart(self):
+        os.makedirs(os.path.dirname(self.bus_ids_file()))
+        with open(self.bus_ids_file(), "w") as f:
+            json.dump({BLACKWELL: SYSFS_NAMES[ADA], "_vacated": {ADA: SYSFS_NAMES[ADA]}}, f)  # Blackwell took Ada's address
+        self.sysfs_device(SYSFS_NAMES[ADA])  # one NVIDIA display device there: Blackwell's
+        restarted = self.plugin(RaisingNvml({}))  # a new plugin instance; NVML raises
+        self.assertEqual(sorted(restarted.absent()), sorted("ada_" + k for k in KEYS))
+
     def test_nvml_enumerating_every_card_names_none_absent(self):
         self.assertEqual(self.plugin(FakeNvml(fake_cards())).absent(), [])
 
