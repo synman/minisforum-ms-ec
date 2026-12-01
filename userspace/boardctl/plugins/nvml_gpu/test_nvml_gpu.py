@@ -96,6 +96,12 @@ class FakeNvml:
         self.cards[uuid][OFFSET[domain]] = mhz + self.offset_skew
 
 
+class RaisingNvml(FakeNvml):
+    """NVML cannot enumerate, as when every NVIDIA card is out of the chassis and the driver does not load."""
+    def device_uuids(self):
+        raise RuntimeError("nvmlDeviceGetCount_v2 rc=999")
+
+
 def private_plugins(parent, name):
     """A plugins_dir holding a copy of only the named plugin directory, never the real one."""
     dest = os.path.join(parent, "plugins")
@@ -262,8 +268,20 @@ class NvmlGpuTests(unittest.TestCase):
                 raise RuntimeError("nvmlDeviceGetCount_v2 rc=999")
         self.assertEqual(self.plugin(Broken(fake_cards())).absent(), [])
 
+    def sysfs_device(self, name, vendor="0x10de", cls="0x030000"):
+        """A sysfs device directory with its vendor and class files; a None value leaves that file out."""
+        path = os.path.join(self.root, "sys", "bus", "pci", "devices", name)
+        os.makedirs(path, exist_ok=True)
+        for fname, value in (("vendor", vendor), ("class", cls)):
+            if value is not None:
+                with open(os.path.join(path, fname), "w") as f:
+                    f.write(value + "\n")
+
     def sysfs_card(self, uuid):
-        os.makedirs(os.path.join(self.root, "sys", "bus", "pci", "devices", SYSFS_NAMES[uuid]), exist_ok=True)
+        self.sysfs_device(SYSFS_NAMES[uuid])
+
+    def sysfs_base(self):
+        os.makedirs(os.path.join(self.root, "sys", "bus", "pci", "devices"), exist_ok=True)
 
     def test_a_card_whose_pci_directory_is_gone_names_its_keys_absent(self):
         cards = fake_cards()
@@ -272,7 +290,7 @@ class NvmlGpuTests(unittest.TestCase):
         self.sysfs_card(ADA)
         plugin.actuators()  # NVML lists both cards: their PCI addresses are learned
         self.assertEqual(plugin.absent(), [])
-        os.rmdir(os.path.join(self.root, "sys", "bus", "pci", "devices", SYSFS_NAMES[ADA]))
+        shutil.rmtree(os.path.join(self.root, "sys", "bus", "pci", "devices", SYSFS_NAMES[ADA]))
         del cards[ADA]
         self.assertEqual(sorted(plugin.absent()), sorted("ada_" + k for k in KEYS))
 
@@ -337,7 +355,7 @@ class NvmlGpuTests(unittest.TestCase):
         """The Ada card sat at 0000:02:00.0 on an earlier run and is now listed by NVML at 0000:05:00.0."""
         self.plugin(FakeNvml(fake_cards())).actuators()
         self.sysfs_card(BLACKWELL)
-        os.makedirs(os.path.join(self.root, "sys", "bus", "pci", "devices", "0000:05:00.0"))
+        self.sysfs_device("0000:05:00.0")
         return {**BUS_IDS, ADA: "00000000:05:00.0"}
 
     def test_a_card_nvml_lists_is_never_absent_whatever_the_saved_address_says(self):
@@ -356,18 +374,69 @@ class NvmlGpuTests(unittest.TestCase):
         plugin.actuators()
         with open(self.bus_ids_file()) as f:
             self.assertEqual(json.load(f)[ADA], "0000:05:00.0")
-        os.rmdir(os.path.join(self.root, "sys", "bus", "pci", "devices", "0000:05:00.0"))
+        shutil.rmtree(os.path.join(self.root, "sys", "bus", "pci", "devices", "0000:05:00.0"))
         gone = fake_cards()
         del gone[ADA]
         self.assertEqual(sorted(self.plugin(FakeNvml(gone)).absent()), sorted("ada_" + k for k in KEYS))  # judged by the new address
 
-    def test_a_card_nvml_fails_to_enumerate_is_judged_by_its_saved_address(self):
+    def test_a_card_nvml_fails_to_enumerate_is_absent_when_its_directory_is_missing(self):
+        # was: test_a_card_nvml_fails_to_enumerate_is_never_absent, expected [] (R1). Now R6: NVML raised, Ada's saved
+        # directory is missing, and Blackwell's directory is accounted, so no NVIDIA device is unaccounted.
         self.plugin(FakeNvml(fake_cards())).actuators()
         self.sysfs_card(BLACKWELL)
-        class Broken(FakeNvml):
-            def device_uuids(self):
-                raise RuntimeError("nvmlDeviceGetCount_v2 rc=999")
-        self.assertEqual(sorted(self.plugin(Broken(fake_cards())).absent()), sorted("ada_" + k for k in KEYS))
+        self.assertEqual(sorted(self.plugin(RaisingNvml(fake_cards())).absent()), sorted("ada_" + k for k in KEYS))
+
+    def test_an_enumeration_that_raises_reports_nothing_absent_even_with_a_missing_saved_directory(self):
+        # was: expected [] (R1). Still [], now for the R5 reason: Blackwell moved to 0000:05:00.0, an address no card
+        # has saved, so Ada's missing directory is not reported while that device is unaccounted.
+        self.plugin(FakeNvml(fake_cards())).actuators()  # learns both addresses
+        self.sysfs_device("0000:05:00.0")  # Blackwell now sits here; its saved directory 0000:01:00.0 is missing
+        self.assertEqual(self.plugin(RaisingNvml(fake_cards())).absent(), [])
+
+    def test_all_cards_out_and_nvml_raising_reports_both_absent(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # learns both addresses
+        self.sysfs_base()  # no NVIDIA device is present at all
+        self.assertEqual(sorted(self.plugin(RaisingNvml({})).absent()),
+                         sorted(p + k for p in ("ada_", "blackwell_") for k in KEYS))
+
+    def test_nvml_raising_with_a_card_at_an_unsaved_address_reports_nothing_absent(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # learns both addresses
+        self.sysfs_card(BLACKWELL)  # Ada's directory is missing
+        self.sysfs_device("0000:05:00.0")  # an NVIDIA display device at an address no card has saved
+        self.assertEqual(self.plugin(RaisingNvml({})).absent(), [])
+
+    def test_nvml_answering_without_a_card_and_an_unaccounted_nvidia_device_reports_nothing_absent(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # learns both addresses
+        self.sysfs_card(BLACKWELL)  # Ada's directory is missing
+        self.sysfs_device("0000:05:00.0")  # an unaccounted NVIDIA display device
+        cards = fake_cards()
+        del cards[ADA]  # NVML answers and does not list Ada
+        self.assertEqual(self.plugin(FakeNvml(cards)).absent(), [])
+
+    def test_a_non_nvidia_or_non_display_device_at_an_unsaved_address_does_not_block_absence(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # learns both addresses
+        self.sysfs_card(BLACKWELL)  # Ada's directory is missing
+        self.sysfs_device("0000:03:00.0", vendor="0x8086")  # an Intel display device
+        self.sysfs_device("0000:04:00.0", cls="0x068000")  # an NVIDIA bridge, not a display device
+        self.assertEqual(sorted(self.plugin(RaisingNvml({})).absent()), sorted("ada_" + k for k in KEYS))
+
+    def test_an_unreadable_vendor_file_reports_nothing_absent(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # learns both addresses
+        self.sysfs_card(BLACKWELL)  # Ada's directory is missing
+        self.sysfs_device("0000:05:00.0", vendor=None)  # a device whose vendor file cannot be read
+        self.assertEqual(self.plugin(RaisingNvml({})).absent(), [])
+
+    def test_an_empty_enumeration_is_an_answer_and_a_card_with_a_missing_directory_is_absent(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # learns both addresses
+        self.sysfs_card(BLACKWELL)  # Ada's directory is missing
+        self.assertEqual(sorted(self.plugin(FakeNvml({})).absent()), sorted("ada_" + k for k in KEYS))
+
+    def test_an_enumeration_without_one_card_judges_only_that_card_by_its_saved_address(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # learns both addresses
+        self.sysfs_base()  # the devices directory is empty: no device is unaccounted
+        cards = fake_cards()
+        del cards[ADA]  # NVML answers and lists only Blackwell, which is never absent even with its directory missing
+        self.assertEqual(sorted(self.plugin(FakeNvml(cards)).absent()), sorted("ada_" + k for k in KEYS))
 
     def test_a_bus_id_that_does_not_parse_is_no_address_and_a_malformed_saved_address_is_ignored(self):
         class Garbled(FakeNvml):

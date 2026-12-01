@@ -5,8 +5,10 @@ Each actuator is listed only when NVML states its bounds, and its floor is that 
 ultra-powerguard.service, so claim refuses while it runs. NVML has no getter for a locked clock, so
 locked_gfx_max_mhz reads the last lock written, else the unlocked max; writing the max or releasing resets the lock. Saved prior values live in
 memory and in var/lib/boardctl/nvml-gpu-saved.json under root. Each card's PCI address, learned from NVML while the card is
-listed, is kept in var/lib/boardctl/nvml-gpu-bus-ids.json. A card NVML lists is never absent; only a card NVML does not list
-is judged by its saved address, so a card that is out of the chassis at boot is still known to be gone.
+listed, is kept in var/lib/boardctl/nvml-gpu-bus-ids.json. A card NVML lists is never absent. R5: while a present NVIDIA display device sits at an address no card has saved, or
+the sysfs devices cannot be read, no card is absent. R6: otherwise a card NVML does not list (every card when NVML cannot
+enumerate) is absent when its saved PCI directory is missing, so a card out of the chassis at boot is still known to be gone;
+a card with no saved address is never absent.
 """
 import ctypes
 import json
@@ -23,6 +25,8 @@ CARDS = {"blackwell_": "GPU-3e3d4d5f-96df-5440-d10d-92e8d160445c",
 KINDS = {"power_limit_w": ("W", "ultra-powerguard.service"), "locked_gfx_max_mhz": ("MHz", None),
          "gfx_offset_mhz": ("MHz", None), "mem_offset_mhz": ("MHz", None)}
 OFFSET_DOMAIN = {"gfx_offset_mhz": "GpcClk", "mem_offset_mhz": "MemClk"}
+SYS_DEVICES = os.path.join("sys", "bus", "pci", "devices")
+NVIDIA_VENDOR = "0x10de"
 CLOCK_GRAPHICS, CLOCK_MEM = 0, 2
 CLOCK_LIST_MAX = 512
 POWER_STEP_W = 1
@@ -45,6 +49,11 @@ def sysfs_address(bus_id):
 
 
 _ADDRESS = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
+
+
+def _read(path):
+    with open(path) as f:
+        return f.read().strip()
 
 
 def _try(fn, *args):
@@ -249,19 +258,40 @@ class NvmlGpuPlugin(Plugin):
                     out.append(Actuator(aid, unit, bounds[0], bounds[1], "handback", untargeted="hold"))
         return out
 
+    def _unaccounted_nvidia_display(self):
+        """R5: True when a present NVIDIA display device (vendor 0x10de, class 0x03) sits at an address no card has saved, or
+        the devices cannot be read. A device whose vendor or class file is unreadable counts as unaccounted."""
+        base = os.path.join(self._root, SYS_DEVICES)
+        try:
+            names = os.listdir(base)
+        except OSError:
+            return True
+        saved = set(self._bus_ids.values())
+        for name in names:
+            try:
+                vendor = _read(os.path.join(base, name, "vendor"))
+                cls = _read(os.path.join(base, name, "class"))
+            except OSError:
+                return True
+            if vendor == NVIDIA_VENDOR and cls.startswith("0x03") and name not in saved:
+                return True
+        return False
+
     def absent(self):
         """The actuators of each card that is out of the chassis. A card NVML lists on this probe is never absent, whatever
-        a saved address says; its address is read again and replaced when it moved. Only a card NVML does not list (it
-        enumerated without it, or raised) is judged by its saved PCI address: absent when that sysfs directory is missing, present
-        when it exists (a card bound to another driver, or whose driver failed). A card with no saved address is NOT absent
-        and the budget group waits for it."""
+        a saved address says; its address is read again and replaced when it moved. R5: while a present NVIDIA display device
+        sits at an address no card has saved, or the sysfs devices cannot be read, no card is absent. R6: otherwise a card NVML
+        does not list (every card when NVML cannot enumerate) is absent when its saved PCI directory is missing; a card with no
+        saved address is NOT absent and the budget group waits for it."""
         listed = self._ask("device_uuids")
-        listed = set(listed) if listed is not None else set()
+        listed = set(listed) if isinstance(listed, list) else set()
         self._learn_bus_ids([u for u in CARDS.values() if u in listed])
+        if self._unaccounted_nvidia_display():
+            return []
         out = []
         for prefix, uuid in CARDS.items():
             address = self._bus_ids.get(uuid)
-            if uuid in listed or address is None or os.path.isdir(os.path.join(self._root, "sys", "bus", "pci", "devices", address)):
+            if uuid in listed or address is None or os.path.isdir(os.path.join(self._root, SYS_DEVICES, address)):
                 continue
             out += [prefix + kind for kind in KINDS]
         return out
