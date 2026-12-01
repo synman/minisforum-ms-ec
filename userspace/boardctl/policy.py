@@ -217,7 +217,7 @@ class Policy:
         if key in self.owed:
             return  # its clear has not landed: nothing new is driven on the key until it does
         req = requests.get(key)
-        if req is None or req.get("kind") not in DRIVEN_KINDS:
+        if _kind(req) not in DRIVEN_KINDS:
             if req is None:
                 self.log_once(f"policy: {key} is not managed; skipped")
             self.state.pop(key, None)  # C4: never clear a set that someone else asked for
@@ -316,7 +316,7 @@ def clear_transient(client):
     """P7: a transient clear for every key whose request kind is transient. Returns False when one was refused."""
     ok = True
     for key, req in (client.call({"op": "status"}).get("requests") or {}).items():
-        if req.get("kind") == "transient":
+        if _kind(req) == "transient":
             for attempt in range(3):  # a stop clear is retried before giving up; a new run's sweep clears what is left
                 try:
                     client.call({"op": "clear", "key": key, "persist": False, "reason": "policy stop"})

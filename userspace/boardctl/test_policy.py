@@ -651,3 +651,42 @@ class Round4Tests(unittest.TestCase):
                                                          "ec/pwm2": {"kind": "none", "value": None}}, "tripped": False},
                {"readings": {"ec/t": 60}, "actuators": {"ec/pwm1": {}, "ec/pwm2": {"min": 0, "max": 255}}})
         self.assertIn(("set", "ec/pwm2", 150), c.calls)
+
+
+class Round6Tests(unittest.TestCase):
+    """Final review round 5: a request entry that is not an object never aborts a loop or the stop clear."""
+
+    def test_a_non_object_request_entry_is_skipped_in_step_and_the_rest_still_runs(self):
+        calls = []
+        class C:
+            def call(self, req):
+                calls.append((req["op"], req.get("key"))); return {"ok": True}
+        cfg = {"profile": "b", "profiles": {"b": {"ec/pwm2": {"input": "ec/t", "points": [[40, 50], [80, 250]]}}}}
+        Policy(C(), clock=lambda: 0.0).step(
+            {"clients": {"policy": cfg}, "requests": {"ec/pwm0": "junk", "ec/pwm1": {"kind": "transient", "value": 9},
+                                                      "ec/pwm2": {"kind": "none", "value": None}}, "tripped": False},
+            {"readings": {"ec/t": 60}, "actuators": {"ec/pwm2": {"min": 0, "max": 255}}})
+        self.assertIn(("clear", "ec/pwm1"), calls)
+        self.assertIn(("set", "ec/pwm2"), calls)
+
+    def test_p7_a_non_object_request_entry_does_not_stop_the_other_clears(self):
+        calls = []
+        class C:
+            def call(self, req):
+                calls.append((req["op"], req.get("key")))
+                if req["op"] == "status":
+                    return {"ok": True, "requests": {"ec/pwm0": "junk", "ec/pwm1": {"kind": "transient", "value": 9}}}
+                return {"ok": True}
+        self.assertTrue(clear_transient(C()))
+        self.assertIn(("clear", "ec/pwm1"), calls)
+
+    def test_r1_a_lost_input_is_logged(self):
+        class C:
+            def call(self, req):
+                return {"ok": True}
+        p = Policy(C(), clock=lambda: 0.0)
+        cfg = {"profile": "b", "profiles": {"b": {"ec/pwm2": {"input": "ec/t", "points": [[40, 50], [80, 250]]}}}}
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            p.step({"clients": {"policy": cfg}, "requests": {"ec/pwm2": {"kind": "none", "value": None}}, "tripped": False},
+                   {"readings": {}, "actuators": {"ec/pwm2": {"min": 0, "max": 255}}})
+        self.assertIn("input ec/t missing", err.getvalue())
