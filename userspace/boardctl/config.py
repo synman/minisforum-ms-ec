@@ -18,6 +18,7 @@ TICK_CAP_S = 5.0  # the default tick_cap_s: a budget key is put back within one 
 VAULT_ENTRY = "boardctl-config"  # the board-center vault entry that holds the config
 VAULT_LIB = "/opt/node-vault-mcp/services"  # vault_secrets.core is imported from here; secrets.py sits beside it
 DEFAULT_VAULT_CONFIG = "/etc/boardctl/vault/config.json"  # NVAULT_CONFIG: the vault's signature is polled here
+VAULT_ENV_OVERRIDES = ("NVAULT_VAULT_PATH", "NVAULT_MASTER_KEY_FILE")  # env vars that would override the named vault config
 SECRET_WORDS = ("password", "token", "secret", "key")
 # The vault takes a blocking file lock: a read or a write that waits on it must not hold the tick or the core lock.
 READ_TIMEOUT_S = 0.5  # a read past this is refused, and the last good config stays
@@ -162,7 +163,29 @@ class VaultStore:
         env = os.environ.get("NVAULT_CONFIG")
         if env is not None and env != self.vault_config:
             raise ConfigError(f"NVAULT_CONFIG names {env}, not the boardctl vault {self.vault_config}; refused")
+        self._check_vault_config()
         os.environ.setdefault("NVAULT_CONFIG", self.vault_config)
+
+    def _check_vault_config(self):
+        """The named vault config must read as a JSON object that names a vault_path and a master_key_file, and no env var
+        may override them. Otherwise the library falls back to its own default vault, a different one, so every call is
+        refused here, before the library is imported. The message names the config and the check, never its content."""
+        try:
+            with open(self.vault_config, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except OSError as exc:
+            raise ConfigError(f"the vault config {self.vault_config} is missing or unreadable ({exc.strerror}); refused") from exc
+        except ValueError as exc:
+            raise ConfigError(f"the vault config {self.vault_config} is not JSON; refused") from exc
+        if not isinstance(data, dict):
+            raise ConfigError(f"the vault config {self.vault_config} is not a JSON object; refused")
+        if not (isinstance(data.get("vault_path"), str) and data["vault_path"]):
+            raise ConfigError(f"the vault config {self.vault_config} names no vault_path; refused")
+        if not (isinstance(data.get("master_key_file"), str) and data["master_key_file"]):
+            raise ConfigError(f"the vault config {self.vault_config} names no master_key_file; refused")
+        for name in VAULT_ENV_OVERRIDES:
+            if name in os.environ:
+                raise ConfigError(f"{name} is set and overrides the vault config {self.vault_config}; refused")
 
     def _entry_text(self):
         """The entry's text, read in process through vault_secrets.core from the vault this store names; None when absent.

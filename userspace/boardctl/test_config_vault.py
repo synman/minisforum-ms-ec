@@ -21,10 +21,28 @@ from unittest import mock
 from . import api as api_mod
 from . import cli as cli_mod
 from . import config as config_mod
-from .core import GROUP, Core, Refused, store_for
-from .test_core import FakeStore, Rig, advance_vault_check
+from .core import GROUP, LAST_GOOD, Core, Refused, store_for
+from .test_core import NVML_SPEC, CPU_SPEC, FakeStore, Rig, advance_vault_check, install_budget, journal_rows, put, put_conf
 
 VAULT_LIB = os.environ.get("BOARDCTL_VAULT_LIB", "/opt/node-vault-mcp/services")
+
+
+def vault_doc(directory):
+    """A named vault config: a vault_path and a master_key_file under directory."""
+    return {"vault_path": os.path.join(directory, "secrets.vault"), "master_key_file": os.path.join(directory, "master.key")}
+
+
+def record_vault_reads(test):
+    """Install a stand-in vault_secrets.core that records each entry name it is asked for; returns that list."""
+    reads = []
+    library = types.ModuleType("vault_secrets.core")
+    library.get_secret_value = lambda name: reads.append(name)
+    package = types.ModuleType("vault_secrets")
+    package.core = library
+    patcher = mock.patch.dict(sys.modules, {"vault_secrets": package, "vault_secrets.core": library})
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return reads
 
 
 class VaultStoreTests(unittest.TestCase):
@@ -36,12 +54,20 @@ class VaultStoreTests(unittest.TestCase):
         env = mock.patch.dict(os.environ)  # a store binds NVAULT_CONFIG; each test gets the environment back
         env.start()
         self.addCleanup(env.stop)
+        for name in config_mod.VAULT_ENV_OVERRIDES:
+            os.environ.pop(name, None)
 
     def runner(self, argv, **kwargs):
         self.calls.append((argv, kwargs))
         return types.SimpleNamespace(returncode=0)
 
+    def write_config(self, doc=None):
+        """The named vault config at self.path: a valid one unless doc is given."""
+        with open(self.path, "w") as handle:
+            json.dump(vault_doc(self.tmp) if doc is None else doc, handle)
+
     def test_write_sends_json_on_stdin_never_on_argv(self):
+        self.write_config()
         store = config_mod.VaultStore(vault_config=self.path, lib=self.tmp, runner=self.runner)
         store.write({"tick_s": 0.2})
         argv, kwargs = self.calls[0]
@@ -74,6 +100,7 @@ class VaultStoreTests(unittest.TestCase):
         self.assertIsNone(store.data_path())
 
     def test_secret_named_key_is_refused_before_the_writer_runs(self):
+        self.write_config()
         store = config_mod.VaultStore(vault_config=self.path, lib=self.tmp, runner=self.runner)
         with self.assertRaises(config_mod.ConfigError) as raised:
             store.write({"targets": {"password": 1}})
@@ -81,6 +108,7 @@ class VaultStoreTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_nonzero_writer_exit_is_an_error(self):
+        self.write_config()
         def failing(argv, **kwargs):
             return types.SimpleNamespace(returncode=3)
         store = config_mod.VaultStore(vault_config=self.path, lib=self.tmp, runner=failing)
@@ -88,6 +116,7 @@ class VaultStoreTests(unittest.TestCase):
             store.write({"tick_s": 0.2})
 
     def test_construction_binds_the_env_when_absent_and_never_overwrites(self):
+        self.write_config()
         os.environ.pop("NVAULT_CONFIG", None)
         store = config_mod.VaultStore(vault_config=self.path, lib=self.tmp, runner=self.runner)
         self.assertEqual(os.environ["NVAULT_CONFIG"], self.path)
@@ -99,6 +128,59 @@ class VaultStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(config_mod.ConfigError, "names"):
             store.read()
         self.assertEqual(os.environ["NVAULT_CONFIG"], other)  # refused, and never overwritten
+
+    def assert_refused(self, needle):
+        """Every vault call is refused, with needle in the message and self.path named, before the library is imported
+        (no entry read) or the writer runs (no writer call)."""
+        reads = record_vault_reads(self)
+        store = config_mod.VaultStore(vault_config=self.path, lib=self.tmp, runner=self.runner)
+        with self.assertRaisesRegex(config_mod.ConfigError, needle) as signed:
+            store.signature()
+        self.assertIn(self.path, str(signed.exception))
+        self.assertEqual(reads, [])
+        with self.assertRaisesRegex(config_mod.ConfigError, needle):
+            store.write({"tick_s": 0.2})
+        self.assertEqual(self.calls, [])
+
+    def test_a_missing_vault_config_refuses_every_call(self):
+        self.assert_refused("missing or unreadable")
+
+    def test_a_vault_config_that_is_not_json_refuses_every_call(self):
+        with open(self.path, "w") as handle:
+            handle.write("{not json")
+        self.assert_refused("is not JSON")
+
+    def test_a_vault_config_that_is_a_list_refuses_every_call(self):
+        self.write_config([])
+        self.assert_refused("not a JSON object")
+
+    def test_a_vault_config_without_vault_path_refuses_every_call(self):
+        doc = vault_doc(self.tmp)
+        del doc["vault_path"]
+        self.write_config(doc)
+        self.assert_refused("names no vault_path")
+
+    def test_a_vault_config_without_master_key_file_refuses_every_call(self):
+        doc = vault_doc(self.tmp)
+        del doc["master_key_file"]
+        self.write_config(doc)
+        self.assert_refused("names no master_key_file")
+
+    def test_an_empty_vault_path_or_master_key_file_refuses_every_call(self):
+        for key in ("vault_path", "master_key_file"):
+            with self.subTest(key=key):
+                self.write_config(dict(vault_doc(self.tmp), **{key: ""}))
+                self.assert_refused(f"names no {key}")
+
+    def test_nvault_vault_path_in_the_environment_refuses_every_call(self):
+        self.write_config()
+        os.environ["NVAULT_VAULT_PATH"] = os.path.join(self.tmp, "other.vault")
+        self.assert_refused("NVAULT_VAULT_PATH")
+
+    def test_nvault_master_key_file_in_the_environment_refuses_every_call(self):
+        self.write_config()
+        os.environ["NVAULT_MASTER_KEY_FILE"] = os.path.join(self.tmp, "other.key")
+        self.assert_refused("NVAULT_MASTER_KEY_FILE")
 
     def test_check_refuses_a_secret_named_key_at_any_depth(self):
         with self.assertRaises(config_mod.ConfigError):
@@ -554,6 +636,10 @@ class VaultFailureTests(unittest.TestCase):
         env = mock.patch.dict(os.environ)
         env.start()
         self.addCleanup(env.stop)
+        for name in config_mod.VAULT_ENV_OVERRIDES:
+            os.environ.pop(name, None)
+        with open(os.path.join(self.tmp, "vault-config.json"), "w") as handle:
+            json.dump(vault_doc(self.tmp), handle)  # the named vault config these tests read through
         self.fake = FakeVaultLibrary()
         self.addCleanup(self.fake.release.set)
         library = types.ModuleType("vault_secrets.core")
@@ -570,6 +656,9 @@ class VaultFailureTests(unittest.TestCase):
         self.addCleanup(defaults.stop)
         os.makedirs(os.path.join(self.tmp, "plugins"))
         self.store = config_mod.VaultStore(vault_config=os.path.join(self.tmp, "vault-config.json"), lib=self.tmp)
+        # These tests were written for a store that names no data file: the core checks the entry in full every tick. The
+        # fixture config names a vault_path, so pin data_path to None to keep that path, not the stat gate's "cannot stat".
+        self.store.data_path = lambda: None
 
     def good_entry(self):
         self.fake.text = json.dumps({"plugins_dir": os.path.join(self.tmp, "plugins"),
@@ -626,6 +715,50 @@ class VaultFailureTests(unittest.TestCase):
             with self.assertRaisesRegex(config_mod.ConfigError, "nothing was stored"):
                 store.write({"tick_s": 0.3})
         self.assertEqual(calls, [0.5])
+
+
+class MissingVaultConfigBootTests(unittest.TestCase):
+    """Live finding (2026-11-30): NVAULT_CONFIG named a missing file, so the library read it as empty, fell back to its
+    default vault, and the daemon imported a stub file config there with the budget guard off. A missing named vault config
+    now refuses the vault call before the library runs: the boot starts from the last good config, and nothing is imported."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-named-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_a_missing_vault_config_boots_from_the_last_good_config_and_imports_nothing(self):
+        pdir = os.path.join(self.tmp, "plugins")
+        install_budget(pdir, NVML_SPEC)
+        install_budget(pdir, CPU_SPEC)
+        put_conf(self.tmp, "rtx-power.conf", 80)
+        put_conf(self.tmp, "rtx-power-ada.conf", 80)
+        journal = os.path.join(self.tmp, "journal.jsonl")
+        socket_path = os.path.join(self.tmp, "b.sock")
+        defaults = {"plugins_dir": pdir, "journal": journal, "socket": socket_path, "refresh_s": 5.0}
+        good = config_mod.check(dict(defaults, manage=list(GROUP),
+                                     plugins={"nvml-gpu": {"enabled": True}, "cpu-power": {"enabled": True}}))
+        os.makedirs(os.path.dirname(os.path.join(self.tmp, LAST_GOOD)))
+        put(os.path.join(self.tmp, LAST_GOOD), json.dumps(good))
+        path = os.path.join(self.tmp, "config.json")
+        put(path, '{"manage": []}')  # the file config the daemon would import into the vault if it could
+        calls = []
+
+        def runner(argv, **kwargs):
+            calls.append(argv)
+            return types.SimpleNamespace(returncode=0)
+        reads = record_vault_reads(self)
+        with mock.patch.dict(os.environ), mock.patch.dict(config_mod.DEFAULTS, defaults):  # a store binds NVAULT_CONFIG
+            store = config_mod.VaultStore(vault_config=os.path.join(self.tmp, "missing-vault-config.json"), lib=self.tmp,
+                                          runner=runner)
+            core = Core(path, root=self.tmp, store=store)
+            core.tick()
+        self.assertEqual(sorted(core.claims), sorted(GROUP))  # the budget group is claimed
+        self.assertEqual((calls, reads), ([], []))  # no writer ran and no entry was read
+        with open(path) as handle:
+            self.assertEqual(json.load(handle), {"manage": []})  # not imported, so not renamed
+        rows = [r for r in journal_rows(journal, "config") if r.get("source") == "boot"]
+        self.assertEqual([r["reason"] for r in rows], ["boot: started from the last good config"])
+        self.assertIn("missing or unreadable", core.config_error)
 
 
 class StoreSelectionTests(unittest.TestCase):
@@ -801,6 +934,8 @@ class VaultPathShadowTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, lib, True)
         with open(os.path.join(lib, "secrets.py"), "w") as handle:
             handle.write("SHADOW = True\n")
+        with open(os.path.join(lib, "config.json"), "w") as handle:
+            json.dump(vault_doc(lib), handle)  # a valid named vault config, so the store reaches the library
         os.makedirs(os.path.join(lib, "vault_secrets"))
         with open(os.path.join(lib, "vault_secrets", "__init__.py"), "w") as handle:
             handle.write("")
@@ -815,7 +950,8 @@ class VaultPathShadowTests(unittest.TestCase):
                 "from userspace.boardctl.plugins.ecoflow import appapi\n"
                 "import secrets\n"
                 "print(hasattr(secrets, 'token_hex'), hasattr(appapi.secrets, 'token_hex'), getattr(secrets, 'SHADOW', False))\n")
-        env = dict(os.environ, NVAULT_CONFIG=os.path.join(lib, "config.json"), PYTHONDONTWRITEBYTECODE="1")
+        env = {k: v for k, v in os.environ.items() if k not in config_mod.VAULT_ENV_OVERRIDES}
+        env.update(NVAULT_CONFIG=os.path.join(lib, "config.json"), PYTHONDONTWRITEBYTECODE="1")
         repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         out = subprocess.run([sys.executable, "-c", code], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(out.stdout.split(), ["True", "True", "False"], out.stderr[-800:])
