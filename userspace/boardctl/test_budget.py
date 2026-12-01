@@ -8,7 +8,7 @@ import unittest
 from . import budget as budget_mod
 from .budget import A_KEY, B_KEY, FALLBACK, KEYS, P1_KEY, P2_KEY, Budget
 from .core import Refused
-from .test_core import BudgetRig, MANAGE, NVML_SPEC, CPU_SPEC, put_conf, set_card_min, drop_act
+from .test_core import BudgetRig, MANAGE, NVML_SPEC, CPU_SPEC, put_conf, set_card_min, drop_act, unlist_act, add_act
 
 BOUNDS = {B_KEY: (60, 200), A_KEY: (60, 200), P1_KEY: (15, 125), P2_KEY: (15, 125)}
 LIM = {"budget_w": 285, "pl1_w": 90, "pl2_min_w": 90, "pl2_max_w": 110, "split_w": None}  # the config defaults
@@ -364,9 +364,14 @@ class SplitTests(unittest.TestCase):
         self.assertIsNotNone(why)
 
 
+def _gone(core, key):
+    """A card out of the chassis: its plugin reports the key absent. Such a key counts 0 W."""
+    return key.split("/", 1)[1] in core.plugins[key.split("/", 1)[0]].gone
+
+
 def _present(core):
-    """The budget keys with an actuator in the core's table: a card out of the chassis has none, and counts 0 W."""
-    return [k for k in MANAGE if core._act(k) is not None]
+    """The budget keys not reported absent. An unlisted key is present: it counts its hardware value."""
+    return [k for k in MANAGE if not _gone(core, k)]
 
 
 def _live(core):
@@ -423,7 +428,9 @@ def _fuzz_one(tmp, rng, seed=0):
     rig.core.tick()  # a clean first claim; the counts below start after it
     base = rig.stats_total()
     problems, externals, limit_changes, absent_steps = [], 0, 0, 0
-    removed = {}  # budget card key -> its actuator while the card is out of the chassis (no actuator)
+    removed = {}  # budget card key -> its actuator while the card is out of the chassis (reported absent)
+    unlisted = {}  # budget card key -> its actuator while its plugin stops listing it, the card still there
+    unlist_started, unlist_total, unlisted_steps = None, None, 0  # the sum when a key stopped being listed
     card_mins, infeasible_ticks, held_restarts, faulted_calls, free_pl1_floor = 0, 0, 0, 0, 0
     prev_limits = False  # the previous step wrote a limits change, which a tick may apply one tick late
     refused = 0  # budget writes or releases the plugins refused this seed (Refused, a readback mismatch)
@@ -473,8 +480,13 @@ def _fuzz_one(tmp, rng, seed=0):
             if rig.doc.get("budget_w", 285) < core.cfg["budget_min_w"]:  # a refused budget_w in the file would start on defaults
                 rig.write(**{k: core.cfg[k] for k in ("budget_w", "pl1_w", "pl2_min_w", "pl2_max_w")})
             rig.restart()
-            for card in removed:  # a restart lists every actuator again: the cards still out stay out
+            for card in removed:  # a restart lists every actuator again: the cards still out stay out, reported absent
+                name, aid = card.split("/", 1)
+                rig.core.plugins[name].acts.pop(aid, None)
+                rig.core.plugins[name].gone.add(aid)
+            for card in unlisted:  # and a key its plugin stopped listing is not listed after a restart either
                 rig.core.plugins[card.split("/", 1)[0]].acts.pop(card.split("/", 1)[1], None)
+            unlist_total = None
         elif op < 0.48 and _enforcing(core) and not nv.faults and not cp.faults:
             key = rng.choice(_live(core))
             plug = core.plugins[key.split("/", 1)[0]]
@@ -495,13 +507,19 @@ def _fuzz_one(tmp, rng, seed=0):
             rig.grace = True  # the tick that reads the new limits: per-call checks wait for its end
             limit_changes += 1
             limits_only = True
-        elif op < 0.53:  # a card leaves the chassis or comes back: its actuator goes away or returns, between ticks
+        elif op < 0.53:  # a card leaves the chassis, comes back, or its plugin stops listing it (unreadable) or lists it again
             card = rng.choice([B_KEY, A_KEY])
-            plug = core.plugins[card.split("/", 1)[0]]
-            if card in removed:
-                plug.acts[card.split("/", 1)[1]] = removed.pop(card)
-            else:
+            if card in removed:  # a card returning adds its watts: the sum bound of an unlisted key does not span it
+                add_act(rig, card, removed.pop(card))
+                unlist_total = None
+            elif card in unlisted:
+                add_act(rig, card, unlisted.pop(card))
+            elif rng.random() < 0.5:
                 removed[card] = drop_act(rig, card)
+                unlist_total = None
+            else:
+                unlisted[card] = unlist_act(rig, card)
+                unlist_started = card
             quiet = False
             rig.grace = True  # the card's watts appear or vanish with no call: the tick's per-call checks wait for its end
             rig._total, rig._prev = None, {}
@@ -530,6 +548,8 @@ def _fuzz_one(tmp, rng, seed=0):
         refused0 = nv.refused + cp.refused
         refdown0 = nv.refused_down + cp.refused_down
         pre = rig.watts()
+        if unlist_started is not None:  # the bound while the key stays unlisted: the hardware sum when it stopped being listed
+            unlist_total, unlist_started = sum(pre[k] for k in (B_KEY, A_KEY, P2_KEY)), None
         calls0 = rig.calls
         rig.core.tick()
         core = rig.core
@@ -541,7 +561,24 @@ def _fuzz_one(tmp, rng, seed=0):
         rig.grace = False
         post = rig.watts()
         absent_steps += bool(removed)
-        stale = [k for k in MANAGE if k in core.claims and core._act(k) is None and core.state.get(k.split("/", 1)[0]) == "running"]
+        unlisted_steps += bool(unlisted)
+        waiting_now = [k for k in MANAGE if k in unlisted]  # a key that stopped listing: the group waits, nothing raised
+        stuck = [k for k in MANAGE if _gone(core, k) and core.state.get(k.split("/", 1)[0]) == "running"
+                 and (k in core._frozen or k in core._held)]
+        if stuck:
+            problems.append(f"step {step} absent key still frozen or held: {stuck}")
+        if not unlisted:
+            unlist_total = None
+        elif unlist_total is not None and not (quiet and not switched and limit_edit is None and calm):
+            unlist_total = sum(post[k] for k in (B_KEY, A_KEY, P2_KEY))  # a step that moved the hardware by design: re-baseline
+        # a fault, a refusal or a frozen or held group releases keys back to their priors, judged against budget_w: those
+        # raises are the release rules, not the unlisted key, so the bound is read on the steps that release nothing
+        calm = not (nv.faults or cp.faults or refused_step or core._frozen or core._held or core.state.get("nvml-gpu") != "running"
+                    or core.state.get("cpu-power") != "running")
+        if (waiting_now and unlist_total is not None and quiet and not switched and limit_edit is None and calm
+                and sum(post[k] for k in (B_KEY, A_KEY, P2_KEY)) > unlist_total):
+            problems.append(f"step {step} hardware sum rose above {unlist_total} W while a key was unlisted: {post}")
+        stale = [k for k in MANAGE if k in core.claims and _gone(core, k) and core.state.get(k.split("/", 1)[0]) == "running"]
         if stale:
             problems.append(f"step {step} absent key still claimed: {stale}")
         if (was_enforcing and limits_only and not switched and set(MANAGE) <= set(core.cfg["manage"])
@@ -561,14 +598,14 @@ def _fuzz_one(tmp, rng, seed=0):
                 and not nv.faults and not cp.faults
                 and core.state.get("nvml-gpu") == "running" and core.state.get("cpu-power") == "running"
                 and all(core.readings.get(k) is not None for k in _present(core))
-                and not core.tripped and not core._frozen and not core._held
+                and not core.tripped and not core._frozen and not core._held and not waiting_now
                 and not all(k in core.claims for k in _present(core))):
             problems.append(f"step {step} group claimable but not claimed: {sorted(core.claims)}")
         if _enforcing(core):
             if core.budget.infeasible:
                 infeasible_ticks += 1
                 # a faulted plugin cannot be written, so its keys cannot reach the floor: the floor is not asserted, the per-call check still runs
-                faulted = bool(nv.faults or cp.faults or core.tripped or core._frozen or core._held or refused_step)
+                faulted = bool(nv.faults or cp.faults or core.tripped or core._frozen or core._held or refused_step or waiting_now)
                 if faulted:
                     faulted_calls += rig.calls - calls0
                 if core.split and not faulted:  # the floor split, driven: no key rose during the lowering
@@ -598,18 +635,19 @@ def _fuzz_one(tmp, rng, seed=0):
                 # refused key. Seeds 23, 39 and 255 are such ticks (round 1 trace: a refused write of B or A reading 110-130 W,
                 # then "a budget decrease failed this tick" on every increase). Refused increases and refused releases are not
                 # excused: a refused increase leaves the hardware under its target, which keeps the budget.
-                frozen_by_fault = bool(nv.faults or cp.faults or stuck_high or refused_step)
+                frozen_by_fault = bool(nv.faults or cp.faults or stuck_high or refused_step or waiting_now)
                 if card_floor <= core.cfg["budget_w"] and not frozen_by_fault and not budget_mod.budget_ok(post, core.cfg["budget_w"]):
                     problems.append(f"step {step} hardware breaks the budget in force: {post}")
                 # an empty split is a group the config no longer manages (a withheld release can outlive that)
-                if core.split and not budget_mod.fits(core.split, core.cfg, core._act(P1_KEY).min):
+                if core.split and not waiting_now and not budget_mod.fits(core.split, core.cfg, core._act(P1_KEY).min):
                     problems.append(f"step {step} split does not fit the config in force: {core.split}")
                 # the limits written to the present keys (an absent card writes nothing and counts 0 W) stay within budget_w
                 # whenever the bounds allow it: the fixed-point of this check is the split, read over the keys present
                 written = {k: core.overrides[k][0] if k in core.overrides else core.split.get(k, 0) for k in (B_KEY, A_KEY, P2_KEY)}
-                if core.split and card_floor <= core.cfg["budget_w"] and not core.budget.infeasible and sum(written.values()) > core.cfg["budget_w"]:
+                if (core.split and not waiting_now and card_floor <= core.cfg["budget_w"] and not core.budget.infeasible
+                        and sum(written.values()) > core.cfg["budget_w"]):
                     problems.append(f"step {step} limits written to present keys {written} exceed budget_w")
-        elif _held_covered(core, post) and not budget_mod.budget_ok(post, core.cfg["budget_w"]):
+        elif not waiting_now and _held_covered(core, post) and not budget_mod.budget_ok(post, core.cfg["budget_w"]):
             # a held group lowers the keys it still holds: the claimed keys could reach the budget, so it is not left over it
             problems.append(f"step {step} held group left the hardware over the budget in force: {post}")
         if core._held and P1_KEY not in core.claims and P2_KEY in core.claims:
@@ -620,8 +658,8 @@ def _fuzz_one(tmp, rng, seed=0):
         # a frozen group keeps the failed key claimed; a withheld release keeps its increase claimed at the written value
         # a present key that joined late may wait unclaimed (its plugin is not running or it reads no value yet): the claimed
         # keys hold until it can join, so a partial claim is allowed only while such a key is waiting
-        joining = any(k not in core.claims and (core.state.get(k.split("/", 1)[0]) != "running" or core.readings.get(k) is None
-                                               or core._input_unsafe(k, core.readings)) for k in _present(core))
+        joining = bool(waiting_now) or any(k not in core.claims and (core.state.get(k.split("/", 1)[0]) != "running" or core.readings.get(k) is None
+                                               or core._input_unsafe(k, core.readings) or k in waiting_now) for k in _present(core))
         if len(held) not in (0, len(_present(core))) and not core._frozen and not core._held and not joining:
             problems.append(f"step {step} group not all-or-none: {held}")
         if rig.violations:
@@ -636,6 +674,7 @@ def _fuzz_one(tmp, rng, seed=0):
     post["faulted_calls"] = faulted_calls
     post["free_pl1_floor"] = free_pl1_floor
     post["absent_steps"] = absent_steps
+    post["unlisted_steps"] = unlisted_steps
     post["refused"] = refused
     post["refused_down"] = refused_down
     return problems, post
@@ -911,7 +950,7 @@ class BudgetFuzzTests(unittest.TestCase):
         seeds, failing = 0, []
         totals = {"write": 0, "release": 0, "push": 0, "external": 0, "limits": 0,
                   "card_min": 0, "infeasible": 0, "held_restart": 0, "faulted_calls": 0, "free_pl1_floor": 0,
-                  "refused": 0, "refused_down": 0, "absent_steps": 0}
+                  "refused": 0, "refused_down": 0, "absent_steps": 0, "unlisted_steps": 0}
         for seed in range(300):
             tmp = tempfile.mkdtemp(prefix="bz")
             try:
@@ -935,7 +974,7 @@ class BudgetFuzzTests(unittest.TestCase):
               f"{totals['faulted_calls']} R5-checked hardware calls in faulted infeasible ticks, "
               f"{totals['free_pl1_floor']} held ticks with PL1 free and PL2 at its floor, "
               f"{totals['refused']} refused budget writes or releases, {totals['refused_down']} of them refused decreases (the excuse), "
-              f"{totals['absent_steps']} steps with a card out of the chassis")
+              f"{totals['absent_steps']} steps with a card out of the chassis, {totals['unlisted_steps']} steps with a key unlisted but present")
         self.assertEqual(failing, [], f"first failure: {failing[:1]}")
         self.assertGreaterEqual(mean, 20)
         self.assertGreater(totals["release"], 0)
@@ -945,6 +984,7 @@ class BudgetFuzzTests(unittest.TestCase):
         self.assertGreater(totals["card_min"], 0)
         self.assertGreater(totals["infeasible"], 0)
         self.assertGreater(totals["held_restart"], 0)
+        self.assertGreater(totals["unlisted_steps"], 0)
         self.assertGreater(totals["faulted_calls"], 0)
 
 

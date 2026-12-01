@@ -88,7 +88,9 @@ class Core:
         self._group_retried = False  # this tick's group release retry has run (_release_unrunnable)
         self._frozen = set()     # budget keys whose release failed: the group is frozen until they release
         self._held = {}          # budget key -> (release reason, message): an increase a release withheld, retried
+        self._absent_now = set()  # budget keys their plugin reports absent, probed once per tick (_probe_absent)
         self._handed_back = False  # a trip released the group; cleared when the group is claimed again
+        self._split_waiting = False  # the last tick's split read waited on an unlisted key: the split in force is stale
         self._table_read = {}  # plugin name -> when its actuator table was last re-read
         self._streak = {}  # plugin name -> faults in a row, reset by a clean tick
         self._retry_at = {}  # plugin name -> clock time of its next retry after a fault
@@ -237,10 +239,8 @@ class Core:
                 continue
             self._table_read[name] = now
             before = set(table)
-            if self._load_acts(name):
-                if not missing and set(self.acts[name]) == before:
-                    self.acts[name] = table  # a budget re-read with the same keys keeps its table as it was
-                elif set(self.acts[name]) != before:
+            if self._load_acts(name):  # the fresh table is used as read, bounds included
+                if set(self.acts[name]) != before:
                     self._journal("plugin", name=name, new=sorted(self.acts[name]), reason="actuator table changed",
                                   source="core")
 
@@ -284,6 +284,7 @@ class Core:
         owners = {f"owner {key}" for key in GROUP}  # only the budget keys' own claim notes, never another plugin's key
         waiting = [refused] if refused else [v for tag, v in self._notes.items() if tag == "split" or tag in owners]
         absent = self._absent()
+        unlisted = self._unlisted(absent)
         if self._frozen:
             state, reason = "frozen", f"a budget release failed; retrying {', '.join(sorted(self._frozen))}"
         elif self._held and self._held_infeasible:  # the claimed keys cannot lower the held group to the budget in force
@@ -296,6 +297,8 @@ class Core:
             state, reason = "inactive", "both cpu-power keys are absent: the budget guard does nothing"
         elif self.budget.infeasible:
             state, reason = "infeasible", self._notes.get("split", "no split reaches the budget")
+        elif unlisted:
+            state, reason = "inactive", f"waiting: {unlisted[0]} has no actuator and is not reported absent"
         elif all(k in self.claims for k in GROUP if k not in absent):
             if absent:
                 state, reason = "active", f"all present budget keys claimed; absent: {', '.join(sorted(absent))}"
@@ -523,8 +526,6 @@ class Core:
                                "nothing is written over it", source, key=key)
         if self.store is None:
             return None  # file mode: set and clear are unchanged
-        if self._failure is None and self.sig is not _UNSET:
-            self._take_changed_entry(key, source)  # a changed entry is loaded before the change is staged over it
         bucket = "overrides" if key in GROUP else "targets"
         table = dict(self.doc.get(bucket, {}))
         if value is None and key not in table:
@@ -538,6 +539,12 @@ class Core:
         else:
             self._journal("set", key=key, new=value, reason=f"stored in {bucket} of the vault entry", source="vault")
         return None
+
+    def _entry_in_force(self, key, source):
+        """Load a changed vault entry before a set or clear runs any check: every check runs against the entry in force,
+        and a load that fails refuses the change. Nothing is written here."""
+        if self.store is not None and self._failure is None and self.sig is not _UNSET:
+            self._take_changed_entry(key, source)
 
     def _take_changed_entry(self, key, source):
         """A set or clear that would stage over an entry it has not read: when the vault signature moved, the entry is
@@ -706,16 +713,43 @@ class Core:
         return self.acts.get(name, {}).get(aid)
 
     def _absent(self):
-        """The budget keys absent now: a running plugin lists no actuator for them, as a card out of the chassis. A key
-        whose plugin is not running is not absent; the group waits for it as before."""
-        return {k for k in GROUP if self.state.get(_split(k)[0]) == "running" and self._act(k) is None}
+        """The budget keys this tick's probe found absent (_probe_absent): a card out of the chassis."""
+        return self._absent_now
+
+    def _probe_absent(self):
+        """The budget keys their running plugin reports absent (its absent(), probed once a tick). A plugin whose absent()
+        raises reports nothing absent, journaled once per change (AB4)."""
+        out = set()
+        for name in sorted({_split(k)[0] for k in GROUP} & set(self.plugins)):
+            if self.state.get(name) != "running":
+                continue
+            try:
+                gone = set(self.plugins[name].absent())
+            except Exception as exc:
+                gone = set()
+                self._note(f"absent {name}", f"{name} absent() failed, so it reports nothing absent: {type(exc).__name__}: {exc}")
+            else:
+                self._note(f"absent {name}", None)
+            out |= {k for k in GROUP if _split(k)[0] == name and _split(k)[1] in gone}
+        return out
+
+    def _unlisted(self, absent):
+        """Budget keys whose running plugin lists no actuator for them and does not report them absent: unreadable, so the
+        group waits for them."""
+        return [k for k in GROUP if k not in absent and self._act(k) is None and self.state.get(_split(k)[0]) == "running"]
 
     def _drop_absent(self, key):
-        """Drop an absent key from the claims without a release: there is no device to hand it back to. Journaled once."""
-        for table in (self.claims, self.holds, self.group_prior, self.written, self._since_read):
+        """Drop an absent key's per-key state without a release: there is no device to hand it back to. Its frozen and
+        release-held marks and its waits go too. Journaled once, when it held any."""
+        tables = (self.claims, self.holds, self.group_prior, self.written, self._since_read, self._last_read, self._held)
+        had = key in self._frozen or any(key in table for table in tables)
+        for table in tables:
             table.pop(key, None)
-        self._journal("release", key=key, reason="absent: no device, dropped from the budget claims without a release",
-                      source="core")
+        self._frozen.discard(key)
+        self._clear_waits(key=key)
+        if had:
+            self._journal("release", key=key, reason="absent: no device, dropped from the budget claims without a release",
+                          source="core")
 
     def _group_on(self):
         return set(GROUP) <= set(self.cfg["manage"])
@@ -737,8 +771,10 @@ class Core:
             self._group_retried = False  # a group release retry runs at most once per tick (_release_unrunnable)
             self._retry_faulted()
             readings = self._read_all()
+            self._absent_now = self._probe_absent()
             self.readings = readings
-            self._last_read.update({k: v for k, v in readings.items() if k in GROUP and v is not None})
+            self._last_read.update({k: v for k, v in readings.items() if k in GROUP and v is not None
+                                    and k not in self._absent_now})
             self._since_read = {}  # the hardware's reading is now the truth; no write has happened since it
             self._collect_restored()
             self._refresh_tables()
@@ -761,17 +797,26 @@ class Core:
 
     def _set_split(self):
         """Read this tick's budget split. Budget overrides that no longer fit the split are dropped. An absent key counts
-        0 W in the split and is dropped from the claims first, without a release."""
-        self.split = {}
+        0 W in the split and is dropped from its per-key state first, without a release. A key that lists no actuator and
+        is not reported absent is unreadable: the group waits, and the split in force stays."""
         absent = self._absent()
-        for key in sorted(absent & set(self.claims)):
+        for key in sorted(absent):
             self._drop_absent(key)
+        self._split_waiting = False
         if not self._group_on():
+            self.split = {}
             return
         if set(CPU_KEYS) <= absent:  # both CPU keys absent: the guard does nothing, so a claimed group is handed back
+            self.split = {}
             if any(k in self.claims for k in GROUP):
                 self._release(GROUP[0], "both cpu-power keys are absent")  # budget keys never wait
             return
+        unlisted = self._unlisted(absent)
+        if unlisted:
+            self._note("split", f"waiting: {unlisted[0]} has no actuator and is not reported absent")
+            self._split_waiting = True  # the split in force is stale: no budget key rises on it this tick
+            return
+        self.split = {}
         bounds = {}
         for key in GROUP:
             act = self._act(key)
@@ -895,13 +940,16 @@ class Core:
                     self._journal("skip", key=key, reason=why, source="core")
                 self._untaken_tick[key] = why
                 return  # nothing to hold at and nothing asked: boardctl writes nothing it was not asked for
-        if act.untargeted == "firmware" and key not in self.overrides and key not in self.cfg["targets"]:
+        unowned = act.untargeted == "firmware" and key not in self.overrides and key not in self.cfg["targets"]
+        trip_fallback = unowned and act.safe == "full" and self._unsafe(key, readings)  # a trip or missing input takes it to max
+        if unowned and not trip_fallback:
             why = "no target: firmware owns it"
             if self._untaken.get(key) != why:  # journaled once per change, against last tick's list
                 self._journal("skip", key=key, reason=why, source="core")
             self._untaken_tick[key] = why
             return  # with no target or override the firmware keeps the key: boardctl claims nothing
-        if self.floors.get(key) is None and key not in self.overrides and key not in self.cfg["targets"] and held is None:
+        if self.floors.get(key) is None and key not in self.overrides and key not in self.cfg["targets"] and held is None \
+                and not unowned:
             return  # the request would fall back to the floor, so the floor must be known before the key is claimed
         if not self._claim_one(name, aid):
             return
@@ -919,6 +967,8 @@ class Core:
         absent = self._absent()
         if set(CPU_KEYS) <= absent:
             return  # both CPU keys absent: the guard does nothing, and status says so
+        if self._unlisted(absent):
+            return  # a key that lists no actuator and is not reported absent: the group waits
         missing = [k for k in GROUP if k not in absent and k not in self.claims]
         if not missing:
             return
@@ -976,17 +1026,19 @@ class Core:
             floor = self.floors.get(key)
             falls_back = (key not in GROUP and key not in self.holds
                           and key not in self.overrides and key not in self.cfg["targets"])
-            if act.untargeted == "firmware" and key not in self.overrides and key not in self.cfg["targets"]:
-                self._release(key, "no target: firmware")  # ordinary: may wait; the firmware takes the key back
+            unowned = act.untargeted == "firmware" and key not in self.overrides and key not in self.cfg["targets"]
+            unsafe = self._input_unsafe(key, readings) if key in GROUP else self._unsafe(key, readings)
+            fallback = unowned and act.safe == "full" and unsafe  # a trip or missing input takes an unowned full key to max
+            if unowned and not fallback:
+                self._release(key, "no target: firmware", force=True)  # on this tick: the firmware takes the key back
                 continue
-            if floor is None and falls_back:  # the request would be the floor, and there is none to write
+            if floor is None and falls_back and not fallback:  # the request would be the floor, and there is none to write
                 self._release(key, "no target and no floor")  # ordinary: may wait
                 continue
             if (act.untargeted == "hold" and key not in GROUP and key not in self.holds
                     and key not in self.overrides and key not in self.cfg["targets"]):
                 self._release(key, "no target and no hold in range")  # ordinary: may wait
                 continue
-            unsafe = self._input_unsafe(key, readings) if key in GROUP else self._unsafe(key, readings)
             if unsafe:
                 if act.safe == "handback":
                     self._release(key, "safe handback", force=True)  # a trip or missing input hands back at once, never waits
@@ -1031,6 +1083,8 @@ class Core:
         for key, target, source in up:
             if self.state.get(_split(key)[0]) != "running":
                 continue
+            if key in GROUP and self._split_waiting:
+                continue  # a card's minimum may have moved under the split in force: a budget raise waits for a split
             if key in GROUP and budget_failed:
                 self._journal("skip", key=key, new=target, reason="a budget decrease failed this tick", source=source)
                 continue
@@ -1288,6 +1342,7 @@ class Core:
 
     def set(self, key, value, source):
         with self.lock:
+            self._entry_in_force(key, source)  # first: the checks below see the entry in force, not the one last read
             name, aid = _split(key)
             act = self.acts.get(name, {}).get(aid)
             if key not in self.claims and (key in GROUP or key not in self._managed()):
@@ -1311,6 +1366,7 @@ class Core:
 
     def clear(self, key, source):
         with self.lock:
+            self._entry_in_force(key, source)
             reason = self._persist(key, None, source)
             self._clear_waits(key=key)
             if self.overrides.pop(key, None) is not None or reason is not None:
@@ -1367,7 +1423,7 @@ class Core:
         with self.lock:
             name, _, aid = key.partition("/")
             value, fresh = self.readings.get(key), False
-            if self.state.get(name) == "running":
+            if self.state.get(name) == "running" and getattr(self.plugins[name], "fresh_read", False):
                 try:
                     values = self.plugins[name].read()  # the hardware now, not the tick's reading
                 except Exception:

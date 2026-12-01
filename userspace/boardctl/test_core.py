@@ -79,6 +79,7 @@ CORE_FILES = ("plugin.py", "config.py", "core.py", "api.py")
 BODY = '''
 class Fake(Plugin):
     default_enabled = True
+    fresh_read = True  # a stateless read: get may take a fresh one
 
     def __init__(self):
         self.name = SPEC["name"]
@@ -1031,9 +1032,11 @@ class BoardctlTests(unittest.TestCase):
                 for name, plug in core.plugins.items():
                     if core.state.get(name) == "running" and plug.attempts.get("read", 0) - reads_before[name] != 1:
                         problems.append(f"step {step} I8 {name} not read exactly once")
-                for key in sorted(core.claims):  # I10: the firmware keeps a key that has no target or override
-                    fname, faid = key.split("/", 1)
-                    if core.acts[fname][faid].untargeted == "firmware" and key not in core.overrides and key not in core.cfg["targets"]:
+                for key in sorted(core.claims):  # I10: the firmware keeps a key that has no target or override, unless a trip
+                    fname, faid = key.split("/", 1)  # or missing input takes it to max (the safe fallback)
+                    act = core.acts[fname][faid]
+                    if act.untargeted == "firmware" and key not in core.overrides and key not in core.cfg["targets"] \
+                            and not (act.safe == "full" and core._unsafe(key, core.readings)):
                         problems.append(f"step {step} I10 firmware key {key} claimed with no target or override")
             if bad_cfg is not None and core.cfg is not bad_cfg:
                 problems.append(f"step {step} I5 invalid config changed behaviour")
@@ -1070,6 +1073,7 @@ from userspace.boardctl.plugin import OwnerActive, Refused
 class BudgetFake(Plugin):
     """Records every hardware call through watch(); cpu-power moves the partner first, as the real plugin does."""
     default_enabled = True
+    fresh_read = True  # a stateless read: get may take a fresh one
 
     def __init__(self):
         self.name = SPEC["name"]
@@ -1085,6 +1089,8 @@ class BudgetFake(Plugin):
         self.no_temp = False  # test hook: the temperature input is missing
         self.stats = {"write": 0, "release": 0, "push": 0}
         self.watch = lambda: None
+        self.gone = set()  # test hook: actuator ids whose device is positively absent (a card out of the chassis)
+        self.absent_fault = False  # test hook: absent() raises
 
     def _hit(self, method, aid=None, value=None):
         self.attempts[method] = self.attempts.get(method, 0) + 1
@@ -1099,9 +1105,14 @@ class BudgetFake(Plugin):
     def actuators(self):
         return list(self.acts.values())
 
+    def absent(self):
+        if self.absent_fault:
+            raise RuntimeError("absent probe broken")
+        return sorted(self.gone)
+
     def read(self):
         self._hit("read")
-        out = dict(self.hw)
+        out = {k: v for k, v in self.hw.items() if k not in self.gone}  # a card out of the chassis reads nothing
         out["temp"] = 95 if self.hot else 40
         if self.no_temp:
             del out["temp"]
@@ -1235,10 +1246,10 @@ class BudgetRig:
         return {k: sum(s[k] for s in self.stats.values()) for k in ("write", "release", "push")}
 
     def watts(self):
-        """The watts the four keys draw: an absent key (no actuator now, a card out of the chassis) draws 0 W."""
+        """The watts the four keys draw: a key its plugin reports absent draws 0 W; any other key draws its hardware value."""
         nv, cpu = self.core.plugins["nvml-gpu"].hw, self.core.plugins["cpu-power"].hw
         out = {B: nv["blackwell_power_limit_w"], A: nv["ada_power_limit_w"], P1: cpu["pl1_w"], P2: cpu["pl2_w"]}
-        return {k: 0 if self.core._act(k) is None else v for k, v in out.items()}
+        return {k: 0 if k.split("/", 1)[1] in self.core.plugins[k.split("/", 1)[0]].gone else v for k, v in out.items()}
 
     def external(self, key, watts):
         """A value changed behind boardctl's back: the hardware is set directly, no plugin call."""
@@ -1366,6 +1377,78 @@ class FirmwareKeyTests(unittest.TestCase):
         self.assertEqual(rig.core.state["fw"], "running")
 
 
+    def test_a_trip_claims_an_unowned_full_firmware_key_and_writes_max(self):
+        rig = self.rig(manage=["fw/pwm1"], trips={"fw/temp_a": 80})
+        plug = rig.core.plugins["fw"]
+        rig.core.tick()
+        self.assertNotIn("fw/pwm1", rig.core.claims)
+        plug.sensors["temp_a"] = 85
+        rig.core.tick()
+        self.assertIn("fw/pwm1", rig.core.claims)
+        self.assertEqual(plug.hw["pwm1"], 255)
+        self.assertTrue([e for e in rig.events("write") if e.get("key") == "fw/pwm1" and e.get("source") == "safe fallback"])
+
+    def test_a_trip_that_clears_releases_an_unowned_firmware_key_on_that_tick(self):
+        rig = self.rig(manage=["fw/pwm1"], trips={"fw/temp_a": 80}, trip_clear_ticks=1)
+        plug = rig.core.plugins["fw"]
+        plug.sensors["temp_a"] = 85
+        rig.core.tick()
+        self.assertIn("fw/pwm1", rig.core.claims)
+        plug.sensors["temp_a"] = 20
+        rig.core.tick()
+        self.assertNotIn("fw/pwm1", rig.core.claims)
+        self.assertTrue([e for e in rig.events("release") if e.get("key") == "fw/pwm1"
+                         and e.get("reason") == "no target: firmware"])
+
+    def test_a_trip_that_clears_returns_a_targeted_firmware_key_to_its_target(self):
+        rig = self.rig(manage=["fw/pwm1"], trips={"fw/temp_a": 80}, trip_clear_ticks=1, targets={"fw/pwm1": 60})
+        plug = rig.core.plugins["fw"]
+        rig.core.tick()
+        plug.sensors["temp_a"] = 85
+        rig.core.tick()
+        self.assertEqual(plug.hw["pwm1"], 255)
+        plug.sensors["temp_a"] = 20
+        rig.core.tick()
+        self.assertIn("fw/pwm1", rig.core.claims)
+        self.assertEqual(plug.hw["pwm1"], 60)
+
+    def test_a_trip_never_claims_a_handback_firmware_key(self):
+        install(os.path.join(self.tmp, "plugins"), dict(FW, name="fwh", acts=[["pwm1", "rpm", 0, 255, "handback", "firmware"]]))
+        rig = self.rig(manage=["fwh/pwm1"], trips={"fwh/temp_a": 80})
+        rig.core.plugins["fwh"].sensors["temp_a"] = 85
+        rig.core.tick()
+        rig.core.tick()
+        self.assertNotIn("fwh/pwm1", rig.core.claims)
+        self.assertEqual(rig.core.plugins["fwh"].attempts.get("claim", 0), 0)
+
+    def test_a_trip_claim_that_waits_is_journaled_once_and_retried_each_tick(self):
+        rig = self.rig(manage=["fw/pwm1"], trips={"fw/temp_a": 80})
+        plug = rig.core.plugins["fw"]
+        calls = []
+
+        def claim(aid):
+            calls.append(aid)
+            raise plugin_mod.OwnerActive("held by its owner")
+        plug.claim = claim
+        plug.sensors["temp_a"] = 85
+        for _ in range(3):
+            rig.core.tick()
+        self.assertEqual(len(calls), 3)
+        self.assertNotIn("fw/pwm1", rig.core.claims)
+        self.assertEqual(len([e for e in rig.events("config") if "held by its owner" in e.get("reason", "")]), 1)
+
+    def test_get_on_a_plugin_without_fresh_read_returns_the_tick_reading_and_reads_nothing(self):
+        rig = self.rig(manage=["fw/pwm1"], targets={"fw/pwm1": 60})
+        rig.core.tick()
+        plug = rig.core.plugins["fw"]
+        plug.fresh_read = False  # an instance attribute shadows the class default
+        reads, tick_value = plug.attempts.get("read", 0), rig.core.readings.get("fw/pwm1")
+        plug.hw["pwm1"] = 33
+        got = rig.core.get("fw/pwm1")
+        self.assertEqual((got["value"], got["fresh"]), (tick_value, False))
+        self.assertEqual(plug.attempts.get("read", 0), reads)
+
+
 class VaultStatGateTests(unittest.TestCase):
     """The vault data file's stat gates the decrypt: an unchanged stat costs no signature call until vault_check_s."""
 
@@ -1430,7 +1513,15 @@ class VaultStatGateTests(unittest.TestCase):
 
 
 def drop_act(rig, key):
-    """Take a key's actuator off its fake plugin, as a card out of the chassis: the core reads the table on its next tick.
+    """Take a key's actuator off its fake plugin and report it absent, as a card out of the chassis: the core reads the
+    table and absent() on its next tick. Returns the actuator, for add_act."""
+    name, aid = key.split("/", 1)
+    rig.core.plugins[name].gone.add(aid)
+    return rig.core.plugins[name].acts.pop(aid)
+
+
+def unlist_act(rig, key):
+    """Take a key's actuator off its fake plugin without reporting it absent: the card is still there, unreadable.
     Returns the actuator, for add_act."""
     name, aid = key.split("/", 1)
     return rig.core.plugins[name].acts.pop(aid)
@@ -1438,6 +1529,7 @@ def drop_act(rig, key):
 
 def add_act(rig, key, act):
     name, aid = key.split("/", 1)
+    rig.core.plugins[name].gone.discard(aid)
     rig.core.plugins[name].acts[aid] = act
 
 
@@ -1521,6 +1613,91 @@ class AbsentBudgetKeyTests(unittest.TestCase):
         self.assertEqual(budget["reason"], "budget group not claimed yet")
         rig.core._note(f"owner {A}", "owner active for budget test")  # a budget key's own note is the reason
         self.assertEqual(rig.core.status()["budget"]["reason"], "owner active for budget test")
+
+    def test_an_unlisted_key_not_reported_absent_makes_the_group_wait_and_status_names_it(self):
+        rig = BudgetRig(self.tmp)
+        unlist_act(rig, A)
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})  # nothing is claimed while a key is unreadable
+        self.assertEqual(rig.core.status()["budget"]["reason"], f"waiting: {A} has no actuator and is not reported absent")
+        self.assertEqual(rig.watts()[A], 80)  # the card the plugin cannot read draws its hardware value, never 0 W
+        self.assertEqual(rig.violations, [])
+
+    def test_an_unlisted_key_on_a_claimed_group_holds_the_split_and_raises_nothing(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        self.assertEqual(set(rig.core.claims), set(MANAGE))
+        split = dict(rig.core.split)
+        unlist_act(rig, A)
+        rig.core.tick()
+        rig.core.tick()
+        self.assertEqual(rig.core.split, split)
+        self.assertEqual(rig.core.status()["budget"]["reason"], f"waiting: {A} has no actuator and is not reported absent")
+        self.assertEqual(rig.watts()[A], 80)
+        self.assertEqual(rig.violations, [])
+
+    def test_an_absent_probe_that_raises_reports_nothing_absent_and_journals_once(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        rig.core.plugins["nvml-gpu"].absent_fault = True
+        unlist_act(rig, A)
+        rig.core.tick()
+        rig.core.tick()
+        self.assertEqual(rig.core._absent(), set())
+        self.assertEqual(len(rig.notes("absent() failed")), 1)
+        self.assertEqual(rig.core.status()["budget"]["reason"], f"waiting: {A} has no actuator and is not reported absent")
+        self.assertEqual(rig.watts()[A], 80)
+
+    def test_a_frozen_key_that_goes_absent_unfreezes_the_guard_and_the_present_keys_are_claimed_again(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        rig.core._frozen.add(B)
+        drop_act(rig, B)
+        rig.core.tick()
+        self.assertEqual(rig.core._frozen, set())
+        self.assertNotEqual(rig.core.status()["budget"]["state"], "frozen")
+        self.assertEqual(set(rig.core.claims), {A, P1, P2})
+        self.assertEqual(rig.violations, [])
+
+    def test_a_held_key_that_goes_absent_drops_its_hold_and_the_guard_is_not_stuck(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        rig.core._held[B] = ("test", "release held: test")
+        drop_act(rig, B)
+        rig.core.tick()
+        self.assertEqual(rig.core._held, {})
+        self.assertNotEqual(rig.core.status()["budget"]["state"], "release held")
+        self.assertEqual(set(rig.core.claims), {A, P1, P2})
+
+    def test_both_cpu_keys_going_absent_hands_the_claimed_card_keys_back(self):
+        rig = BudgetRig(self.tmp)
+        rig.core.tick()
+        drop_act(rig, P1)
+        drop_act(rig, P2)
+        rig.core.tick()
+        self.assertEqual(rig.core.claims, {})
+        self.assertEqual(rig.core.plugins["nvml-gpu"].owned, set())
+
+    def test_a_held_group_counts_an_absent_card_as_zero_watts_when_it_lowers(self):
+        rig = BudgetRig(self.tmp, cpu=dict(CPU_SPEC, hw={"pl1_w": 80, "pl2_w": 110}), b=70, a=70, budget_w=180)
+        drop_act(rig, A)
+        rig.core.tick()  # B, PL1 and PL2 claimed; the absent card is not read at all
+        rig.core._held[B] = ("test", "release held: test")
+        rig.external(B, 100)  # B reads 100 W: 100 + 0 + 110 breaks 180 W, so PL2 is lowered
+        rig.core._lower_held()
+        self.assertLess(rig.watts()[P2], 110)  # the absent card counts 0 W in the sum that decides the lowering
+        self.assertEqual(rig.violations, [])
+
+    def test_a_release_judges_an_absent_card_as_zero_watts(self):
+        nvml = dict(NVML_SPEC, hw={"blackwell_power_limit_w": 70, "ada_power_limit_w": 80})  # Blackwell's prior fits the budget
+        rig = BudgetRig(self.tmp, nvml=nvml, cpu=dict(CPU_SPEC, hw={"pl1_w": 80, "pl2_w": 110}), b=70, a=70, budget_w=180)
+        drop_act(rig, A)
+        rig.core.tick()
+        rig.external(P2, 91)  # PL2 reads 91 W; its release returns it to the prior 110 W
+        rig.core._since_read = {}  # as at a tick's start: the write of 110 W is judged by the reading, not kept by the view
+        rig.core._release(P2, "test")
+        self.assertNotIn(P2, rig.core.claims)  # 70 + 0 + 110 fits 180 W: PL2's release completes
+        self.assertEqual(rig.violations, [])
 
 
 class BudgetFindingTests(unittest.TestCase):
@@ -4254,13 +4431,6 @@ EXTRA_KEY = "extra-fan/pwm"  # a managed non-budget actuator: its set and clear 
 EXTRA_SPEC = {"name": "extra-fan", "acts": [["pwm", "pwm", 0, 255, "handback", "hold"]], "hw": {"pwm": 100}}
 
 
-def _fit_drops(path):
-    """How many journal rows say the budget dropped an override it no longer fits."""
-    if not os.path.exists(path):
-        return 0
-    with open(path) as handle:
-        return sum("no longer fits" in line for line in handle)
-
 
 def _entry_fuzz_one(tmp, rng, steps):
     """One seed of fuzz_entry: edits to good, check-fail and back-to-loaded texts, deletes, one-shot read faults, signature
@@ -4288,11 +4458,9 @@ def _entry_fuzz_one(tmp, rng, steps):
                             "not_saved_extra": 0}
     keys = list(core_mod.GROUP) + [EXTRA_KEY]
     checked_version = store.version  # the store text the last check read (I1 judges writes over texts a check has read)
-    fit_dropped = set()  # budget overrides the tick dropped in memory because they no longer fit: the entry still holds them
     for step in range(steps):
         state, err = core._failure, core.config_error
         writes, rows = len(store.writes), kept_rows(ctx.journal)
-        drops, ov_before = _fit_drops(ctx.journal), set(core.overrides)
         text_bad, text_read = False, checked_version == store.version  # I1 keyed on the text in the store before the op: a set
         # or clear never writes over a bad text a check has read (read before the op: a write moves the fake's version)
         if store.doc is not None:
@@ -4348,10 +4516,6 @@ def _entry_fuzz_one(tmp, rng, steps):
                 checked_version = store.version
             store.read_faults = store.sig_faults = 0
         state_after, err_after = core._failure, core.config_error
-        if _fit_drops(ctx.journal) > drops:
-            fit_dropped |= {k for k in ov_before - set(core.overrides) if k in core_mod.GROUP}
-        if op in ("set", "clear") and ok:
-            fit_dropped.discard(key)
         if len(store.writes) - writes > 1 or (len(store.writes) > writes and op not in ("set", "clear", "put")):
             problems.append(f"step {step} I1 a write by {op}")
         if len(store.writes) > writes and op in ("set", "clear") and state in ("check", "read"):
@@ -4360,13 +4524,13 @@ def _entry_fuzz_one(tmp, rng, steps):
             problems.append(f"step {step} I1 {op} wrote over a bad text a check had read (state {state})")
         # a set or clear reads the entry before it stages (_take_changed_entry), so it is a check even when it writes nothing
         checked = op in ("tick", "read fail", "sig fail") or (op in ("set", "clear", "put") and len(store.writes) > writes) \
-            or (op in ("set", "clear") and state_after is None and not text_bad and ok)
+            or (op in ("set", "clear") and state_after is None and not text_bad)  # a refused set still loads a changed entry first
         # a load: a check that reached Good from a failure, or from a text other than the loaded one (I2 judges loads only)
         load = op in ("tick", "read fail", "sig fail") and state_after is None and (state is not None or store.version != loaded_version)
         if state_after is None and store.doc is not None and checked:  # the store text is a loaded one only after a check or write
             if not core.unsaved and {k: v[0] for k, v in core.overrides.items() if k in core_mod.GROUP} != \
                     {k: v for k, v in dict(store.doc.get("overrides", {})).items()
-                     if k in core_mod.GROUP and k not in fit_dropped}:
+                     if k in core_mod.GROUP}:
                 problems.append(f"step {step} I2 overrides are not the entry's after a good load")
             if core.unsaved:
                 problems.append(f"step {step} I2 unsaved {sorted(core.unsaved)} after a good load")
@@ -4377,8 +4541,6 @@ def _entry_fuzz_one(tmp, rng, steps):
             expected = copy.deepcopy(store.doc)
             loaded = copy.deepcopy(store.doc)
             loaded_version = store.version
-            if load:
-                fit_dropped.clear()  # a good load takes the entry's overrides back; a check that loads nothing does not
         elif state_after in ("check", "read") and op in ("set", "clear") and state in ("check", "read") and ok:
             expected = _staged(expected, key, value)
             counts["not_saved"] += 1
@@ -4430,3 +4592,63 @@ class EntryFuzzTests(unittest.TestCase):
               f"{totals['config_puts']} config_puts, {totals['not_saved_extra']} not-saved on the non-budget key, "
               f"{len(failing)} failing seeds")
         self.assertEqual(failing, [], f"first failure: {failing[:1]}")
+
+
+class ReworkRound3bTests(unittest.TestCase):
+    """Set checks the entry in force, and a card's re-read bounds reach the split on the next tick."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="r3b")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_set_is_checked_against_the_entry_in_force_not_the_one_last_read(self):
+        store = FakeStore()
+        rig = BudgetRig(self.tmp, store=store)
+        rig.core.tick()
+        budget = rig.core.cfg["budget_w"]
+        p2 = rig.core.split[P2]
+        store.edit(dict(store.doc, overrides={A: 100}))  # an edit the core has not read yet
+        value = budget - 100 - p2 + 1  # fits the split the core last read for A, not the entry in force
+        writes = len(store.writes)
+        with self.assertRaisesRegex(Refused, "packet power budget"):
+            rig.core.set(B, value, "test")
+        self.assertEqual(store.doc["overrides"], {A: 100})
+        self.assertEqual(len(store.writes), writes)
+        self.assertNotIn(B, rig.core.overrides)
+
+    def test_a_card_bounds_change_reaches_the_next_split(self):
+        rig = BudgetRig(self.tmp, b=70, a=70, refresh_s=0.0)
+        rig.core.tick()
+        self.assertEqual(rig.core.split[B], 70)
+        set_card_min(rig, B, 90)  # the card's own minimum moves up between ticks
+        rig.core.tick()
+        self.assertEqual(rig.core.acts["nvml-gpu"]["blackwell_power_limit_w"].min, 90)
+        self.assertEqual(rig.core.split[B], 90)
+        self.assertEqual(len([e for e in rig.events("plugin") if "actuator table changed" in e.get("reason", "")]), 0)
+
+    def test_a_budget_raise_waits_while_the_split_in_force_is_stale(self):
+        rig = BudgetRig(self.tmp, b=70, a=70, refresh_s=0.0)
+        rig.core.tick()
+        plug = rig.core.plugins["cpu-power"]
+        before = plug.hw["pl2_w"]
+        unlist_act(rig, B)  # the card's actuator is gone but not reported absent: the group waits on the split it has
+        set_card_min(rig, P1, 95)  # a card minimum that moved: PL1 and PL2 would rise past the split
+        rig.core.tick()
+        self.assertTrue(rig.core._split_waiting)
+        self.assertEqual(plug.hw["pl2_w"], before)
+        self.assertEqual(rig.violations, [])
+
+    def test_a_set_after_the_entry_vanished_under_a_moved_signature_writes_the_change(self):
+        class Vanished(FakeStore):
+            gone = False
+
+            def read(self):
+                return None if self.gone else copy.deepcopy(self.doc)  # gone: read finds no entry, its signature still moved
+        store = Vanished()
+        rig = Rig(self.tmp, store=store, manage=["fan/pwm2"])
+        rig.core.tick()
+        store.gone, store.version = True, store.version + 1  # the entry vanishes after its signature moved
+        rig.core.set("fan/pwm2", 60, "test")
+        self.assertEqual(store.doc["targets"], {"fan/pwm2": 60})  # the config in force plus the change is written
+        self.assertEqual(len(store.writes), 1)
+

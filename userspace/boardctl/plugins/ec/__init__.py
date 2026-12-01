@@ -64,6 +64,7 @@ def _to_hw(ec):
 class EcPlugin(Plugin):
     name = "ec"
     default_enabled = True
+    fresh_read = True  # read() takes the hwmon files and XRAM now; its only kept state is the PCIE table cache, which a get may refresh early
 
     def __init__(self, root="/", clock=time.monotonic):
         self.root = root

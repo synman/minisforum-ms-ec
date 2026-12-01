@@ -81,6 +81,19 @@ class _CtypesNvml:
         self._call(fn, self._handle(uuid), ctypes.byref(lo), ctypes.byref(hi))
         return lo.value, hi.value
 
+    def device_uuids(self):
+        """The UUIDs of every device NVML enumerates. An NVML error raises."""
+        count = ctypes.c_uint()
+        self._call("nvmlDeviceGetCount_v2", ctypes.byref(count))
+        out = []
+        for index in range(count.value):
+            handle = ctypes.c_void_p()
+            self._call("nvmlDeviceGetHandleByIndex_v2", ctypes.c_uint(index), ctypes.byref(handle))
+            buf = ctypes.create_string_buffer(96)
+            self._call("nvmlDeviceGetUUID", handle, buf, ctypes.c_uint(96))
+            out.append(buf.value.decode())
+        return out
+
     def power_limit_bounds_w(self, uuid):
         lo, hi = self._pair("nvmlDeviceGetPowerManagementLimitConstraints", uuid, ctypes.c_uint)
         return lo // 1000, hi // 1000
@@ -168,6 +181,15 @@ class NvmlGpuPlugin(Plugin):
                 if bounds is not None:
                     out.append(Actuator(aid, unit, bounds[0], bounds[1], "handback", untargeted="hold"))
         return out
+
+    def absent(self):
+        """The actuators of each card that NVML enumerates without it: positive proof only. Any NVML failure means none is
+        absent, so an unreadable card keeps its key present and the budget group waits."""
+        try:
+            present = set(self._api().device_uuids())
+        except Exception:
+            return []
+        return [prefix + kind for prefix, uuid in CARDS.items() if uuid not in present for kind in KINDS]
 
     def read(self):
         out = {}

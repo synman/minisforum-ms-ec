@@ -110,6 +110,11 @@ class Plugin:
         """The prior a release restores when the plugin keeps one across restarts; None when it keeps none."""
         return None
 
+    def absent(self):
+        """The actuator ids whose device is positively not present now. Only a positive proof of removal counts: a read
+        that fails is not absent. The base plugin reports none."""
+        return []
+
     def enabled(self, config):
         entry = config.get("plugins", {}).get(self.name)
         if not isinstance(entry, dict) or "enabled" not in entry:

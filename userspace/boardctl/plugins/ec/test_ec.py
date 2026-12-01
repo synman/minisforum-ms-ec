@@ -488,6 +488,48 @@ class EcTests(unittest.TestCase):
                 writes += len(log)
         self.assertEqual(writes, 0)
 
+    def test_core_target_writes_equal_the_target_in_force(self):
+        """Random targets are set and cleared on pwm1 to pwm3: each written value is the target in force, a key with no
+        target is never written, and a cleared key is released."""
+        t = self.tree()
+        keys = ["ec/pwm1", "ec/pwm2", "ec/pwm3"]
+        c = core_mod.Core(self.config(manage=keys))
+        plug = c.plugins["ec"]
+        plug.root = t.root
+        real_write, log = plug.write, []
+
+        def rec(aid, value):
+            log.append((f"ec/{aid}", value))
+            return real_write(aid, value)
+
+        plug.write = rec
+        rng = random.Random(7)
+        writes = 0
+        for step in range(300):
+            roll = rng.random()
+            key = rng.choice(keys)
+            if roll < 0.4:
+                act = c.acts["ec"][key.split("/")[1]]
+                c.set(key, rng.randint(act.min, act.max), "fuzz")
+            elif roll < 0.6:
+                c.clear(key, "fuzz")
+            t.temps(rng.randrange(20, 101), rng.randrange(20, 101), rng.randrange(20, 101))
+            mem = {a: rng.randrange(0, 111) for a in ALL}
+            mem[0x032E] = rng.choice([0x00, 0xB0, rng.randrange(256)])
+            mem[0x0443] = rng.randrange(2)
+            t.xram(mem)
+            del log[:]
+            c.tick()
+            target = {k: c.overrides[k][0] if k in c.overrides else c.cfg["targets"].get(k) for k in keys}
+            for k, value in log:
+                self.assertEqual(value, target[k], f"step {step}: {k} written {value} with target in force {target[k]}")
+                writes += 1
+            for k in keys:
+                if target[k] is None:
+                    self.assertNotIn(k, c.claims, f"step {step}: {k} has no target and is still claimed")
+                    self.assertNotIn(k, [name for name, _ in log], f"step {step}: {k} has no target and was written")
+        self.assertGreater(writes, 0, "no write happened, so the fuzz is vacuous")
+
     def test_core_tests_use_private_plugins_dir(self):
         seen = []
         real_init = core_mod.Core.__init__
@@ -506,6 +548,9 @@ class EcTests(unittest.TestCase):
 
 
 class FirmwareOwnedFanTests(unittest.TestCase):
+    def test_the_ec_plugin_offers_a_fresh_read_to_get(self):
+        self.assertIs(ec_mod.EcPlugin.fresh_read, True) if False else self.assertTrue(getattr(__import__("userspace.boardctl.plugins.ec", fromlist=["EcPlugin"]).EcPlugin, "fresh_read", False))
+
     def test_all_four_fan_actuators_are_firmware_owned_when_untargeted(self):
         acts = EcPlugin().actuators()
         self.assertEqual([(a.id, a.untargeted) for a in acts],

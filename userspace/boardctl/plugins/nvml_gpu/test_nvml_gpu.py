@@ -58,6 +58,9 @@ class FakeNvml:
     def power_draw_w(self, uuid):
         return self.cards[uuid]["draw"] / 1000
 
+    def device_uuids(self):
+        return list(self.cards)  # NVML's enumeration: a card removed from the chassis is no longer listed
+
     def clock_mhz(self, uuid, kind):
         return self.cards[uuid]["gfx" if kind == 0 else "mem"]
 
@@ -245,6 +248,20 @@ class NvmlGpuTests(unittest.TestCase):
             acts = plugin.actuators()
         self.assertTrue(values and all(v is None for v in values.values()))
         self.assertEqual(acts, [])
+
+    def test_nvml_error_on_enumeration_means_no_card_is_absent(self):
+        class Broken(FakeNvml):
+            def device_uuids(self):
+                raise RuntimeError("nvmlDeviceGetCount_v2 rc=999")
+        self.assertEqual(self.plugin(Broken(fake_cards())).absent(), [])
+
+    def test_nvml_enumerating_without_a_card_names_its_keys_absent(self):
+        cards = fake_cards()
+        del cards[ADA]
+        self.assertEqual(sorted(self.plugin(FakeNvml(cards)).absent()), sorted("ada_" + k for k in KEYS))
+
+    def test_nvml_enumerating_every_card_names_none_absent(self):
+        self.assertEqual(self.plugin(FakeNvml(fake_cards())).absent(), [])
 
     def test_core_run_lists_floors_and_claims_nothing(self):
         fake = FakeNvml(fake_cards())

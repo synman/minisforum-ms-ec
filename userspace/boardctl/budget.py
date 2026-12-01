@@ -95,12 +95,12 @@ def _lower(held, bounds, limits):
 
 def _floor(held, bounds, limits, readings):
     """Rule 2 of the fallback: when no split fits, B and A at their card minimums (held is already clamped to the bounds,
-    so a held key is never below its minimum) and PL2 at the budget's room under them, but never below the same PL2 floor
-    as _lower: max(pl2_min_w, PL2 card minimum, PL1 card minimum). By the operator's ruling the 90 W floor (pl2_min_w)
-    holds when nothing fits; the overrun is reported by the caller, not absorbed by PL2. The floor is a lower bound for
-    lowering, never a reason to raise: each key is capped at its reading when one exists (and held at its card minimum,
-    which the card forces anyway), so a PL2 the hardware holds under the floor is not asked up to it. PL1 follows, never
-    above PL2."""
+    so a held key is never below its minimum) and PL2 at the budget's room under them, aimed at the PL2 floor of _lower,
+    max(pl2_min_w, PL2 card minimum, PL1 card minimum). By the operator's ruling the 90 W floor (pl2_min_w) holds when
+    nothing fits; the overrun is reported by the caller, not absorbed by PL2. Each key is capped at its reading when one
+    exists and held at its card minimum (which the card forces anyway), so a key whose reading is under the floor is not
+    raised to it. The one raise past a reading is PL2 up to PL1's card minimum, since PL2 never sits under PL1. PL1
+    follows, never above PL2."""
     def capped(key, watts):
         reading = readings.get(key)
         return watts if reading is None else max(bounds.get(key, (0,))[0], min(watts, reading))
