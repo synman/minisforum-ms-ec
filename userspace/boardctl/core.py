@@ -72,6 +72,7 @@ class Core:
         self._discovered = None
         self.state, self.errors = {}, {}
         self.claims, self.written, self.floors, self.overrides = {}, {}, {}, {}
+        self.transient = set()  # keys whose override is in memory only (T1), never in the entry; a new Core has none (T7)
         self.holds = {}  # hold-mode actuators: the reading taken at claim time, the request until a target or override
         self.readings = {}
         self._since_read = {}    # budget key -> the value it was written or restored to since this tick's read
@@ -475,12 +476,39 @@ class Core:
             return
         self._good(sig, new, doc)
 
+    def _client(self, reason):
+        """The journal field for a client's reason (T8): none when there is no reason, so the entry stays byte-equal to today's."""
+        return {} if reason is None else {"client_reason": reason}
+
+    def _drop_transient(self, key, reason, source, **extra):
+        """Drop a transient override and its mark, journaled as a clear (T4, T5, T6). A key that is not transient is left alone."""
+        if key not in self.transient:
+            return
+        self.transient.discard(key)
+        self.overrides.pop(key, None)
+        self._journal("clear", key=key, reason=reason, source=source, **extra)
+        self._release_unasked(key)
+
+    def _release_unasked(self, key):
+        """A claimed key left with no request by a clear is released now, by the rule tick() applies: a firmware key goes back
+        to the firmware, any other key with no floor to fall back to is released. Without this the claim stood with nothing
+        to write until the next tick (fuzz invariant I7, seen at 80a26d6 seed 655)."""
+        if key not in self.claims or key in GROUP or key in self.overrides or key in self.cfg["targets"] or key in self.holds:
+            return
+        act = self._act(key)
+        if act is not None and act.untargeted == "firmware":
+            self._release(key, "no target: firmware", force=True)
+        elif self.floors.get(key) is None:
+            self._release(key, "no target and no floor")
+
     def _adopt_overrides(self, cfg):
         """In store mode a good load makes the in-memory overrides exactly what the entry holds, for every key: a budget
         key's override is the entry's overrides map, and any other key has no override, so _request takes its value from
-        the entry's targets. An in-memory set of a non-budget key made while the entry was bad is dropped here."""
+        the entry's targets. An in-memory set of a non-budget key made while the entry was bad is dropped here. A transient
+        override (T5) is not the entry's and is kept: _apply drops it when its key leaves manage."""
         for key in list(self.overrides):
-            del self.overrides[key]
+            if key not in self.transient:
+                del self.overrides[key]
         for key in GROUP:
             if key in cfg["overrides"]:
                 self.overrides[key] = (cfg["overrides"][key], "vault")
@@ -711,6 +739,9 @@ class Core:
         for name in self.plugins:
             if self.state.get(name) == "off":
                 self._clear_waits(name=name)  # a plugin that is off holds no wait
+        for key in sorted(self.transient):  # T5: a transient override ends when its key leaves manage; T6 ends it at the key's release
+            if key not in self._managed():
+                self._drop_transient(key, "key left manage", "reload")
         if self._group_on() and set(GROUP) & set(new["targets"]):
             self._journal("config", reason="budget targets ignored: the budget split is the request", source="reload")
         if changed:
@@ -1354,6 +1385,7 @@ class Core:
                               source="core")
             self.claims.pop(key, None)
             self.holds.pop(key, None)
+            self._drop_transient(key, "released", "core")
             self.written.pop(key, None)
             if key in GROUP:
                 self._since_read[key] = self.group_prior[key]  # the plugin restored the prior: the hardware holds it now
@@ -1369,6 +1401,7 @@ class Core:
             return False
         self.claims.pop(key, None)
         self.holds.pop(key, None)
+        self._drop_transient(key, "released", "core")
         act = self._act(key)
         if act is not None and act.safe == "full":  # full speed is safe only for a key whose max is safe; a handback key writes nothing
             self._write(key, act.max, "release failed")  # a failed release falls back at once: never waits
@@ -1392,8 +1425,12 @@ class Core:
             raise self._refuse(f"{value} W for {key} would break the {budget_w} W packet power budget "
                                "(B + A + PL2 <= budget_w, PL1 <= PL2) against the other keys' requests", source, key=key)
 
-    def set(self, key, value, source):
+    def set(self, key, value, source, persist=True, client_reason=None):
+        """persist false (T1): every check a set runs still runs, and the value is in memory only, marked transient: _persist
+        is not called, so the entry is never written. A budget key is refused (T2)."""
         with self.lock:
+            if not persist and key in GROUP:
+                raise self._refuse(f"{key} is a budget key: a transient set is refused, the split stays in the vault", source, key=key)
             unconfirmed = self._entry_in_force(key, source)  # first: the checks below see the entry in force, not the one last read
             name, aid = _split(key)
             act = self.acts.get(name, {}).get(aid)
@@ -1410,22 +1447,34 @@ class Core:
                     raise self._refuse("the packet power budget is not in force: the config does not manage all four keys",
                                        source, key=key)
                 self._budget_check(key, value, source)
-            reason = self._persist(key, value, source, unconfirmed)
+            reason = self._persist(key, value, source, unconfirmed) if persist else None
             self._clear_waits(key=key)  # an operator command acts now
             self.overrides[key] = (value, source)
-            self._journal("set", key=key, new=value, reason=reason or "accepted", source=source)
+            if persist:
+                self.transient.discard(key)  # T3: a stored set is the operator's word and wins over a transient one
+            else:
+                self.transient.add(key)
+            self._journal("set", key=key, new=value, source=source, **self._client(client_reason),
+                          reason=reason or ("accepted" if persist else "transient: in memory only"))
             return reason  # None when stored (or no store), else why it was kept in memory only
 
-    def clear(self, key, source):
+    def clear(self, key, source, persist=True, client_reason=None):
         with self.lock:
+            if not persist:  # T2, T4: a transient clear drops only a transient set and never touches the entry
+                if key in GROUP:
+                    raise self._refuse(f"{key} is a budget key: a transient clear is refused, the split stays in the vault", source, key=key)
+                self._drop_transient(key, "transient override dropped", source, **self._client(client_reason))
+                return None
             unconfirmed = self._entry_in_force(key, source)
             reason = self._persist(key, None, source, unconfirmed)
             self._clear_waits(key=key)
+            self.transient.discard(key)  # T4: a persisted clear drops a transient set too
             if self.overrides.pop(key, None) is not None or reason is not None:
-                self._journal("clear", key=key, reason=reason or "override dropped", source=source)
+                self._journal("clear", key=key, reason=reason or "override dropped", source=source, **self._client(client_reason))
+            self._release_unasked(key)
             return reason
 
-    def plugin_enable(self, name, on, source):
+    def plugin_enable(self, name, on, source, client_reason=None):
         with self.lock:
             if not isinstance(on, bool):
                 raise self._refuse("enabled must be true or false", source, name=name)
@@ -1434,7 +1483,7 @@ class Core:
             self.state[name] = "off"
             self.errors.pop(name, None)
             self._clear_waits(name=name)
-            self._journal("plugin", name=name, new=on, reason="runtime switch", source=source)
+            self._journal("plugin", name=name, new=on, reason="runtime switch", source=source, **self._client(client_reason))
             if on and self._load_acts(name):  # turning on re-reads the table; failure leaves it faulted
                 self.state[name] = "running"
             if self.state[name] != "running":  # off or faulted: give the keys back now, not next tick
@@ -1450,6 +1499,9 @@ class Core:
             out = {"plugins": plugins, "tripped": self.tripped, "claims": dict(self.claims),
                    "config_error": self.config_error, "journal_error": self.journal_error,
                    "budget": self._budget_status(), "untaken": dict(self._untaken), "waits": self._waits()}
+            if self.transient:  # T9: a client's in-memory value, told apart from a stored one
+                out["transient"] = {k: {"value": self.overrides[k][0], "source": self.overrides[k][1]}
+                                    for k in sorted(self.transient)}
             if self.unsaved:  # rule 5: the keys in memory only while the entry is bad
                 out["unsaved"] = sorted(self.unsaved)
             return out

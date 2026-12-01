@@ -85,15 +85,20 @@ class Api:
         if not self.allowed(uid, gid):
             raise Refused("refused: this peer may not write (not uid 0 or in the write group)")
         source = f"uid {uid}"
+        persist, note = req.get("persist", True), req.get("reason")  # malformed options are refused before anything changes
+        if not isinstance(persist, bool):
+            raise Refused("refused: persist must be true or false")
+        if note is not None and (not isinstance(note, str) or len(note) > 200):
+            raise Refused("refused: reason must be a string of at most 200 characters")
         reason = None  # set and clear return why the change was kept in memory only, None when it was saved
         if op == "set":
-            reason = core.set(req["key"], req["value"], source)
+            reason = core.set(req["key"], req["value"], source, persist=persist, client_reason=note)
         elif op == "clear":
-            reason = core.clear(req["key"], source)
+            reason = core.clear(req["key"], source, persist=persist, client_reason=note)
         elif op == "config_put":
             core.config_put(req["doc"], req["expect"], source)
         else:
-            core.plugin_enable(req["name"], req["enabled"], source)
+            core.plugin_enable(req["name"], req["enabled"], source, client_reason=note)
         return {} if reason is None else {"saved": False, "reason": reason}
 
 

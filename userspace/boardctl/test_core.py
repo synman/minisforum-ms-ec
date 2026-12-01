@@ -989,12 +989,30 @@ class BoardctlTests(unittest.TestCase):
             if ticked:
                 core.tick()
             elif roll < 0.45:
+                key, persist = rng.choice(fuzz_keys), rng.random() < 0.5
+                before = open(rig.path).read()
                 try:
-                    core.set(rng.choice(fuzz_keys), rng.randint(-5, 300), "fuzz")
+                    core.set(key, rng.randint(-5, 300), "fuzz", persist=persist)
                 except Refused:
                     pass
+                else:
+                    if not persist and key in core_mod.GROUP:
+                        problems.append(f"step {step} T2 budget key {key} took a transient set")
+                if not persist and open(rig.path).read() != before:
+                    problems.append(f"step {step} T1 transient set changed the entry")
             elif roll < 0.5:
-                core.clear(rng.choice(fuzz_keys), "fuzz")
+                key, persist = rng.choice(fuzz_keys), rng.random() < 0.5
+                before = open(rig.path).read()
+                try:
+                    core.clear(key, "fuzz", persist=persist)
+                except Refused:
+                    if persist or key not in core_mod.GROUP:
+                        problems.append(f"step {step} clear of {key} refused with persist={persist}")
+                else:
+                    if not persist and key in core_mod.GROUP:
+                        problems.append(f"step {step} T2 budget key {key} took a transient clear")
+                if not persist and open(rig.path).read() != before:
+                    problems.append(f"step {step} T1 transient clear changed the entry")
             elif roll < 0.56:
                 try:
                     core.plugin_enable(rng.choice(["fan", "gpu", "ghost"]), rng.random() < 0.5, "fuzz")
@@ -3746,6 +3764,169 @@ class StoreOverrideTests(unittest.TestCase):
         self.settle()
         self.assertNotIn("hold/hld", self.core.overrides)
         self.assertEqual(self.hw(), 40)
+
+
+class TransientTests(unittest.TestCase):
+    """Rules T1 to T9: a set or clear with persist false is in memory only. Store mode, on the hold actuator hold/hld."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-transient-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.pdir = os.path.join(self.tmp, "plugins")
+        install(self.pdir, HOLD)
+        self.journal = os.path.join(self.tmp, "journal.jsonl")
+        self.store = FakeStore()
+        self.store.edit(self.entry(30))
+        self.core = Core(os.path.join(self.tmp, "config.json"), root=self.tmp, store=self.store)
+        self.settle()
+
+    def entry(self, target, manage=("hold/hld",)):
+        return {"plugins_dir": self.pdir, "journal": self.journal, "socket": os.path.join(self.tmp, "b.sock"),
+                "tick_s": 0.05, "manage": list(manage), "targets": {"hold/hld": target},
+                "plugins": {"hold": {"enabled": True}}}
+
+    def tick(self):
+        advance_vault_check(self.core)  # past vault_check_s: the entry is read in full on this tick
+        self.core.tick()
+
+    def settle(self, ticks=5):
+        for _ in range(ticks):
+            self.tick()
+
+    def hw(self):
+        return self.core.plugins["hold"].hw["hld"]
+
+    def test_t1_transient_set_leaves_the_vault_entry_byte_equal_and_the_actuator_takes_it(self):
+        self.assertEqual(self.hw(), 30)
+        before, writes = copy.deepcopy(self.store.doc), len(self.store.writes)
+        self.assertIsNone(self.core.set("hold/hld", 60, "test", persist=False))
+        self.assertEqual(self.store.doc, before)
+        self.assertEqual(len(self.store.writes), writes)
+        self.assertIn("hold/hld", self.core.transient)
+        self.settle()
+        self.assertEqual(self.hw(), 60)
+        self.assertEqual(self.store.doc, before)
+        self.assertEqual(len(self.store.writes), writes)
+
+    def test_t2_a_budget_key_is_refused_for_a_transient_set_and_a_transient_clear(self):
+        key = core_mod.GROUP[0]
+        with self.assertRaisesRegex(Refused, "budget key"):
+            self.core.set(key, 50, "test", persist=False)
+        with self.assertRaisesRegex(Refused, "budget key"):
+            self.core.clear(key, "test", persist=False)
+        self.assertEqual(self.core.transient, set())
+
+    def test_t3_a_later_persisted_set_replaces_a_transient_set(self):
+        self.core.set("hold/hld", 60, "test", persist=False)
+        self.assertIsNone(self.core.set("hold/hld", 50, "test"))
+        self.assertNotIn("hold/hld", self.core.transient)
+        self.settle()
+        self.assertEqual(self.hw(), 50)
+        self.assertEqual(self.store.doc["targets"]["hold/hld"], 50)
+
+    def test_t3_a_later_transient_set_rides_over_a_stored_target(self):
+        self.assertIsNone(self.core.set("hold/hld", 50, "test"))
+        self.settle()
+        stored = copy.deepcopy(self.store.doc)
+        self.core.set("hold/hld", 60, "test", persist=False)
+        self.settle()
+        self.assertEqual(self.hw(), 60)
+        self.assertEqual(self.store.doc, stored)
+
+    def test_t4_a_transient_clear_drops_a_transient_set_and_leaves_the_entry(self):
+        self.core.set("hold/hld", 60, "test", persist=False)
+        before = copy.deepcopy(self.store.doc)
+        self.assertIsNone(self.core.clear("hold/hld", "test", persist=False))
+        self.assertNotIn("hold/hld", self.core.overrides)
+        self.assertNotIn("hold/hld", self.core.transient)
+        self.settle()
+        self.assertEqual(self.hw(), 30)
+        self.assertEqual(self.store.doc, before)
+
+    def test_t4_a_transient_clear_on_a_key_with_no_transient_set_changes_nothing(self):
+        self.assertIsNone(self.core.set("hold/hld", 50, "test"))
+        before = copy.deepcopy(self.store.doc)
+        self.assertIsNone(self.core.clear("hold/hld", "test", persist=False))
+        self.assertEqual(self.core.overrides["hold/hld"], (50, "test"))
+        self.assertEqual(self.store.doc, before)
+
+    def test_t4_a_persisted_clear_also_drops_a_transient_set(self):
+        self.core.set("hold/hld", 60, "test", persist=False)
+        self.assertIsNone(self.core.clear("hold/hld", "test"))
+        self.assertNotIn("hold/hld", self.core.overrides)
+        self.assertNotIn("hold/hld", self.core.transient)
+
+    def test_t5_a_good_load_keeps_a_transient_set_while_its_key_is_managed(self):
+        self.core.set("hold/hld", 60, "test", persist=False)
+        self.store.edit(self.entry(40))
+        self.settle()
+        self.assertIn("hold/hld", self.core.transient)
+        self.assertEqual(self.hw(), 60)
+
+    def test_t5_a_load_that_drops_the_key_from_manage_drops_the_transient_set_once(self):
+        self.core.set("hold/hld", 60, "test", persist=False)
+        self.store.edit(self.entry(40, manage=()))
+        self.settle()
+        self.assertNotIn("hold/hld", self.core.transient)
+        self.assertNotIn("hold/hld", self.core.overrides)
+        drops = [r for r in journal_rows(self.journal, "clear") if r["key"] == "hold/hld"]
+        self.assertEqual([(r["source"], r["reason"]) for r in drops], [("reload", "key left manage")])
+
+    def test_t6_a_release_drops_the_transient_set_with_its_key(self):
+        self.core.set("hold/hld", 60, "test", persist=False)
+        self.assertIn("hold/hld", self.core.claims)
+        self.core._release("hold/hld", "test", force=True)
+        self.assertNotIn("hold/hld", self.core.claims)
+        self.assertNotIn("hold/hld", self.core.overrides)
+        self.assertNotIn("hold/hld", self.core.transient)
+
+    def test_t6_a_plugin_switched_off_drops_its_transient_set(self):
+        self.core.set("hold/hld", 60, "test", persist=False)
+        self.core.plugin_enable("hold", False, "test")
+        self.assertNotIn("hold/hld", self.core.overrides)
+        self.assertNotIn("hold/hld", self.core.transient)
+
+    def test_t7_a_fresh_core_on_the_same_store_starts_with_no_transient_set(self):
+        self.core.set("hold/hld", 60, "test", persist=False)
+        fresh = Core(os.path.join(self.tmp, "config.json"), root=self.tmp, store=self.store)
+        self.assertEqual(fresh.transient, set())
+        self.assertNotIn("hold/hld", fresh.overrides)
+
+    def test_t8_a_reason_reaches_the_journal_and_no_reason_leaves_the_entry_unchanged(self):
+        self.core.set("hold/hld", 60, "test", persist=False)
+        self.core.set("hold/hld", 55, "test", persist=False, client_reason="curve step")
+        sets = [r for r in journal_rows(self.journal, "set") if r["key"] == "hold/hld"]
+        self.assertNotIn("client_reason", sets[0])
+        self.assertEqual(sets[1]["client_reason"], "curve step")
+        self.core.plugin_enable("hold", False, "test", client_reason="policy off")
+        self.assertEqual(journal_rows(self.journal, "plugin")[-1]["client_reason"], "policy off")
+
+    def test_t9_status_lists_transient_keys_with_value_and_source(self):
+        self.assertNotIn("transient", self.core.status())
+        self.core.set("hold/hld", 60, "uid 7", persist=False)
+        self.assertEqual(self.core.status()["transient"], {"hold/hld": {"value": 60, "source": "uid 7"}})
+
+    def test_api_round_trip_for_a_transient_set_a_transient_clear_and_a_bad_persist(self):
+        server = api_mod.serve(self.core, may_write=lambda uid, gid: True)
+        self.addCleanup(api_mod.close, server)
+
+        def ask(req):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.connect(self.core.cfg["socket"])
+                conn.sendall((json.dumps(req) + "\n").encode())
+                with conn.makefile() as reply:
+                    return json.loads(reply.readline())
+
+        before = copy.deepcopy(self.store.doc)
+        self.assertTrue(ask({"op": "set", "key": "hold/hld", "value": 60, "persist": False, "reason": "curve"})["ok"])
+        self.assertIn("hold/hld", self.core.transient)
+        self.assertEqual(self.store.doc, before)
+        self.assertTrue(ask({"op": "clear", "key": "hold/hld", "persist": False})["ok"])
+        self.assertNotIn("hold/hld", self.core.transient)
+        bad = ask({"op": "set", "key": "hold/hld", "value": 60, "persist": "no"})
+        self.assertFalse(bad["ok"])
+        self.assertIn("persist must be true or false", bad["error"])
+        self.assertNotIn("hold/hld", self.core.transient)
 
 
 TAKER_SPEC = {"name": "taker"}
