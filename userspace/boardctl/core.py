@@ -96,6 +96,7 @@ class Core:
         self._faulted_now = set()  # plugins that faulted during this tick
         self._wait = {}  # slot (a key for its write, (key, "release") for its release) -> (target, waits in a row, retry time)
         self._last_read = {}  # budget key -> its last reading, for a key whose plugin is off and cannot be read now
+        self._seen_max = {}  # budget key -> the highest limit its actuator listed while the core saw it: the most an unread key can hold
         self._store_read = False  # store mode: the entry's text has been read once in this run (a signature succeeded)
         self._failure = None  # the state after a check: None (good), "check", "read", "signature" or "absent" (see _reload)
         self._bad_sig = _UNSET  # the signature of a text that failed its check: not read again until it moves
@@ -298,7 +299,7 @@ class Core:
             state, reason = "infeasible", self._notes.get("split", "no split reaches the budget")
         elif unlisted:  # an unlisted key is named whether or not keys are claimed; a claimed group is not inactive
             state = "waiting" if any(k in self.claims for k in GROUP) else "inactive"
-            reason = f"waiting: {unlisted[0]} has no actuator and is not reported absent"
+            reason = self._notes.get("split") or f"waiting: {unlisted[0]} has no actuator and is not reported absent"  # and any split refusal
         elif all(k in self.claims for k in GROUP if k not in absent):
             if absent:
                 state, reason = "active", f"all present budget keys claimed; absent: {', '.join(sorted(absent))}"
@@ -723,6 +724,9 @@ class Core:
         if acts is _FAIL:
             return False
         self.acts[name] = acts
+        for aid, act in acts.items():
+            if f"{name}/{aid}" in GROUP:
+                self._seen_max[f"{name}/{aid}"] = act.max
         return True
 
     def _act(self, key):
@@ -844,13 +848,16 @@ class Core:
                 bounds[key] = (act.min, act.max)
         for key in unlisted:  # a key boardctl cannot write holds what the hardware reads: the others are split around it
             watts = self._last_hardware(key, self.readings)
+            if watts is None:  # never read: fail closed, at the most its actuator ever allowed (none seen: nothing can be claimed)
+                watts = self._seen_max.get(key)
             if watts is not None:
                 bounds[key] = (watts, watts)
         limits = {k: self.cfg[k] for k in ("budget_w", "pl1_w", "pl2_min_w", "pl2_max_w", "split_w")}
         readings = {k: self.readings.get(k) for k in GROUP}
         split, refusal = self.budget.refresh(bounds, self._reloaded, limits, readings, absent=absent)
         self._reloaded = False
-        self._note("split", f"waiting: {unlisted[0]} has no actuator and is not reported absent" if unlisted else refusal)
+        waiting = f"waiting: {unlisted[0]} has no actuator and is not reported absent" if unlisted else None
+        self._note("split", "; ".join(x for x in (waiting, refusal) if x) or None)
         if split is None:  # no split ever passed: nothing is claimed yet
             if any(k in self.claims for k in GROUP):
                 self._release(GROUP[0], f"no budget split in force: {refusal}")  # budget keys never wait

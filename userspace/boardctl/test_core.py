@@ -4225,6 +4225,108 @@ class ReworkRoundFiveTests(unittest.TestCase):
         self.assertEqual(core.overrides[B][0], 70)
 
 
+class ReworkRoundSevenTests(unittest.TestCase):
+    """Round 7: a lowering follows the claim it is made under, a changed entry that cannot be read is never written over,
+    an unlisted key that was never read counts at the most it could hold, and a moved card is not absent."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="r7")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_a_key_released_by_a_hand_back_earlier_in_the_tick_is_not_lowered(self):
+        rig = BudgetRig(self.tmp, inputs={B: ["cpu-power/temp"]})  # B sorts last: A is planned before B hands the group back
+        core = rig.core
+        core.tick()
+        core.tick()
+        put_conf(self.tmp, "rtx-power-ada.conf", 70)  # the split lowers A below its reading
+        core.plugins["cpu-power"].no_temp = True  # a missing input hands the group back on this tick
+        n = len(rig.events())
+        core.tick()
+        rows = rig.events()[n:]
+        released = {r["key"] for r in rows if r["event"] == "release"}
+        self.assertIn(A, released)
+        self.assertEqual([r for r in rows if r["event"] == "write" and r["key"] in released], [])
+        self.assertEqual(core.state["nvml-gpu"], "running")  # a write to a released key would fault the plugin
+        self.assertEqual(rig.violations, [])
+
+    def test_a_set_is_not_saved_when_the_data_file_cannot_be_stat_during_the_forced_reload(self):
+        store = FileStore(os.path.join(self.tmp, "vault.json"))
+        rig = BudgetRig(self.tmp, store=store)
+        core = rig.core
+        core.tick()
+        store.edit(dict(store.doc, refresh_s=9.0))  # the signature moves
+        edited, writes = copy.deepcopy(store.doc), len(store.writes)
+        os.remove(store.path)  # and the vault data file cannot be stat'd: the forced reload returns before reading
+        reason = core.set(B, 70, "api")
+        self.assertIn("not saved", reason)
+        self.assertEqual(len(store.writes), writes)  # the store's write is never called
+        self.assertEqual(store.doc, edited)  # the changed entry is intact
+        self.assertIn(B, core.unsaved)
+
+    def test_an_unlisted_key_never_read_counts_at_the_most_its_actuator_ever_allowed(self):
+        nvml = dict(NVML_SPEC, acts=[["blackwell_power_limit_w", "W", 60, 250, "handback", "hold"],
+                                     ["ada_power_limit_w", "W", 30, 200, "handback", "hold"]],
+                    hw={"blackwell_power_limit_w": 120, "ada_power_limit_w": 70})
+        rig = BudgetRig(self.tmp, nvml=nvml, b=120, a=70)
+        core = rig.core
+        core.tick()
+        core.tick()
+        drop_act(rig, B)  # the card leaves: its reading and actuator are dropped
+        for _ in range(2):
+            core.tick()
+        plug = core.plugins["nvml-gpu"]
+        plug.gone.discard("blackwell_power_limit_w")  # it returns at its boot default, unlisted and unread
+        rig.external(B, 250)
+        read = plug.read
+        plug.read = lambda: {k: (None if k == "blackwell_power_limit_w" else v) for k, v in read().items()}
+        for _ in range(3):
+            core.tick()
+        self.assertEqual(core.split[B], 250)  # not its 120 W config share
+        self.assertLessEqual(rig.watts()[A], 70)
+        self.assertEqual(rig.violations, [])
+
+    def test_status_shows_the_waiting_text_and_the_split_refusal_together(self):
+        rig = BudgetRig(self.tmp)
+        core = rig.core
+        core.tick()
+        unlist_act(rig, A)
+        put_conf(self.tmp, "rtx-power.conf", None)  # an unreadable conf: the split read is refused
+        core.tick()
+        reason = core.status()["budget"]["reason"]
+        self.assertTrue(reason.startswith(f"waiting: {A} has no actuator and is not reported absent; "), reason)
+        self.assertIn("rtx-power.conf", reason)
+
+
+class MovedCardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="mv")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_a_card_that_moved_slot_but_nvml_still_lists_is_present_and_pl2_does_not_rise(self):
+        make_tree(self.tmp, pl1=90, pl2=105)
+        ids = {BLACKWELL: "00000000:01:00.0", ADA: "00000000:05:00.0"}  # the Ada card now sits at 0000:05:00.0
+
+        class Moved(FakeNvml):
+            def bus_id(self, uuid):
+                return ids[uuid]
+        fake = Moved({BLACKWELL: card(90, (60, 200)), ADA: card(90, (30, 200))})
+        state = os.path.join(self.tmp, "var", "lib", "boardctl")
+        os.makedirs(state)
+        put(os.path.join(state, "nvml-gpu-bus-ids.json"), json.dumps({BLACKWELL: "0000:01:00.0", ADA: "0000:02:00.0"}))
+        core = real_rig(self.tmp, 90, 90, {"on": False}, fake)
+        shutil.rmtree(os.path.join(self.tmp, "sys", "bus", "pci", "devices", "0000:02:00.0"))  # the old slot is gone
+        os.makedirs(os.path.join(self.tmp, "sys", "bus", "pci", "devices", "0000:05:00.0"))
+        states = watched(core, fake, self.tmp)
+        for _ in range(3):
+            core.tick()
+        self.assertEqual(core._absent(), set())
+        self.assertEqual(set(core.claims), set(MANAGE))
+        self.assertEqual([s for s in states if not budget_mod.budget_ok(s, 285)], [])
+        self.assertLessEqual(max(s[P2] for s in states), 105)
+        with open(os.path.join(state, "nvml-gpu-bus-ids.json")) as f:
+            self.assertEqual(json.load(f)[ADA], "0000:05:00.0")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -4645,7 +4747,8 @@ def _entry_fuzz_one(tmp, rng, steps):
     faults, sets, clears and config_puts over a fake vault entry. After every step: I1 the store is written only by a saved
     set, clear or config_put, never by a set or clear in a check-fail or read-fail state, and never by a set or clear over a
     stored text that fails its check once a check has read it (judged before the op by the fake's version, which the back
-    op reuses for the loaded text); I2 after a good load the
+    op reuses for the loaded text), and a write by a set or clear holds the good text the store held plus the change, so an
+    unloaded edit is never lost (the vault data file's stat is not modelled: a unit test pins that branch); I2 after a good load the
     overrides are the entry's and unsaved is empty; I3 in a not-saved state the config in force is config.check of the last
     loaded text with every unsaved change applied in order; I4 config_error matches the state; I5 one kept-previous row per
     distinct consecutive error. Returns (problems, counts of not-saved changes, returns to good, read-fails)."""
@@ -4669,6 +4772,7 @@ def _entry_fuzz_one(tmp, rng, steps):
     for step in range(steps):
         state, err = core._failure, core.config_error
         writes, rows = len(store.writes), kept_rows(ctx.journal)
+        pre_doc, pre_unsaved = copy.deepcopy(store.doc), bool(core.unsaved)  # I1: what the store held before the op
         text_bad, text_read = False, checked_version == store.version  # I1 keyed on the text in the store before the op: a set
         # or clear never writes over a bad text a check has read (read before the op: a write moves the fake's version)
         if store.doc is not None:
@@ -4734,6 +4838,9 @@ def _entry_fuzz_one(tmp, rng, steps):
             problems.append(f"step {step} I1 {op} wrote the entry while {state}")
         if len(store.writes) > writes and op in ("set", "clear") and blind:
             problems.append(f"step {step} I1 {op} wrote the entry whose signature it could not read")
+        if (len(store.writes) > writes and op in ("set", "clear") and pre_doc is not None and not text_bad and not pre_unsaved
+                and state != "absent" and store.doc != _staged(pre_doc, key, value)):  # the stored good text, plus the change, is what is written
+            problems.append(f"step {step} I1 {op} wrote over a stored text the core had not loaded")
         if len(store.writes) > writes and op in ("set", "clear") and text_bad and text_read:
             problems.append(f"step {step} I1 {op} wrote over a bad text a check had read (state {state})")
         # a set or clear reads the entry before it stages (_take_changed_entry), so it is a check even when it writes nothing

@@ -5,11 +5,13 @@ Each actuator is listed only when NVML states its bounds, and its floor is that 
 ultra-powerguard.service, so claim refuses while it runs. NVML has no getter for a locked clock, so
 locked_gfx_max_mhz reads the last lock written, else the unlocked max; writing the max or releasing resets the lock. Saved prior values live in
 memory and in var/lib/boardctl/nvml-gpu-saved.json under root. Each card's PCI address, learned from NVML while the card is
-listed, is kept in var/lib/boardctl/nvml-gpu-bus-ids.json, so a card that is out of the chassis at boot is still known to be gone.
+listed, is kept in var/lib/boardctl/nvml-gpu-bus-ids.json. A card NVML lists is never absent; only a card NVML does not list
+is judged by its saved address, so a card that is out of the chassis at boot is still known to be gone.
 """
 import ctypes
 import json
 import os
+import re
 import subprocess
 
 from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, prior_goes_back
@@ -40,6 +42,9 @@ def sysfs_address(bus_id):
     """NVML's busId (an 8-digit domain) in sysfs form, domain:bus:device.function with a 4-digit domain."""
     domain, rest = bus_id.split(":", 1)
     return f"{int(domain, 16):04x}:{rest.lower()}"
+
+
+_ADDRESS = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 
 
 def _try(fn, *args):
@@ -196,7 +201,8 @@ class NvmlGpuPlugin(Plugin):
         return os.path.join(self._root, BUS_IDS)
 
     def _load_bus_ids(self):
-        """The saved addresses; a missing, unreadable or malformed file means none are known (no card is then absent)."""
+        """The saved addresses; a missing, unreadable or malformed file means none are known (no card is then absent), and an
+        entry whose address is not a sysfs PCI address is ignored."""
         try:
             with open(self._bus_ids_path()) as f:
                 doc = json.load(f)
@@ -204,17 +210,22 @@ class NvmlGpuPlugin(Plugin):
             return {}
         if not isinstance(doc, dict):
             return {}
-        return {u: a for u, a in doc.items() if u in CARDS.values() and isinstance(a, str) and a}
+        return {u: a for u, a in doc.items() if u in CARDS.values() and isinstance(a, str) and _ADDRESS.match(a)}
 
-    def _learn_bus_ids(self):
-        """Ask NVML only for a card whose address is not known yet, and save the file when one is learned."""
+    def _learn_bus_ids(self, uuids):
+        """Read the address of each listed card again, replace a known one that differs, and save the file when it changed.
+        A bus id that does not parse is no address learned."""
         learned = False
-        for uuid in CARDS.values():
-            if uuid in self._bus_ids:
-                continue
+        for uuid in uuids:
             bus_id = self._ask("bus_id", uuid)
-            if bus_id is not None:
-                self._bus_ids[uuid] = sysfs_address(bus_id)
+            if bus_id is None:
+                continue
+            try:
+                address = sysfs_address(bus_id)
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if _ADDRESS.match(address) and self._bus_ids.get(uuid) != address:
+                self._bus_ids[uuid] = address
                 learned = True
         if learned:
             path = self._bus_ids_path()
@@ -228,7 +239,7 @@ class NvmlGpuPlugin(Plugin):
                 pass  # the addresses stay known in memory; the next new address tries the file again
 
     def actuators(self):
-        self._learn_bus_ids()
+        self._learn_bus_ids(CARDS.values())
         out = []
         for prefix in CARDS:
             for kind, (unit, _owner) in KINDS.items():
@@ -239,14 +250,18 @@ class NvmlGpuPlugin(Plugin):
         return out
 
     def absent(self):
-        """The actuators of each card whose PCI device directory is gone from sysfs: the card is out of the chassis. A card
-        bound to another driver, or whose driver failed, still has its directory, so it is present. NVML is not consulted
-        here. A card whose PCI address was never learned (NVML never listed it) has no stable address, so it is reported
-        NOT absent and the budget group waits for it."""
+        """The actuators of each card that is out of the chassis. A card NVML lists on this probe is never absent, whatever
+        a saved address says; its address is read again and replaced when it moved. Only a card NVML does not list (it
+        enumerated without it, or raised) is judged by its saved PCI address: absent when that sysfs directory is missing, present
+        when it exists (a card bound to another driver, or whose driver failed). A card with no saved address is NOT absent
+        and the budget group waits for it."""
+        listed = self._ask("device_uuids")
+        listed = set(listed) if listed is not None else set()
+        self._learn_bus_ids([u for u in CARDS.values() if u in listed])
         out = []
         for prefix, uuid in CARDS.items():
             address = self._bus_ids.get(uuid)
-            if address is None or os.path.isdir(os.path.join(self._root, "sys", "bus", "pci", "devices", address)):
+            if uuid in listed or address is None or os.path.isdir(os.path.join(self._root, "sys", "bus", "pci", "devices", address)):
                 continue
             out += [prefix + kind for kind in KINDS]
         return out

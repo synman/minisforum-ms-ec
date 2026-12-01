@@ -314,7 +314,7 @@ class NvmlGpuTests(unittest.TestCase):
                 f.write(text)
             self.assertEqual(self.plugin(FakeNvml(fake_cards())).absent(), [])
 
-    def test_a_known_address_is_not_asked_for_again_and_a_new_one_is_written(self):
+    def test_a_new_address_is_written_and_a_listed_card_is_asked_for_each_time(self):
         class Counting(FakeNvml):
             asked = 0
             def bus_id(self, uuid):
@@ -325,14 +325,63 @@ class NvmlGpuTests(unittest.TestCase):
         plugin = self.plugin(Counting(cards))
         plugin.actuators()
         plugin.actuators()
-        self.assertEqual(Counting.asked, 3)  # Blackwell once, Ada (not listed) on each call
+        self.assertEqual(Counting.asked, 4)  # Blackwell is listed and asked each time; Ada is not listed and asked each time too
         with open(self.bus_ids_file()) as f:
             self.assertEqual(json.load(f), {BLACKWELL: SYSFS_NAMES[BLACKWELL]})
         cards[ADA] = card(70, (30, 70))  # the card is seen later: its address is new
         plugin.actuators()
-        self.assertEqual(Counting.asked, 4)
         with open(self.bus_ids_file()) as f:
             self.assertEqual(json.load(f), SYSFS_NAMES)
+
+    def moved_ada(self):
+        """The Ada card sat at 0000:02:00.0 on an earlier run and is now listed by NVML at 0000:05:00.0."""
+        self.plugin(FakeNvml(fake_cards())).actuators()
+        self.sysfs_card(BLACKWELL)
+        os.makedirs(os.path.join(self.root, "sys", "bus", "pci", "devices", "0000:05:00.0"))
+        return {**BUS_IDS, ADA: "00000000:05:00.0"}
+
+    def test_a_card_nvml_lists_is_never_absent_whatever_the_saved_address_says(self):
+        self.moved_ada()  # the saved file still says 0000:02:00.0, whose directory is gone
+        class NoAddress(FakeNvml):
+            def bus_id(self, uuid):
+                raise RuntimeError("nvmlDeviceGetPciInfo_v3 rc=3")  # it lists the card but cannot say where it sits
+        self.assertEqual(self.plugin(NoAddress(fake_cards())).absent(), [])
+
+    def test_an_address_that_moved_is_replaced_and_the_file_rewritten_when_nvml_lists_the_card(self):
+        ids = self.moved_ada()
+        class Moved(FakeNvml):
+            def bus_id(self, uuid):
+                return ids[uuid]
+        plugin = self.plugin(Moved(fake_cards()))
+        plugin.actuators()
+        with open(self.bus_ids_file()) as f:
+            self.assertEqual(json.load(f)[ADA], "0000:05:00.0")
+        os.rmdir(os.path.join(self.root, "sys", "bus", "pci", "devices", "0000:05:00.0"))
+        gone = fake_cards()
+        del gone[ADA]
+        self.assertEqual(sorted(self.plugin(FakeNvml(gone)).absent()), sorted("ada_" + k for k in KEYS))  # judged by the new address
+
+    def test_a_card_nvml_fails_to_enumerate_is_judged_by_its_saved_address(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()
+        self.sysfs_card(BLACKWELL)
+        class Broken(FakeNvml):
+            def device_uuids(self):
+                raise RuntimeError("nvmlDeviceGetCount_v2 rc=999")
+        self.assertEqual(sorted(self.plugin(Broken(fake_cards())).absent()), sorted("ada_" + k for k in KEYS))
+
+    def test_a_bus_id_that_does_not_parse_is_no_address_and_a_malformed_saved_address_is_ignored(self):
+        class Garbled(FakeNvml):
+            def bus_id(self, uuid):
+                return "not-a-bus-id"
+        plugin = self.plugin(Garbled(fake_cards()))
+        plugin.actuators()  # raises nothing
+        self.assertEqual(plugin.absent(), [])
+        os.makedirs(os.path.dirname(self.bus_ids_file()), exist_ok=True)
+        with open(self.bus_ids_file(), "w") as f:
+            json.dump({BLACKWELL: "../../etc", ADA: "0000:02:00.8"}, f)
+        gone = fake_cards()
+        gone.clear()
+        self.assertEqual(self.plugin(FakeNvml(gone)).absent(), [])  # neither entry is an address: nothing is judged absent
 
     def test_nvml_enumerating_every_card_names_none_absent(self):
         self.assertEqual(self.plugin(FakeNvml(fake_cards())).absent(), [])
