@@ -8,7 +8,9 @@ memory and in var/lib/boardctl/nvml-gpu-saved.json under root. Each card's PCI a
 listed, is kept in var/lib/boardctl/nvml-gpu-bus-ids.json. A card NVML lists is never absent. R5: while a present NVIDIA display device sits at an address no card has saved, or
 the sysfs devices cannot be read, no card is absent. R6: otherwise a card NVML does not list (every card when NVML cannot
 enumerate) is absent when its saved PCI directory is missing, so a card out of the chassis at boot is still known to be gone;
-a card with no saved address is never absent.
+a card with no saved address is never absent. S1: a listed card that takes another card's saved address removes it from that
+card's entry, which is kept as vacated, so that card is gone. S2: a saved address whose device is not an NVIDIA display device
+counts as missing, and an unreadable vendor or class file there counts as present.
 """
 import ctypes
 import json
@@ -176,6 +178,7 @@ class NvmlGpuPlugin(Plugin):
         self._saved = {}  # prior values, by actuator id: the saved file's content while claimed
         self._locked = {}  # the last locked_gfx_max_mhz this plugin wrote, by actuator id
         self._bus_ids = self._load_bus_ids()  # card uuid -> its PCI address: the saved file, then learned from NVML while listed
+        self._vacated = self._load_vacated()  # S1: card uuid -> the address a listed card took; that card is gone
 
     def _api(self):
         if self._nvml is None:
@@ -212,14 +215,26 @@ class NvmlGpuPlugin(Plugin):
     def _load_bus_ids(self):
         """The saved addresses; a missing, unreadable or malformed file means none are known (no card is then absent), and an
         entry whose address is not a sysfs PCI address is ignored."""
+        return {u: a for u, a in self._read_bus_file().items() if u in CARDS.values() and isinstance(a, str) and _ADDRESS.match(a)}
+
+    def _read_bus_file(self):
+        """The saved bus-id file as a dict, or {} when it is missing, unreadable or not a JSON object."""
         try:
             with open(self._bus_ids_path()) as f:
                 doc = json.load(f)
         except (OSError, ValueError):
             return {}
-        if not isinstance(doc, dict):
+        return doc if isinstance(doc, dict) else {}
+
+    def _load_vacated(self):
+        """S1: the cards whose saved address a listed card took. Their slot is held by another card, so they are gone."""
+        vacated = self._read_bus_file().get("_vacated")
+        if not isinstance(vacated, dict):
             return {}
-        return {u: a for u, a in doc.items() if u in CARDS.values() and isinstance(a, str) and _ADDRESS.match(a)}
+        return {u: a for u, a in vacated.items() if u in CARDS.values() and isinstance(a, str) and _ADDRESS.match(a)}
+
+    def _file_doc(self):
+        return {**self._bus_ids, "_vacated": self._vacated} if self._vacated else dict(self._bus_ids)
 
     def _learn_bus_ids(self, uuids):
         """Read the address of each listed card again, replace a known one that differs, and save the file when it changed.
@@ -234,7 +249,11 @@ class NvmlGpuPlugin(Plugin):
             except (ValueError, TypeError, AttributeError):
                 continue
             if _ADDRESS.match(address) and self._bus_ids.get(uuid) != address:
+                for other in [u for u, a in self._bus_ids.items() if a == address and u != uuid]:  # S1: one holder per address
+                    del self._bus_ids[other]
+                    self._vacated[other] = address
                 self._bus_ids[uuid] = address
+                self._vacated.pop(uuid, None)
                 learned = True
         if learned:
             path = self._bus_ids_path()
@@ -242,7 +261,7 @@ class NvmlGpuPlugin(Plugin):
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 tmp = path + ".tmp"
                 with open(tmp, "w") as f:
-                    json.dump(self._bus_ids, f, sort_keys=True)
+                    json.dump(self._file_doc(), f, sort_keys=True)
                 os.replace(tmp, path)
             except OSError:
                 pass  # the addresses stay known in memory; the next new address tries the file again
@@ -277,12 +296,27 @@ class NvmlGpuPlugin(Plugin):
                 return True
         return False
 
+    def _names_a_card(self, address):
+        """S2: whether a saved address still holds an NVIDIA display device. A missing directory, or a device that is not one,
+        means the slot is gone; an unreadable vendor or class file counts as present (fail closed: not absent)."""
+        path = os.path.join(self._root, SYS_DEVICES, address)
+        if not os.path.isdir(path):
+            return False
+        try:
+            vendor = _read(os.path.join(path, "vendor"))
+            cls = _read(os.path.join(path, "class"))
+        except OSError:
+            return True
+        return vendor == NVIDIA_VENDOR and cls.startswith("0x03")
+
     def absent(self):
         """The actuators of each card that is out of the chassis. A card NVML lists on this probe is never absent, whatever
         a saved address says; its address is read again and replaced when it moved. R5: while a present NVIDIA display device
         sits at an address no card has saved, or the sysfs devices cannot be read, no card is absent. R6: otherwise a card NVML
         does not list (every card when NVML cannot enumerate) is absent when its saved PCI directory is missing; a card with no
-        saved address is NOT absent and the budget group waits for it."""
+        saved address is NOT absent and the budget group waits for it. S1: a listed card that takes another card's saved address
+        vacates that card, which is then absent. S2: a saved address whose device is not an NVIDIA display device counts as missing;
+        an unreadable vendor or class file there counts as present."""
         listed = self._ask("device_uuids")
         listed = set(listed) if isinstance(listed, list) else set()
         self._learn_bus_ids([u for u in CARDS.values() if u in listed])
@@ -291,7 +325,7 @@ class NvmlGpuPlugin(Plugin):
         out = []
         for prefix, uuid in CARDS.items():
             address = self._bus_ids.get(uuid)
-            if uuid in listed or address is None or os.path.isdir(os.path.join(self._root, SYS_DEVICES, address)):
+            if uuid in listed or (uuid not in self._vacated and (address is None or self._names_a_card(address))):
                 continue
             out += [prefix + kind for kind in KINDS]
         return out

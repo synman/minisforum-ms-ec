@@ -102,6 +102,16 @@ class RaisingNvml(FakeNvml):
         raise RuntimeError("nvmlDeviceGetCount_v2 rc=999")
 
 
+class BusIds(FakeNvml):
+    """NVML that lists the given cards at the given busIds."""
+    def __init__(self, cards, bus_ids):
+        super().__init__(cards)
+        self.bus_ids = bus_ids
+
+    def bus_id(self, uuid):
+        return self.bus_ids[uuid]
+
+
 def private_plugins(parent, name):
     """A plugins_dir holding a copy of only the named plugin directory, never the real one."""
     dest = os.path.join(parent, "plugins")
@@ -451,6 +461,41 @@ class NvmlGpuTests(unittest.TestCase):
         gone = fake_cards()
         gone.clear()
         self.assertEqual(self.plugin(FakeNvml(gone)).absent(), [])  # neither entry is an address: nothing is judged absent
+
+    def test_a_missing_devices_directory_reports_nothing_absent(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # saved addresses for both cards; no sysfs devices directory at all
+        self.assertEqual(self.plugin(RaisingNvml({})).absent(), [])
+
+    def test_a_listed_card_that_takes_another_cards_saved_address_removes_it_from_that_card(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # Blackwell saved at 01, Ada at 02
+        taker = BusIds({BLACKWELL: fake_cards()[BLACKWELL]}, {BLACKWELL: BUS_IDS[ADA]})
+        self.plugin(taker).actuators()  # Blackwell is listed at Ada's old address
+        with open(self.bus_ids_file()) as f:
+            doc = json.load(f)
+        self.assertEqual(doc[BLACKWELL], SYSFS_NAMES[ADA])
+        self.assertNotIn(ADA, doc)
+
+    def test_a_gone_card_whose_old_address_now_holds_a_listed_card_is_absent(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # Blackwell saved at 01, Ada at 02
+        self.sysfs_device(SYSFS_NAMES[ADA])  # Ada's slot now holds an NVIDIA display device: Blackwell's
+        taker = BusIds({BLACKWELL: fake_cards()[BLACKWELL]}, {BLACKWELL: BUS_IDS[ADA]})
+        self.assertEqual(sorted(self.plugin(taker).absent()), sorted("ada_" + k for k in KEYS))
+
+    def test_a_gone_card_whose_old_address_now_holds_a_non_nvidia_device_is_absent(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # Blackwell saved at 01, Ada at 02
+        self.sysfs_card(BLACKWELL)  # Blackwell is present at its saved address
+        self.sysfs_device(SYSFS_NAMES[ADA], vendor="0x8086")  # Ada's slot now holds an Intel display device
+        cards = fake_cards()
+        del cards[ADA]  # NVML answers and does not list Ada
+        self.assertEqual(sorted(self.plugin(FakeNvml(cards)).absent()), sorted("ada_" + k for k in KEYS))
+
+    def test_a_saved_address_with_an_unreadable_vendor_file_is_not_absent(self):
+        self.plugin(FakeNvml(fake_cards())).actuators()  # Blackwell saved at 01, Ada at 02
+        self.sysfs_card(BLACKWELL)
+        self.sysfs_device(SYSFS_NAMES[ADA], vendor=None)  # Ada's slot: its vendor file cannot be read
+        plugin = self.plugin(RaisingNvml({}))
+        self.assertTrue(plugin._names_a_card(SYSFS_NAMES[ADA]))  # S2 holds the slot as present
+        self.assertEqual(plugin.absent(), [])  # and the R5 scan blocks every absence as well
 
     def test_nvml_enumerating_every_card_names_none_absent(self):
         self.assertEqual(self.plugin(FakeNvml(fake_cards())).absent(), [])
