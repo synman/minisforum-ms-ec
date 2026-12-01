@@ -66,6 +66,13 @@ def _check_curve(name, key, curve):
 
 def check_config(cfg):
     """P1: return cfg when it is valid, else raise ConfigError naming the first fault."""
+    try:
+        return _check_config(cfg)
+    except (OverflowError, TypeError, ValueError) as exc:  # e.g. an integer too large for a float: a refusal, never a crash
+        raise ConfigError(f"config value not usable: {type(exc).__name__}: {exc}") from exc
+
+
+def _check_config(cfg):
     if not isinstance(cfg, dict):
         raise ConfigError("config must be an object")
     period = cfg.get("period_s", DEFAULT_PERIOD_S)
@@ -169,6 +176,7 @@ class Policy:
         if self.good is None:
             for key in list(self.state):
                 self._drop(key)
+            self._sweep(requests, {})
             return
         profile = self.good["profile"]
         self.reason = f"policy {profile}"
@@ -176,8 +184,20 @@ class Policy:
         for key in list(self.state):
             if key not in curves:
                 self._drop(key)  # R4: no longer in the active profile
+        self._sweep(requests, curves)
         for key, curve in curves.items():
-            self._drive(key, curve, requests, listing)
+            try:
+                self._drive(key, curve, requests, listing)
+            except Exception as exc:  # one bad key never stops the others; its value is handed back
+                self.log_once(f"policy: {key}: {type(exc).__name__}: {exc}")
+                self._drop(key)
+
+    def _sweep(self, requests, curves):
+        """A transient on a key outside the active profile that this run does not track (left by an earlier run whose
+        stop clear failed) is cleared every loop; only the policy makes transient sets today."""
+        for key, req in requests.items():
+            if (req or {}).get("kind") == "transient" and key not in curves and key not in self.state and key not in self.owed:
+                self._write(key, None)
 
     def _retry_owed(self, requests):
         """F1: every clear still owed is retried first, each loop. A key whose request is no longer transient leaves the
@@ -291,11 +311,16 @@ def clear_transient(client):
     ok = True
     for key, req in (client.call({"op": "status"}).get("requests") or {}).items():
         if req.get("kind") == "transient":
-            try:
-                client.call({"op": "clear", "key": key, "persist": False, "reason": "policy stop"})
-            except ClientError as exc:
-                print(f"policy: clear {key} refused: {exc}", file=sys.stderr)
-                ok = False
+            for attempt in range(3):  # a stop clear is retried before giving up; a new run's sweep clears what is left
+                try:
+                    client.call({"op": "clear", "key": key, "persist": False, "reason": "policy stop"})
+                    break
+                except ClientError as exc:
+                    print(f"policy: clear {key} refused (try {attempt + 1}): {exc}", file=sys.stderr)
+                    if attempt == 2:
+                        ok = False
+                    else:
+                        time.sleep(1)
     return ok
 
 

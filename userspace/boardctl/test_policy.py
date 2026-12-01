@@ -602,3 +602,52 @@ class Round3Tests(unittest.TestCase):
                       {"input": "ec/t", "points": [[40, 64], [60, 255]], "hysteresis": nan}):
             with self.assertRaises(ConfigError):
                 check_config({"profile": "b", "profiles": {"b": {"ec/pwm1": curve}}})
+
+
+class Round4Tests(unittest.TestCase):
+    """Final review round 3: huge ints refused, an orphan transient swept, stop clears retried, one bad key isolated."""
+
+    class C:
+        def __init__(self, fail_clears=0):
+            self.calls, self.fail = [], fail_clears
+        def call(self, req):
+            self.calls.append((req["op"], req.get("key"), req.get("value")))
+            if req["op"] == "clear" and self.fail:
+                self.fail -= 1
+                raise ClientError("busy")
+            if req["op"] == "status":
+                return {"ok": True, "requests": {"ec/pwm1": {"kind": "transient", "value": 104}}}
+            return {"ok": True}
+
+    def test_p1_an_integer_too_large_for_a_float_is_a_refusal(self):
+        with self.assertRaises(ConfigError):
+            check_config({"profile": "b", "profiles": {"b": {"ec/pwm1": {"input": "ec/t", "points": [[10 ** 400, 64], [10 ** 401, 255]]}}}})
+
+    def test_an_orphan_transient_outside_the_profile_is_cleared(self):
+        c = self.C()
+        p = Policy(c, clock=lambda: 0.0)
+        cfg = {"profile": "b", "profiles": {"b": {"ec/pwm2": {"input": "ec/t", "points": [[40, 50], [80, 250]]}}}}
+        p.step({"clients": {"policy": cfg}, "requests": {"ec/pwm1": {"kind": "transient", "value": 104},
+                                                         "ec/pwm2": {"kind": "none", "value": None}}, "tripped": False},
+               {"readings": {"ec/t": 50}, "actuators": {"ec/pwm2": {"min": 0, "max": 255}}})
+        self.assertIn(("clear", "ec/pwm1", None), c.calls)
+
+    def test_an_orphan_transient_is_cleared_with_no_config(self):
+        c = self.C()
+        Policy(c).step({"clients": {}, "requests": {"ec/pwm1": {"kind": "transient", "value": 104}}, "tripped": False}, {})
+        self.assertIn(("clear", "ec/pwm1", None), c.calls)
+
+    def test_p7_a_refused_stop_clear_is_retried(self):
+        c = self.C(fail_clears=2)
+        self.assertTrue(clear_transient(c))
+        self.assertEqual([x for x in c.calls if x[0] == "clear"], [("clear", "ec/pwm1", None)] * 3)
+
+    def test_one_bad_key_does_not_stop_the_others(self):
+        c = self.C()
+        p = Policy(c, clock=lambda: 0.0)
+        cfg = {"profile": "b", "profiles": {"b": {"ec/pwm1": {"input": "ec/t", "points": [[40, 50], [80, 250]]},
+                                                  "ec/pwm2": {"input": "ec/t", "points": [[40, 50], [80, 250]]}}}}
+        p.step({"clients": {"policy": cfg}, "requests": {"ec/pwm1": {"kind": "none", "value": None},
+                                                         "ec/pwm2": {"kind": "none", "value": None}}, "tripped": False},
+               {"readings": {"ec/t": 60}, "actuators": {"ec/pwm1": {}, "ec/pwm2": {"min": 0, "max": 255}}})
+        self.assertIn(("set", "ec/pwm2", 150), c.calls)
