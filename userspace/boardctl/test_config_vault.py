@@ -62,9 +62,12 @@ class VaultStoreTests(unittest.TestCase):
         return types.SimpleNamespace(returncode=0)
 
     def write_config(self, doc=None):
-        """The named vault config at self.path: a valid one unless doc is given."""
+        """The named vault config at self.path. Unless doc is given, a valid one whose vault_path file exists."""
+        if doc is None:
+            doc = vault_doc(self.tmp)
+            open(doc["vault_path"], "w").close()
         with open(self.path, "w") as handle:
-            json.dump(vault_doc(self.tmp) if doc is None else doc, handle)
+            json.dump(doc, handle)
 
     def test_write_sends_json_on_stdin_never_on_argv(self):
         self.write_config()
@@ -181,6 +184,10 @@ class VaultStoreTests(unittest.TestCase):
         self.write_config()
         os.environ["NVAULT_MASTER_KEY_FILE"] = os.path.join(self.tmp, "other.key")
         self.assert_refused("NVAULT_MASTER_KEY_FILE")
+
+    def test_a_vault_config_naming_a_missing_data_file_refuses_every_call(self):
+        self.write_config(vault_doc(self.tmp))  # names secrets.vault under tmp, which is never created
+        self.assert_refused("is missing")
 
     def test_check_refuses_a_secret_named_key_at_any_depth(self):
         with self.assertRaises(config_mod.ConfigError):
@@ -640,6 +647,7 @@ class VaultFailureTests(unittest.TestCase):
             os.environ.pop(name, None)
         with open(os.path.join(self.tmp, "vault-config.json"), "w") as handle:
             json.dump(vault_doc(self.tmp), handle)  # the named vault config these tests read through
+        open(os.path.join(self.tmp, "secrets.vault"), "w").close()  # its data file: a store call refuses without it
         self.fake = FakeVaultLibrary()
         self.addCleanup(self.fake.release.set)
         library = types.ModuleType("vault_secrets.core")
@@ -656,9 +664,6 @@ class VaultFailureTests(unittest.TestCase):
         self.addCleanup(defaults.stop)
         os.makedirs(os.path.join(self.tmp, "plugins"))
         self.store = config_mod.VaultStore(vault_config=os.path.join(self.tmp, "vault-config.json"), lib=self.tmp)
-        # These tests were written for a store that names no data file: the core checks the entry in full every tick. The
-        # fixture config names a vault_path, so pin data_path to None to keep that path, not the stat gate's "cannot stat".
-        self.store.data_path = lambda: None
 
     def good_entry(self):
         self.fake.text = json.dumps({"plugins_dir": os.path.join(self.tmp, "plugins"),
@@ -726,7 +731,10 @@ class MissingVaultConfigBootTests(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="boardctl-named-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def test_a_missing_vault_config_boots_from_the_last_good_config_and_imports_nothing(self):
+    def assert_boots_from_last_good(self, vault_config, needle):
+        """Boot over a file config that the daemon would import, with vault_config as the named vault config. The vault call
+        must be refused with needle in the error, the boot must start from the last good config, and nothing may be
+        imported, written or read."""
         pdir = os.path.join(self.tmp, "plugins")
         install_budget(pdir, NVML_SPEC)
         install_budget(pdir, CPU_SPEC)
@@ -748,8 +756,7 @@ class MissingVaultConfigBootTests(unittest.TestCase):
             return types.SimpleNamespace(returncode=0)
         reads = record_vault_reads(self)
         with mock.patch.dict(os.environ), mock.patch.dict(config_mod.DEFAULTS, defaults):  # a store binds NVAULT_CONFIG
-            store = config_mod.VaultStore(vault_config=os.path.join(self.tmp, "missing-vault-config.json"), lib=self.tmp,
-                                          runner=runner)
+            store = config_mod.VaultStore(vault_config=vault_config, lib=self.tmp, runner=runner)
             core = Core(path, root=self.tmp, store=store)
             core.tick()
         self.assertEqual(sorted(core.claims), sorted(GROUP))  # the budget group is claimed
@@ -758,7 +765,16 @@ class MissingVaultConfigBootTests(unittest.TestCase):
             self.assertEqual(json.load(handle), {"manage": []})  # not imported, so not renamed
         rows = [r for r in journal_rows(journal, "config") if r.get("source") == "boot"]
         self.assertEqual([r["reason"] for r in rows], ["boot: started from the last good config"])
-        self.assertIn("missing or unreadable", core.config_error)
+        self.assertIn(needle, core.config_error)
+
+    def test_a_missing_vault_config_boots_from_the_last_good_config_and_imports_nothing(self):
+        self.assert_boots_from_last_good(os.path.join(self.tmp, "missing-vault-config.json"), "missing or unreadable")
+
+    def test_a_missing_vault_data_file_boots_from_the_last_good_config_and_imports_nothing(self):
+        vault_config = os.path.join(self.tmp, "vault-config.json")
+        with open(vault_config, "w") as handle:
+            json.dump(vault_doc(self.tmp), handle)  # a valid named vault config whose vault_path file is never created
+        self.assert_boots_from_last_good(vault_config, "cannot stat the vault data file")  # the core's stat gate runs first
 
 
 class StoreSelectionTests(unittest.TestCase):
@@ -934,6 +950,7 @@ class VaultPathShadowTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, lib, True)
         with open(os.path.join(lib, "secrets.py"), "w") as handle:
             handle.write("SHADOW = True\n")
+        open(os.path.join(lib, "secrets.vault"), "w").close()  # the data file the named vault config names
         with open(os.path.join(lib, "config.json"), "w") as handle:
             json.dump(vault_doc(lib), handle)  # a valid named vault config, so the store reaches the library
         os.makedirs(os.path.join(lib, "vault_secrets"))

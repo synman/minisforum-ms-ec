@@ -167,8 +167,8 @@ class VaultStore:
         os.environ.setdefault("NVAULT_CONFIG", self.vault_config)
 
     def _check_vault_config(self):
-        """The named vault config must read as a JSON object that names a vault_path and a master_key_file, and no env var
-        may override them. Otherwise the library falls back to its own default vault, a different one, so every call is
+        """The named vault config must read as a JSON object that names a vault_path whose file exists and a master_key_file,
+        and no env var may override them. Otherwise the library falls back to its own default vault, a different one, so every call is
         refused here, before the library is imported. The message names the config and the check, never its content."""
         try:
             with open(self.vault_config, encoding="utf-8") as handle:
@@ -183,6 +183,9 @@ class VaultStore:
             raise ConfigError(f"the vault config {self.vault_config} names no vault_path; refused")
         if not (isinstance(data.get("master_key_file"), str) and data["master_key_file"]):
             raise ConfigError(f"the vault config {self.vault_config} names no master_key_file; refused")
+        data_file = os.path.expanduser(data["vault_path"])
+        if not os.path.exists(data_file):  # a missing file reads as an empty vault, so the call is refused instead
+            raise ConfigError(f"the vault data file {data_file} named by {self.vault_config} is missing; refused")
         for name in VAULT_ENV_OVERRIDES:
             if name in os.environ:
                 raise ConfigError(f"{name} is set and overrides the vault config {self.vault_config}; refused")
