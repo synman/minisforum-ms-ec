@@ -1243,6 +1243,19 @@ class Core:
             return self.holds[key], "hold"
         return floor, "tick"
 
+    def _request_view(self, key):
+        """The branch _request takes now, as (kind, value) for status: override, transient, budget, target, hold or none."""
+        if key in self.overrides:
+            kind = "transient" if key in self.transient else "override"
+            return kind, self.overrides[key][0]
+        if key in GROUP:
+            return "budget", self.split.get(key)  # split is {} until the first tick: null until then
+        if key in self.cfg["targets"]:
+            return "target", self.cfg["targets"][key]
+        if key in self.holds:
+            return "hold", self.holds[key]
+        return "none", None
+
     def _release_unrunnable(self):
         managed = self._managed()
         for key in sorted(self.claims):
@@ -1504,6 +1517,11 @@ class Core:
                                     for k in sorted(self.transient)}
             if self.unsaved:  # rule 5: the keys in memory only while the entry is bad
                 out["unsaved"] = sorted(self.unsaved)
+            out["clients"] = copy.deepcopy(self.cfg["clients"])  # K2: echoed here, never read by the core
+            out["requests"] = {}
+            for key in sorted(self._managed()):  # K3: what each managed key is asked for now, and why
+                kind, value = self._request_view(key)
+                out["requests"][key] = {"kind": kind, "value": value}
             return out
 
     def _waits(self):

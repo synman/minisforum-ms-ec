@@ -23,6 +23,7 @@ SECRET_WORDS = ("password", "token", "secret", "key")
 # The vault takes a blocking file lock: a read or a write that waits on it must not hold the tick or the core lock.
 READ_TIMEOUT_S = 0.5  # a read past this is refused, and the last good config stays
 WRITE_TIMEOUT_S = 10.0  # a write past this is killed, and nothing is stored
+CLIENTS_MAX_CHARS = 65536  # the whole clients object, compact json.dumps: a longer one is refused
 DEFAULTS = {
     "tick_s": 1.0,
     "tick_cap_s": TICK_CAP_S,
@@ -47,6 +48,7 @@ DEFAULTS = {
     "socket": "/run/boardctl/boardctl.sock",
     "journal": "/var/lib/boardctl/journal.jsonl",
     "write_group": "boardctl",
+    "clients": {},  # per-client settings: client name -> object; the core never reads inside a value
 }
 
 
@@ -91,6 +93,7 @@ CHECKS = {
     "socket": lambda v: isinstance(v, str),
     "journal": lambda v: isinstance(v, str),
     "write_group": lambda v: isinstance(v, str),
+    "clients": lambda v: _all(v, lambda x: isinstance(x, dict)) and len(json.dumps(v, separators=(",", ":"))) <= CLIENTS_MAX_CHARS,
 }
 
 

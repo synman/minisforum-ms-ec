@@ -5143,3 +5143,96 @@ class ReworkRound3bTests(unittest.TestCase):
         self.assertEqual(store.doc["targets"], {"fan/pwm2": 60})  # the config in force plus the change is written
         self.assertEqual(len(store.writes), 1)
 
+
+class ClientsConfigTests(unittest.TestCase):
+    """K1 to K3: the clients object in the config, and status() carrying clients and requests. Store mode, hold actuator hold/hld."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-clients-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.pdir = os.path.join(self.tmp, "plugins")
+        install(self.pdir, HOLD)
+        self.journal = os.path.join(self.tmp, "journal.jsonl")
+        self.store = FakeStore()
+        self.store.edit(self.entry(30))
+        self.core = Core(os.path.join(self.tmp, "config.json"), root=self.tmp, store=self.store)
+        self.settle()
+
+    def entry(self, target):
+        return {"plugins_dir": self.pdir, "journal": self.journal, "socket": os.path.join(self.tmp, "b.sock"),
+                "tick_s": 0.05, "manage": ["hold/hld"], "targets": {"hold/hld": target},
+                "plugins": {"hold": {"enabled": True}}}
+
+    def settle(self, ticks=5):
+        for _ in range(ticks):
+            advance_vault_check(self.core)
+            self.core.tick()
+
+    def put(self, **changes):
+        self.core.config_put(dict(self.core.doc, **changes), self.store.signature(), "test")
+
+    def requests(self):
+        return self.core.status()["requests"]["hold/hld"]
+
+    def test_k1_clients_defaults_to_an_empty_object(self):
+        self.assertEqual(self.core.cfg["clients"], {})
+        self.assertEqual(self.core.status()["clients"], {})
+
+    def test_k1_the_check_takes_an_object_of_objects_up_to_65536_characters(self):
+        def sized(n):
+            return {"policy": {"big": "a" * (n - 21)}}  # the compact json of this is n characters long
+        self.assertEqual(len(json.dumps(sized(65536), separators=(",", ":"))), 65536)
+        self.assertEqual(config_mod.check({"clients": sized(65536)})["clients"], sized(65536))
+        for bad in ([1], "x", {"policy": 3}, {1: {}}, sized(65537)):
+            with self.subTest(bad=repr(bad)[:40]):
+                with self.assertRaisesRegex(config_mod.ConfigError, "bad value for clients"):
+                    config_mod.check({"clients": bad})
+
+    def test_k1_a_good_clients_survives_a_config_put_and_a_refused_one_keeps_the_last_good(self):
+        good = {"policy": {"mode": "on"}}
+        self.put(clients=good)
+        self.assertEqual(self.core.cfg["clients"], good)
+        self.put(tick_s=0.06)  # another config_put keeps the clients object
+        self.assertEqual((self.store.doc["clients"], self.core.cfg["clients"]), (good, good))
+        for bad in ([1], {"policy": 3}, {"policy": {"big": "a" * 65537}}):
+            with self.subTest(bad=repr(bad)[:40]):
+                with self.assertRaisesRegex(Refused, "bad value for clients"):
+                    self.put(clients=bad)
+                self.assertEqual((self.store.doc["clients"], self.core.cfg["clients"]), (good, good))
+
+    def test_k2_status_echoes_the_clients_as_a_copy(self):
+        self.put(clients={"policy": {"mode": "on"}})
+        echoed = self.core.status()["clients"]
+        self.assertEqual(echoed, {"policy": {"mode": "on"}})
+        echoed["policy"]["mode"] = "off"
+        self.assertEqual(self.core.cfg["clients"], {"policy": {"mode": "on"}})
+
+    def test_k3_target_kind_when_only_the_entry_targets_the_key(self):
+        self.assertEqual(self.core.status()["requests"], {"hold/hld": {"kind": "target", "value": 30}})
+
+    def test_k3_override_kind_for_a_persisted_set_even_with_a_target(self):
+        self.core.set("hold/hld", 50, "test")
+        self.assertEqual(self.requests(), {"kind": "override", "value": 50})
+
+    def test_k3_transient_kind_for_a_set_kept_in_memory_only(self):
+        self.core.set("hold/hld", 50, "test", persist=False)
+        self.assertEqual(self.requests(), {"kind": "transient", "value": 50})
+
+    def test_k3_hold_kind_when_no_target_and_a_hold_is_taken(self):
+        self.put(targets={})
+        self.core.holds["hold/hld"] = 40
+        self.assertEqual(self.requests(), {"kind": "hold", "value": 40})
+
+    def test_k3_none_kind_when_nothing_asks_for_the_key(self):
+        self.put(targets={})
+        self.core.holds.pop("hold/hld", None)
+        self.assertEqual(self.requests(), {"kind": "none", "value": None})
+
+    def test_k3_budget_kind_for_each_group_key_with_no_override(self):
+        btmp = tempfile.mkdtemp(prefix="boardctl-clients-budget-")
+        self.addCleanup(shutil.rmtree, btmp, True)
+        rig = BudgetRig(btmp, b=80, a=80, refresh_s=0.0)
+        rig.core.tick()
+        requests = rig.core.status()["requests"]
+        for key in core_mod.GROUP:
+            self.assertEqual(requests[key], {"kind": "budget", "value": rig.core.split[key]})
