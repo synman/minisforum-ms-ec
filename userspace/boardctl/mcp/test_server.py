@@ -249,3 +249,23 @@ class FlipTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReplyCapTests(unittest.TestCase):
+    def test_a_reply_line_over_the_cap_is_an_error_result(self):
+        tmp = tempfile.mkdtemp(prefix="mcp-long")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "s")
+
+        class Long(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.rfile.readline()
+                self.wfile.write(b"x" * (server.REPLY_CAP + 10))
+
+        srv = socketserver.ThreadingUnixStreamServer(path, Long)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        result = server.call_tool("boardctl_status", {}, path)
+        self.assertTrue(result["isError"])
+        self.assertIn("reply too long", result["content"][0]["text"])

@@ -14,6 +14,7 @@ import sys
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 5.0
+REPLY_CAP = 1 << 20  # the longest daemon reply line read; a longer one is refused, never buffered
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_INFO = {"name": "boardctl", "version": "1.0.0"}
 ERR_PARSE, ERR_INVALID, ERR_METHOD = -32700, -32600, -32601
@@ -66,9 +67,11 @@ def daemon_call(path, req):
             sock.connect(path)
             sock.sendall((json.dumps(req) + "\n").encode())
             with sock.makefile("rb") as stream:
-                line = stream.readline()
+                line = stream.readline(REPLY_CAP + 1)
     except OSError as exc:
         raise ClientError(f"socket {path} unreachable: {exc}") from exc
+    if len(line) > REPLY_CAP:
+        raise ClientError("reply too long")
     try:
         reply = json.loads(line)
     except ValueError as exc:
