@@ -1,5 +1,6 @@
 """Tests for the firmware drift guard: rules D1 to D5, config refusals, a seeded fuzz over the loop, and the flip test."""
 import ast
+import collections
 import json
 import os
 import random
@@ -20,6 +21,7 @@ FUZZ_SEEDS, FUZZ_LOOPS = 300, 50
 PLUGINS = ("cpu", "ecoflow", "amt")
 BANNED = {"core", "policy", "api", "plugins", "config", "budget", "plugin"}
 FAILURE_TEXT = {"socket": "injected socket failure", "refused": "injected refusal"}
+BRANCHES = ("refused", "socket", "skipped", "off", "unlisted", "mismatch")
 
 
 class FakeDaemon:
@@ -119,12 +121,15 @@ def once(msg, seen):
 
 
 def oracle_loop(checks, outcomes, listed, malformed, fails, seen, prev):
-    """What one loop must do: the plugin requests in order (name, reason), and the log lines it must write.
-    seen and prev carry the log-once memory and the last result per check across loops, as the guard does."""
+    """What one loop must do: the plugin requests in order (name, reason), the log lines it must write, and the
+    branches it reaches (a set of BRANCHES names). seen and prev carry the log-once memory and the last result per
+    check across loops, as the guard does."""
+    hits = set()
     if 0 in fails:  # the status read itself failed: the loop ends with a log line
-        return [], [f"drift: daemon: {FAILURE_TEXT[fails[0]]}"]
+        hits.add(fails[0])
+        return [], [f"drift: daemon: {FAILURE_TEXT[fails[0]]}"], hits
     if malformed:
-        return [], once("drift: config: checks must be a list", seen)
+        return [], once("drift: config: checks must be a list", seen), hits
     sends, logs, attempt = [], [], 1
     for c in checks:
         outcome, value = outcomes[c["name"]]
@@ -133,28 +138,35 @@ def oracle_loop(checks, outcomes, listed, malformed, fails, seen, prev):
         prev[c["name"]] = outcome
         if outcome != "mismatch":
             continue
+        hits.add("mismatch")
         for p in c["plugins"]:
             if p not in listed:
+                hits.add("unlisted")
                 logs += once(f"drift: plugin {p} is not in status; skipped", seen)
                 continue
             if listed[p] == "skipped":
+                hits.add("skipped")
                 logs += once(f"drift: plugin {p} is not loaded (state skipped); spared", seen)
                 continue
             if listed[p] == "off":
+                hits.add("off")
                 continue
             sends.append((p, f"drift: {c['name']} read {value}, recorded {EXPECT}"[:REASON_CAP]))
             kind = fails.get(attempt)
             attempt += 1
+            if kind:
+                hits.add(kind)
             if kind == "socket":
                 logs.append(f"drift: plugin {p} off failed: {FAILURE_TEXT['socket']}")
-                return sends, logs
+                return sends, logs, hits
             if kind == "refused":
-                logs.append(f"drift: plugin {p} off refused: {FAILURE_TEXT['refused']}")
-    return sends, logs
+                logs += once(f"drift: plugin {p} off refused: {FAILURE_TEXT['refused']}", seen)
+    return sends, logs, hits
 
 
 def fuzz_seed(seed, root):
-    """Run one seed of FUZZ_LOOPS loops. Returns a list of problems; empty means every rule held on every loop."""
+    """Run one seed of FUZZ_LOOPS loops. Returns (problems, hits): problems is empty when every rule held on every
+    loop; hits counts the loops that reached each branch."""
     rng = random.Random(seed)
     checks = [
         {"name": f"c{i}", "path": os.path.join(root, f"s{seed}_c{i}"), "regex": REGEX, "expect": EXPECT,
@@ -164,7 +176,7 @@ def fuzz_seed(seed, root):
     client = FuzzClient()
     logged = []
     feature = Feature(client, log=logged.append)
-    seen, prev, problems = set(), {}, []
+    seen, prev, problems, hits = set(), {}, [], collections.Counter()
     for loop in range(FUZZ_LOOPS):
         outcomes = {c["name"]: write_kind(c["path"], rng) for c in checks}
         listed = {p: s for p in PLUGINS if (s := rng.choice(["running", "off", "skipped", None])) is not None}
@@ -173,7 +185,9 @@ def fuzz_seed(seed, root):
         client.status = {"plugins": {p: {"state": s} for p, s in listed.items()}, "clients": {"drift": drift_cfg}}
         client.attempts = []
         client.fail_on = {i: rng.choice(("socket", "refused")) for i in range(12) if rng.random() < 0.06}
-        expected_sends, expected_logs = oracle_loop(checks, outcomes, listed, malformed, client.fail_on, seen, prev)
+        expected_sends, expected_logs, loop_hits = oracle_loop(checks, outcomes, listed, malformed, client.fail_on,
+                                                               seen, prev)
+        hits.update(loop_hits)
         logged.clear()
         try:
             feature.step()
@@ -190,7 +204,7 @@ def fuzz_seed(seed, root):
             problems.append(f"loop {loop}: sent {actual_sends}, expected {expected_sends}")
         if logged != expected_logs:  # D3 and D5 log-once, checked on every loop
             problems.append(f"loop {loop}: logged {logged}, expected {expected_logs}")
-    return problems
+    return problems, hits
 
 
 class DriftTest(unittest.TestCase):
@@ -312,6 +326,15 @@ class DriftTest(unittest.TestCase):
         self.assertEqual(sum("off refused" in line for line in self.logs), 1)
         self.assertEqual(sum("off failed" in line for line in self.logs), 0)
 
+    def test_d4_the_same_refusal_over_five_loops_logs_once(self):
+        path = self.write("m", "version: 550.1\n")
+        self.set_status({"cpu": "running"}, [self.check("c1", path, ["cpu"])])
+        self.daemon.refuse_names = {"cpu"}
+        for _ in range(5):
+            self.feature.step()
+        self.assertEqual(len(self.daemon.ops("plugin")), 5)
+        self.assertEqual(sum("off refused" in line for line in self.logs), 1)
+
     def test_d5_one_status_read_and_unlisted_plugin_skipped_and_logged_once(self):
         a = self.write("a", "version: 550.1\n")
         b = self.write("b", "version: 550.1\n")
@@ -371,13 +394,18 @@ class DriftTest(unittest.TestCase):
         with self.assertRaises(drift.ConfigError):
             drift.parse_config({"period_s": 9.5, "checks": []})
 
-    def test_fuzz_300_seeds_by_50_loops_has_zero_failing_seeds(self):
-        failing = []
+    def test_fuzz_300_seeds_by_50_loops_has_zero_failing_seeds_and_every_branch_is_hit(self):
+        failing, hits = [], collections.Counter()
         for seed in range(FUZZ_SEEDS):
-            problems = fuzz_seed(seed, self.dir)
+            problems, seed_hits = fuzz_seed(seed, self.dir)
+            hits.update(seed_hits)
             if problems:
                 failing.append((seed, problems[0]))
+        print(f"\nfuzz branch counters ({FUZZ_SEEDS} seeds x {FUZZ_LOOPS} loops, loops reaching each branch): "
+              + ", ".join(f"{name}={hits[name]}" for name in BRANCHES), flush=True)
         self.assertEqual(failing, [])
+        for name in BRANCHES:
+            self.assertGreater(hits[name], 0, f"the fuzz never reached the {name} branch")
 
     def test_flip_drift_imports_no_core_policy_api_or_plugins_and_the_check_catches_a_plant(self):
         with open(os.path.join(HERE, "drift.py")) as handle:

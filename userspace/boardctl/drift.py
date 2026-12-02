@@ -190,8 +190,8 @@ class Feature:
             reason = f"drift: {check['name']} read {value}, recorded {check['expect']}"[:REASON_CAP]
             try:
                 self.client.call({"op": "plugin", "name": name, "enabled": False, "reason": reason})  # D1
-            except Refused as exc:  # D4: this one op; the other plugins and checks still run
-                self.log(f"drift: plugin {name} off refused: {exc}")
+            except Refused as exc:  # D4: this one op; the other plugins and checks still run, logged once per refusal
+                self.log_once(f"drift: plugin {name} off refused: {exc}")
             except ClientError as exc:  # D4: a socket failure ends the loop
                 self.log(f"drift: plugin {name} off failed: {exc}")
                 return False
