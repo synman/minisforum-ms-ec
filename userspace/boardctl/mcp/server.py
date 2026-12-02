@@ -196,25 +196,38 @@ def handle(message, socket_path):
     return {"jsonrpc": "2.0", "id": message["id"], "result": result}
 
 
+def parse_error():
+    return {"jsonrpc": "2.0", "id": None, "error": {"code": ERR_PARSE, "message": "parse error: line is not JSON"}}
+
+
 def handle_line(line, socket_path):
     try:
         message = json.loads(line)
-    except ValueError:
-        return {"jsonrpc": "2.0", "id": None, "error": {"code": ERR_PARSE, "message": "parse error: line is not JSON"}}
+    except (ValueError, RecursionError):  # deeply nested JSON exhausts the parser's recursion limit
+        return parse_error()
     return handle(message, socket_path)
+
+
+def serve_line(raw, socket_path):
+    """One raw stdin line to one output line, or None when no reply is due. A bad line never ends the server."""
+    try:
+        reply = handle_line(raw.decode("utf-8"), socket_path)  # a line that is not UTF-8 is a parse error
+        return None if reply is None else json.dumps(reply) + "\n"
+    except (UnicodeDecodeError, RecursionError):  # e.g. a request id nested too deep to re-encode
+        return json.dumps(parse_error()) + "\n"
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="boardctl MCP server (stdio)")
     parser.add_argument("--socket", default=DEFAULT_SOCKET, help="boardctl daemon socket path")
     args = parser.parse_args(argv)
-    for raw in sys.stdin:
+    for raw in sys.stdin.buffer:
         line = raw.strip()
         if not line:
             continue
-        reply = handle_line(line, args.socket)
-        if reply is not None:
-            sys.stdout.write(json.dumps(reply) + "\n")
+        out = serve_line(line, args.socket)
+        if out is not None:
+            sys.stdout.write(out)
             sys.stdout.flush()
     return 0
 

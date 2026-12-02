@@ -8,6 +8,7 @@ import socketserver
 import tempfile
 import threading
 import time
+import types
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -199,6 +200,11 @@ class ProtocolTest(Base):
         self.assertEqual(reply["error"]["code"], -32700)
         self.assertIsNone(reply["id"])
 
+    def test_deeply_nested_json_32700_from_handle_line(self):
+        reply = server.handle_line("[" * 200000 + "]" * 200000, self.sock)
+        self.assertEqual(reply["error"]["code"], -32700)
+        self.assertIsNone(reply["id"])
+
     def test_non_object_json_32600(self):
         reply = server.handle_line("[1, 2]", self.sock)
         self.assertEqual(reply["error"]["code"], -32600)
@@ -213,6 +219,13 @@ class ProtocolTest(Base):
         self.assertIsNone(server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}, self.sock))
         self.assertIsNone(server.handle({"jsonrpc": "2.0", "method": "notifications/unknown"}, self.sock))
 
+    def run_stdio(self, data):
+        """Feed raw bytes to the stdio loop as stdin; return the parsed reply lines."""
+        out = io.StringIO()
+        with mock.patch("sys.stdin", types.SimpleNamespace(buffer=io.BytesIO(data))), redirect_stdout(out):
+            self.assertEqual(server.main(["--socket", self.sock]), 0)
+        return [json.loads(line) for line in out.getvalue().splitlines()]
+
     def test_stdio_loop_replies_once_per_request(self):
         lines = [
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
@@ -221,12 +234,27 @@ class ProtocolTest(Base):
             "",
             json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
         ]
-        out = io.StringIO()
-        with mock.patch("sys.stdin", io.StringIO("\n".join(lines) + "\n")), redirect_stdout(out):
-            self.assertEqual(server.main(["--socket", self.sock]), 0)
-        replies = [json.loads(line) for line in out.getvalue().splitlines()]
+        replies = self.run_stdio(("\n".join(lines) + "\n").encode("utf-8"))
         self.assertEqual([r["id"] for r in replies], [1, None, 2])
         self.assertEqual(replies[1]["error"]["code"], -32700)
+
+    def test_nested_json_line_is_parse_error_and_server_keeps_answering(self):
+        nested = ("[" * 200000 + "]" * 200000).encode("utf-8")
+        with self.assertRaises(RecursionError):
+            json.loads(nested)  # the line really exhausts the parser's recursion limit
+        ping = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode("utf-8")
+        replies = self.run_stdio(nested + b"\n" + ping + b"\n")
+        self.assertEqual([r["id"] for r in replies], [None, 2])
+        self.assertEqual(replies[0]["error"]["code"], -32700)
+        self.assertEqual(replies[1]["result"], {})
+
+    def test_bad_utf8_line_is_parse_error_and_server_keeps_answering(self):
+        bad = b'\xff\xfe{"jsonrpc":"2.0","id":1,"method":"ping"}'
+        ping = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode("utf-8")
+        replies = self.run_stdio(bad + b"\n" + ping + b"\n")
+        self.assertEqual([r["id"] for r in replies], [None, 2])
+        self.assertEqual(replies[0]["error"]["code"], -32700)
+        self.assertEqual(replies[1]["result"], {})
 
 
 class FlipTest(unittest.TestCase):
@@ -247,10 +275,6 @@ class FlipTest(unittest.TestCase):
             self.assertFalse(banned & set(parts), f"forbidden import in server.py: {ast.dump(node)}")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class ReplyCapTests(unittest.TestCase):
     def test_a_reply_line_over_the_cap_is_an_error_result(self):
         tmp = tempfile.mkdtemp(prefix="mcp-long")
@@ -269,3 +293,7 @@ class ReplyCapTests(unittest.TestCase):
         result = server.call_tool("boardctl_status", {}, path)
         self.assertTrue(result["isError"])
         self.assertIn("reply too long", result["content"][0]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()
