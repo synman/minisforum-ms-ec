@@ -954,7 +954,9 @@ class NvmlGpuTests(unittest.TestCase):
         fake.inject("clock_offset", BLACKWELL, 0, 0, exc=NvmlError("nvmlDeviceGetClockOffsets", 3), site="readback")
         with self.assertRaisesRegex(Refused, r"blackwell_gfx_offset_mhz state 0 NvmlError$"):
             self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
-        self.assertEqual(fake._value(BLACKWELL, 0, 0), 0)  # the send landed and was put back
+        self.assertEqual([c for c in fake.calls if c[0] == "set_clock_offset"],
+                         [("set_clock_offset", BLACKWELL, 0, 0, 120), ("set_clock_offset", BLACKWELL, 0, 0, 0)])  # the send, then the put-back
+        self.assertEqual(fake._value(BLACKWELL, 0, 0), 0)
 
     def test_a_put_back_that_raises_is_named_in_the_refusal(self):
         fake = FakeNvml(fake_cards())
