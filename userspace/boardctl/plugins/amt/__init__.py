@@ -5,7 +5,6 @@ A daemon thread polls amt-mcp every 60 s: initialize, notifications/initialized,
 The bearer is the board-center vault entry amt-mcp-bearer, read in-process and never logged or put in an exception.
 Helpers are copied from the ecoflow plugin, not shared: each plugin must turn off alone.
 """
-import ast
 import json
 import logging
 import os
