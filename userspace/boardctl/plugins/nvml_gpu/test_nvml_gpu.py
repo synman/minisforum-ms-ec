@@ -1,9 +1,11 @@
 """nvml_gpu tests: a fake NVML only; no libnvidia-ml and no systemd."""
 import ctypes
+import inspect
 import json
 import os
 import random
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -53,7 +55,8 @@ class FakeNvml:
         self.offset_skew = offset_skew  # the live card reads an offset back a little off what was set
         self.state = {}  # (uuid, type, pstate) -> offset, seeded from the card on first use; pstate "vf" is the deprecated pair
         self.unsupported = set()  # (uuid, type, pstate) states that answer NVML_ERROR_NOT_SUPPORTED
-        self.faults = []  # queued (name, uuid, type, pstate, exc, skew); each is consumed by the next such call
+        self.faults = []  # queued (name, uuid, type, pstate, exc, skew, site); each is consumed by the next call at its site
+        self.taken = {}  # call site -> faults fired there
 
     def power_limit_bounds_w(self, uuid):
         return self.cards[uuid]["bounds"]
@@ -98,17 +101,21 @@ class FakeNvml:
         return self.state[key]
 
     def _gate(self, name, uuid, type_, pstate):
-        """NOT_SUPPORTED for an unsupported state; else the queued fault for this call, as (exc, skew)."""
+        """NOT_SUPPORTED for an unsupported state; else the queued fault for this call, as (exc, skew). A fault queued for a
+        call site fires only there."""
         if (uuid, type_, pstate) in self.unsupported:
             raise NvmlError(name, 3)
+        site = call_site()
         for i, fault in enumerate(self.faults):
-            if fault[:4] == (name, uuid, type_, pstate):
+            if fault[:4] == (name, uuid, type_, pstate) and fault[6] in (None, site):
                 del self.faults[i]
+                if fault[6] is not None:
+                    self.taken[site] = self.taken.get(site, 0) + 1
                 return fault[4], fault[5]
         return None, None
 
-    def inject(self, name, uuid, type_, pstate, exc=None, skew=None):
-        self.faults.append((name, uuid, type_, pstate, exc, skew))
+    def inject(self, name, uuid, type_, pstate, exc=None, skew=None, site=None):
+        self.faults.append((name, uuid, type_, pstate, exc, skew, site))
 
     def has_clock_offsets(self):
         return "ClockOffsets" not in self.missing
@@ -761,6 +768,8 @@ class NvmlGpuTests(unittest.TestCase):
             ("vf entry, versioned", (), {"vf": 42}, {(0, 0): 42, (0, 2): 42}),
             ("0 and 2 entries, fallback", ("ClockOffsets",), {"0": 7, "2": 9}, {(0, "vf"): 7}),
             ("single number, fallback", ("ClockOffsets",), 42, {(0, "vf"): 42}),
+            ("vf entry, fallback", ("ClockOffsets",), {"vf": 42}, {(0, "vf"): 42}),
+            ("0 and 2 entries, versioned", (), {"0": 3, "2": 9}, {(0, 0): 3, (0, 2): 9}),
         ]
         for name, missing, shape, expected in cases:
             with self.subTest(name):
@@ -814,14 +823,16 @@ class NvmlGpuTests(unittest.TestCase):
         for s in PSTATES:  # I1: above both its pre-write value and its target only when a re-read or put-back raised
             if now[s] > max(pre[s], targets[s]):
                 self.assertTrue(f"state {s} re-read failed" in raised or f"state {s} putting" in raised, (raised, now, pre))
+                stats["i1"] += 1
             if pre[s] <= targets[s] and now[s] != pre[s]:  # I2: a raise is put back, unless the put-back raised
                 self.assertIn(f"state {s} putting", raised, (raised, now, pre))
+                stats["i2"] += 1
         if release:  # I4: a refused release keeps every claim prior for the key
             self.assertEqual(saved_at(root).get(aid), before)
 
     def test_offset_invariants_hold_over_500_seeds(self):
         """I1 to I4 over 500 seeds of 200 random steps: sets, sets to the held reading, claims, releases and queued faults."""
-        stats = {"ok": 0, "refused": 0}
+        stats = {"ok": 0, "refused": 0, "i1": 0, "i2": 0}
         for seed in range(500):
             rng = random.Random(seed)
             root = os.path.join(self.root, f"seed{seed}")
@@ -855,8 +866,15 @@ class NvmlGpuTests(unittest.TestCase):
                     else:
                         targets = {int(k): v for k, v in prior.items()}
                         self.check_write(fake, root, aid, uuid, type_, targets, lambda: plugin.release(aid), stats, release=True)
+            for site, n in fake.taken.items():
+                stats[site] = stats.get(site, 0) + n
+        for site in ("pre", "readback", "reread", "listing", "send", "putback"):
+            self.assertGreater(stats.get(site, 0), 0, site)  # every call site took faults
+        self.assertGreater(stats["i1"], 0)  # the I1 exception branch ran
+        self.assertGreater(stats["i2"], 0)  # the I2 "putting" check ran
         self.assertGreater(stats["ok"], 0)
         self.assertGreater(stats["refused"], 0)
+        print("fuzz counters:", {k: stats[k] for k in sorted(stats)})
 
     def test_has_clock_offsets_needs_both_symbols(self):
         class Lib:  # the Get symbol only: the Set symbol is missing
@@ -931,6 +949,35 @@ class NvmlGpuTests(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(nvml_gpu._ClockOffset), 24)
         self.assertEqual(nvml_gpu.CLOCK_OFFSET_VERSION, 24 | (1 << 24))
 
+    def test_rc3_on_a_readback_after_a_send_is_a_failure(self):
+        fake = FakeNvml(fake_cards())
+        fake.inject("clock_offset", BLACKWELL, 0, 0, exc=NvmlError("nvmlDeviceGetClockOffsets", 3), site="readback")
+        with self.assertRaisesRegex(Refused, r"blackwell_gfx_offset_mhz state 0 NvmlError$"):
+            self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
+        self.assertEqual(fake._value(BLACKWELL, 0, 0), 0)  # the send landed and was put back
+
+    def test_a_put_back_that_raises_is_named_in_the_refusal(self):
+        fake = FakeNvml(fake_cards())
+        fake.inject("set_clock_offset", BLACKWELL, 0, 0, skew=40, site="send")  # P0 lands 40 high
+        fake.inject("set_clock_offset", BLACKWELL, 0, 0, exc=NvmlError("nvmlDeviceSetClockOffsets", 999), site="putback")
+        with self.assertRaisesRegex(Refused, r"state 0 read back 160 after writing 120; state 0 putting 0 back failed: NvmlError$"):
+            self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
+
+    def test_a_pre_write_get_that_raises_is_a_failure_not_a_skip(self):
+        fake = FakeNvml(fake_cards())
+        fake.inject("clock_offset", BLACKWELL, 0, 0, exc=NvmlError("nvmlDeviceGetClockOffsets", 999), site="pre")
+        with self.assertRaisesRegex(Refused, r"blackwell_gfx_offset_mhz state 0 NvmlError$"):
+            self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
+        self.assertEqual(fake.calls, [])  # nothing sent
+
+    def test_a_listing_fault_is_refused_by_state_and_type_never_by_text(self):
+        fake = FakeNvml(fake_cards())
+        fake.inject("clock_offset", BLACKWELL, 0, 2, exc=RuntimeError("secret-text"), site="listing")
+        with self.assertRaises(Refused) as ctx:
+            self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
+        self.assertEqual(str(ctx.exception), "blackwell_gfx_offset_mhz state 2 RuntimeError")
+        self.assertEqual(fake.calls, [])
+
 
 class PreWriteRc3(FakeNvml):
     """Answers NOT_SUPPORTED on the pre-write get of each listed state; a state's first get is its listing probe."""
@@ -954,20 +1001,58 @@ def saved_at(root):
         return json.load(f)
 
 
+def _send_sites():
+    """The call site of each get and put in NvmlGpuPlugin._send_states, by line number, read from that function's source."""
+    lines, start = inspect.getsourcelines(nvml_gpu.NvmlGpuPlugin._send_states)
+    sites, reads = {}, []
+    for number, text in enumerate(lines, start):
+        code = text.strip()
+        if code == "pre = self._read_state(uuid, type_, state)":
+            sites[number] = "pre"
+        elif code == "got = self._read_state(uuid, type_, state)":
+            reads.append(number)  # the first is the readback, the second the re-read
+        elif code == "self._put_state(uuid, type_, state, target)":
+            sites[number] = "send"
+        elif code == "self._put_state(uuid, type_, state, pre)":
+            sites[number] = "putback"
+    assert len(reads) == 2
+    sites[reads[0]], sites[reads[1]] = "readback", "reread"
+    return sites
+
+
+SEND_SITES = _send_sites()
+
+
+def call_site():
+    """The call site of the plugin call that reached the fake: listing, or the _send_states line that made it, else None."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        if frame.f_code.co_name == "_supported_states":
+            return "listing"
+        if frame.f_code.co_name == "_send_states":
+            return SEND_SITES.get(frame.f_lineno)
+        frame = frame.f_back
+    return None
+
+
 def inject_fault(fake, rng, uuid, type_):
-    """Queues one fault on a state's next set or get: a set that lands off its target, a set that raises, or a get that raises.
-    At most one set fault is pending per state, so the first set after it is always that state's target send, never a put-back."""
+    """Queues one fault for a random call site: a get that raises at pre, readback, reread or listing; a send that lands high
+    or raises; a put-back that raises. Set faults land on the send or put-back only, so a put-back never lands off silently."""
     pstate = rng.choice(PSTATES)
     roll = rng.random()
-    if roll < 0.7:
-        if any(f[:4] == ("set_clock_offset", uuid, type_, pstate) for f in fake.faults):
-            return
-        if roll < 0.4:
-            fake.inject("set_clock_offset", uuid, type_, pstate, skew=rng.choice((-25, 25, 40)))
-        else:
-            fake.inject("set_clock_offset", uuid, type_, pstate, exc=NvmlError("nvmlDeviceSetClockOffsets", 999))
+    if roll < 0.5:
+        name, site = "clock_offset", rng.choice(("pre", "readback", "reread", "listing"))
+        kw = {"exc": NvmlError("nvmlDeviceGetClockOffsets", 999)}
+    elif roll < 0.7:
+        name, site, kw = "set_clock_offset", "send", {"skew": rng.choice((-25, 25, 40))}
+    elif roll < 0.85:
+        name, site, kw = "set_clock_offset", "send", {"exc": NvmlError("nvmlDeviceSetClockOffsets", 999)}
     else:
-        fake.inject("clock_offset", uuid, type_, pstate, exc=NvmlError("nvmlDeviceGetClockOffsets", 999))
+        name, site = "set_clock_offset", "putback"
+        kw = {"exc": NvmlError("nvmlDeviceSetClockOffsets", 999)}
+    if any(f[:4] == (name, uuid, type_, pstate) and f[6] == site for f in fake.faults):
+        return  # one pending fault per key and site
+    fake.inject(name, uuid, type_, pstate, site=site, **kw)
 
 
 if __name__ == "__main__":
