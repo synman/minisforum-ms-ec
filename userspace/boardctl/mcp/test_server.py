@@ -10,7 +10,7 @@ import threading
 import time
 import types
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
 from userspace.boardctl.mcp import server
@@ -237,6 +237,26 @@ class ProtocolTest(Base):
         replies = self.run_stdio(("\n".join(lines) + "\n").encode("utf-8"))
         self.assertEqual([r["id"] for r in replies], [1, None, 2])
         self.assertEqual(replies[1]["error"]["code"], -32700)
+
+    def test_unexpected_exception_is_internal_error_and_server_keeps_answering(self):
+        real_dispatch, calls = server.dispatch, []
+
+        def flaky(method, params, socket_path):
+            calls.append(method)
+            if len(calls) == 1:
+                raise RuntimeError("secret detail that must not reach stderr")
+            return real_dispatch(method, params, socket_path)
+
+        request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8")
+        ping = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode("utf-8")
+        err = io.StringIO()
+        with mock.patch.object(server, "dispatch", flaky), redirect_stderr(err):
+            replies = self.run_stdio(request + b"\n" + ping + b"\n")
+        self.assertEqual([r["id"] for r in replies], [1, 2])
+        self.assertEqual(replies[0]["error"], {"code": -32603, "message": "internal error"})
+        self.assertEqual(replies[1]["result"], {})
+        self.assertIn("RuntimeError", err.getvalue())
+        self.assertNotIn("secret detail", err.getvalue())
 
     def test_nested_json_line_is_parse_error_and_server_keeps_answering(self):
         nested = ("[" * 200000 + "]" * 200000).encode("utf-8")

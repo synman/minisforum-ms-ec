@@ -17,7 +17,7 @@ TIMEOUT_S = 5.0
 REPLY_CAP = 1 << 20  # the longest daemon reply line read; a longer one is refused, never buffered
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_INFO = {"name": "boardctl", "version": "1.0.0"}
-ERR_PARSE, ERR_INVALID, ERR_METHOD = -32700, -32600, -32601
+ERR_PARSE, ERR_INVALID, ERR_METHOD, ERR_INTERNAL = -32700, -32600, -32601, -32603
 PY_TYPES = {"string": str, "boolean": bool}
 
 TOOLS = {
@@ -208,6 +208,16 @@ def handle_line(line, socket_path):
     return handle(message, socket_path)
 
 
+def _readable_id(raw):
+    """The request id of a raw line when it is a JSON-RPC scalar id, else None."""
+    try:
+        message = json.loads(raw.decode("utf-8"))
+    except Exception:  # the line is unreadable here; the id is then null
+        return None
+    req_id = message.get("id") if isinstance(message, dict) else None
+    return req_id if isinstance(req_id, (str, int, float)) and not isinstance(req_id, bool) else None
+
+
 def serve_line(raw, socket_path):
     """One raw stdin line to one output line, or None when no reply is due. A bad line never ends the server."""
     try:
@@ -215,6 +225,11 @@ def serve_line(raw, socket_path):
         return None if reply is None else json.dumps(reply) + "\n"
     except (UnicodeDecodeError, RecursionError):  # e.g. a request id nested too deep to re-encode
         return json.dumps(parse_error()) + "\n"
+    except Exception as exc:  # any other fault in handling: answer it, keep serving; the text is never shown
+        sys.stderr.write(f"boardctl-mcp: internal error: {type(exc).__name__}\n")
+        reply = {"jsonrpc": "2.0", "id": _readable_id(raw),
+                 "error": {"code": ERR_INTERNAL, "message": "internal error"}}
+        return json.dumps(reply) + "\n"
 
 
 def main(argv=None):
