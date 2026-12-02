@@ -1,0 +1,502 @@
+"""Alerts tests: one per rule, the wire shapes, the client, the loops, the vault reader, a flip check and a fuzz.
+Fake transport, fake clock and a fake daemon on a temp socket. No vault, network or live path."""
+import contextlib
+import io
+import json
+import os
+import random
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+import urllib.error
+from unittest import mock
+
+from . import alerts as al
+
+BEARER = "tok-SECRET-123"
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+class Transport:
+    """The MCP endpoint. Knobs: fail (503 count), code (status of tools/call), sse, refuse (isError), boom (raises)."""
+
+    def __init__(self, clock=None):
+        self.clock, self.calls, self.attempts, self.sends = clock, [], [], []
+        self.fail, self.code, self.sse, self.refuse, self.boom = 0, 200, False, False, False
+
+    def __call__(self, payload, headers):
+        self.calls.append((payload["method"], dict(headers)))
+        if self.boom:
+            raise OSError("connect failed")
+        if payload["method"] == "initialize":
+            self.attempts.append(self.clock() if self.clock else None)
+            return 200, "sess-1", json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})
+        if payload["method"] == "notifications/initialized":
+            return 202, None, ""
+        if self.code != 200:
+            return self.code, None, ""
+        if self.fail:
+            self.fail -= 1
+            return 503, None, ""
+        if self.refuse:
+            return 200, None, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"isError": True}})
+        self.sends.append(payload["params"]["arguments"])
+        reply = json.dumps({"jsonrpc": "2.0", "id": 2, "result": {}})
+        return 200, None, f"event: message\ndata: {reply}\n\n" if self.sse else reply
+
+
+def status(tripped=False, plugins=None, budget=None, gap=300, cfg=True):
+    out = {"tripped": tripped, "plugins": plugins or {}, "budget": budget or {"state": "running", "reason": ""}}
+    if cfg:
+        out["clients"] = {"alerts": {"period_s": 15, "account_id": "acct", "group_id": "grp", "min_gap_s": gap}}
+    return out
+
+
+def make(transport=None, clock=None, bearer=BEARER):
+    clock = clock or Clock()
+    return al.Alerts(None, transport or Transport(clock), lambda: bearer, clock)
+
+
+class RuleTests(unittest.TestCase):
+    def test_first_loop_records_only(self):
+        a = make()
+        a.step(status(tripped=True, budget={"state": "frozen", "reason": "r"}))
+        a.pump()
+        self.assertEqual((a.queue, a.transport.sends), ([], []))
+
+    def test_E1_trip_edge_only_false_to_true(self):
+        a = make()
+        a.step(status())
+        a.step(status(tripped=True))
+        a.step(status(tripped=True))
+        self.assertEqual(a.queue, ["boardctl: over-temperature trip"])
+        a.step(status())
+        a.step(status(tripped=True))
+        self.assertEqual(len(a.queue), 2)
+
+    def test_E2_plugin_faulted_edge_text_cut_to_120(self):
+        a = make()
+        fault = {"state": "faulted", "error": "e" * 300}
+        a.step(status(plugins={"nic": {"state": "off"}}))
+        a.step(status(plugins={"nic": fault}))
+        a.step(status(plugins={"nic": fault}))
+        self.assertEqual(a.queue, [f"boardctl: plugin nic faulted: {'e' * 120}"])
+        b = make()
+        b.step(status())
+        b.step(status(plugins={"z": {"state": "faulted", "error": "1"}, "a": {"state": "faulted", "error": "2"}}))
+        self.assertEqual(b.queue, ["boardctl: plugin a faulted: 2", "boardctl: plugin z faulted: 1"])
+
+    def test_E3_budget_edge_handed_back_or_frozen(self):
+        a = make()
+        a.step(status())
+        a.step(status(budget={"state": "handed back", "reason": "r" * 200}))
+        a.step(status(budget={"state": "handed back", "reason": "r"}))
+        a.step(status(budget={"state": "frozen", "reason": "f"}))
+        self.assertEqual(a.queue, ["boardctl: power budget handed back: " + "r" * 120, "boardctl: power budget frozen: f"])
+
+    def test_R1_at_most_one_send_per_gap(self):
+        c = Clock()
+        a = make(clock=c)
+        a.step(status())
+        a.step(status(tripped=True))
+        a.pump()
+        c.t += 60
+        a.step(status())
+        a.step(status(tripped=True))
+        a.pump()
+        self.assertEqual(len(a.transport.attempts), 1)
+        c.t += 240
+        a.pump()
+        self.assertEqual(len(a.transport.attempts), 2)
+
+    def test_R2_gap_events_one_body_newest_last(self):
+        c = Clock()
+        a = make(clock=c)
+        a.step(status())
+        a.step(status(tripped=True))
+        a.pump()
+        c.t += 10
+        a.step(status())
+        a.step(status(tripped=True, plugins={"p": {"state": "faulted", "error": "bad"}}))
+        a.pump()
+        c.t += 290
+        a.pump()
+        self.assertEqual(a.transport.sends[1]["body"], "boardctl: over-temperature trip\nboardctl: plugin p faulted: bad")
+
+    def test_R3_queue_holds_20_oldest_dropped_with_note(self):
+        c = Clock()
+        a = make(clock=c)
+        a.step(status())
+        a.step(status(tripped=True))
+        a.pump()
+        for i in range(25):
+            a.step(status(plugins={f"p{i}": {"state": "faulted", "error": f"e{i}"}}))
+            a.step(status())
+        self.assertEqual((len(a.queue), a.dropped_total), (20, 5))
+        c.t += 300
+        a.pump()
+        lines = a.transport.sends[1]["body"].split("\n")
+        self.assertEqual((len(lines), lines[0], lines[-1]),
+                         (21, "boardctl: plugin p5 faulted: e5", "(5 older alerts dropped)"))
+
+    def test_R4_failed_send_keeps_queue_backs_off_60_doubling_to_3600(self):
+        c = Clock()
+        tr = Transport(c)
+        tr.fail = 100
+        a = make(tr, c)
+        a.step(status(gap=0))
+        a.step(status(tripped=True, gap=0))
+        a.pump()
+        self.assertEqual((a.queue, a.backoff_until), (["boardctl: over-temperature trip"], 1060))
+        c.t = 1059
+        a.pump()
+        c.t = 1060
+        a.pump()
+        self.assertEqual((len(tr.attempts), a.backoff_until), (2, 1180))
+        for _ in range(9):
+            c.t = a.backoff_until
+            a.pump()
+        self.assertEqual(a.backoff_until - c.t, 3600)
+        tr.fail = 0
+        c.t = a.backoff_until
+        a.pump()
+        self.assertEqual((len(tr.sends), a.queue, a.fails), (1, [], 0))
+
+    def test_R5_401_stops_sending_until_restart_logged_once(self):
+        c = Clock()
+        tr = Transport(c)
+        tr.code = 401
+        a = make(tr, c)
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            a.step(status(gap=0))
+            a.step(status(tripped=True, gap=0))
+            a.pump()
+            c.t += 3600
+            a.step(status(gap=0))
+            a.step(status(tripped=True, gap=0))
+            a.pump()
+        self.assertTrue(a.auth_stopped)
+        self.assertEqual(sum(m == "tools/call" for m, _ in tr.calls), 1)
+        self.assertEqual(buf.getvalue().count("sends stopped"), 1)
+
+    def test_config_problems_send_nothing_log_each_once_queue_kept(self):
+        c = Clock()
+        a = make(clock=c)
+        bad = status(gap=0)
+        bad["clients"]["alerts"]["period_s"] = 3
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            a.step(status(cfg=False))
+            a.step(status(tripped=True, cfg=False))
+            a.pump()
+            a.step(status(cfg=False))
+            a.step(status(tripped=True, cfg=False))
+            a.step(bad)
+            a.pump()
+            self.assertEqual((a.transport.calls, len(a.queue)), ([], 2))
+            a.step(status())
+            a.step(status(tripped=True))
+            a.pump()
+        self.assertEqual((buf.getvalue().count("no alerts config"), buf.getvalue().count("period_s must be")), (1, 1))
+        self.assertEqual(a.transport.sends[0]["body"].count("\n"), 2)
+
+    def test_check_config_values_and_period(self):
+        good = {"period_s": 5, "min_gap_s": 0, "account_id": "a", "group_id": "g"}
+        for patch in ({"period_s": True}, {"period_s": 4}, {"min_gap_s": -1}, {"min_gap_s": "300"},
+                      {"account_id": ""}, {"group_id": None}):
+            self.assertIsNone(al.check_config({"clients": {"alerts": dict(good, **patch)}})[0], patch)
+        self.assertIsNone(al.check_config({"clients": {"alerts": "x"}})[0])
+        self.assertEqual(al.check_config({"clients": {"alerts": good}})[0]["period_s"], 5)
+        defaults = al.check_config({"clients": {"alerts": {"account_id": "a", "group_id": "g"}}})[0]
+        self.assertEqual((defaults["period_s"], defaults["min_gap_s"]), (15, 300))
+        a = make()
+        self.assertEqual(a.period(), 15)
+        a.cfg = {"period_s": 7}
+        self.assertEqual(a.period(), 7)
+
+    def test_missing_bearer_no_send_one_log_line_queue_kept(self):
+        c = Clock()
+        a = make(clock=c, bearer=None)
+        a.step(status())
+        a.step(status(tripped=True))
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            a.pump()
+            c.t += 1000
+            a.pump()
+        self.assertEqual((a.transport.calls, len(a.queue), buf.getvalue().count("signal bearer")), ([], 1, 1))
+        a.read_bearer = lambda: BEARER
+        a.pump()
+        self.assertEqual(len(a.transport.sends), 1)
+
+    def test_JSON_and_SSE_replies_both_send(self):
+        for sse in (False, True):
+            tr = Transport()
+            tr.sse = sse
+            a = make(tr)
+            a.step(status())
+            a.step(status(tripped=True))
+            a.pump()
+            self.assertEqual((len(tr.sends), tr.sends[0]["confirmed"], a.queue), (1, True, []), sse)
+        for bad in ("[1]", "nope"):
+            with self.assertRaises(al.SendError):
+                al._json_reply(bad)
+
+    def test_refused_tool_call_keeps_the_events(self):
+        tr = Transport()
+        tr.refuse = True
+        a = make(tr)
+        a.step(status())
+        a.step(status(tripped=True))
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            a.pump()
+        self.assertEqual((a.queue, tr.sends), (["boardctl: over-temperature trip"], []))
+        self.assertIn("signal refused the message", buf.getvalue())
+
+    def test_session_id_carried_after_initialize(self):
+        a = make()
+        a.step(status())
+        a.step(status(tripped=True))
+        a.pump()
+        self.assertEqual([h.get("Mcp-Session-Id") for _, h in a.transport.calls], [None, "sess-1", "sess-1"])
+
+    def test_bearer_never_in_logs_or_exception_text(self):
+        texts, buf = [], io.StringIO()
+        for knob, value in (("fail", 1), ("code", 401), ("boom", True)):
+            tr = Transport()
+            setattr(tr, knob, value)
+            a = make(tr)
+            with self.assertRaises(al.SendError) as ctx:
+                a._deliver(BEARER, al.check_config(status())[0], "b")
+            texts.append(str(ctx.exception))
+            a.step(status())
+            a.step(status(tripped=True))
+            with contextlib.redirect_stderr(buf):
+                a.pump()
+        self.assertTrue(buf.getvalue())
+        self.assertIn("signal HTTP 503", texts[0])
+        self.assertFalse(any(BEARER in text for text in texts + [buf.getvalue()]))
+
+    def test_serve_skips_a_failed_loop_and_goes_on(self):
+        stop = threading.Event()
+        a = make()
+        a.period = lambda: 0
+        calls = []
+
+        class Fake:
+            def call(self, req):
+                calls.append(req)
+                if len(calls) == 1:
+                    raise al.ClientError("down")
+                if len(calls) == 3:
+                    stop.set()
+                return status()
+
+        a.client = Fake()
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            al.serve(a, stop)
+        self.assertEqual((len(calls), buf.getvalue().count("daemon: down")), (3, 1))
+
+    def test_send_loop_pumps_and_survives_an_error(self):
+        stop = threading.Event()
+        a = make()
+        n = []
+
+        def pump():
+            n.append(1)
+            if len(n) == 1:
+                raise ValueError("bad")
+            stop.set()
+
+        a.pump = pump
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            al.send_loop(a, stop)
+        self.assertEqual((n, "send loop: ValueError" in buf.getvalue()), ([1, 1], True))
+
+
+class FakeDaemon:
+    """A daemon on a temp Unix socket: sends reply after one request line. A reply with no newline is held open."""
+
+    def __init__(self, reply):
+        self.dir = tempfile.mkdtemp()
+        self.path = os.path.join(self.dir, "d.sock")
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(self.path)
+        self.srv.listen(1)
+        threading.Thread(target=self._run, args=(reply,), daemon=True).start()
+
+    def _run(self, reply):
+        conn, _ = self.srv.accept()
+        with conn:
+            conn.makefile("rb").readline()
+            try:
+                conn.sendall(reply)
+                if not reply.endswith(b"\n"):
+                    time.sleep(6)
+            except OSError:
+                pass
+        self.srv.close()
+
+    def close(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class ClientTests(unittest.TestCase):
+    def test_socket_client_replies_and_failures(self):
+        cases = ((b'{"ok": true, "x": 1}\n', "ok"), (b'{"ok": false, "error": "nope"}\n', "nope"),
+                 (b"not json\n", "malformed reply"), (b"[1]\n", "malformed reply"),
+                 (b"x" * (al.REPLY_CAP + 10), "reply too long"), (b"", "unreachable"))
+        for reply, expect in cases:
+            d = FakeDaemon(reply)
+            try:
+                if expect == "ok":
+                    self.assertEqual(al.Client(d.path).call({"op": "status"})["x"], 1)
+                else:
+                    with self.assertRaisesRegex(al.ClientError, expect):
+                        al.Client(d.path).call({"op": "status"})
+            finally:
+                d.close()
+        with self.assertRaisesRegex(al.ClientError, "unreachable"):
+            al.Client(os.path.join(tempfile.gettempdir(), "no-such-alerts.sock")).call({"op": "status"})
+
+
+class VaultFlipTests(unittest.TestCase):
+    def test_bearer_read_in_process_refuses_another_store(self):
+        core = types.ModuleType("vault_secrets.core")
+        core.get_secret_value = lambda name: " tok \n" if name == "signal-mcp-bearer" else None
+        modules = {"vault_secrets": types.ModuleType("vault_secrets"), "vault_secrets.core": core}
+        with mock.patch.dict(sys.modules, modules), mock.patch.object(sys, "path", list(sys.path)), \
+                mock.patch.dict(os.environ, {}):
+            os.environ.pop("NVAULT_CONFIG", None)
+            self.assertEqual(al._read_vault_raw(), "tok")
+            self.assertEqual(os.environ["NVAULT_CONFIG"], al.VAULT_CONFIG)
+            os.environ["NVAULT_CONFIG"] = "/other.json"
+            self.assertIsNone(al._read_vault_raw())
+            self.assertEqual(os.environ["NVAULT_CONFIG"], "/other.json")
+            os.environ["NVAULT_CONFIG"] = al.VAULT_CONFIG
+            core.get_secret_value = mock.Mock(side_effect=RuntimeError("boom"))
+            self.assertIsNone(al._read_vault_raw())
+            with mock.patch.object(al, "_VAULT_READ", mock.Mock(side_effect=TimeoutError("slow"))):
+                self.assertIsNone(al.read_bearer())
+            with mock.patch.object(al, "_VAULT_READ", mock.Mock(return_value="t")) as bound:
+                self.assertEqual(al.read_bearer(), "t")
+            bound.assert_called_once_with(0.5)
+        self.assertEqual(al.BoundedCall(lambda: 7)(1), 7)
+        calls = []
+        slow = al.BoundedCall(lambda: (calls.append(1), time.sleep(0.5)))
+        with self.assertRaises(TimeoutError):
+            slow(0.01)
+        with self.assertRaises(TimeoutError):
+            slow(0.01)
+        self.assertEqual(calls, [1])
+        with self.assertRaises(ZeroDivisionError):
+            al.BoundedCall(lambda: 1 / 0)(1)
+
+    def test_post_mcp_status_session_and_no_redirect(self):
+        resp = mock.MagicMock()
+        resp.__enter__.return_value = resp
+        resp.status, resp.headers, resp.read.return_value = 200, {"Mcp-Session-Id": "s9"}, b"{}"
+        with mock.patch.object(al, "_OPENER") as opener:
+            opener.open.return_value = resp
+            self.assertEqual(al.post_mcp({"a": 1}, {"h": "v"}), (200, "s9", "{}"))
+            self.assertEqual(opener.open.call_args[0][0].full_url, al.SIGNAL_URL)
+            self.assertEqual(opener.open.call_args[1]["timeout"], al.TIMEOUT_S)
+            resp.read.assert_called_with(al.REPLY_CAP)
+            opener.open.side_effect = urllib.error.HTTPError(al.SIGNAL_URL, 302, "moved", {}, None)
+            self.assertEqual(al.post_mcp({}, {}), (302, None, ""))
+        self.assertIsNone(al._NoRedirect().redirect_request(None, None, 302, "m", {}, "u"))
+
+    def test_flip_imports_nothing_from_core_policy_or_plugins(self):
+        with open(al.__file__) as f:
+            imports = [line for line in f if line.startswith(("import ", "from "))]
+        for line in imports:
+            for word in ("core", "policy", "drift", "history", "mcp", "plugins"):
+                self.assertNotIn(word, line)
+
+
+def expected_edges(prev, s):
+    """The edge count from the raw statuses, computed here independently of the module."""
+    n = 0
+    if s["tripped"] and not prev["tripped"]:
+        n += 1
+    for name, p in s["plugins"].items():
+        if p["state"] == "faulted" and (prev["plugins"].get(name) or {}).get("state") != "faulted":
+            n += 1
+    state, before = s["budget"]["state"], prev["budget"]["state"]
+    if state in ("handed back", "frozen") and state != before:
+        n += 1
+    return n
+
+
+def fuzz_status(rng, gap):
+    plugins = {name: {"state": rng.choice(["running", "faulted", "off"]),
+                      "error": rng.choice([None, "boom", "x" * 150])}
+               for name in rng.sample(["a", "b", "c"], rng.randint(0, 3))}
+    budget = {"state": rng.choice(["running", "frozen", "handed back", "idle"]), "reason": rng.choice(["", "why"])}
+    return {"tripped": rng.random() < 0.4, "plugins": plugins, "budget": budget,
+            "clients": {"alerts": {"period_s": 15, "account_id": "a", "group_id": "g", "min_gap_s": gap}}}
+
+
+def run_seed(seed):
+    rng = random.Random(seed)
+    clock = Clock()
+    tr = Transport(clock)
+    a = al.Alerts(None, tr, lambda: BEARER, clock)
+    gap = rng.choice([0, 60, 300])
+    prev, expected = None, 0
+    for _ in range(100):
+        clock.t += rng.choice([0, 1, 7, 45, 300, 900])
+        s = fuzz_status(rng, gap)
+        if prev is not None:
+            expected += expected_edges(prev, s)
+        a.step(s)
+        prev = s
+        tr.fail = 1 if rng.random() < 0.3 else 0
+        a.pump()
+        assert len(a.queue) <= al.QUEUE_MAX, (seed, "R3")
+    tr.fail = 0
+    for _ in range(10):
+        clock.t += 4000
+        a.pump()
+    assert a.queue == [], (seed, "drain")
+    events = notes = 0
+    for args in tr.sends:
+        for line in args["body"].split("\n"):
+            if line.startswith("("):
+                notes += int(line.split()[0][1:])
+            else:
+                events += 1
+    assert events + notes == expected, (seed, "accounting", events, notes, expected)
+    assert all(later - earlier >= gap for earlier, later in zip(tr.attempts, tr.attempts[1:])), (seed, "R1")
+
+
+class FuzzTests(unittest.TestCase):
+    def test_300_seeds_by_100_loops(self):
+        failing = []
+        with contextlib.redirect_stderr(io.StringIO()):
+            for seed in range(300):
+                try:
+                    run_seed(seed)
+                except AssertionError as exc:
+                    failing.append(str(exc))
+        self.assertEqual(failing, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
