@@ -1,4 +1,5 @@
 """nvml_gpu tests: a fake NVML only; no libnvidia-ml and no systemd."""
+import ctypes
 import json
 import os
 import random
@@ -856,6 +857,93 @@ class NvmlGpuTests(unittest.TestCase):
                         self.check_write(fake, root, aid, uuid, type_, targets, lambda: plugin.release(aid), stats, release=True)
         self.assertGreater(stats["ok"], 0)
         self.assertGreater(stats["refused"], 0)
+
+    def test_has_clock_offsets_needs_both_symbols(self):
+        class Lib:  # the Get symbol only: the Set symbol is missing
+            nvmlDeviceGetClockOffsets = staticmethod(lambda *a: 0)
+        api = nvml_gpu._CtypesNvml()
+        with mock.patch.object(api, "_library", return_value=Lib()):
+            self.assertFalse(api.has_clock_offsets())
+
+    def test_differ_is_0_at_the_step_and_1_past_it(self):
+        for gap, want in ((10, 0), (11, 1)):
+            fake = FakeNvml(fake_cards())
+            fake.state[(BLACKWELL, 0, 2)] = gap
+            self.assertEqual(self.plugin(fake).read()["blackwell_offset_states_differ"], want)
+
+    def test_put_back_runs_in_reverse_order_when_p2_reads_back_wrong(self):
+        fake = FakeNvml(fake_cards())
+        fake.inject("set_clock_offset", BLACKWELL, 0, 2, skew=40)  # P2's send lands 40 high
+        with self.assertRaises(Refused):
+            self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
+        self.assertEqual([c[3] for c in fake.calls if c[0] == "set_clock_offset"], [0, 2, 2, 0])  # sends, then P2 before P0
+
+    def test_a_raising_re_read_still_puts_the_prior_back(self):
+        class ReRead(FakeNvml):  # the readback after P0's send passes, the re-read after it raises
+            sets, after = 0, None
+
+            def set_clock_offset(self, uuid, type_, pstate, mhz):
+                self.sets += 1
+                if self.sets == 1:
+                    self.after = 1
+                super().set_clock_offset(uuid, type_, pstate, mhz + (40 if self.sets == 1 else 0))
+
+            def clock_offset(self, uuid, type_, pstate):
+                if self.after == 0:
+                    self.after = None
+                    raise NvmlError("nvmlDeviceGetClockOffsets", 999)
+                if self.after is not None:
+                    self.after -= 1
+                return super().clock_offset(uuid, type_, pstate)
+        fake = ReRead(fake_cards())
+        with self.assertRaisesRegex(Refused, "state 0 re-read failed"):
+            self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
+        self.assertEqual(fake._value(BLACKWELL, 0, 0), 0)  # the prior is back
+
+    def test_a_lowering_that_reads_back_low_is_not_put_back(self):
+        fake = FakeNvml(fake_cards())
+        fake.state[(BLACKWELL, 0, 0)] = 100
+        fake.inject("set_clock_offset", BLACKWELL, 0, 0, skew=-40)  # the send of 0 lands at -40
+        with self.assertRaises(Refused):
+            self.plugin(fake).write("blackwell_gfx_offset_mhz", 0)
+        self.assertEqual(fake._value(BLACKWELL, 0, 0), -40)  # the lowering stays where it read back
+        self.assertEqual([c[3] for c in fake.calls if c[0] == "set_clock_offset"], [0])
+
+    def test_a_state_answering_rc3_on_its_pre_write_get_is_skipped(self):
+        fake = PreWriteRc3(fake_cards(), {0})
+        self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
+        self.assertEqual([c[3] for c in fake.calls if c[0] == "set_clock_offset"], [2])
+        self.assertEqual(fake._value(BLACKWELL, 0, 2), 120)
+
+    def test_every_state_rc3_on_its_pre_write_get_raises_no_supported_state(self):
+        fake = PreWriteRc3(fake_cards(), {0, 2})
+        with self.assertRaisesRegex(Refused, "blackwell_gfx_offset_mhz no supported state"):
+            self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
+        self.assertEqual(fake.calls, [])
+
+    def test_prior_takes_the_0_entry_before_the_2_entry(self):
+        self.write_boot("boot-now", {"_boot_id": "boot-now", "blackwell_gfx_offset_mhz": {"0": 5, "2": 7}})
+        self.assertEqual(self.plugin(FakeNvml(fake_cards())).prior("blackwell_gfx_offset_mhz"), 5)
+
+    def test_clock_offset_struct_and_version_are_pinned(self):
+        self.assertEqual([f[0] for f in nvml_gpu._ClockOffset._fields_],
+                         ["version", "type", "pstate", "clockOffsetMHz", "minClockOffsetMHz", "maxClockOffsetMHz"])
+        self.assertEqual(ctypes.sizeof(nvml_gpu._ClockOffset), 24)
+        self.assertEqual(nvml_gpu.CLOCK_OFFSET_VERSION, 24 | (1 << 24))
+
+
+class PreWriteRc3(FakeNvml):
+    """Answers NOT_SUPPORTED on the pre-write get of each listed state; a state's first get is its listing probe."""
+
+    def __init__(self, cards, states):
+        super().__init__(cards)
+        self.rc3, self.gets = set(states), {}
+
+    def clock_offset(self, uuid, type_, pstate):
+        self.gets[pstate] = self.gets.get(pstate, 0) + 1
+        if self.gets[pstate] == 2 and pstate in self.rc3:
+            raise NvmlError("nvmlDeviceGetClockOffsets", 3)
+        return super().clock_offset(uuid, type_, pstate)
 
 
 def saved_at(root):
