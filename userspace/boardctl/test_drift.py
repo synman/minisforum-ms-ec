@@ -7,6 +7,7 @@ import shutil
 import socketserver
 import tempfile
 import threading
+import time
 import unittest
 
 from . import drift
@@ -334,3 +335,31 @@ class DriftTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BoundedReadTests(unittest.TestCase):
+    def test_a_fifo_at_the_path_reads_unreadable_at_once(self):
+        tmp = tempfile.mkdtemp(prefix="drift-fifo")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "fifo")
+        os.mkfifo(path)
+        start = time.monotonic()
+        self.assertIsNone(drift.read_value({"path": path, "regex": "(x)"}))
+        self.assertLess(time.monotonic() - start, 1.0)
+
+    def test_a_reply_line_over_the_cap_is_refused(self):
+        tmp = tempfile.mkdtemp(prefix="drift-long")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "s")
+
+        class Long(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.rfile.readline()
+                self.wfile.write(b"x" * (drift.REPLY_CAP + 10))
+
+        server = socketserver.ThreadingUnixStreamServer(path, Long)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with self.assertRaisesRegex(drift.ClientError, "reply too long"):
+            drift.Client(path).call({"op": "status"})

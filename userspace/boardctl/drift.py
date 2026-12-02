@@ -21,6 +21,7 @@ Missing or malformed config: nothing is done that loop, and each distinct proble
 """
 import argparse
 import json
+import os
 import re
 import signal
 import socket
@@ -29,6 +30,7 @@ import threading
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 5.0
+REPLY_CAP = 1 << 20  # the longest daemon reply line read; a longer one is refused, never buffered
 DEFAULT_PERIOD_S, MIN_PERIOD_S = 60, 10
 READ_CAP = 64 * 1024
 REASON_CAP = 200
@@ -57,9 +59,11 @@ class Client:
                 sock.connect(self.path)
                 sock.sendall((json.dumps(req) + "\n").encode())
                 with sock.makefile("rb") as stream:
-                    line = stream.readline()
+                    line = stream.readline(REPLY_CAP + 1)
         except OSError as exc:
             raise ClientError(f"socket {self.path} unreachable: {exc}") from exc
+        if len(line) > REPLY_CAP:
+            raise ClientError("reply too long")
         try:
             reply = json.loads(line)
         except ValueError as exc:
@@ -104,11 +108,16 @@ def _check_check(check):
 
 def read_value(check):
     """The regex's first group in the first 64 KiB of the file, stripped. None when unreadable."""
-    try:
-        with open(check["path"], "rb") as handle:
-            text = handle.read(READ_CAP).decode("utf-8", "replace")
+    try:  # a non-blocking open, so a FIFO at the path can never hold the loop
+        fd = os.open(check["path"], os.O_RDONLY | os.O_NONBLOCK)
     except OSError:
         return None
+    try:
+        text = os.read(fd, READ_CAP).decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
     match = re.search(check["regex"], text)
     if match is None or match.group(1) is None:
         return None
