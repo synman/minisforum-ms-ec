@@ -9,7 +9,8 @@ from unittest import mock
 
 from userspace.boardctl.core import Core
 from userspace.boardctl.plugin import OwnerActive, Refused
-from userspace.boardctl.plugins.nvml_gpu import NvmlGpuPlugin
+from userspace.boardctl.plugins import nvml_gpu
+from userspace.boardctl.plugins.nvml_gpu import NvmlError, NvmlGpuPlugin
 
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 BLACKWELL = "GPU-3e3d4d5f-96df-5440-d10d-92e8d160445c"
@@ -25,6 +26,9 @@ BOUNDS = {"blackwell_power_limit_w": (60, 100), "ada_power_limit_w": (30, 70),
           "blackwell_gfx_offset_mhz": (-300, 200), "ada_gfx_offset_mhz": (-300, 200),
           "blackwell_mem_offset_mhz": (-500, 1000), "ada_mem_offset_mhz": (-500, 1000)}
 OFFSET = {"GpcClk": "gpc", "MemClk": "mem_off"}
+TYPE_OF = {"GpcClk": 0, "MemClk": 2}
+OFFSET_AIDS = ["blackwell_gfx_offset_mhz", "blackwell_mem_offset_mhz", "ada_gfx_offset_mhz", "ada_mem_offset_mhz"]
+PSTATES = (0, 2)
 BUS_IDS = {BLACKWELL: "00000000:01:00.0", ADA: "00000000:02:00.0"}  # NVML's busId form
 SYSFS_NAMES = {BLACKWELL: "0000:01:00.0", ADA: "0000:02:00.0"}  # the same address as its sysfs directory name
 
@@ -46,6 +50,9 @@ class FakeNvml:
     def __init__(self, cards, skew=0, missing=(), offset_skew=0):
         self.cards, self.skew, self.missing, self.calls = cards, skew, set(missing), []
         self.offset_skew = offset_skew  # the live card reads an offset back a little off what was set
+        self.state = {}  # (uuid, type, pstate) -> offset, seeded from the card on first use; pstate "vf" is the deprecated pair
+        self.unsupported = set()  # (uuid, type, pstate) states that answer NVML_ERROR_NOT_SUPPORTED
+        self.faults = []  # queued (name, uuid, type, pstate, exc, skew); each is consumed by the next such call
 
     def power_limit_bounds_w(self, uuid):
         return self.cards[uuid]["bounds"]
@@ -83,8 +90,47 @@ class FakeNvml:
         self.calls.append(("reset", uuid))
         self.cards[uuid]["locked"] = None
 
+    def _value(self, uuid, type_, pstate):
+        key = (uuid, type_, pstate)
+        if key not in self.state:
+            self.state[key] = self.cards[uuid]["gpc" if type_ == 0 else "mem_off"]
+        return self.state[key]
+
+    def _gate(self, name, uuid, type_, pstate):
+        """NOT_SUPPORTED for an unsupported state; else the queued fault for this call, as (exc, skew)."""
+        if (uuid, type_, pstate) in self.unsupported:
+            raise NvmlError(name, 3)
+        for i, fault in enumerate(self.faults):
+            if fault[:4] == (name, uuid, type_, pstate):
+                del self.faults[i]
+                return fault[4], fault[5]
+        return None, None
+
+    def inject(self, name, uuid, type_, pstate, exc=None, skew=None):
+        self.faults.append((name, uuid, type_, pstate, exc, skew))
+
+    def has_clock_offsets(self):
+        return "ClockOffsets" not in self.missing
+
+    def clock_offset(self, uuid, type_, pstate):
+        exc, skew = self._gate("clock_offset", uuid, type_, pstate)
+        if exc is not None:
+            raise exc
+        lo, hi = self.cards[uuid]["gpc_bounds" if type_ == 0 else "mem_off_bounds"]
+        return self._value(uuid, type_, pstate) + (skew or 0), lo, hi
+
+    def set_clock_offset(self, uuid, type_, pstate, mhz):
+        self.calls.append(("set_clock_offset", uuid, type_, pstate, mhz))
+        exc, skew = self._gate("set_clock_offset", uuid, type_, pstate)
+        if exc is not None:
+            raise exc
+        self.state[(uuid, type_, pstate)] = mhz + self.offset_skew + (skew or 0)
+
     def vf_offset(self, uuid, domain):
-        return self.cards[uuid][OFFSET[domain]]
+        exc, skew = self._gate("vf_offset", uuid, TYPE_OF[domain], "vf")
+        if exc is not None:
+            raise exc
+        return self._value(uuid, TYPE_OF[domain], "vf") + (skew or 0)
 
     def vf_offset_bounds(self, uuid, domain):
         if domain in self.missing:
@@ -93,7 +139,10 @@ class FakeNvml:
 
     def set_vf_offset(self, uuid, domain, mhz):
         self.calls.append(("offset", uuid, domain, mhz))
-        self.cards[uuid][OFFSET[domain]] = mhz + self.offset_skew
+        exc, _ = self._gate("set_vf_offset", uuid, TYPE_OF[domain], "vf")
+        if exc is not None:
+            raise exc
+        self.state[(uuid, TYPE_OF[domain], "vf")] = mhz + self.offset_skew
 
 
 class RaisingNvml(FakeNvml):
@@ -139,6 +188,8 @@ class NvmlGpuTests(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="nvmlgpu")
         self.addCleanup(shutil.rmtree, self.root, True)
+        for logged in (nvml_gpu._SINGLE_STATE_LOGGED, nvml_gpu._NO_OVERLAP_LOGGED, nvml_gpu._NO_STATE_LOGGED):
+            logged.clear()
 
     def plugin(self, fake, active=()):
         return NvmlGpuPlugin(nvml=fake, service_active=lambda unit: unit in active, root=self.root)
@@ -161,13 +212,16 @@ class NvmlGpuTests(unittest.TestCase):
         self.assertEqual(plugin.floor("ada_power_limit_w", {"nvml-gpu/ada_power_limit_w": 70}), 30)
         self.assertIsNone(plugin.floor("ada_power_limit_w", {"nvml-gpu/ada_power_limit_w": None}))
         self.assertIsNone(plugin.floor("ada_power_limit_w", {}))
-        gone = self.plugin(FakeNvml(fake_cards(), missing=("GpcClk",)))
+        gone = self.plugin(FakeNvml(fake_cards(), missing=("ClockOffsets", "GpcClk")))
         self.assertIsNone(gone.floor("ada_gfx_offset_mhz", {"nvml-gpu/ada_gfx_offset_mhz": 0}))
 
     def test_offset_not_listed_when_bounds_function_missing(self):
-        keys = {a.id for a in self.plugin(FakeNvml(fake_cards(), missing=("GpcClk",))).actuators()}
-        self.assertNotIn("blackwell_gfx_offset_mhz", keys)
-        self.assertIn("blackwell_mem_offset_mhz", keys)
+        def keys(missing):
+            return {a.id for a in self.plugin(FakeNvml(fake_cards(), missing=missing)).actuators()}
+        self.assertIn("blackwell_gfx_offset_mhz", keys(("GpcClk",)))  # the versioned bounds state it
+        self.assertIn("blackwell_gfx_offset_mhz", keys(("ClockOffsets",)))  # the fallback pair states it
+        self.assertNotIn("blackwell_gfx_offset_mhz", keys(("ClockOffsets", "GpcClk")))
+        self.assertIn("blackwell_mem_offset_mhz", keys(("GpcClk",)))
 
     def test_claim_saves_prior_and_release_restores(self):
         fake = FakeNvml(fake_cards())
@@ -588,6 +642,244 @@ class NvmlGpuTests(unittest.TestCase):
         plugin = self.plugin(FakeNvml(fake_cards()))
         plugin.claim("blackwell_power_limit_w")
         self.assertEqual(self.saved()["blackwell_power_limit_w"], 70)
+
+    def test_set_writes_and_reads_back_p0_and_p2(self):
+        fake = FakeNvml(fake_cards())
+        self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
+        self.assertEqual((fake.state[(BLACKWELL, 0, 0)], fake.state[(BLACKWELL, 0, 2)]), (120, 120))
+        self.assertEqual([c for c in fake.calls if c[0] == "set_clock_offset"],
+                         [("set_clock_offset", BLACKWELL, 0, 0, 120), ("set_clock_offset", BLACKWELL, 0, 2, 120)])
+
+    def test_a_state_answering_not_supported_is_skipped(self):
+        fake = FakeNvml(fake_cards())
+        fake.unsupported.add((BLACKWELL, 0, 2))
+        self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
+        self.assertEqual((fake._value(BLACKWELL, 0, 0), fake._value(BLACKWELL, 0, 2)), (120, 0))
+
+    def test_p0_unsupported_reads_p2_and_writes_p2_alone(self):
+        fake = FakeNvml(fake_cards())
+        fake.unsupported.add((BLACKWELL, 0, 0))
+        fake.state[(BLACKWELL, 0, 2)] = 33
+        plugin = self.plugin(fake)
+        reads = plugin.read()
+        self.assertEqual((reads["blackwell_gfx_offset_mhz"], reads["blackwell_offset_states_covered"]), (33, 1))
+        plugin.write("blackwell_gfx_offset_mhz", 120)
+        self.assertEqual(fake.state[(BLACKWELL, 0, 2)], 120)
+        self.assertFalse(any(c[0] == "set_clock_offset" and c[3] == 0 for c in fake.calls))
+
+    def test_all_states_not_supported_refuses_and_sends_nothing(self):
+        fake = FakeNvml(fake_cards())
+        fake.unsupported |= {(BLACKWELL, 0, 0), (BLACKWELL, 0, 2)}
+        with self.assertRaisesRegex(Refused, "blackwell_gfx_offset_mhz no supported state"):
+            self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
+        self.assertEqual(fake.calls, [])
+
+    def test_a_readback_failure_stops_the_loop_and_puts_back_the_state_sent(self):
+        fake = FakeNvml(fake_cards(), offset_skew=50)  # every set lands 50 MHz high: P0's readback is off
+        with self.assertRaisesRegex(Refused, "blackwell_gfx_offset_mhz state 0 read back 170 after writing 120"):
+            self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
+        self.assertEqual(fake.state[(BLACKWELL, 0, 2)], 0)  # P2 is never sent
+        self.assertEqual([c[3] for c in fake.calls if c[0] == "set_clock_offset"], [0, 0])  # the send, then the put-back
+        self.assertEqual(fake.state[(BLACKWELL, 0, 0)], 50)  # the put-back of 0, landed 50 high
+
+    def test_readings_follow_the_first_state_and_differ_is_an_int(self):
+        fake = FakeNvml(fake_cards())
+        fake.state[(BLACKWELL, 0, 2)] = 30
+        reads = self.plugin(fake).read()
+        self.assertEqual(reads["blackwell_gfx_offset_mhz"], 0)
+        self.assertEqual(reads["blackwell_offset_states_covered"], 2)
+        self.assertIs(type(reads["blackwell_offset_states_differ"]), int)
+        self.assertEqual(reads["blackwell_offset_states_differ"], 1)
+        self.assertEqual(reads["ada_offset_states_differ"], 0)
+
+    def test_a_card_with_no_gfx_state_covers_zero_and_lists_no_gfx_key(self):
+        fake = FakeNvml(fake_cards())
+        fake.unsupported |= {(BLACKWELL, 0, 0), (BLACKWELL, 0, 2)}
+        plugin = self.plugin(fake)
+        self.assertEqual(plugin.read()["blackwell_offset_states_covered"], 0)
+        keys = {a.id for a in plugin.actuators()}
+        self.assertNotIn("blackwell_gfx_offset_mhz", keys)
+        self.assertIn("blackwell_mem_offset_mhz", keys)
+
+    def test_a_card_absent_from_nvml_reads_all_four_offset_readings_as_none(self):
+        reads = self.plugin(FakeNvml({ADA: fake_cards()[ADA]})).read()
+        for key in ("gfx_offset_mhz", "mem_offset_mhz", "offset_states_covered", "offset_states_differ"):
+            self.assertIsNone(reads["blackwell_" + key])
+
+    def test_bounds_that_do_not_overlap_list_nothing_and_log_once(self):
+        class Apart(FakeNvml):
+            def clock_offset(self, uuid, type_, pstate):
+                cur, lo, hi = super().clock_offset(uuid, type_, pstate)
+                return (cur, 500, 600) if (type_, pstate) == (0, 2) else (cur, lo, hi)
+        plugin = self.plugin(Apart(fake_cards()))
+        with self.assertLogs("boardctl.nvml_gpu", level="WARNING") as logs:
+            plugin.actuators()
+            plugin.actuators()
+        self.assertNotIn("blackwell_gfx_offset_mhz", {a.id for a in plugin.actuators()})
+        self.assertEqual(sum("blackwell_gfx_offset_mhz" in line for line in logs.output), 1)
+
+    def test_without_the_versioned_api_the_pair_is_one_state_logged_once_per_card(self):
+        fake = FakeNvml(fake_cards(), missing=("ClockOffsets",))
+        plugin = self.plugin(fake)
+        with self.assertLogs("boardctl.nvml_gpu", level="WARNING") as logs:
+            reads = plugin.read()
+            acts = {a.id: (a.min, a.max) for a in plugin.actuators()}
+            plugin.read()
+        self.assertEqual(reads["blackwell_offset_states_covered"], 1)
+        self.assertEqual(acts["blackwell_gfx_offset_mhz"], (-300, 200))
+        plugin.write("blackwell_gfx_offset_mhz", 120)
+        self.assertEqual(fake.state[(BLACKWELL, 0, "vf")], 120)
+        self.assertEqual(len(logs.output), 2)  # one line for each card
+        self.assertTrue(any("nvml-gpu: blackwell has no versioned clock offset API" in line for line in logs.output))
+
+    def test_claim_saves_each_state_and_release_restores_each(self):
+        fake = FakeNvml(fake_cards())
+        fake.state[(BLACKWELL, 0, 0)], fake.state[(BLACKWELL, 0, 2)] = 11, 22
+        plugin = self.plugin(fake)
+        plugin.claim("blackwell_gfx_offset_mhz")
+        self.assertEqual(self.saved(), {"blackwell_gfx_offset_mhz": {"0": 11, "2": 22}})
+        plugin.write("blackwell_gfx_offset_mhz", 120)
+        plugin.release("blackwell_gfx_offset_mhz")
+        self.assertEqual((fake.state[(BLACKWELL, 0, 0)], fake.state[(BLACKWELL, 0, 2)]), (11, 22))
+        self.assertEqual(self.saved(), {})
+
+    def test_claim_after_a_restart_keeps_the_saved_offset_priors(self):
+        fake = FakeNvml(fake_cards())
+        fake.state[(BLACKWELL, 0, 0)], fake.state[(BLACKWELL, 0, 2)] = 11, 22
+        self.plugin(fake).claim("blackwell_gfx_offset_mhz")
+        self.plugin(fake).write("blackwell_gfx_offset_mhz", 120)
+        restarted = self.plugin(fake)
+        restarted.claim("blackwell_gfx_offset_mhz")  # must keep 11 and 22, not save 120
+        restarted.release("blackwell_gfx_offset_mhz")
+        self.assertEqual((fake.state[(BLACKWELL, 0, 0)], fake.state[(BLACKWELL, 0, 2)]), (11, 22))
+
+    def test_each_saved_shape_restores_through_each_api(self):
+        aid = "blackwell_gfx_offset_mhz"
+        cases = [
+            ("single number, versioned", (), 42, {(0, 0): 42, (0, 2): 42}),
+            ("vf entry, versioned", (), {"vf": 42}, {(0, 0): 42, (0, 2): 42}),
+            ("0 and 2 entries, fallback", ("ClockOffsets",), {"0": 7, "2": 9}, {(0, "vf"): 7}),
+            ("single number, fallback", ("ClockOffsets",), 42, {(0, "vf"): 42}),
+        ]
+        for name, missing, shape, expected in cases:
+            with self.subTest(name):
+                fake = FakeNvml(fake_cards(), missing=missing)
+                self.write_boot("boot-now", {"_boot_id": "boot-now", aid: shape})
+                plugin = self.plugin(fake)
+                plugin.claim(aid)
+                plugin.release(aid)
+                for (type_, pstate), value in expected.items():
+                    self.assertEqual(fake.state[(BLACKWELL, type_, pstate)], value)
+
+    def test_release_without_a_claim_prior_sends_nothing(self):
+        fake = FakeNvml(fake_cards())
+        with self.assertRaisesRegex(RuntimeError, "no saved value"):
+            self.plugin(fake).release("blackwell_gfx_offset_mhz")
+        self.assertEqual(fake.calls, [])
+
+    def test_release_with_no_supported_state_drops_the_priors_and_logs_once(self):
+        fake = FakeNvml(fake_cards())
+        plugin = self.plugin(fake)
+        plugin.claim("blackwell_gfx_offset_mhz")
+        fake.unsupported |= {(BLACKWELL, 0, 0), (BLACKWELL, 0, 2)}
+        with self.assertLogs("boardctl.nvml_gpu", level="WARNING") as logs:
+            plugin.release("blackwell_gfx_offset_mhz")
+        self.assertEqual(self.saved(), {})
+        self.assertEqual(len(logs.output), 1)
+
+    def test_nvml_error_is_a_runtime_error_carrying_its_rc(self):
+        err = NvmlError("nvmlDeviceGetClockOffsets", 3)
+        self.assertIsInstance(err, RuntimeError)
+        self.assertEqual(err.rc, 3)
+
+    def check_write(self, fake, root, aid, uuid, type_, targets, call, stats, release=False):
+        """Runs one write or release and checks I1 to I4 on it: I1 and I2 on a Refused, I3 on a success, I4 on a release."""
+        pre = {s: fake._value(uuid, type_, s) for s in PSTATES}
+        before = saved_at(root).get(aid)
+        try:
+            call()
+            raised = None
+        except Refused as exc:
+            raised = str(exc)
+        now = {s: fake._value(uuid, type_, s) for s in PSTATES}
+        if raised is None:
+            stats["ok"] += 1
+            for s in PSTATES:  # I3
+                self.assertLessEqual(abs(now[s] - targets[s]), nvml_gpu.OFFSET_STEP_MHZ, (aid, s, now, targets))
+            if release:  # I4
+                self.assertNotIn(aid, saved_at(root))
+            return
+        stats["refused"] += 1
+        for s in PSTATES:  # I1: above both its pre-write value and its target only when a re-read or put-back raised
+            if now[s] > max(pre[s], targets[s]):
+                self.assertTrue(f"state {s} re-read failed" in raised or f"state {s} putting" in raised, (raised, now, pre))
+            if pre[s] <= targets[s] and now[s] != pre[s]:  # I2: a raise is put back, unless the put-back raised
+                self.assertIn(f"state {s} putting", raised, (raised, now, pre))
+        if release:  # I4: a refused release keeps every claim prior for the key
+            self.assertEqual(saved_at(root).get(aid), before)
+
+    def test_offset_invariants_hold_over_500_seeds(self):
+        """I1 to I4 over 500 seeds of 200 random steps: sets, sets to the held reading, claims, releases and queued faults."""
+        stats = {"ok": 0, "refused": 0}
+        for seed in range(500):
+            rng = random.Random(seed)
+            root = os.path.join(self.root, f"seed{seed}")
+            fake = FakeNvml(fake_cards())
+            plugin = NvmlGpuPlugin(nvml=fake, service_active=lambda unit: False, root=root)
+            for _ in range(200):
+                aid = rng.choice(OFFSET_AIDS)
+                uuid = BLACKWELL if aid.startswith("blackwell_") else ADA
+                type_ = 0 if "gfx" in aid else 2
+                if rng.random() < 0.3:
+                    inject_fault(fake, rng, uuid, type_)
+                roll = rng.random()
+                if roll < 0.55:
+                    value = rng.randint(-300, 200) if roll < 0.45 else plugin.read()[aid]
+                    if value is not None:
+                        self.check_write(fake, root, aid, uuid, type_, {s: value for s in PSTATES},
+                                         lambda: plugin.write(aid, value), stats)
+                elif roll < 0.75:
+                    before = saved_at(root).get(aid)
+                    try:
+                        plugin.claim(aid)
+                    except RuntimeError:
+                        self.assertEqual(saved_at(root).get(aid), before)
+                else:
+                    prior = saved_at(root).get(aid)
+                    calls = len(fake.calls)
+                    if prior is None:
+                        with self.assertRaises(RuntimeError):
+                            plugin.release(aid)
+                        self.assertEqual(len(fake.calls), calls)
+                    else:
+                        targets = {int(k): v for k, v in prior.items()}
+                        self.check_write(fake, root, aid, uuid, type_, targets, lambda: plugin.release(aid), stats, release=True)
+        self.assertGreater(stats["ok"], 0)
+        self.assertGreater(stats["refused"], 0)
+
+
+def saved_at(root):
+    path = os.path.join(root, "var", "lib", "boardctl", "nvml-gpu-saved.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        return json.load(f)
+
+
+def inject_fault(fake, rng, uuid, type_):
+    """Queues one fault on a state's next set or get: a set that lands off its target, a set that raises, or a get that raises.
+    At most one set fault is pending per state, so the first set after it is always that state's target send, never a put-back."""
+    pstate = rng.choice(PSTATES)
+    roll = rng.random()
+    if roll < 0.7:
+        if any(f[:4] == ("set_clock_offset", uuid, type_, pstate) for f in fake.faults):
+            return
+        if roll < 0.4:
+            fake.inject("set_clock_offset", uuid, type_, pstate, skew=rng.choice((-25, 25, 40)))
+        else:
+            fake.inject("set_clock_offset", uuid, type_, pstate, exc=NvmlError("nvmlDeviceSetClockOffsets", 999))
+    else:
+        fake.inject("clock_offset", uuid, type_, pstate, exc=NvmlError("nvmlDeviceGetClockOffsets", 999))
 
 
 if __name__ == "__main__":
