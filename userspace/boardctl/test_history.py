@@ -1,0 +1,290 @@
+"""History module tests: one test per rule, the cap after every write, a seeded fuzz, and an import flip test.
+All paths are temp dirs; the fake daemon is a Unix socket in a temp dir."""
+import ast
+import json
+import os
+import random
+import re
+import runpy
+import shutil
+import sys
+import socket
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+from . import history as hist
+from .history import Client, ClientError, Feature, read_history, segments
+
+READINGS = {"ec/temp_cpu": 60, "ec/temp_gpu": 61}
+SEG_NAME = re.compile(r"seg-\d{12}\.jsonl$")
+
+
+class Stop(Exception):
+    """Ends the polling loop in main() after one pass."""
+
+
+class FakeClient:
+    """Stands in for the daemon client: returns fixed readings, or raises ClientError when told to."""
+
+    def __init__(self, readings=None):
+        self.readings = READINGS if readings is None else readings
+        self.fail = None
+        self.calls = []
+
+    def call(self, req):
+        self.calls.append(req)
+        if self.fail:
+            raise ClientError(self.fail)
+        return {"ok": True, "readings": self.readings}
+
+
+class Ticker:
+    """An injected clock: 1.0, 2.0, 3.0, ..."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        self.now += 1.0
+        return self.now
+
+
+def total_bytes(directory):
+    return sum(os.path.getsize(path) for _, path in segments(directory))
+
+
+def serve_once(path, reply):
+    """A fake daemon: accepts one connection on a Unix socket, records the request line, sends reply."""
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen(1)
+    received = []
+
+    def run():
+        conn, _ = server.accept()
+        with conn:
+            received.append(conn.makefile("rb").readline())
+            conn.sendall(reply)
+        server.close()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, received
+
+
+class HistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.dir = os.path.join(self.tmp, "history")
+
+    def feature(self, cap=10**6, client=None):
+        return Feature(client or FakeClient(), self.dir, cap, clock=Ticker())
+
+    def test_rule1_list_op_appends_one_compact_line(self):
+        client = FakeClient()
+        self.assertTrue(self.feature(client=client).poll_once())
+        self.assertEqual(client.calls, [{"op": "list"}])
+        (number, path), = segments(self.dir)
+        with open(path) as handle:
+            lines = handle.read().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0]), {"t": 1.0, "r": READINGS})
+        self.assertNotIn(": ", lines[0])
+
+    def test_rule2_segment_names_and_roll_at_eighth_of_cap(self):
+        feature = self.feature(cap=800)
+        for _ in range(30):
+            feature.poll_once()
+        open(os.path.join(self.dir, "notes.txt"), "w").close()  # a stray file is not a segment
+        names = [os.path.basename(p) for _, p in segments(self.dir)]
+        self.assertGreater(len(names), 1)
+        for name in names:
+            self.assertRegex(name, SEG_NAME)
+        for _, path in segments(self.dir)[:-1]:
+            self.assertGreaterEqual(os.path.getsize(path), 100)
+            self.assertLess(os.path.getsize(path), 100 + 60, "a segment closes on the first line past cap/8")
+
+    def test_rule2_restart_opens_the_segment_after_the_highest_existing(self):
+        self.feature().poll_once()
+        self.assertEqual([n for n, _ in segments(self.dir)], [0])
+        restarted = self.feature()
+        restarted.poll_once()
+        self.assertEqual([n for n, _ in segments(self.dir)], [0, 1])
+
+    def test_rule2_cap_holds_after_every_write_over_five_times_the_cap(self):
+        cap = 2000
+        feature = self.feature(cap=cap)
+        longest = 0
+        written = 0
+        while written < 5 * cap:
+            self.assertTrue(feature.poll_once())
+            written += len(json.dumps({"t": 0.0, "r": READINGS}, separators=(",", ":"))) + 1
+            longest = max(longest, max(os.path.getsize(p) for _, p in segments(self.dir)))
+            self.assertLessEqual(total_bytes(self.dir), cap + longest)
+        self.assertGreater(segments(self.dir)[0][0], 0, "oldest segments must have been deleted")
+        self.assertEqual(read_history(self.dir)[-1]["t"], feature.clock.now, "the newest row survives")
+
+    def test_rule3_read_history_since_and_keys(self):
+        feature = self.feature()
+        feature.client = FakeClient({"ec/temp_cpu": 50, "ec/temp_gpu": 51, "ec/pwm1": 9})
+        for _ in range(4):
+            feature.poll_once()
+        rows = read_history(self.dir, since=2.0, keys=["ec/temp_cpu", "ec/pwm1"])
+        self.assertEqual([row["t"] for row in rows], [2.0, 3.0, 4.0])
+        self.assertEqual(rows[0], {"t": 2.0, "r": {"ec/temp_cpu": 50, "ec/pwm1": 9}})
+
+    def test_rule3_torn_last_line_is_skipped(self):
+        feature = self.feature()
+        feature.poll_once()
+        feature.poll_once()
+        (_, path), = segments(self.dir)
+        with open(path, "ab") as handle:
+            handle.write(b'[1]\n{"t": 5.0, "r": []}\n{"t": 3.0, "r": {"ec/te')  # non-row, bad r, torn
+        rows = read_history(self.dir)
+        self.assertEqual([row["t"] for row in rows], [1.0, 2.0])
+
+    def test_rule4_socket_failure_skips_the_loop_without_a_row(self):
+        client = FakeClient()
+        client.fail = "socket down"
+        feature = self.feature(client=client)
+        with self.assertLogs("history", "WARNING") as logs:
+            self.assertFalse(feature.poll_once())
+        self.assertIn("list skipped", logs.output[0])
+        self.assertEqual(segments(self.dir), [])
+
+    def test_rule4_ok_false_and_missing_socket_are_client_errors(self):
+        with self.assertRaises(ClientError):
+            Client(os.path.join(self.tmp, "absent.sock")).call({"op": "list"})
+        sock_path = os.path.join(self.tmp, "d.sock")
+        thread, received = serve_once(sock_path, b'{"ok": false, "error": "busy"}\n')
+        feature = self.feature(client=Client(sock_path))
+        self.assertFalse(feature.poll_once())
+        thread.join(5)
+        self.assertEqual(json.loads(received[0]), {"op": "list"})
+
+    def test_rule4_malformed_reply_skips_the_loop(self):
+        for i, reply in enumerate([b"nope\n", b"[1]\n"]):
+            sock_path = os.path.join(self.tmp, f"m{i}.sock")
+            thread, _ = serve_once(sock_path, reply)
+            self.assertFalse(self.feature(client=Client(sock_path)).poll_once())
+            thread.join(5)
+        self.assertEqual(segments(self.dir), [])
+
+    def test_rule4_client_sets_the_socket_timeout(self):
+        conn = mock.MagicMock()
+        conn.makefile.return_value.__enter__.return_value.readline.return_value = b'{"ok": true}\n'
+        with mock.patch.object(hist.socket, "socket") as make:
+            make.return_value.__enter__.return_value = conn
+            Client("/unused").call({"op": "list"})
+        conn.settimeout.assert_called_once_with(hist.TIMEOUT_S)
+
+    def test_rule4_real_socket_round_trip_writes_a_row(self):
+        sock_path = os.path.join(self.tmp, "d.sock")
+        thread, _ = serve_once(sock_path, b'{"ok": true, "readings": {"ec/temp_cpu": 61}}\n')
+        self.assertTrue(self.feature(client=Client(sock_path)).poll_once())
+        thread.join(5)
+        self.assertEqual(read_history(self.dir), [{"t": 1.0, "r": {"ec/temp_cpu": 61}}])
+
+    def test_rule4_write_error_logs_once_and_keeps_looping(self):
+        feature = self.feature()
+        with mock.patch("builtins.open", side_effect=OSError(28, "No space left on device")):
+            with self.assertLogs("history", "ERROR") as logs:
+                self.assertFalse(feature.poll_once())
+                self.assertFalse(feature.poll_once())
+                self.assertFalse(feature.poll_once())
+        self.assertEqual(len(logs.records), 1)
+        with self.assertLogs("history", "INFO") as recovered:
+            self.assertTrue(feature.poll_once())
+        self.assertIn("recovered", recovered.output[0])
+        self.assertFalse(feature.write_failed)
+        self.assertEqual(len(read_history(self.dir)), 1)
+
+    def test_H2_rows_in_time_order_across_segments(self):
+        feature = self.feature(cap=3200)  # segments roll at 400 bytes; 40 rows fit under the cap, so none is deleted
+        for _ in range(40):
+            feature.poll_once()
+        self.assertGreater(len(segments(self.dir)), 1)
+        times = [row["t"] for row in read_history(self.dir)]
+        self.assertEqual(times, sorted(times))
+        self.assertEqual(len(times), 40)
+
+    def test_read_history_absent_dir_is_empty_and_listing_order_is_irrelevant(self):
+        self.assertEqual(read_history(os.path.join(self.tmp, "none")), [])
+        feature = self.feature(cap=3200)
+        for _ in range(40):
+            feature.poll_once()
+        real_listdir = os.listdir
+        with mock.patch.object(os, "listdir", side_effect=lambda d: sorted(real_listdir(d), reverse=True)):
+            times = [row["t"] for row in read_history(self.dir)]
+        self.assertEqual(times, sorted(times))
+        self.assertEqual(len(times), 40)
+
+    def test_main_polls_the_socket_into_the_dir_with_a_64_mb_default_cap(self):
+        sock_path = os.path.join(self.tmp, "d.sock")
+        thread, _ = serve_once(sock_path, b'{"ok": true, "readings": {"ec/temp_cpu": 62}}\n')
+        with mock.patch.object(hist, "Feature", wraps=Feature) as make, \
+                mock.patch.object(hist.time, "sleep", side_effect=Stop):
+            with self.assertRaises(Stop):
+                hist.main(["--socket", sock_path, "--dir", self.dir, "--period", "0"])
+        thread.join(5)
+        self.assertEqual(make.call_args.args[2], 64 * 1024 * 1024)
+        self.assertEqual([row["r"] for row in read_history(self.dir)], [{"ec/temp_cpu": 62}])
+
+    def test_module_run_as_main_starts_the_loop(self):
+        sock_path = os.path.join(self.tmp, "d.sock")
+        thread, _ = serve_once(sock_path, b'{"ok": true, "readings": {"ec/temp_cpu": 63}}\n')
+        argv = ["history", "--socket", sock_path, "--dir", self.dir, "--period", "0"]
+        with mock.patch.object(sys, "argv", argv), mock.patch("time.sleep", side_effect=Stop):
+            with self.assertRaises(Stop):
+                runpy.run_module("userspace.boardctl.history", run_name="__main__")
+        thread.join(5)
+        self.assertEqual([row["r"] for row in read_history(self.dir)], [{"ec/temp_cpu": 63}])
+
+    def test_fuzz_200_seeds_H1_H2_H3(self):
+        failures = []
+        for seed in range(200):
+            rng = random.Random(seed)
+            cap = rng.randint(64, 4000)
+            directory = os.path.join(self.tmp, f"seed{seed}")
+            feature = Feature(FakeClient(), directory, cap, clock=Ticker())
+            longest = 0
+            try:
+                for _ in range(rng.randint(5, 60)):
+                    feature.client.readings = {"ec/temp_cpu": rng.randint(0, 99), "pad": "x" * rng.randint(0, 300)}
+                    feature.poll_once()
+                    longest = max(longest, max(os.path.getsize(p) for _, p in segments(directory)))
+                    if total_bytes(directory) > cap + longest:
+                        failures.append((seed, "H1"))
+                        break
+                times = [row["t"] for row in read_history(directory)]
+                if times != sorted(times):
+                    failures.append((seed, "H2"))
+                if not times or times[-1] != feature.clock.now:
+                    failures.append((seed, "newest row lost"))
+                rows_before = read_history(directory)
+                (_, last), = segments(directory)[-1:]
+                with open(last, "ab") as handle:
+                    handle.write(b'{"t": 99.0, "r": {"ec/')
+                if read_history(directory) != rows_before:
+                    failures.append((seed, "H3"))
+            except Exception as exc:  # a crash is a failing seed, never a silent pass
+                failures.append((seed, repr(exc)))
+        self.assertEqual(failures, [], f"{len(failures)} failing seeds")
+
+    def test_import_flip_module_imports_only_stdlib(self):
+        with open(hist.__file__) as handle:
+            tree = ast.parse(handle.read())
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                names.add((node.module or "").split(".")[0] if node.level == 0 else "relative")
+        self.assertEqual(names, {"argparse", "json", "logging", "os", "re", "socket", "sys", "time"})
+
+
+if __name__ == "__main__":
+    unittest.main()
