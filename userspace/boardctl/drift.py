@@ -11,11 +11,12 @@ or None before the first read); and the set of problems already logged.
 
 State model and invariants (the tests pin each one):
   D1 the guard never sends enabled true; it only turns plugins off, and the operator turns them back on.
-  D2 on mismatch, each named plugin whose status state is not "off" gets op plugin, enabled false, and reason
-     "drift: <name> read <value>, recorded <expect>" cut to 200 characters. An off plugin gets nothing.
+  D2 on mismatch, each named plugin whose status state is neither "off" nor "skipped" gets op plugin,
+     enabled false, and reason "drift: <name> read <value>, recorded <expect>" cut to 200 characters. An off
+     plugin gets nothing. A "skipped" plugin is not loaded (core refuses a plugin op for it), so it is spared.
   D3 match and unreadable send nothing. unreadable is logged once per check until its result changes.
-  D4 a socket failure or an ok false reply ends that loop with a log line; the process does not end, and
-     the next loop retries from a fresh status.
+  D4 a socket failure ends that loop with a log line. A refused op (ok false) is logged and the loop goes on
+     with the other plugins and checks. The process never ends; the next loop retries from a fresh status.
   D5 one status read per loop, before any check. A plugin the status does not list is skipped and logged once.
 Missing or malformed config: nothing is done that loop, and each distinct problem is logged once.
 """
@@ -41,6 +42,10 @@ class ClientError(Exception):
     """The socket is unreachable, the reply is malformed, or the daemon refused the request."""
 
 
+class Refused(ClientError):
+    """The daemon answered ok false to this one request. The socket is fine, so the loop goes on."""
+
+
 class ConfigError(Exception):
     """A config the guard refuses; the message names the first fault."""
 
@@ -52,7 +57,7 @@ class Client:
         self.path = path
 
     def call(self, req):
-        """Raises ClientError on a socket failure, a malformed reply, or ok false."""
+        """Raises Refused on ok false, and ClientError on a socket failure or a malformed reply."""
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(TIMEOUT_S)
@@ -71,7 +76,7 @@ class Client:
         if not isinstance(reply, dict):
             raise ClientError("malformed reply")
         if not reply.get("ok"):
-            raise ClientError(str(reply.get("error", "refused")))
+            raise Refused(str(reply.get("error", "refused")))
         return reply
 
 
@@ -100,7 +105,7 @@ def _check_check(check):
         raise ConfigError(f"check {check['name']}: plugins must be a list of names")
     try:
         groups = re.compile(check["regex"]).groups
-    except re.error as exc:
+    except (re.error, OverflowError, RecursionError, ValueError) as exc:  # a regex the engine cannot build is a config fault
         raise ConfigError(f"check {check['name']}: regex does not compile: {exc}") from exc
     if groups != 1:
         raise ConfigError(f"check {check['name']}: regex must have exactly one group")
@@ -176,12 +181,18 @@ class Feature:
             if not isinstance(entry, dict):  # D5
                 self.log_once(f"drift: plugin {name} is not in status; skipped")
                 continue
-            if entry.get("state") == "off":  # D2
+            state = entry.get("state")
+            if state == "skipped":  # D2: not loaded, and core refuses a plugin op for it
+                self.log_once(f"drift: plugin {name} is not loaded (state skipped); spared")
+                continue
+            if state == "off":  # D2
                 continue
             reason = f"drift: {check['name']} read {value}, recorded {check['expect']}"[:REASON_CAP]
             try:
                 self.client.call({"op": "plugin", "name": name, "enabled": False, "reason": reason})  # D1
-            except ClientError as exc:  # D4
+            except Refused as exc:  # D4: this one op; the other plugins and checks still run
+                self.log(f"drift: plugin {name} off refused: {exc}")
+            except ClientError as exc:  # D4: a socket failure ends the loop
                 self.log(f"drift: plugin {name} off failed: {exc}")
                 return False
         return True
