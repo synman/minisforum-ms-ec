@@ -38,7 +38,7 @@ TOOLS = {
         "required": ["key", "value"], "defaults": {"persist": True},
     },
     "boardctl_clear": {
-        "title": "Clear a board key", "description": "Clear one board key back to its stock value.", "op": "clear",
+        "title": "Clear a board key", "description": "Clear one board key's target or override; the core then holds, falls back or releases the key.", "op": "clear",
         "write": True, "fields": {"key": "string", "persist": "boolean", "reason": "string"},
         "required": ["key"], "defaults": {"persist": True},
     },
