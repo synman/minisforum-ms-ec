@@ -1,0 +1,237 @@
+"""Tests for the lanes plugin: config lanes, slots and metrics mapping, timeouts, staleness, read-only, body cap."""
+import os
+import re
+import threading
+import time
+import unittest
+from unittest import mock
+
+from userspace.boardctl.plugin import Plugin
+from userspace.boardctl.plugins.lanes import LanesPlugin, MAX_BODY, PERIOD, STALE, http_get
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PLUGIN_SRC = os.path.join(HERE, "__init__.py")
+FORBIDDEN_IMPORT = re.compile(r"^\s*(?:from\s+\.|from\s+\S*plugins\.|import\s+\S*plugins\.|"
+                              r"from\s+\S*(policy|client)\S*\s+import|import\s+\S*(policy|client)\S*)", re.M)
+SLOTS = '[{"id": 0, "is_processing": true}, {"id": 1, "is_processing": false}]'
+METRICS = ("# HELP llamacpp:predicted_tokens_seconds Average generation throughput\n"
+           "# TYPE llamacpp:predicted_tokens_seconds gauge\n"
+           "llamacpp:predicted_tokens_seconds 41.5\n"
+           "llamacpp:requests_processing 1\n")
+CONFIG = {"plugins": {"lanes": {"enabled": True, "lanes": {"chat": 8080, "embed": 8081}}}}
+
+
+class FakeClock:
+    def __init__(self, t=0.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+class FakeGetter:
+    def __init__(self, routes):
+        self.routes = routes
+        self.calls = []
+
+    def __call__(self, url):
+        self.calls.append(url)
+        result = self.routes[url]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def healthy_routes():
+    routes = {}
+    for port in (8080, 8081):
+        routes[f"http://127.0.0.1:{port}/slots"] = SLOTS
+        routes[f"http://127.0.0.1:{port}/metrics"] = METRICS
+    return routes
+
+
+def source():
+    with open(PLUGIN_SRC) as f:
+        return f.read()
+
+
+class LanesTests(unittest.TestCase):
+    def make(self, routes=None, clock=None, threaded=False):
+        self.getter = FakeGetter(routes if routes is not None else healthy_routes())
+        self.clock = clock or FakeClock()
+        return LanesPlugin(clock=self.clock, getter=self.getter, threaded=threaded)
+
+    def test_default_is_disabled(self):
+        plugin = self.make()
+        self.assertFalse(plugin.default_enabled)
+        self.assertFalse(plugin.enabled({}))
+
+    def test_lanes_come_from_config(self):
+        plugin = self.make()
+        self.assertTrue(plugin.enabled(CONFIG))
+        plugin.poll_once(0.0)
+        got = plugin.read()
+        self.assertEqual(got["lanes.chat.up"], 1)
+        self.assertEqual(got["lanes.embed.up"], 1)
+        self.assertEqual(set(got), {f"lanes.{n}.{k}" for n in ("chat", "embed")
+                                    for k in ("up", "slots_total", "slots_busy", "tokens_per_s",
+                                              "requests_processing")})
+
+    def test_constructor_lanes_and_set_lanes(self):
+        self.make()
+        plugin = LanesPlugin(lanes={"chat": 8080}, clock=self.clock, getter=self.getter, threaded=False)
+        plugin.poll_once(0.0)
+        self.assertEqual(set(plugin.read()), {f"lanes.chat.{k}" for k in
+                                              ("up", "slots_total", "slots_busy", "tokens_per_s",
+                                               "requests_processing")})
+        plugin.set_lanes({"embed": 8081})
+        plugin.poll_once(0.0)
+        self.assertEqual(plugin.read()["lanes.embed.up"], 1)
+        self.assertNotIn("lanes.chat.up", plugin.read())
+
+    def test_malformed_config_gives_no_lanes(self):
+        bad_values = [None, [], "8080", {"chat": "8080"}, {"chat": True}, {"chat": 0}, {"chat": 70000},
+                      {"": 8080}, {"chat": 8080, "embed": None}, {1: 8080}]
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                plugin = self.make()
+                plugin.set_lanes(bad)
+                plugin.poll_once(0.0)
+                self.assertEqual(plugin.read(), {})
+        for cfg in ({}, {"plugins": {}}, {"plugins": {"lanes": {"lanes": None}}}, {"plugins": {"lanes": "x"}}):
+            with self.subTest(cfg=cfg):
+                plugin = self.make()
+                plugin.enabled(cfg)
+                plugin.poll_once(0.0)
+                self.assertEqual(plugin.read(), {})
+
+    def test_slots_and_metrics_map_to_values(self):
+        plugin = self.make()
+        plugin.set_lanes({"chat": 8080})
+        plugin.poll_once(0.0)
+        got = plugin.read()
+        self.assertEqual(got["lanes.chat.up"], 1)
+        self.assertEqual(got["lanes.chat.slots_total"], 2)
+        self.assertEqual(got["lanes.chat.slots_busy"], 1)
+        self.assertEqual(got["lanes.chat.tokens_per_s"], 41.5)
+        self.assertEqual(got["lanes.chat.requests_processing"], 1.0)
+
+    def test_metric_absent_is_none_and_lane_stays_up(self):
+        routes = healthy_routes()
+        routes["http://127.0.0.1:8080/metrics"] = "llamacpp:requests_processing 2\n"
+        plugin = self.make(routes)
+        plugin.set_lanes({"chat": 8080})
+        plugin.poll_once(0.0)
+        got = plugin.read()
+        self.assertIsNone(got["lanes.chat.tokens_per_s"])
+        self.assertEqual(got["lanes.chat.requests_processing"], 2.0)
+        self.assertEqual(got["lanes.chat.up"], 1)
+
+    def test_lane_timeout_reads_down(self):
+        routes = healthy_routes()
+        routes["http://127.0.0.1:8081/slots"] = TimeoutError("timed out")
+        plugin = self.make(routes)
+        plugin.enabled(CONFIG)
+        plugin.poll_once(0.0)
+        got = plugin.read()
+        self.assertEqual(got["lanes.embed.up"], 0)
+        for key in ("slots_total", "slots_busy", "tokens_per_s", "requests_processing"):
+            self.assertIsNone(got[f"lanes.embed.{key}"], key)
+        self.assertEqual(got["lanes.chat.up"], 1)
+
+    def test_non_list_slots_or_bad_json_reads_down(self):
+        for body in ('{"slots": []}', "not json", "[1,"):
+            with self.subTest(body=body):
+                routes = healthy_routes()
+                routes["http://127.0.0.1:8080/slots"] = body
+                plugin = self.make(routes)
+                plugin.set_lanes({"chat": 8080})
+                plugin.poll_once(0.0)
+                self.assertEqual(plugin.read()["lanes.chat.up"], 0)
+
+    def test_staleness_uses_injected_clock(self):
+        clock = FakeClock(100.0)
+        plugin = self.make(clock=clock)
+        plugin.enabled(CONFIG)
+        self.assertTrue(all(v is None for v in plugin.read().values()))  # no poll yet
+        plugin.poll_once(clock())
+        clock.t = 100.0 + STALE
+        self.assertEqual(plugin.read()["lanes.chat.up"], 1)
+        clock.t = 100.0 + STALE + 0.5
+        self.assertTrue(all(v is None for v in plugin.read().values()))
+        self.assertEqual(STALE, 15.0)
+
+    def test_poll_period_is_five_seconds(self):
+        self.assertEqual(PERIOD, 5.0)
+
+    def test_read_makes_no_getter_call(self):
+        plugin = self.make()
+        plugin.enabled(CONFIG)
+        plugin.read()
+        plugin.poll_once(0.0)
+        self.getter.calls.clear()
+        plugin.read()
+        plugin.read()
+        self.assertEqual(self.getter.calls, [])
+
+    def test_unthreaded_read_starts_no_thread(self):
+        plugin = self.make()
+        plugin.enabled(CONFIG)
+        plugin.read()
+        self.assertIsNone(plugin._thread)
+        self.assertEqual(self.getter.calls, [])
+
+    def test_no_actuators(self):
+        plugin = self.make()
+        self.assertEqual(plugin.actuators(), [])
+        for method in ("claim", "write", "release", "floor"):
+            with self.subTest(method=method):
+                self.assertIs(getattr(LanesPlugin, method), getattr(Plugin, method))
+
+    def test_values_are_numbers_or_none(self):
+        routes = healthy_routes()
+        routes["http://127.0.0.1:8081/metrics"] = TimeoutError("down")
+        plugin = self.make(routes)
+        plugin.enabled(CONFIG)
+        plugin.poll_once(0.0)
+        for key, value in plugin.read().items():
+            with self.subTest(key=key):
+                self.assertTrue(value is None or (isinstance(value, (int, float)) and not isinstance(value, bool)))
+
+    def test_body_read_is_capped_at_one_mib(self):
+        resp = mock.MagicMock()
+        resp.__enter__.return_value = resp
+        resp.read.return_value = b"[]"
+        with mock.patch("urllib.request.urlopen", return_value=resp) as opened:
+            self.assertEqual(http_get("http://127.0.0.1:8080/slots"), "[]")
+        resp.read.assert_called_once_with(MAX_BODY)
+        self.assertEqual(MAX_BODY, 1 << 20)
+        self.assertEqual(opened.call_args.kwargs.get("timeout"), 1.0)
+
+    def test_threaded_poll_and_stop_within_two_seconds(self):
+        seen = threading.Event()
+        routes = healthy_routes()
+        inner = FakeGetter(routes)
+
+        def getter(url):
+            seen.set()
+            return inner(url)
+
+        plugin = LanesPlugin(lanes={"chat": 8080}, getter=getter, threaded=True)
+        plugin.read()
+        self.assertTrue(seen.wait(2.0))
+        deadline = time.monotonic() + 2.0
+        while plugin.read()["lanes.chat.up"] is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(plugin.read()["lanes.chat.up"], 1)
+        start = time.monotonic()
+        plugin.stop()
+        self.assertLess(time.monotonic() - start, 2.0)
+        self.assertFalse(plugin._thread.is_alive())
+
+    def test_flip_imports_nothing_from_other_plugins_or_clients(self):
+        self.assertIsNone(FORBIDDEN_IMPORT.search(source()))
+
+
+if __name__ == "__main__":
+    unittest.main()
