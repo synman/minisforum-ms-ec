@@ -1,0 +1,251 @@
+"""Tests for the boardctl MCP server. A fake daemon serves a unix socket in a temp dir under /tmp."""
+import ast
+import io
+import json
+import os
+import shutil
+import socketserver
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stdout
+from unittest import mock
+
+from userspace.boardctl.mcp import server
+
+WRITE_TOOLS = ("boardctl_set", "boardctl_clear", "boardctl_plugin")
+READ_TOOLS = ("boardctl_status", "boardctl_list", "boardctl_get")
+
+
+class _Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        fake = self.server.fake
+        fake.requests.append(json.loads(self.rfile.readline()))
+        if fake.silent:
+            time.sleep(9)  # longer than the client's 5 s timeout
+            return
+        self.wfile.write((json.dumps(fake.reply) + "\n").encode())
+
+
+class FakeDaemon:
+    def __init__(self, path):
+        self.requests, self.reply, self.silent = [], {"ok": True, "value": 1}, False
+        self.server = socketserver.ThreadingUnixStreamServer(path, _Handler)
+        self.server.daemon_threads = True
+        self.server.fake = self
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(dir="/tmp")
+        self.sock = os.path.join(self.dir, "b.sock")
+        self.daemon = FakeDaemon(self.sock)
+
+    def tearDown(self):
+        self.daemon.close()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def call(self, name, args=None, socket_path=None):
+        msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": name, "arguments": {} if args is None else args}}
+        return server.handle(msg, socket_path or self.sock)["result"]
+
+
+class ToolsListTest(Base):
+    def test_six_tools_with_annotations(self):
+        reply = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, self.sock)
+        tools = reply["result"]["tools"]
+        self.assertEqual(sorted(t["name"] for t in tools), sorted(server.TOOLS))
+        self.assertEqual(len(tools), 6)
+        for tool in tools:
+            self.assertIn("title", tool["annotations"])
+            self.assertIn("readOnlyHint", tool["annotations"])
+            self.assertEqual(tool["annotations"]["readOnlyHint"], tool["name"] in READ_TOOLS)
+            if tool["name"] in WRITE_TOOLS:
+                self.assertIs(tool["annotations"]["destructiveHint"], False)
+
+    def test_schema_required_and_defaults(self):
+        tools = {t["name"]: t for t in server.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                                                    self.sock)["result"]["tools"]}
+        self.assertEqual(tools["boardctl_set"]["inputSchema"]["required"], ["key", "value"])
+        self.assertEqual(tools["boardctl_get"]["inputSchema"]["required"], ["key"])
+        self.assertIs(tools["boardctl_set"]["inputSchema"]["properties"]["persist"]["default"], True)
+        self.assertIs(tools["boardctl_clear"]["inputSchema"]["properties"]["persist"]["default"], True)
+        self.assertIs(tools["boardctl_set"]["inputSchema"]["properties"]["confirmed"]["default"], False)
+
+    def test_config_put_not_exposed(self):
+        names = [t["name"] for t in server.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                                                 self.sock)["result"]["tools"]]
+        self.assertFalse(any("config" in n for n in names))
+
+
+class WritePreviewTest(Base):
+    CASES = [
+        ("boardctl_set", {"key": "fan/cpu", "value": 80},
+         {"op": "set", "key": "fan/cpu", "value": 80, "persist": True}),
+        ("boardctl_set", {"key": "fan/cpu", "value": 80, "persist": False, "reason": "trial"},
+         {"op": "set", "key": "fan/cpu", "value": 80, "persist": False, "reason": "trial"}),
+        ("boardctl_clear", {"key": "fan/cpu"},
+         {"op": "clear", "key": "fan/cpu", "persist": True}),
+        ("boardctl_plugin", {"name": "ecoflow", "enabled": False},
+         {"op": "plugin", "name": "ecoflow", "enabled": False}),
+    ]
+
+    def test_without_confirmed_sends_nothing(self):
+        for name, args, expected in self.CASES:
+            with self.subTest(tool=name, args=args):
+                result = self.call(name, args)
+                self.assertFalse(result["isError"])
+                self.assertEqual(json.loads(result["content"][0]["text"]),
+                                 {"preview": True, "would_send": expected})
+        self.assertEqual(self.daemon.requests, [])
+
+    def test_with_confirmed_sends_exact_request(self):
+        for name, args, expected in self.CASES:
+            with self.subTest(tool=name, args=args):
+                before = len(self.daemon.requests)
+                result = self.call(name, {**args, "confirmed": True})
+                self.assertFalse(result["isError"])
+                self.assertEqual(self.daemon.requests[before:], [expected])
+                self.assertNotIn("confirmed", self.daemon.requests[-1])
+
+    def test_confirmed_false_is_preview(self):
+        self.call("boardctl_set", {"key": "fan/cpu", "value": 1, "confirmed": False})
+        self.assertEqual(self.daemon.requests, [])
+
+
+class ReadToolTest(Base):
+    def test_read_tools_send_without_confirmed(self):
+        self.call("boardctl_status")
+        self.call("boardctl_list")
+        self.call("boardctl_get", {"key": "fan/cpu"})
+        self.assertEqual(self.daemon.requests, [{"op": "status"}, {"op": "list"}, {"op": "get", "key": "fan/cpu"}])
+
+
+class DaemonFailureTest(Base):
+    def test_daemon_ok_false_is_iserror_not_rpc_error(self):
+        self.daemon.reply = {"ok": False, "error": "refused: nope"}
+        reply = server.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                               "params": {"name": "boardctl_set",
+                                          "arguments": {"key": "fan/cpu", "value": 5, "confirmed": True}}},
+                              self.sock)
+        self.assertNotIn("error", reply)
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("refused: nope", reply["result"]["content"][0]["text"])
+
+    def test_unreachable_socket_is_iserror(self):
+        missing = os.path.join(self.dir, "absent.sock")
+        reply = server.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                               "params": {"name": "boardctl_status", "arguments": {}}}, missing)
+        self.assertNotIn("error", reply)
+        self.assertTrue(reply["result"]["isError"])
+        self.assertEqual(self.daemon.requests, [])
+
+    def test_silent_daemon_times_out(self):
+        self.daemon.silent = True
+        started = time.monotonic()
+        result = self.call("boardctl_status")
+        self.assertTrue(result["isError"])
+        self.assertLess(time.monotonic() - started, 8)
+
+
+class BadArgumentTest(Base):
+    def test_bad_arguments_iserror_and_nothing_sent(self):
+        cases = [
+            ("boardctl_set", {"key": "fan/cpu"}, "value"),
+            ("boardctl_set", {"key": "fan/cpu", "value": "5"}, "value"),
+            ("boardctl_set", {"key": "fan/cpu", "value": True}, "value"),
+            ("boardctl_set", {"key": "fan/cpu", "value": 5, "persist": "yes"}, "persist"),
+            ("boardctl_set", {"key": "fan/cpu", "value": 5, "confirmed": "yes"}, "confirmed"),
+            ("boardctl_get", {}, "key"),
+            ("boardctl_plugin", {"name": "ecoflow"}, "enabled"),
+            ("boardctl_nope", {}, "boardctl_nope"),
+        ]
+        for name, args, field in cases:
+            with self.subTest(tool=name, args=args):
+                result = self.call(name, args)
+                self.assertTrue(result["isError"])
+                self.assertIn(field, result["content"][0]["text"])
+        self.assertEqual(self.daemon.requests, [])
+
+
+class ProtocolTest(Base):
+    def test_initialize_shape(self):
+        reply = server.handle({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                               "params": {"protocolVersion": "2025-06-18"}}, self.sock)
+        self.assertEqual(reply, {"jsonrpc": "2.0", "id": 0, "result": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "boardctl", "version": "1.0.0"},
+        }})
+
+    def test_ping(self):
+        reply = server.handle({"jsonrpc": "2.0", "id": 9, "method": "ping"}, self.sock)
+        self.assertEqual(reply, {"jsonrpc": "2.0", "id": 9, "result": {}})
+
+    def test_unknown_method_32601(self):
+        reply = server.handle({"jsonrpc": "2.0", "id": 7, "method": "resources/list"}, self.sock)
+        self.assertEqual(reply["error"]["code"], -32601)
+        self.assertEqual(reply["id"], 7)
+
+    def test_bad_line_32700_null_id(self):
+        reply = server.handle_line("{not json", self.sock)
+        self.assertEqual(reply["error"]["code"], -32700)
+        self.assertIsNone(reply["id"])
+
+    def test_non_object_json_32600(self):
+        reply = server.handle_line("[1, 2]", self.sock)
+        self.assertEqual(reply["error"]["code"], -32600)
+        self.assertIsNone(reply["id"])
+
+    def test_non_object_params_become_empty_and_iserror(self):
+        reply = server.handle({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": [1]}, self.sock)
+        self.assertTrue(reply["result"]["isError"])
+        self.assertEqual(self.daemon.requests, [])
+
+    def test_notifications_get_no_reply(self):
+        self.assertIsNone(server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}, self.sock))
+        self.assertIsNone(server.handle({"jsonrpc": "2.0", "method": "notifications/unknown"}, self.sock))
+
+    def test_stdio_loop_replies_once_per_request(self):
+        lines = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            "{bad",
+            "",
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+        ]
+        out = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO("\n".join(lines) + "\n")), redirect_stdout(out):
+            self.assertEqual(server.main(["--socket", self.sock]), 0)
+        replies = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([r["id"] for r in replies], [1, None, 2])
+        self.assertEqual(replies[1]["error"]["code"], -32700)
+
+
+class FlipTest(unittest.TestCase):
+    """server.py must not depend on core, policy, api or plugins."""
+
+    def test_no_forbidden_imports(self):
+        with open(server.__file__, encoding="utf-8") as src:
+            tree = ast.parse(src.read())
+        banned = {"core", "policy", "api", "plugins"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                parts = (node.module or "").split(".") + [alias.name for alias in node.names]
+            elif isinstance(node, ast.Import):
+                parts = [part for alias in node.names for part in alias.name.split(".")]
+            else:
+                continue
+            self.assertFalse(banned & set(parts), f"forbidden import in server.py: {ast.dump(node)}")
+
+
+if __name__ == "__main__":
+    unittest.main()
