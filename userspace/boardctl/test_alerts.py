@@ -376,6 +376,15 @@ class ClientTests(unittest.TestCase):
         with self.assertRaisesRegex(al.ClientError, "unreachable"):
             al.Client(os.path.join(tempfile.gettempdir(), "no-such-alerts.sock")).call({"op": "status"})
 
+    def test_truthy_non_true_ok_is_a_failed_call(self):
+        for reply in (b'{"ok": "false", "error": "x"}\n', b'{"ok": 1}\n'):
+            d = FakeDaemon(reply)
+            try:
+                with self.assertRaises(al.ClientError):
+                    al.Client(d.path).call({"op": "status"})
+            finally:
+                d.close()
+
     def test_deep_daemon_reply_is_one_failed_loop_and_the_next_loop_runs(self):
         class Replies:
             """Sends each call to the next daemon in turn."""
