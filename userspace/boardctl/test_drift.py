@@ -130,6 +130,7 @@ def oracle_loop(checks, outcomes, listed, malformed, fails, seen, prev):
         hits.add(fails[0])
         return [], [f"drift: daemon: {FAILURE_TEXT[fails[0]]}"], hits
     if malformed:
+        prev.clear()  # a loop with no valid config forgets every result, as the guard does
         return [], once("config", "drift: config: checks must be a list", seen), hits
     sends, logs, attempt = [], [], 1
     for c in checks:
@@ -304,6 +305,28 @@ class DriftTest(unittest.TestCase):
         self.logs.clear()
         self.feature.step()  # re-added: its first result is recorded and logged, not compared with the stale one
         self.assertEqual(self.feature.last["c2"], "unreadable")
+        self.assertEqual(sum("c2 unreadable" in line for line in self.logs), 1)
+
+    def test_a_repeated_check_name_is_a_config_error_and_no_unreadable_spam(self):
+        match = self.write("ok", f"version: {EXPECT}\n")
+        missing = os.path.join(self.dir, "missing")
+        self.set_status({"cpu": "running"}, [self.check("c", missing, ["cpu"]), self.check("c", match, ["cpu"])])
+        for _ in range(3):
+            self.feature.step()
+        self.assertEqual(len(self.logs), 1)  # one config line, and no unreadable line on any loop
+        self.assertIn("appears twice", self.logs[0])
+        self.assertEqual(self.daemon.ops("plugin"), [])
+
+    def test_a_loop_without_a_valid_config_forgets_every_result(self):
+        missing = os.path.join(self.dir, "c2-missing")
+        self.set_status({"cpu": "running"}, [self.check("c2", missing, ["cpu"])])
+        self.feature.step()
+        self.daemon.status = {"plugins": {"cpu": {"state": "running"}}, "clients": {}}
+        self.feature.step()
+        self.assertEqual(self.feature.last, {})
+        self.set_status({"cpu": "running"}, [self.check("c2", missing, ["cpu"])])
+        self.logs.clear()
+        self.feature.step()  # treated as new, so it logs unreadable again
         self.assertEqual(sum("c2 unreadable" in line for line in self.logs), 1)
 
     def test_value_and_expect_are_compared_after_strip(self):
@@ -506,6 +529,29 @@ class BoundedReadTests(unittest.TestCase):
         feature = Feature(Client(path), log=logs.append)
         self.assertEqual(feature.step(), drift.DEFAULT_PERIOD_S)  # D4: the loop ends, the process does not
         self.assertEqual(logs, ["drift: daemon: malformed reply"])
+
+    def serve_raw(self, reply):
+        tmp = tempfile.mkdtemp(prefix="drift-reply")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "s")
+
+        class Fixed(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.rfile.readline()
+                self.wfile.write(reply)
+
+        server = socketserver.ThreadingUnixStreamServer(path, Fixed)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return path
+
+    def test_only_a_true_ok_is_success(self):
+        self.assertEqual(drift.Client(self.serve_raw(b'{"ok": true}\n')).call({"op": "status"})["ok"], True)
+        for reply in (b'{"ok": "false", "error": "x"}\n', b'{"ok": 1}\n'):
+            with self.subTest(reply=reply):
+                with self.assertRaises(drift.Refused):
+                    drift.Client(self.serve_raw(reply)).call({"op": "status"})
 
 
 if __name__ == "__main__":

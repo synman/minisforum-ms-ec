@@ -79,7 +79,7 @@ class Client:
             raise ClientError("malformed reply") from exc
         if not isinstance(reply, dict):
             raise ClientError("malformed reply")
-        if not reply.get("ok"):
+        if reply.get("ok") is not True:  # only a literal true is success; anything else is a refusal
             raise Refused(str(reply.get("error", "refused")))
         return reply
 
@@ -94,8 +94,12 @@ def parse_config(raw):
     checks = raw.get("checks")
     if not isinstance(checks, list):
         raise ConfigError("checks must be a list")
+    seen = set()
     for check in checks:
         _check_check(check)
+        if check["name"] in seen:  # self.last is keyed by name, so two checks with one name would flip one entry
+            raise ConfigError(f"check {check['name']} appears twice")
+        seen.add(check["name"])
     return period, checks
 
 
@@ -162,6 +166,7 @@ class Feature:
             period, checks = parse_config(clients.get("drift") if isinstance(clients, dict) else None)
         except ConfigError as exc:
             self.log_once(f"config: {exc}", f"drift: config: {exc}")
+            self.last = {}  # a loop with no valid config forgets every result
             return DEFAULT_PERIOD_S
         names = {check["name"] for check in checks}
         self.last = {name: result for name, result in self.last.items() if name in names}  # a removed check forgets its result
