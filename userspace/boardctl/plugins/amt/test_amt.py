@@ -461,7 +461,8 @@ class PostTests(unittest.TestCase):
         opener = self._opener(read=b"\xff{}")
         with mock.patch.object(urllib.request, "build_opener", return_value=opener) as build:
             out = _post(ENDPOINT, {"A": "b"}, b"{}", 5)
-        build.assert_called_once_with(_NoRedirect)
+        self.assertIsInstance(build.call_args.args[0], urllib.request.ProxyHandler)
+        self.assertIs(build.call_args.args[1], _NoRedirect)
         req = opener.open.call_args.args[0]
         self.assertEqual((req.get_method(), req.data, req.get_header("A")), ("POST", b"{}", "b"))
         self.assertEqual(opener.open.call_args.kwargs, {"timeout": 5})
@@ -476,6 +477,21 @@ class PostTests(unittest.TestCase):
             out = _post(ENDPOINT, {}, b"{}", 5)
         self.assertEqual(out, (401, "nope", "s9"))
         err.read.assert_called_once_with(BODY_MAX)
+
+    def test_opener_ignores_proxy_environment(self):
+        class _Built(Exception):
+            pass
+        built, real = [], urllib.request.build_opener
+
+        def spy(*handlers):
+            built.append(real(*handlers))
+            raise _Built()
+        env = {"http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9", "all_proxy": "http://127.0.0.1:9"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(urllib.request, "build_opener", side_effect=spy):
+            with self.assertRaises(_Built):
+                _post(ENDPOINT, {}, b"{}", 5)
+        proxies = sorted(set().union(*(h.proxies for h in built[0].handlers if isinstance(h, urllib.request.ProxyHandler))))
+        self.assertEqual(proxies, [])
 
 
 class VaultPathTests(unittest.TestCase):

@@ -46,7 +46,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _post(url, headers, body, timeout):
     """One POST. Returns (status, text, Mcp-Session-Id or None) for every HTTP status, error ones included."""
-    opener = urllib.request.build_opener(_NoRedirect)
+    # An empty ProxyHandler stops build_opener adding one that reads http_proxy, so the bearer never reaches a proxy host.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with opener.open(req, timeout=timeout) as resp:
