@@ -7,6 +7,7 @@ import os
 import random
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -712,6 +713,15 @@ class SurvivorTests(unittest.TestCase):
             self.assertEqual(al.post_mcp({"a": 1}, {}), (200, None, "ok�"))
             self.assertEqual(opener.open.call_args[0][0].get_method(), "POST")
         self.assertTrue(any(isinstance(h, al._NoRedirect) for h in al._OPENER.handlers))
+
+    def test_opener_ignores_proxy_environment(self):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        code = ("import urllib.request as r, userspace.boardctl.alerts as m; print(sorted(set().union("
+                "*(h.proxies for h in m._OPENER.handlers if isinstance(h, r.ProxyHandler)))))")
+        proxy = {"http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9", "all_proxy": "http://127.0.0.1:9"}
+        out = subprocess.run([sys.executable, "-c", code], cwd=root, env=dict(os.environ, **proxy),
+                             capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out.strip(), "[]")
 
     def test_vault_path_once_appended_failures_and_bounded_daemon(self):
         core = types.ModuleType("vault_secrets.core")

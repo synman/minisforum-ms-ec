@@ -125,7 +125,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # a 3xx is returned as the failure it is, never followed
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+# ProxyHandler({}) first: the default one reads http_proxy and https_proxy, which would carry the bearer to a proxy.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
 def post_mcp(payload, headers):
