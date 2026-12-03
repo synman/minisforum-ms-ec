@@ -291,6 +291,21 @@ class DriftTest(unittest.TestCase):
         self.assertEqual(self.daemon.ops("plugin"), [])
         self.assertEqual(sum("unreadable" in line for line in self.logs), 2)
 
+    def test_a_check_removed_from_config_forgets_its_result(self):
+        c1 = self.write("c1", f"version: {EXPECT}\n")
+        missing = os.path.join(self.dir, "c2-missing")
+        self.set_status({"cpu": "running"}, [self.check("c1", c1, ["cpu"]), self.check("c2", missing, ["cpu"])])
+        self.feature.step()
+        self.assertEqual(self.feature.last, {"c1": "match", "c2": "unreadable"})
+        self.set_status({"cpu": "running"}, [self.check("c1", c1, ["cpu"])])
+        self.feature.step()
+        self.assertEqual(self.feature.last, {"c1": "match"})  # c2 was removed, so its result is pruned
+        self.set_status({"cpu": "running"}, [self.check("c1", c1, ["cpu"]), self.check("c2", missing, ["cpu"])])
+        self.logs.clear()
+        self.feature.step()  # re-added: its first result is recorded and logged, not compared with the stale one
+        self.assertEqual(self.feature.last["c2"], "unreadable")
+        self.assertEqual(sum("c2 unreadable" in line for line in self.logs), 1)
+
     def test_value_and_expect_are_compared_after_strip(self):
         padded = self.write("p", "version: 550.54   \n")
         plain = self.write("q", "version: 550.54\n")

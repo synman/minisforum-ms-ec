@@ -163,6 +163,8 @@ class Feature:
         except ConfigError as exc:
             self.log_once(f"config: {exc}", f"drift: config: {exc}")
             return DEFAULT_PERIOD_S
+        names = {check["name"] for check in checks}
+        self.last = {name: result for name, result in self.last.items() if name in names}  # a removed check forgets its result
         plugins = status.get("plugins")
         if not isinstance(plugins, dict):
             plugins = {}
