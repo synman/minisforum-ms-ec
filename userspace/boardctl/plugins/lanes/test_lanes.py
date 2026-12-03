@@ -1,6 +1,7 @@
 """Tests for the lanes plugin: config lanes, lane specs and bearer keys, slots and metrics mapping, timeouts,
 staleness, read-only, body cap."""
 import contextlib
+import http.server
 import io
 import json
 import logging
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from unittest import mock
 
 from userspace.boardctl.plugin import Plugin
@@ -252,11 +254,13 @@ class LanesTests(unittest.TestCase):
         resp = mock.MagicMock()
         resp.__enter__.return_value = resp
         resp.read.return_value = b"[]"
-        with mock.patch("urllib.request.urlopen", return_value=resp) as opened:
+        opener = mock.MagicMock()
+        opener.open.return_value = resp
+        with mock.patch("userspace.boardctl.plugins.lanes._OPENER", opener):
             self.assertEqual(http_get("http://127.0.0.1:8080/slots"), "[]")
         resp.read.assert_called_once_with(MAX_BODY)
         self.assertEqual(MAX_BODY, 1 << 20)
-        self.assertEqual(opened.call_args.kwargs.get("timeout"), 1.0)
+        self.assertEqual(opener.open.call_args.kwargs.get("timeout"), 1.0)
 
     def test_threaded_poll_and_stop_within_two_seconds(self):
         seen = threading.Event()
@@ -359,7 +363,9 @@ class LanesTests(unittest.TestCase):
         resp = mock.MagicMock()
         resp.__enter__.return_value = resp
         resp.read.return_value = b"[\xff]"
-        with mock.patch("urllib.request.urlopen", return_value=resp):
+        opener = mock.MagicMock()
+        opener.open.return_value = resp
+        with mock.patch("userspace.boardctl.plugins.lanes._OPENER", opener):
             self.assertEqual(http_get("http://127.0.0.1:8080/slots"), "[�]")
 
     def test_removed_lane_is_not_revived_by_stale_value(self):
@@ -414,7 +420,8 @@ class LanesTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         path = os.path.join(tmp.name, "key")
         if text is not None:
-            open(path, "w").write(text)
+            with open(path, "w") as f:
+                f.write(text)
         return path
 
     def test_object_spec_sends_bearer_on_both_gets(self):
@@ -504,6 +511,58 @@ class LanesTests(unittest.TestCase):
         self.assertNotIn(secret, repr(plugin))
         self.assertEqual(got["lanes.chat.up"], 1)
         self.assertEqual(got["lanes.embed.up"], 0)
+
+    def serve(self, routes):
+        """A real HTTP server on 127.0.0.1. routes maps a path to (status, headers, body); hits records each request."""
+        hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append((self.path, self.headers.get("Authorization")))
+                status, headers, body = routes.get(self.path, (404, {}, ""))
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def log_message(self, *args):
+                pass
+
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd, hits
+
+    def test_real_transport_sends_bearer_to_configured_host(self):
+        key = self.key_path("sekrit-key-123\n")
+        httpd, hits = self.serve({"/slots": (200, {}, SLOTS), "/metrics": (200, {}, METRICS)})
+        plugin = LanesPlugin(lanes={"chat": {"host": "127.0.0.1", "port": httpd.server_port, "key_file": key}},
+                             clock=FakeClock(), threaded=False)
+        plugin.poll_once(0.0)
+        self.assertEqual(plugin.read()["lanes.chat.up"], 1)
+        self.assertEqual(hits, [("/slots", "Bearer sekrit-key-123"), ("/metrics", "Bearer sekrit-key-123")])
+
+    def test_redirect_is_not_followed_and_key_stays_home(self):
+        key = self.key_path("sekrit-key-123\n")
+        target, target_hits = self.serve({"/slots": (200, {}, SLOTS), "/metrics": (200, {}, METRICS)})
+        origin, _ = self.serve({"/slots": (302, {"Location": f"http://127.0.0.1:{target.server_port}/slots"}, "")})
+        with self.assertRaises(urllib.error.HTTPError):
+            http_get(f"http://127.0.0.1:{origin.server_port}/slots", {"Authorization": "Bearer sekrit-key-123"})
+        plugin = LanesPlugin(lanes={"chat": {"host": "127.0.0.1", "port": origin.server_port, "key_file": key}},
+                             clock=FakeClock(), threaded=False)
+        plugin.poll_once(0.0)
+        self.assertEqual(plugin.read()["lanes.chat.up"], 0)
+        self.assertEqual(target_hits, [])
+
+    def test_localhost_object_spec_polls_localhost(self):
+        plugin = self.make({"http://localhost:8080/slots": SLOTS, "http://localhost:8080/metrics": METRICS})
+        plugin.set_lanes({"chat": {"host": "localhost", "port": 8080}})
+        plugin.poll_once(0.0)
+        self.assertEqual(self.getter.calls, ["http://localhost:8080/slots", "http://localhost:8080/metrics"])
+        self.assertEqual(plugin.read()["lanes.chat.up"], 1)
 
     def test_flip_imports_nothing_from_other_plugins_or_clients(self):
         self.assertIsNone(FORBIDDEN_IMPORT.search(source()))

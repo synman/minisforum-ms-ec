@@ -27,9 +27,19 @@ SPEC_KEYS = {"host", "port", "key_file"}
 
 
 # Helpers are copied from the other plugins, not shared: each plugin must turn off alone.
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 30x raises instead of being followed, so the bearer key never travels to a second host."""
+
+    def redirect_request(self, *args):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def http_get(url, headers=None):
     req = urllib.request.Request(url, headers=dict(headers or {}))
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+    with _OPENER.open(req, timeout=TIMEOUT) as resp:
         return resp.read(MAX_BODY).decode("utf-8", "replace")
 
 
