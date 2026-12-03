@@ -13,10 +13,13 @@ State model and invariants (the tests pin each one):
   D1 the guard never sends enabled true; it only turns plugins off, and the operator turns them back on.
   D2 on mismatch, each named plugin whose status state is neither "off" nor "skipped" gets op plugin,
      enabled false, and reason "drift: <name> read <value>, recorded <expect>" cut to 200 characters. An off
-     plugin gets nothing. A "skipped" plugin is not loaded (core refuses a plugin op for it), so it is spared.
+     plugin gets nothing. A plugin skipped this loop (state "skipped", not loaded; core refuses a plugin op
+     for it) is spared and logged once.
   D3 match and unreadable send nothing. unreadable is logged once per check until its result changes.
   D4 a socket failure ends that loop with a log line. A refused op (ok false) is logged and the loop goes on
-     with the other plugins and checks. The process never ends; the next loop retries from a fresh status.
+     to the next plugin and check, not the end of the loop. A refusal's log line re-arms when that plugin's
+     next op succeeds. The problem-log set holds at most 256 keys, oldest dropped. The process never ends;
+     the next loop retries from a fresh status.
   D5 one status read per loop, before any check. A plugin the status does not list is skipped and logged once.
 Missing or malformed config: nothing is done that loop, and each distinct problem is logged once.
 """
@@ -35,6 +38,7 @@ REPLY_CAP = 1 << 20  # the longest daemon reply line read; a longer one is refus
 DEFAULT_PERIOD_S, MIN_PERIOD_S = 60, 10
 READ_CAP = 64 * 1024
 REASON_CAP = 200
+LOG_CAP = 256  # problem-log keys kept; the oldest is dropped beyond it
 CHECK_FIELDS = {"name", "path", "regex", "expect", "plugins"}
 
 
@@ -105,7 +109,7 @@ def _check_check(check):
         raise ConfigError(f"check {check['name']}: plugins must be a list of names")
     try:
         groups = re.compile(check["regex"]).groups
-    except (re.error, OverflowError, RecursionError, ValueError) as exc:  # a regex the engine cannot build is a config fault
+    except (re.error, OverflowError, RecursionError) as exc:  # a regex the engine cannot build is a config fault
         raise ConfigError(f"check {check['name']}: regex does not compile: {exc}") from exc
     if groups != 1:
         raise ConfigError(f"check {check['name']}: regex must have exactly one group")
@@ -136,12 +140,15 @@ class Feature:
         self.client = client
         self.log = log or (lambda msg: print(msg, file=sys.stderr, flush=True))
         self.last = {}  # check name -> last result
-        self.logged = set()  # problems already logged, so each logs once
+        self.logged = {}  # problem key -> None, in insertion order; each problem logs once while its key is held
 
-    def log_once(self, msg):
-        if msg not in self.logged:
-            self.logged.add(msg)
-            self.log(msg)
+    def log_once(self, key, msg):
+        if key in self.logged:
+            return
+        if len(self.logged) >= LOG_CAP:  # D4: the set stays at LOG_CAP keys, oldest dropped
+            del self.logged[next(iter(self.logged))]
+        self.logged[key] = None
+        self.log(msg)
 
     def step(self):
         """One loop. Returns the seconds to wait before the next one."""
@@ -154,7 +161,7 @@ class Feature:
         try:
             period, checks = parse_config(clients.get("drift") if isinstance(clients, dict) else None)
         except ConfigError as exc:
-            self.log_once(f"drift: config: {exc}")
+            self.log_once(f"config: {exc}", f"drift: config: {exc}")
             return DEFAULT_PERIOD_S
         plugins = status.get("plugins")
         if not isinstance(plugins, dict):
@@ -179,19 +186,20 @@ class Feature:
         for name in check["plugins"]:
             entry = plugins.get(name)
             if not isinstance(entry, dict):  # D5
-                self.log_once(f"drift: plugin {name} is not in status; skipped")
+                self.log_once(f"unlisted {name}", f"drift: plugin {name} is not in status; skipped")
                 continue
             state = entry.get("state")
             if state == "skipped":  # D2: not loaded, and core refuses a plugin op for it
-                self.log_once(f"drift: plugin {name} is not loaded (state skipped); spared")
+                self.log_once(f"skipped {name}", f"drift: plugin {name} is not loaded (state skipped); spared")
                 continue
             if state == "off":  # D2
                 continue
             reason = f"drift: {check['name']} read {value}, recorded {check['expect']}"[:REASON_CAP]
             try:
                 self.client.call({"op": "plugin", "name": name, "enabled": False, "reason": reason})  # D1
+                self.logged.pop(("refused", name), None)  # D4: a success re-arms this plugin's refusal log
             except Refused as exc:  # D4: this one op; the other plugins and checks still run, logged once per refusal
-                self.log_once(f"drift: plugin {name} off refused: {exc}")
+                self.log_once(("refused", name), f"drift: plugin {name} off refused: {exc}")
             except ClientError as exc:  # D4: a socket failure ends the loop
                 self.log(f"drift: plugin {name} off failed: {exc}")
                 return False

@@ -4,6 +4,7 @@ import collections
 import json
 import os
 import random
+import re
 import shutil
 import socketserver
 import tempfile
@@ -112,11 +113,11 @@ def write_kind(path, rng):
     return "unreadable", None
 
 
-def once(msg, seen):
-    """The log lines a log-once message yields: the message the first time it is seen, nothing after."""
-    if msg in seen:
+def once(key, msg, seen):
+    """The log lines a log-once key yields: the message the first time the key is seen while held, nothing after."""
+    if key in seen:
         return []
-    seen.add(msg)
+    seen.add(key)
     return [msg]
 
 
@@ -129,7 +130,7 @@ def oracle_loop(checks, outcomes, listed, malformed, fails, seen, prev):
         hits.add(fails[0])
         return [], [f"drift: daemon: {FAILURE_TEXT[fails[0]]}"], hits
     if malformed:
-        return [], once("drift: config: checks must be a list", seen), hits
+        return [], once("config", "drift: config: checks must be a list", seen), hits
     sends, logs, attempt = [], [], 1
     for c in checks:
         outcome, value = outcomes[c["name"]]
@@ -142,11 +143,11 @@ def oracle_loop(checks, outcomes, listed, malformed, fails, seen, prev):
         for p in c["plugins"]:
             if p not in listed:
                 hits.add("unlisted")
-                logs += once(f"drift: plugin {p} is not in status; skipped", seen)
+                logs += once(f"unlisted {p}", f"drift: plugin {p} is not in status; skipped", seen)
                 continue
             if listed[p] == "skipped":
                 hits.add("skipped")
-                logs += once(f"drift: plugin {p} is not loaded (state skipped); spared", seen)
+                logs += once(f"skipped {p}", f"drift: plugin {p} is not loaded (state skipped); spared", seen)
                 continue
             if listed[p] == "off":
                 hits.add("off")
@@ -156,11 +157,13 @@ def oracle_loop(checks, outcomes, listed, malformed, fails, seen, prev):
             attempt += 1
             if kind:
                 hits.add(kind)
+            if kind is None:
+                seen.discard(("refused", p))  # D4: a success re-arms this plugin's refusal log
             if kind == "socket":
                 logs.append(f"drift: plugin {p} off failed: {FAILURE_TEXT['socket']}")
                 return sends, logs, hits
             if kind == "refused":
-                logs += once(f"drift: plugin {p} off refused: {FAILURE_TEXT['refused']}", seen)
+                logs += once(("refused", p), f"drift: plugin {p} off refused: {FAILURE_TEXT['refused']}", seen)
     return sends, logs, hits
 
 
@@ -335,6 +338,28 @@ class DriftTest(unittest.TestCase):
         self.assertEqual(len(self.daemon.ops("plugin")), 5)
         self.assertEqual(sum("off refused" in line for line in self.logs), 1)
 
+    def test_d4_a_refusal_logs_again_after_that_plugin_recovers(self):
+        path = self.write("m", "version: 550.1\n")
+        self.set_status({"cpu": "running"}, [self.check("c1", path, ["cpu"])])
+        self.daemon.refuse_names = {"cpu"}
+        self.feature.step()
+        self.feature.step()
+        self.assertEqual(sum("off refused" in line for line in self.logs), 1)
+        self.daemon.refuse_names = set()
+        self.feature.step()  # the op succeeds and re-arms the refusal log
+        self.daemon.refuse_names = {"cpu"}
+        self.feature.step()
+        self.assertEqual(sum("off refused" in line for line in self.logs), 2)
+
+    def test_d4_problem_log_set_is_capped_at_256_with_oldest_dropped(self):
+        path = self.write("m", "version: 550.1\n")
+        self.set_status({"cpu": "running"}, [self.check("c1", path, [f"ghost{i}" for i in range(300)])])
+        self.feature.step()
+        self.assertEqual(sum("is not in status" in line for line in self.logs), 300)
+        self.assertEqual(len(self.feature.logged), drift.LOG_CAP)
+        self.assertNotIn("unlisted ghost0", self.feature.logged)  # the oldest key was dropped
+        self.assertIn("unlisted ghost299", self.feature.logged)
+
     def test_d5_one_status_read_and_unlisted_plugin_skipped_and_logged_once(self):
         a = self.write("a", "version: 550.1\n")
         b = self.write("b", "version: 550.1\n")
@@ -369,8 +394,12 @@ class DriftTest(unittest.TestCase):
 
     def test_a_regex_the_engine_cannot_build_is_a_config_error_and_does_nothing(self):
         path = self.write("m", "version: 550.1\n")
-        for pattern in ("a{99999999999}", "(", "a{2,1}"):
-            with self.subTest(pattern=pattern):
+        cases = {"a{99999999999}": OverflowError, "(": re.error, "a{2,1}": re.error,
+                 "(" * 1000 + ")" * 1000: RecursionError}  # one input per exception the compile catch names
+        for pattern, exc_type in cases.items():
+            with self.subTest(pattern=pattern[:12]):
+                with self.assertRaises(exc_type):
+                    re.compile(pattern)  # the input really raises the type the catch names
                 self.logs.clear()
                 self.daemon.requests.clear()
                 self.feature = Feature(Client(self.daemon.path), log=self.logs.append)
