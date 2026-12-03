@@ -196,6 +196,14 @@ class HistoryTests(unittest.TestCase):
         thread2.join(5)
         self.assertEqual([row["r"] for row in read_history(self.dir)], [{"ec/temp_cpu": 64}])
 
+    def test_truthy_non_true_ok_is_a_failed_call(self):
+        for i, reply in enumerate([b'{"ok": "false", "error": "x"}\n', b'{"ok": 1}\n']):
+            sock_path = os.path.join(self.tmp, f"ok{i}.sock")
+            thread, _ = serve_once(sock_path, reply)
+            with self.assertRaises(ClientError):
+                Client(sock_path).call({"op": "list"})
+            thread.join(5)
+
     def test_rule4_client_sets_the_socket_timeout(self):
         conn = mock.MagicMock()
         conn.makefile.return_value.__enter__.return_value.readline.return_value = b'{"ok": true}\n'

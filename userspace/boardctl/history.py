@@ -65,7 +65,7 @@ class Client:
             raise ClientError("malformed reply") from exc
         if not isinstance(reply, dict):
             raise ClientError("malformed reply")
-        if not reply.get("ok"):
+        if reply.get("ok") is not True:
             raise ClientError(str(reply.get("error", "refused")))
         return reply
 
