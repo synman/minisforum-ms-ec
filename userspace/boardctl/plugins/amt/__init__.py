@@ -2,15 +2,22 @@
 
 Two setters send one amt-mcp action each: power_cmd (amt_power) and next_boot_cmd (amt_set_next_boot). A command value
 is seq * 100 + index, and an action fires at most once: the operator sends a sequence number not used before for that
-key. The last value acted on is saved under root (var/lib/boardctl/amt-fired.json) BEFORE the send, so a refresh
-re-write, a restart or a reboot never fires again. An unreadable record refuses every write. Release, claim, stop and
-read send nothing. A daemon thread polls amt-mcp every 60 s: initialize, notifications/initialized, then tools/call
-amt_status. The bearer is the board-center vault entry amt-mcp-bearer, read in-process and never logged or put in an
-exception. Helpers are copied from the ecoflow plugin, not shared: each plugin must turn off alone.
+key. write() saves the value under root (var/lib/boardctl/amt-fired.json) BEFORE it queues the send, so a refresh
+re-write, a restart or a reboot never fires again. A threaded plugin's daemon thread amt-send sends queued commands in
+order, so write() never waits on the network. Each setter's outcome is read as power_cmd_ok and next_boot_cmd_ok: None
+while its newest command is queued or in flight, 1 once the tool replied without error, 0 after any failure or a
+refusal. The setter's tools/call waits SEND_TIMEOUT_S, since amt_power reads the power state back about 8 s after the
+send; every other request waits TIMEOUT_S. stop() waits at most JOIN_S for the sender, then drops every command still
+queued, with a WARNING and its outcome 0: a dropped command is never sent. An unreadable record refuses every write.
+Release, claim, stop and read send nothing. A daemon thread polls amt-mcp every 60 s: initialize,
+notifications/initialized, then tools/call amt_status. The bearer is the board-center vault entry amt-mcp-bearer, read
+in-process and never logged or put in an exception. Helpers are copied from the ecoflow plugin, not shared: each plugin
+must turn off alone.
 """
 import json
 import logging
 import os
+import queue
 import sys
 import threading
 import time
@@ -24,12 +31,14 @@ log = logging.getLogger("boardctl.amt")
 ENDPOINT = "https://amt.shellware.com/mcp"
 DEVICE = "ms-02-ultra"
 PROTOCOL = "2025-06-18"
-TIMEOUT_S = 5                         # every request
+TIMEOUT_S = 5                         # every handshake request, and the status poll
+SEND_TIMEOUT_S = 60                   # the setter's tools/call only: amt_power reads the power state back about 8 s later
 BODY_MAX = 1 << 20                    # the reply body is read at most this far
 PERIOD_S = 60                         # a successful poll's period, and the first backoff step
 BACKOFF_MAX_S = 3600
 STALE_S = 180                         # a reading older than this reads as None
-JOIN_S = 2                            # stop() joins the poll thread at most this long
+JOIN_S = 2                            # stop() joins the poll thread and the sender at most this long
+SEND_POLL_S = 0.2                     # the idle sender checks for stop this often
 VAULT_READ_BOUND_S = 0.5              # a tick never waits longer than this on the vault
 VAULT_PATH = "/opt/node-vault-mcp/services"
 VAULT_CONFIG = "/etc/boardctl/vault/config.json"
@@ -169,6 +178,10 @@ class AmtPlugin(Plugin):
         self._auth_stopped = False    # a 401 or 403 stops polling until the plugin restarts
         self._logged = set()
         self._fired = None            # setter -> the last command value acted on; None until the record is loaded
+        self._outbox = queue.Queue()  # commands queued for the sender, in order
+        self._sender = None           # the amt-send thread, started lazily by the first queued command
+        self._last = {}               # setter -> the newest command queued for it; only its outcome sets the reading
+        self._ok = dict.fromkeys(COMMANDS)  # setter -> 1, 0 or None
 
     def actuators(self):
         return list(ACTUATORS)
@@ -178,7 +191,7 @@ class AmtPlugin(Plugin):
         now = self.clock()
         with self._lock:
             reading = self._poll_reading(now)
-        reading.update(self._fired_readings())
+        reading.update(self._command_readings())
         return reading
 
     def _poll_reading(self, now):
@@ -188,12 +201,15 @@ class AmtPlugin(Plugin):
             return {"amt.reachable": self._reachable, "amt.power_state": None, "amt.age_s": None}
         return {"amt.reachable": 1, "amt.power_state": self._power, "amt.age_s": int(now - self._ok_at)}
 
-    def _fired_readings(self):
+    def _command_readings(self):
         try:
             fired = self._fired_now()
         except Refused:
             fired = {}  # an unreadable record reads as no value, and every write is refused
-        return {"power_cmd": fired.get("power_cmd"), "next_boot_cmd": fired.get("next_boot_cmd")}
+        with self._lock:
+            ok = dict(self._ok)
+        return {"power_cmd": fired.get("power_cmd"), "next_boot_cmd": fired.get("next_boot_cmd"),
+                "power_cmd_ok": ok["power_cmd"], "next_boot_cmd_ok": ok["next_boot_cmd"]}
 
     def claim(self, actuator_id):
         self._fired_now()  # loads the record; sends nothing
@@ -201,9 +217,31 @@ class AmtPlugin(Plugin):
     def write(self, actuator_id, value):
         if actuator_id not in COMMANDS:
             raise ValueError(f"amt has no actuator {actuator_id}")
+        try:
+            command = self._spend(actuator_id, value)
+        except Refused:
+            self._refuse(actuator_id)
+            raise
+        if command is None:
+            return  # the refresh re-write, or the re-write after a reboot: already acted on, nothing queued
+        with self._lock:
+            self._last[actuator_id] = command
+            self._ok[actuator_id] = None
+        if not self._threaded:
+            failure = self._deliver(command)
+            if failure is not None:
+                raise failure from None
+            return
+        self._ensure_sender()
+        self._outbox.put(command)
+        if self._stop.is_set():
+            self._drain()  # stopped: a command queued now would never be sent, so it is dropped here
+
+    def _spend(self, actuator_id, value):
+        """Checks the value and records it as fired. Returns the command to send, or None for a no-op re-write."""
         fired = self._fired_now()
         if value == fired.get(actuator_id):
-            return  # the refresh re-write, or the re-write after a reboot: already acted on, nothing sent
+            return None  # the refresh re-write, or the re-write after a reboot
         table, tool, arg = COMMANDS[actuator_id]
         if value // 100 < 1 or value % 100 >= len(table):
             raise Refused(f"amt {actuator_id} {value}: not a command (seq*100 + index)")
@@ -223,20 +261,75 @@ class AmtPlugin(Plugin):
         if bearer is None:
             raise Refused("no amt bearer")
         action = table[value % 100]
+        return {"aid": actuator_id, "value": value, "action": action, "tool": tool, "bearer": bearer,
+                "arguments": {"device": DEVICE, arg: action, "confirmed": True}}
+
+    def _deliver(self, command):
+        """Sends one command and settles its outcome. Returns the Refused for a failure, or None."""
+        tool, value = command["tool"], command["value"]
         try:
-            self._send(bearer, tool, {"device": DEVICE, arg: action, "confirmed": True})
-        except _AuthRefused as exc:
-            with self._lock:
-                self._auth_stopped = True
-            raise Refused(f"amt {tool} refused the bearer (HTTP {exc.status})") from None
+            self._send(command["bearer"], tool, command["arguments"])
         except Exception as exc:  # the type name only: the text may hold the request or the reply
-            raise Refused(f"amt {tool} failed: {type(exc).__name__}") from None
-        log.info("amt: sent %s %s (cmd %d)", tool, action, value)
+            if isinstance(exc, _AuthRefused):
+                with self._lock:
+                    self._auth_stopped = True
+                failure = Refused(f"amt {tool} refused the bearer (HTTP {exc.status})")
+            else:
+                failure = Refused(f"amt {tool} failed: {type(exc).__name__}")
+            log.warning("amt: %s %s (cmd %d) failed (%s)", tool, command["action"], value, type(exc).__name__)
+            self._outcome(command, 0)
+            return failure
+        log.info("amt: sent %s %s (cmd %d)", tool, command["action"], value)
+        self._outcome(command, 1)
+        return None
+
+    def _outcome(self, command, ok):
+        """Sets the setter's reading, but only while this command is still the newest queued for it."""
+        with self._lock:
+            if self._last.get(command["aid"]) is command:
+                self._ok[command["aid"]] = ok
+
+    def _refuse(self, actuator_id):
+        with self._lock:
+            self._last[actuator_id] = None
+            self._ok[actuator_id] = 0
+
+    def _ensure_sender(self):
+        with self._lock:
+            if self._sender is None:
+                self._sender = threading.Thread(target=self._run_sender, name="amt-send", daemon=True)
+                self._sender.start()
+
+    def _run_sender(self):
+        while not self._stop.is_set():
+            try:
+                command = self._outbox.get(timeout=SEND_POLL_S)
+            except queue.Empty:
+                continue
+            if self._stop.is_set():
+                self._drop(command)
+                return
+            self._deliver(command)
+
+    def _drain(self):
+        while True:
+            try:
+                command = self._outbox.get_nowait()
+            except queue.Empty:
+                return
+            self._drop(command)
+
+    def _drop(self, command):
+        self._outcome(command, 0)
+        log.warning("amt: plugin stopped before %s %d was sent; not sent", command["aid"], command["value"])
 
     def stop(self):
         self._stop.set()
         if self._thread is not None:
             self._thread.join(JOIN_S)
+        if self._sender is not None:
+            self._sender.join(JOIN_S)
+        self._drain()
 
     def poll_once(self, now):
         """One poll: the bearer, then the MCP calls. Sets the next poll time; never raises."""
@@ -287,13 +380,13 @@ class AmtPlugin(Plugin):
             self._logged.add(key)
             log.warning(message)
 
-    def _call(self, bearer, session, message):
+    def _call(self, bearer, session, message, timeout=TIMEOUT_S):
         """One POST. Returns (reply or None for an empty reply, session id). A 401 or 403 raises _AuthRefused."""
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
                    "Authorization": "Bearer " + bearer}
         if session:
             headers["Mcp-Session-Id"] = session
-        status, text, new_session = self.transport(ENDPOINT, headers, json.dumps(message).encode(), TIMEOUT_S)
+        status, text, new_session = self.transport(ENDPOINT, headers, json.dumps(message).encode(), timeout)
         if status in (401, 403):
             raise _AuthRefused(status)
         if not 200 <= status < 300:
@@ -333,7 +426,7 @@ class AmtPlugin(Plugin):
         """One setter command: the handshake, then tools/call with confirmed=True. Any refusal raises."""
         session = self._open(bearer)
         reply, _ = self._call(bearer, session, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                                "params": {"name": name, "arguments": arguments}})
+                                                "params": {"name": name, "arguments": arguments}}, SEND_TIMEOUT_S)
         if reply is None or "error" in reply:
             raise RuntimeError("tools/call refused")
         result = reply.get("result")
