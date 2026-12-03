@@ -6,6 +6,7 @@ network itself. A lane whose poll fails reads up 0 with every other value None. 
 reads None.
 """
 import json
+import math
 import re
 import threading
 import time
@@ -28,7 +29,10 @@ def http_get(url):
 
 def _metric(text, name):
     m = re.search(r"^" + re.escape(name) + r"(?:\{[^}]*\})?[ \t]+(\S+)", text, re.M)
-    return None if m is None else float(m.group(1))
+    if m is None:
+        return None
+    value = float(m.group(1))
+    return value if math.isfinite(value) else None  # NaN and inf are not JSON; the status must stay serializable
 
 
 def _lanes_from(value):

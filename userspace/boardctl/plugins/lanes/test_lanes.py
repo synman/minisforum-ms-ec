@@ -1,4 +1,5 @@
 """Tests for the lanes plugin: config lanes, slots and metrics mapping, timeouts, staleness, read-only, body cap."""
+import json
 import os
 import re
 import threading
@@ -126,6 +127,35 @@ class LanesTests(unittest.TestCase):
         self.assertIsNone(got["lanes.chat.tokens_per_s"])
         self.assertEqual(got["lanes.chat.requests_processing"], 2.0)
         self.assertEqual(got["lanes.chat.up"], 1)
+
+    def test_non_finite_metric_reads_as_none(self):
+        for bad in ("NaN", "+Inf", "-Inf", "1e999", "-1e999"):
+            with self.subTest(bad=bad):
+                routes = healthy_routes()
+                routes["http://127.0.0.1:8080/metrics"] = (f"llamacpp:predicted_tokens_seconds {bad}\n"
+                                                           f"llamacpp:requests_processing {bad}\n")
+                plugin = self.make(routes)
+                plugin.set_lanes({"chat": 8080})
+                plugin.poll_once(0.0)
+                got = plugin.read()
+                self.assertIsNone(got["lanes.chat.tokens_per_s"])
+                self.assertIsNone(got["lanes.chat.requests_processing"])
+                self.assertEqual(got["lanes.chat.up"], 1)
+                self.assertEqual(got["lanes.chat.slots_total"], 2)
+
+    def test_non_finite_readings_serialize_as_strict_json(self):
+        routes = healthy_routes()
+        routes["http://127.0.0.1:8080/metrics"] = ("llamacpp:predicted_tokens_seconds NaN\n"
+                                                   "llamacpp:requests_processing -Inf\n")
+        routes["http://127.0.0.1:8081/metrics"] = ("llamacpp:predicted_tokens_seconds +Inf\n"
+                                                   "llamacpp:requests_processing 1e999\n")
+        plugin = self.make(routes)
+        plugin.enabled(CONFIG)
+        plugin.poll_once(0.0)
+        got = plugin.read()
+        self.assertIsNone(got["lanes.chat.tokens_per_s"])
+        self.assertIsNone(got["lanes.embed.requests_processing"])
+        json.dumps(got, allow_nan=False)
 
     def test_lane_timeout_reads_down(self):
         routes = healthy_routes()
