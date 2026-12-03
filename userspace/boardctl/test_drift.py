@@ -394,11 +394,13 @@ class DriftTest(unittest.TestCase):
 
     def test_a_regex_the_engine_cannot_build_is_a_config_error_and_does_nothing(self):
         path = self.write("m", "version: 550.1\n")
-        patterns = ["a{99999999999}", "(", "a{2,1}", "(?u)(?a)x", "(?a)(?u)(x)", "(" * 1000 + ")" * 1000]
-        for pattern in patterns:
+        cases = [("a{99999999999}", OverflowError), ("(", re.error), ("a{2,1}", re.error),
+                 ("(?u)(?a)x", ValueError), ("(?a)(?u)(x)", ValueError),
+                 ("(" * 1000 + ")" * 1000, (RecursionError, re.error))]  # the compile catch's types, each with an input
+        for pattern, exc_types in cases:
             with self.subTest(pattern=pattern[:12]):
-                with self.assertRaises(Exception):
-                    re.compile(pattern)  # each listed input makes re.compile raise
+                with self.assertRaises(exc_types):  # 1000 nested parens: RecursionError on 3.12, version-dependent
+                    re.compile(pattern)
                 self.logs.clear()
                 self.daemon.requests.clear()
                 self.feature = Feature(Client(self.daemon.path), log=self.logs.append)
