@@ -1,4 +1,5 @@
 """Tests for the powerwatch plugin: newest file by mtime, 4 KiB bounds, value types, short lines, staleness."""
+import json
 import os
 import re
 import tempfile
@@ -99,6 +100,21 @@ class PowerwatchTests(unittest.TestCase):
         self.assertEqual(out["powerwatch.bw_limit"], 20)
         self.assertIsInstance(out["powerwatch.bw_limit"], int)
         self.assertIsNone(out["powerwatch.bw_util"])
+
+    def test_non_finite_text_reads_as_none(self):
+        for bad in ("nan", "NaN", "inf", "-inf", "Infinity", "1e999", "-1e999"):
+            with self.subTest(bad=bad):
+                self.put("power-1.csv", HEADER + "\n" + row(5, bw_w=bad, bw_limit="20") + "\n")
+                out = self.plugin.read()
+                self.assertIsNone(out["powerwatch.bw_w"])
+                self.assertEqual(out["powerwatch.bw_limit"], 20)
+
+    def test_non_finite_readings_serialize_as_strict_json(self):
+        self.put("power-1.csv", HEADER + "\n" + row(5, bw_w="nan", bw_limit="-inf", bw_util="inf", ada_w="1e999") + "\n")
+        out = self.plugin.read()
+        for key in ("powerwatch.bw_w", "powerwatch.bw_limit", "powerwatch.bw_util", "powerwatch.ada_w"):
+            self.assertIsNone(out[key], key)
+        json.dumps(out, allow_nan=False)
 
     def test_every_column_but_time_is_a_key(self):
         self.put("power-1.csv", HEADER + "\n" + row(5) + "\n")

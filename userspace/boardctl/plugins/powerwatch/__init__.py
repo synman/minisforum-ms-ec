@@ -5,6 +5,7 @@ Read-only and threadless. It reads only the newest power-*.csv under root/log_di
 time is older than 30 s reads as None for every key except age_s.
 """
 import glob
+import math
 import os
 import time
 from datetime import datetime
@@ -23,6 +24,8 @@ def _num(text):
     try:
         value = float(text)
     except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):  # nan and inf are not JSON; the status must stay strict-JSON serializable
         return None
     return int(value) if value.is_integer() else value
 
