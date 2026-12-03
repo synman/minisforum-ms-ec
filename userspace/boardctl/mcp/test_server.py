@@ -312,6 +312,67 @@ class ProtocolTest(Base):
         self.assertEqual([(r["id"], r["error"]["code"]) for r in replies], [(None, -32603), (None, -32603)])
 
 
+class NonFiniteTest(Base):
+    """NaN, Infinity and -Infinity are not JSON: no inbound line carries one, no output line does."""
+
+    def test_nan_and_infinity_constants_in_a_line_are_parse_errors(self):
+        lines = ['{"jsonrpc":"2.0","id":NaN,"method":"ping"}',
+                 '{"jsonrpc":"2.0","id":-Infinity,"method":"ping"}',
+                 '{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":Infinity}}']
+        for line in lines:
+            with self.subTest(line=line):
+                reply = server.handle_line(line, self.sock)
+                self.assertEqual(reply["error"]["code"], -32700)
+                self.assertIsNone(reply["id"])
+
+    def test_infinity_value_in_params_is_never_sent(self):
+        line = ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"boardctl_set",'
+                '"arguments":{"key":"fan/cpu","value":Infinity,"confirmed":true}}}')
+        self.assertEqual(server.handle_line(line, self.sock)["error"]["code"], -32700)
+        self.assertEqual(self.daemon.requests, [])
+
+    def test_nan_constant_on_a_faulting_line_is_not_an_idless_notification(self):
+        self.assertIsNone(server._fault_id(b'{"method": NaN}'))
+
+    def test_1e999_id_is_refused_with_null_id_and_the_line_stays_strict(self):
+        line = '{"jsonrpc":"2.0","id":1e999,"method":"ping"}'
+        reply = server.handle_line(line, self.sock)
+        self.assertEqual(reply["error"]["code"], -32600)
+        self.assertIsNone(reply["id"])
+        out = server.serve_line(line.encode("utf-8"), self.sock)
+        self.assertEqual(server._loads(out)["error"]["code"], -32600)
+
+    def test_daemon_nan_is_a_malformed_reply_not_a_result(self):
+        tmp = tempfile.mkdtemp(prefix="mcp-nan")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "s")
+
+        class Nan(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.rfile.readline()
+                self.wfile.write(b'{"ok": true, "value": NaN}\n')
+
+        srv = socketserver.ThreadingUnixStreamServer(path, Nan)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        reply = server.handle({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                               "params": {"name": "boardctl_status", "arguments": {}}}, path)
+        self.assertNotIn("error", reply)
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("malformed reply", reply["result"]["content"][0]["text"])
+
+    def test_unserializable_reply_becomes_internal_error_with_null_id(self):
+        def nan_result(method, params, socket_path):
+            return {"value": float("nan")}, None
+
+        with mock.patch.object(server, "dispatch", nan_result):
+            out = server.serve_line(b'{"jsonrpc":"2.0","id":3,"method":"ping"}', self.sock)
+        reply = server._loads(out)  # strict: the output line is itself valid JSON
+        self.assertIsNone(reply["id"])
+        self.assertEqual(reply["error"]["code"], -32603)
+
+
 class FlipTest(unittest.TestCase):
     """server.py must not depend on core, policy, api or plugins."""
 

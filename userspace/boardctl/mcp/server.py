@@ -9,6 +9,7 @@ A write tool called without confirmed true sends nothing and returns the request
 """
 import argparse
 import json
+import math
 import socket
 import sys
 
@@ -20,6 +21,27 @@ SERVER_INFO = {"name": "boardctl", "version": "1.0.0"}
 ERR_PARSE, ERR_INVALID, ERR_METHOD, ERR_INTERNAL = -32700, -32600, -32601, -32603
 PY_TYPES = {"string": str, "boolean": bool}
 NO_REPLY = object()  # the fault answer for a message with no id: a notification, so nothing is written
+
+
+def _reject_constant(name):
+    """NaN, Infinity and -Infinity are not JSON, so a line carrying one is a parse error."""
+    raise ValueError(f"non-JSON constant {name}")
+
+
+def _loads(text):
+    return json.loads(text, parse_constant=_reject_constant)
+
+
+def _internal_error(req_id):
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": ERR_INTERNAL, "message": "internal error"}}
+
+
+def _line(reply):
+    """One output line of strict JSON. A reply that cannot be written as such becomes -32603 with a null id."""
+    try:
+        return json.dumps(reply, allow_nan=False) + "\n"
+    except ValueError:
+        return json.dumps(_internal_error(None), allow_nan=False) + "\n"
 
 TOOLS = {
     "boardctl_status": {
@@ -74,7 +96,7 @@ def daemon_call(path, req):
     if len(line) > REPLY_CAP:
         raise ClientError("reply too long")
     try:
-        reply = json.loads(line)
+        reply = _loads(line)
     except (ValueError, RecursionError) as exc:  # nested past the parser's recursion limit is malformed too
         raise ClientError("malformed reply") from exc
     if not isinstance(reply, dict):
@@ -123,7 +145,7 @@ def build_request(spec, args):
 
 
 def tool_result(payload, is_error):
-    return {"content": [{"type": "text", "text": json.dumps(payload)}], "isError": is_error}
+    return {"content": [{"type": "text", "text": json.dumps(payload, allow_nan=False)}], "isError": is_error}
 
 
 def call_tool(name, args, socket_path):
@@ -183,8 +205,12 @@ def dispatch(method, params, socket_path):
 
 
 def _scalar_id(req_id):
-    """A JSON-RPC id is a string, a number or null."""
-    return req_id is None or (isinstance(req_id, (str, int, float)) and not isinstance(req_id, bool))
+    """A JSON-RPC id is a string, a number or null; a number must be finite to be written back as JSON."""
+    if req_id is None:
+        return True
+    if isinstance(req_id, bool) or not isinstance(req_id, (str, int, float)):
+        return False
+    return not isinstance(req_id, float) or math.isfinite(req_id)
 
 
 def handle(message, socket_path):
@@ -210,7 +236,7 @@ def parse_error():
 
 def handle_line(line, socket_path):
     try:
-        message = json.loads(line)
+        message = _loads(line)
     except (ValueError, RecursionError):  # deeply nested JSON exhausts the parser's recursion limit
         return parse_error()
     return handle(message, socket_path)
@@ -219,7 +245,7 @@ def handle_line(line, socket_path):
 def _fault_id(raw):
     """The id a faulted line is answered with: its scalar id or null, or NO_REPLY when it has no id."""
     try:
-        message = json.loads(raw.decode("utf-8"))
+        message = _loads(raw.decode("utf-8"))
     except Exception:  # the line is unreadable here; the id is then null
         return None
     if not isinstance(message, dict):
@@ -233,17 +259,15 @@ def serve_line(raw, socket_path):
     """One raw stdin line to one output line, or None when no reply is due. A bad line never ends the server."""
     try:
         reply = handle_line(raw.decode("utf-8"), socket_path)  # a line that is not UTF-8 is a parse error
-        return None if reply is None else json.dumps(reply) + "\n"
+        return None if reply is None else _line(reply)
     except UnicodeDecodeError:
-        return json.dumps(parse_error()) + "\n"
+        return _line(parse_error())
     except Exception as exc:  # any other fault in handling: answer it, keep serving; the text is never shown
         sys.stderr.write(f"boardctl-mcp: internal error: {type(exc).__name__}\n")
         req_id = _fault_id(raw)
         if req_id is NO_REPLY:  # an id-less message is a notification: no reply, not even a fault
             return None
-        reply = {"jsonrpc": "2.0", "id": req_id,
-                 "error": {"code": ERR_INTERNAL, "message": "internal error"}}
-        return json.dumps(reply) + "\n"
+        return _line(_internal_error(req_id))
 
 
 def main(argv=None):
