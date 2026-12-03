@@ -432,6 +432,7 @@ class ShippedValueTests(unittest.TestCase):
         self.assertEqual(m.PROTOCOL, "2025-06-18")
         self.assertEqual(m.TIMEOUT_S, 5)
         self.assertEqual(m.SEND_TIMEOUT_S, 60)
+        self.assertEqual(m.SEND_POLL_S, 0.2)
         self.assertEqual(m.BODY_MAX, 1 << 20)
         self.assertEqual(m.PERIOD_S, 60)
         self.assertEqual(m.BACKOFF_MAX_S, 3600)
@@ -1057,6 +1058,45 @@ class ThreadedSendTests(unittest.TestCase):
                 self.assertNotIn(TOKEN, text)
                 if settle == 0:
                     self.assertIn("RuntimeError", "\n".join(cm.output))
+
+    def test_a_newer_command_reads_none_while_in_flight_after_an_older_success(self):
+        gate = threading.Event()
+        gate.set()
+        p = self._plugin(Remote(gate=gate))
+        self.addCleanup(gate.set)
+        p.write("power_cmd", 113)
+        self.assertTrue(wait_until(lambda: p.read()["power_cmd_ok"] == 1))
+        gate.clear()
+        p.write("power_cmd", 213)
+        self.assertIsNone(p.read()["power_cmd_ok"])
+        gate.set()
+        self.assertTrue(wait_until(lambda: p.read()["power_cmd_ok"] == 1))
+
+    def test_a_write_after_stop_is_dropped_unsent_and_reads_zero(self):
+        remote = Remote()
+        p = self._plugin(remote)
+        p.stop()
+        with self.assertLogs("boardctl.amt", level="WARNING") as cm:
+            p.write("power_cmd", 113)
+        time.sleep(0.5)
+        self.assertEqual(remote.sent, [])
+        self.assertEqual(p.read()["power_cmd_ok"], 0)
+        self.assertIn("power_cmd 113", "\n".join(cm.output))
+
+    def test_the_sender_drops_a_command_it_takes_after_stop(self):
+        remote = Remote()
+        p = AmtPlugin(transport=remote, vault=lambda: TOKEN, clock=Clock(), threaded=False,
+                      root=tempfile.mkdtemp(dir=TMP))
+        command = p._spend("power_cmd", 113)
+        p._last["power_cmd"] = command
+
+        def take(timeout=None):
+            p._stop.set()  # stop lands while the sender waits on the queue
+            return command
+        with mock.patch.object(p._outbox, "get", side_effect=take), self.assertLogs("boardctl.amt", level="WARNING"):
+            p._run_sender()
+        self.assertEqual(remote.sent, [])
+        self.assertEqual(p.read()["power_cmd_ok"], 0)
 
 
 class OutcomeTests(unittest.TestCase):
