@@ -277,7 +277,7 @@ class ProtocolTest(Base):
         self.assertEqual(replies[1]["result"], {})
 
     def test_non_scalar_id_is_invalid_request_and_not_dispatched(self):
-        for bad_id in ([1], {"a": 1}):
+        for bad_id in ([1], {"a": 1}, True, False):
             with self.subTest(id=bad_id):
                 reply = server.handle({"jsonrpc": "2.0", "id": bad_id, "method": "tools/call",
                                        "params": {"name": "boardctl_set",
@@ -301,6 +301,15 @@ class ProtocolTest(Base):
         with mock.patch.object(server, "dispatch", boom_on_call), redirect_stderr(io.StringIO()):
             replies = self.run_stdio(notice + b"\n" + ping + b"\n")
         self.assertEqual([r["id"] for r in replies], [2])
+
+    def test_bool_id_on_a_faulting_line_is_answered_with_null_id(self):
+        def boom(message, socket_path):
+            raise RuntimeError("fault while handling")
+
+        lines = [json.dumps({"jsonrpc": "2.0", "id": flag, "method": "ping"}) for flag in (True, False)]
+        with mock.patch.object(server, "handle", boom), redirect_stderr(io.StringIO()):
+            replies = self.run_stdio(("\n".join(lines) + "\n").encode("utf-8"))
+        self.assertEqual([(r["id"], r["error"]["code"]) for r in replies], [(None, -32603), (None, -32603)])
 
 
 class FlipTest(unittest.TestCase):
