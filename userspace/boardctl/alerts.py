@@ -1,6 +1,6 @@
 """Alerts module: sends the daemon's edge events to the operator's Signal group through node-signal-mcp.
 
-Class Feature. Its switch is its own unit, which is not in this packet. Removable alone: nothing imports it.
+Class Alerts. Its switch is its own unit, which is not in this packet. Removable alone: nothing imports it.
 Run: python3 -m userspace.boardctl.alerts [--socket PATH] [--once]
 
 State model (memory only, never persisted):
