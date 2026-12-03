@@ -19,6 +19,7 @@ PROTOCOL_VERSION = "2025-06-18"
 SERVER_INFO = {"name": "boardctl", "version": "1.0.0"}
 ERR_PARSE, ERR_INVALID, ERR_METHOD, ERR_INTERNAL = -32700, -32600, -32601, -32603
 PY_TYPES = {"string": str, "boolean": bool}
+NO_REPLY = object()  # the fault answer for a message with no id: a notification, so nothing is written
 
 TOOLS = {
     "boardctl_status": {
@@ -74,7 +75,7 @@ def daemon_call(path, req):
         raise ClientError("reply too long")
     try:
         reply = json.loads(line)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:  # nested past the parser's recursion limit is malformed too
         raise ClientError("malformed reply") from exc
     if not isinstance(reply, dict):
         raise ClientError("malformed reply")
@@ -181,10 +182,17 @@ def dispatch(method, params, socket_path):
     return None, (ERR_METHOD, f"method not found: {method}")
 
 
+def _scalar_id(req_id):
+    """A JSON-RPC id is a string, a number or null."""
+    return req_id is None or (isinstance(req_id, (str, int, float)) and not isinstance(req_id, bool))
+
+
 def handle(message, socket_path):
     """One parsed JSON-RPC message. Returns the reply dict, or None when no reply is due."""
     if not isinstance(message, dict):
         return {"jsonrpc": "2.0", "id": None, "error": {"code": ERR_INVALID, "message": "request must be a JSON object"}}
+    if "id" in message and not _scalar_id(message["id"]):  # refused before dispatch: nothing runs for it
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": ERR_INVALID, "message": "request id must be a string, number or null"}}
     params = message.get("params", {})
     if not isinstance(params, dict):
         params = {}
@@ -208,14 +216,17 @@ def handle_line(line, socket_path):
     return handle(message, socket_path)
 
 
-def _readable_id(raw):
-    """The request id of a raw line when it is a JSON-RPC scalar id, else None."""
+def _fault_id(raw):
+    """The id a faulted line is answered with: its scalar id or null, or NO_REPLY when it has no id."""
     try:
         message = json.loads(raw.decode("utf-8"))
     except Exception:  # the line is unreadable here; the id is then null
         return None
-    req_id = message.get("id") if isinstance(message, dict) else None
-    return req_id if isinstance(req_id, (str, int, float)) and not isinstance(req_id, bool) else None
+    if not isinstance(message, dict):
+        return None
+    if "id" not in message:
+        return NO_REPLY
+    return message["id"] if _scalar_id(message["id"]) else None
 
 
 def serve_line(raw, socket_path):
@@ -223,11 +234,14 @@ def serve_line(raw, socket_path):
     try:
         reply = handle_line(raw.decode("utf-8"), socket_path)  # a line that is not UTF-8 is a parse error
         return None if reply is None else json.dumps(reply) + "\n"
-    except (UnicodeDecodeError, RecursionError):  # e.g. a request id nested too deep to re-encode
+    except UnicodeDecodeError:
         return json.dumps(parse_error()) + "\n"
     except Exception as exc:  # any other fault in handling: answer it, keep serving; the text is never shown
         sys.stderr.write(f"boardctl-mcp: internal error: {type(exc).__name__}\n")
-        reply = {"jsonrpc": "2.0", "id": _readable_id(raw),
+        req_id = _fault_id(raw)
+        if req_id is NO_REPLY:  # an id-less message is a notification: no reply, not even a fault
+            return None
+        reply = {"jsonrpc": "2.0", "id": req_id,
                  "error": {"code": ERR_INTERNAL, "message": "internal error"}}
         return json.dumps(reply) + "\n"
 

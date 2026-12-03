@@ -276,6 +276,32 @@ class ProtocolTest(Base):
         self.assertEqual(replies[0]["error"]["code"], -32700)
         self.assertEqual(replies[1]["result"], {})
 
+    def test_non_scalar_id_is_invalid_request_and_not_dispatched(self):
+        for bad_id in ([1], {"a": 1}):
+            with self.subTest(id=bad_id):
+                reply = server.handle({"jsonrpc": "2.0", "id": bad_id, "method": "tools/call",
+                                       "params": {"name": "boardctl_set",
+                                                  "arguments": {"key": "fan/cpu", "value": 5, "confirmed": True}}},
+                                      self.sock)
+                self.assertEqual(reply["error"]["code"], -32600)
+                self.assertIsNone(reply["id"])
+        self.assertEqual(self.daemon.requests, [])
+
+    def test_faulting_request_without_id_gets_no_reply(self):
+        real_dispatch = server.dispatch
+
+        def boom_on_call(method, params, socket_path):
+            if method == "tools/call":
+                raise RuntimeError("fault in a notification")
+            return real_dispatch(method, params, socket_path)
+
+        notice = json.dumps({"jsonrpc": "2.0", "method": "tools/call",
+                             "params": {"name": "boardctl_status", "arguments": {}}}).encode("utf-8")
+        ping = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}).encode("utf-8")
+        with mock.patch.object(server, "dispatch", boom_on_call), redirect_stderr(io.StringIO()):
+            replies = self.run_stdio(notice + b"\n" + ping + b"\n")
+        self.assertEqual([r["id"] for r in replies], [2])
+
 
 class FlipTest(unittest.TestCase):
     """server.py must not depend on core, policy, api or plugins."""
@@ -313,6 +339,27 @@ class ReplyCapTests(unittest.TestCase):
         result = server.call_tool("boardctl_status", {}, path)
         self.assertTrue(result["isError"])
         self.assertIn("reply too long", result["content"][0]["text"])
+
+    def test_daemon_reply_nested_past_the_parser_limit_is_iserror(self):
+        tmp = tempfile.mkdtemp(prefix="mcp-deep")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "s")
+        deep = b'{"ok":true,"v":' + b"[" * 200000 + b"]" * 200000 + b"}\n"
+
+        class Deep(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.rfile.readline()
+                self.wfile.write(deep)
+
+        srv = socketserver.ThreadingUnixStreamServer(path, Deep)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        reply = server.handle({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                               "params": {"name": "boardctl_status", "arguments": {}}}, path)
+        self.assertNotIn("error", reply)
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("malformed reply", reply["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":
