@@ -61,7 +61,7 @@ class Client:
             raise ClientError(f"socket {self.path} unreachable: {exc}") from exc
         try:
             reply = json.loads(line)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ClientError("malformed reply") from exc
         if not isinstance(reply, dict):
             raise ClientError("malformed reply")
@@ -90,7 +90,7 @@ def read_history(directory, since=0.0, keys=None):
             for raw in handle:
                 try:
                     row = json.loads(raw)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if not isinstance(row, dict):
                     continue

@@ -136,6 +136,15 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual([row["t"] for row in rows], [2.0, 3.0, 4.0])
         self.assertEqual(rows[0], {"t": 2.0, "r": {"ec/temp_cpu": 50, "ec/pwm1": 9}})
 
+    def test_rule3_deep_line_on_disk_is_skipped_like_a_torn_line(self):
+        feature = self.feature()
+        feature.poll_once()
+        (_, path), = segments(self.dir)
+        with open(path, "ab") as handle:
+            handle.write(b"[" * 200000 + b"]" * 200000 + b"\n")
+        feature.poll_once()
+        self.assertEqual([row["t"] for row in read_history(self.dir)], [1.0, 2.0])
+
     def test_rule3_torn_last_line_is_skipped(self):
         feature = self.feature()
         feature.poll_once()
@@ -172,6 +181,20 @@ class HistoryTests(unittest.TestCase):
             self.assertFalse(self.feature(client=Client(sock_path)).poll_once())
             thread.join(5)
         self.assertEqual(segments(self.dir), [])
+
+    def test_rule4_deep_daemon_reply_skips_one_loop_and_the_next_writes(self):
+        deep, good = os.path.join(self.tmp, "deep.sock"), os.path.join(self.tmp, "good.sock")
+        thread, _ = serve_once(deep, b"[" * 200000 + b"]" * 200000 + b"\n")
+        thread2, _ = serve_once(good, b'{"ok": true, "readings": {"ec/temp_cpu": 64}}\n')
+        feature = self.feature(client=Client(deep))
+        with self.assertLogs("history", "WARNING") as logs:
+            self.assertFalse(feature.poll_once())
+        thread.join(5)
+        self.assertIn("malformed reply", logs.output[0])
+        feature.client.path = good
+        self.assertTrue(feature.poll_once())
+        thread2.join(5)
+        self.assertEqual([row["r"] for row in read_history(self.dir)], [{"ec/temp_cpu": 64}])
 
     def test_rule4_client_sets_the_socket_timeout(self):
         conn = mock.MagicMock()
