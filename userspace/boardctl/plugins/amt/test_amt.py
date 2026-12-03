@@ -1,9 +1,13 @@
 """amt plugin tests: one per rule in the packet brief. No network, no vault, no live path."""
 import ast
+import atexit
 import json
 import os
 import pathlib
+import random
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -13,13 +17,16 @@ import urllib.request
 from unittest import mock
 
 import userspace.boardctl.plugins.amt as amt_mod
-from userspace.boardctl.plugin import OwnerActive
+from userspace.boardctl.plugin import OwnerActive, Refused
 from userspace.boardctl.plugins.amt import (
-    BODY_MAX, DEVICE, ENDPOINT, KEYS, PROTOCOL, STALE_S, TIMEOUT_S, VAULT_CONFIG, VAULT_ENTRY, AmtPlugin,
-    BoundedCall, _json_reply, _NoRedirect, _post, _read_vault_raw)
+    BODY_MAX, BOOT_TARGETS, CMD_MAX, DEVICE, ENDPOINT, FIRED, KEYS, POWER_ACTIONS, PROTOCOL, STALE_S, TIMEOUT_S,
+    VAULT_CONFIG, VAULT_ENTRY, AmtPlugin, BoundedCall, _json_reply, _NoRedirect, _post, _read_vault_raw)
 
 TOKEN = "SECRET-TOKEN-7f3a9c"
 SRC = pathlib.Path(__file__).with_name("__init__.py")
+TMP = tempfile.mkdtemp(prefix="amt-test-")  # every fired record lives under here, removed at exit
+atexit.register(shutil.rmtree, TMP, True)
+ALL_NONE = dict.fromkeys(KEYS + ("power_cmd", "next_boot_cmd"))  # read() before any poll, with no record
 
 
 class Clock:
@@ -53,21 +60,21 @@ class FakeAmt:
         return 200, text, None
 
 
-def make(fake=None, clock=None, vault=None):
+def make(fake=None, clock=None, vault=None, root=None):
     return AmtPlugin(transport=fake or FakeAmt(), vault=vault or (lambda: TOKEN),
-                     clock=clock or Clock(), threaded=False)
+                     clock=clock or Clock(), threaded=False, root=root or tempfile.mkdtemp(dir=TMP))
 
 
 class ContractTests(unittest.TestCase):
-    def test_read_only_default_off_no_actuator(self):
+    def test_default_off_and_two_setters(self):
         p = AmtPlugin(threaded=False)
         self.assertEqual(p.name, "amt")
         self.assertFalse(p.default_enabled)
-        self.assertEqual(p.actuators(), [])
+        self.assertEqual([a.id for a in p.actuators()], ["power_cmd", "next_boot_cmd"])
 
     def test_read_before_any_poll_is_none(self):
         p = make()
-        self.assertEqual(p.read(), {k: None for k in KEYS})
+        self.assertEqual(p.read(), ALL_NONE)
 
     def test_flip_imports_nothing_from_another_plugin_policy_or_client(self):
         tree = ast.parse(SRC.read_text())
@@ -95,7 +102,8 @@ class PollFlowTests(unittest.TestCase):
                          "Accept": "application/json, text/event-stream", "Authorization": "Bearer " + TOKEN})
         self.assertEqual(fake.calls[0]["headers"]["Authorization"], "Bearer " + TOKEN)
         self.assertEqual(fake.calls[0]["msg"]["params"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(p.read(), {"amt.reachable": 1, "amt.power_state": 2, "amt.age_s": 0})
+        self.assertEqual(p.read(), {"amt.reachable": 1, "amt.power_state": 2, "amt.age_s": 0,
+                                     "power_cmd": None, "next_boot_cmd": None})
 
     def test_sse_reply_takes_first_data_line(self):
         fake, clk = FakeAmt(power=5, sse=True), Clock()
@@ -125,7 +133,8 @@ class PollFlowTests(unittest.TestCase):
             fake, clk = FakeAmt(power=bad), Clock()
             p = make(fake, clk)
             p.poll_once(clk())
-            self.assertEqual(p.read(), {"amt.reachable": 0, "amt.power_state": None, "amt.age_s": None}, repr(bad))
+            self.assertEqual(p.read(), {"amt.reachable": 0, "amt.power_state": None, "amt.age_s": None,
+                                         "power_cmd": None, "next_boot_cmd": None}, repr(bad))
 
     def test_reply_body_read_capped_and_redirect_not_followed(self):
         self.assertEqual(BODY_MAX, 1 << 20)
@@ -203,7 +212,7 @@ class ReadTests(unittest.TestCase):
         clk.now += STALE_S
         self.assertEqual(p.read()["amt.power_state"], 2)
         clk.now += 1
-        self.assertEqual(p.read(), {k: None for k in KEYS})
+        self.assertEqual(p.read(), ALL_NONE)
 
     def test_age_counts_from_last_success(self):
         fake, clk = FakeAmt(), Clock()
@@ -223,7 +232,8 @@ class ReadTests(unittest.TestCase):
         fake, clk = FakeAmt(status=500), Clock()
         p = make(fake, clk)
         p.poll_once(clk())
-        self.assertEqual(p.read(), {"amt.reachable": 0, "amt.power_state": None, "amt.age_s": None})
+        self.assertEqual(p.read(), {"amt.reachable": 0, "amt.power_state": None, "amt.age_s": None,
+                                     "power_cmd": None, "next_boot_cmd": None})
 
     def test_read_never_calls_network_or_vault(self):
         fake, clk = FakeAmt(), Clock()
@@ -244,7 +254,7 @@ class VaultTests(unittest.TestCase):
             p.poll_once(clk())
         self.assertEqual(len(cm.records), 1)
         self.assertEqual(fake.calls, [])
-        self.assertEqual(p.read(), {k: None for k in KEYS})
+        self.assertEqual(p.read(), ALL_NONE)
 
     def test_vault_owner_active_counts_as_missing(self):
         def refuse():
@@ -253,7 +263,7 @@ class VaultTests(unittest.TestCase):
         p = make(fake, clk, vault=refuse)
         p.poll_once(clk())
         self.assertEqual(fake.calls, [])
-        self.assertEqual(p.read(), {k: None for k in KEYS})
+        self.assertEqual(p.read(), ALL_NONE)
 
     def test_vault_reader_reads_entry_and_respects_store_selector(self):
         fake_core = types.ModuleType("vault_secrets.core")
@@ -658,6 +668,271 @@ class MalformedReplyTests(unittest.TestCase):
         p = make(FakeAmt(), clk, vault=lambda: None)
         p.poll_once(clk())
         self.assertEqual(p._next_at, clk() + 60)
+
+
+def sends(fake):
+    return [c for c in fake.calls if c["method"] == "tools/call"]
+
+
+def record(root):
+    path = os.path.join(root, FIRED)
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        return json.load(f)
+
+
+def tool_reply(status, text):
+    """A transport that answers the handshake and gives the tools/call reply as status and text."""
+    def transport(url, headers, body, timeout):
+        method = json.loads(body)["method"]
+        if method == "tools/call":
+            return status, text, None
+        if method == "initialize":
+            return 200, json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}), None
+        return 202, "", None
+    return transport
+
+
+class CommandTests(unittest.TestCase):
+    def test_each_power_action_and_boot_target_sends_once(self):
+        for i, action in enumerate(POWER_ACTIONS):
+            fake = FakeAmt()
+            p = make(fake)
+            p.write("power_cmd", 100 + i)
+            self.assertEqual([c["msg"]["params"] for c in sends(fake)], [
+                {"name": "amt_power", "arguments": {"device": DEVICE, "action": action, "confirmed": True}}], action)
+            self.assertEqual(record(p.root), {"power_cmd": 100 + i})
+        for i, target in enumerate(BOOT_TARGETS):
+            fake = FakeAmt()
+            p = make(fake)
+            p.write("next_boot_cmd", 100 + i)
+            self.assertEqual([c["msg"]["params"] for c in sends(fake)], [
+                {"name": "amt_set_next_boot", "arguments": {"device": DEVICE, "target": target, "confirmed": True}}],
+                target)
+            self.assertEqual(record(p.root), {"next_boot_cmd": 100 + i})
+
+    def test_same_value_again_sends_nothing(self):
+        fake = FakeAmt()
+        p = make(fake)
+        p.write("power_cmd", 113)
+        p.write("power_cmd", 113)
+        self.assertEqual(len(sends(fake)), 1)
+
+    def test_reboot_rewrite_sends_nothing(self):
+        fake = FakeAmt()
+        root = tempfile.mkdtemp(dir=TMP)
+        make(fake, root=root).write("power_cmd", 113)
+        again = make(fake, root=root)
+        again.write("power_cmd", 113)
+        self.assertEqual(len(sends(fake)), 1)
+        self.assertEqual(again.read()["power_cmd"], 113)
+
+    def test_sequence_must_grow(self):
+        fake = FakeAmt()
+        p = make(fake)
+        p.write("power_cmd", 113)
+        p.write("power_cmd", 213)
+        self.assertEqual(len(sends(fake)), 2)
+        with self.assertRaises(Refused) as cm:
+            p.write("power_cmd", 113)
+        self.assertIn("already used", str(cm.exception))
+        self.assertEqual(len(sends(fake)), 2)
+        self.assertEqual(record(p.root), {"power_cmd": 213})
+
+    def test_bad_values_refused_and_record_unchanged(self):
+        fake = FakeAmt()
+        p = make(fake)
+        for aid, value in (("power_cmd", 0), ("power_cmd", 99), ("power_cmd", 115), ("next_boot_cmd", 107)):
+            with self.assertRaises(Refused):
+                p.write(aid, value)
+        self.assertEqual(sends(fake), [])
+        self.assertEqual(record(p.root), {})
+
+    def test_unreadable_record_refuses_every_write(self):
+        for text in ("not json", "[1]", '"x"', '{"power_cmd": "113"}'):
+            fake = FakeAmt()
+            root = tempfile.mkdtemp(dir=TMP)
+            os.makedirs(os.path.join(root, os.path.dirname(FIRED)))
+            with open(os.path.join(root, FIRED), "w") as f:
+                f.write(text)
+            p = make(fake, root=root)
+            for aid, value in (("power_cmd", 113), ("next_boot_cmd", 100), ("power_cmd", 213)):
+                with self.assertRaises(Refused, msg=text):
+                    p.write(aid, value)
+            self.assertEqual(sends(fake), [], text)
+            reading = p.read()
+            self.assertIsNone(reading["power_cmd"], text)
+            self.assertIsNone(reading["next_boot_cmd"], text)
+
+    def test_failed_save_refuses_and_sends_nothing(self):
+        fake = FakeAmt()
+        p = make(fake)
+        with mock.patch.object(amt_mod.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(Refused):
+                p.write("power_cmd", 113)
+        self.assertEqual(sends(fake), [])
+        self.assertEqual(record(p.root), {})
+        self.assertIsNone(p.read()["power_cmd"])
+
+    def test_no_bearer_refuses_and_the_same_value_sends_nothing(self):
+        fake = FakeAmt()
+        p = make(fake, vault=lambda: None)
+        with self.assertRaises(Refused) as cm:
+            p.write("power_cmd", 113)
+        self.assertIn("no amt bearer", str(cm.exception))
+        self.assertEqual(record(p.root), {"power_cmd": 113})
+        p.write("power_cmd", 113)
+        self.assertEqual(sends(fake), [])
+
+    def test_failed_reply_refuses_without_reply_text(self):
+        leak = "SECRET-REPLY-TEXT"
+        replies = {
+            "json-rpc error": tool_reply(200, json.dumps({"jsonrpc": "2.0", "id": 2,
+                                                          "error": {"code": -32000, "message": leak}})),
+            "isError": tool_reply(200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {
+                "isError": True, "content": [{"type": "text", "text": leak}]}})),
+            "HTTP 500": tool_reply(500, leak),
+        }
+        for name, transport in replies.items():
+            with self.subTest(name):
+                p = make(transport)
+                with self.assertRaises(Refused) as cm:
+                    p.write("power_cmd", 113)
+                self.assertNotIn(leak, str(cm.exception))
+                self.assertNotIn(TOKEN, str(cm.exception))
+                self.assertEqual(record(p.root), {"power_cmd": 113})
+
+    def test_401_on_a_write_stops_polling(self):
+        p = make(FakeAmt(status=401))
+        with self.assertRaises(Refused):
+            p.write("power_cmd", 113)
+        self.assertTrue(p._auth_stopped)
+        self.assertEqual(record(p.root), {"power_cmd": 113})
+
+    def test_release_claim_stop_and_read_send_nothing(self):
+        fake = FakeAmt()
+        fresh = make(fake)  # nothing fired yet: a mutant that sends here would show
+        fresh.claim("power_cmd")
+        fresh.release("power_cmd")
+        fresh.release("next_boot_cmd")
+        fresh.stop()
+        fresh.read()
+        self.assertEqual(sends(fake), [])
+        p = make(fake)
+        p.write("power_cmd", 113)
+        p.claim("power_cmd")
+        p.release("power_cmd")
+        p.stop()
+        self.assertEqual(len(sends(fake)), 1)
+        self.assertEqual(record(p.root), {"power_cmd": 113})
+
+    def test_read_returns_fired_values_and_both_setters_are_listed(self):
+        p = make()
+        p.write("power_cmd", 113)
+        p.write("next_boot_cmd", 102)
+        reading = p.read()
+        self.assertEqual((reading["power_cmd"], reading["next_boot_cmd"]), (113, 102))
+        acts = {a.id: a for a in p.actuators()}
+        self.assertEqual(set(acts), {"power_cmd", "next_boot_cmd"})
+        self.assertEqual(acts["power_cmd"].unit, "cmd:" + ",".join(POWER_ACTIONS))
+        self.assertEqual(acts["next_boot_cmd"].unit, "cmd:" + ",".join(BOOT_TARGETS))
+        for a in acts.values():
+            self.assertEqual((a.min, a.max, a.safe, a.untargeted), (0, CMD_MAX, "handback", "firmware"))
+
+    def test_bearer_never_in_logs_or_exceptions(self):
+        def leaky(url, headers, body, timeout):
+            raise RuntimeError("connect failed carrying " + TOKEN)
+        ok, bad = make(), make(leaky)
+        with self.assertLogs("boardctl.amt", level="DEBUG") as cm:
+            ok.write("power_cmd", 113)
+            with self.assertRaises(Refused) as exc:
+                bad.write("next_boot_cmd", 100)
+        text = "\n".join(cm.output) + str(exc.exception) + repr(ok.read()) + repr(bad.read())
+        self.assertNotIn(TOKEN, text)
+        self.assertIn("RuntimeError", str(exc.exception))
+
+    def test_command_tables_and_record_pinned(self):
+        self.assertEqual(POWER_ACTIONS, ("restart", "shutdown", "power_cycle", "shutdown_hard_graceful",
+                                         "power_cycle_hard_graceful", "power_on", "sleep_light", "sleep_deep",
+                                         "hibernate", "immediate_power_cycle", "immediate_shutdown",
+                                         "hard_power_off", "hard_power_cycle", "hard_reset", "nmi"))
+        self.assertEqual(BOOT_TARGETS, ("bios_setup", "pxe", "hard_disk", "cd_ider", "floppy_ider", "diagnostic",
+                                        "clear"))
+        self.assertEqual(CMD_MAX, 10**9 - 1)
+        self.assertEqual(FIRED, "var/lib/boardctl/amt-fired.json")
+
+
+def fuzz(seeds, steps):
+    """Random writes (fresh, repeated, used, bad), releases, claims, restarts on the same root and stops, checked after
+    every step against the model of I1 to I4. Returns the counts and the failing seeds."""
+    stats = {"seeds": seeds, "steps": 0, "sent": 0, "refused": 0, "failing": []}
+    for seed in range(seeds):
+        rng = random.Random(seed)
+        root = tempfile.mkdtemp(dir=TMP)
+        fake = FakeAmt()
+        p = make(fake, root=root)
+        model, sent = {}, []
+        try:
+            for _ in range(steps):
+                stats["steps"] += 1
+                before = len(sends(fake))
+                op = rng.random()
+                if op < 0.6:
+                    aid = rng.choice(("power_cmd", "next_boot_cmd"))
+                    table, _, arg = amt_mod.COMMANDS[aid]
+                    last = model.get(aid, 0)
+                    kind = rng.choice(("fresh", "repeat", "used", "bad"))
+                    if kind == "fresh":
+                        value = (last // 100 + rng.randint(1, 3)) * 100 + rng.randrange(len(table))
+                    elif kind == "repeat":
+                        value = model.get(aid, 101)
+                    elif kind == "used":
+                        value = rng.randint(1, max(1, last // 100)) * 100 + rng.randrange(len(table))
+                    else:
+                        value = rng.choice((0, 99, -1, 107, 115))
+                    if value == model.get(aid):
+                        expect = "noop"
+                    elif value // 100 < 1 or value % 100 >= len(table) or value // 100 <= last // 100:
+                        expect = "refused"
+                    else:
+                        expect = "sent"
+                    try:
+                        p.write(aid, value)
+                        outcome = "ok"
+                    except Refused:
+                        outcome = "refused"
+                    new = len(sends(fake)) - before
+                    if expect == "sent":
+                        assert outcome == "ok" and new == 1, (aid, value, outcome, new)
+                        assert sends(fake)[-1]["msg"]["params"]["arguments"][arg] == table[value % 100]
+                        model[aid] = value
+                        sent.append((aid, value))
+                        stats["sent"] += 1
+                    else:
+                        assert new == 0 and outcome == ("ok" if expect == "noop" else "refused"), (aid, value, expect)
+                        stats["refused"] += expect == "refused"
+                elif op < 0.7:
+                    p.release(rng.choice(("power_cmd", "next_boot_cmd")))
+                elif op < 0.8:
+                    p.claim(rng.choice(("power_cmd", "next_boot_cmd")))
+                elif op < 0.9:
+                    p = make(fake, root=root)  # a restart: a new instance on the same root
+                else:
+                    p.read()
+                    p.stop()
+                assert len(sends(fake)) - before == (1 if op < 0.6 and expect == "sent" else 0)
+                assert record(root) == model, "record drifted from the model"
+                assert len(set(sent)) == len(sent), "a command was sent twice"
+        except Exception as exc:  # a failing seed is counted, never hidden
+            stats["failing"].append((seed, type(exc).__name__))
+    return stats
+
+
+class FuzzTests(unittest.TestCase):
+    def test_invariants_hold_over_300_seeds_by_60_steps(self):
+        stats = fuzz(300, 60)
+        self.assertEqual(stats["failing"], [])
 
 
 if __name__ == "__main__":
