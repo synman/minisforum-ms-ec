@@ -4,7 +4,7 @@ Class Feature. Its one switch is its own unit (not in this packet: the receipt s
 Run: python3 -m userspace.boardctl.history [--socket PATH] [--dir PATH] [--period 10] [--cap-mb 64]
 
 It is an API client of the boardctl daemon. It imports nothing from core, policy, drift, mcp or plugins;
-its client is a copy of policy.py Client.call. Each loop it sends op "list" and appends one line
+its client is adapted from policy.py Client.call, adding the reply cap below. Each loop it sends op "list" and appends one line
 {"t": unix seconds, "r": readings} to the current segment. A socket failure, a reply longer than
 REPLY_CAP (1 MiB), or ok false skips that loop.
 
