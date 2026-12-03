@@ -334,33 +334,58 @@ class NonFiniteTest(Base):
     def test_nan_constant_on_a_faulting_line_is_not_an_idless_notification(self):
         self.assertIsNone(server._fault_id(b'{"method": NaN}'))
 
-    def test_1e999_id_is_refused_with_null_id_and_the_line_stays_strict(self):
+    def test_1e999_id_is_a_parse_error_and_the_output_stays_strict(self):
         line = '{"jsonrpc":"2.0","id":1e999,"method":"ping"}'
         reply = server.handle_line(line, self.sock)
-        self.assertEqual(reply["error"]["code"], -32600)
+        self.assertEqual(reply["error"]["code"], -32700)
         self.assertIsNone(reply["id"])
         out = server.serve_line(line.encode("utf-8"), self.sock)
-        self.assertEqual(server._loads(out)["error"]["code"], -32600)
+        self.assertEqual(server._loads(out)["error"]["code"], -32700)
 
-    def test_daemon_nan_is_a_malformed_reply_not_a_result(self):
-        tmp = tempfile.mkdtemp(prefix="mcp-nan")
+    def test_infinite_id_object_is_refused_with_null_id(self):
+        reply = server.handle({"jsonrpc": "2.0", "id": float("inf"), "method": "ping"}, self.sock)
+        self.assertEqual(reply["error"]["code"], -32600)
+        self.assertIsNone(reply["id"])
+
+    def _reply_from_daemon(self, payload):
+        """The server's answer to one status call when the fake daemon writes payload raw."""
+        tmp = tempfile.mkdtemp(prefix="mcp-raw")
         self.addCleanup(shutil.rmtree, tmp, True)
         path = os.path.join(tmp, "s")
 
-        class Nan(socketserver.StreamRequestHandler):
+        class Raw(socketserver.StreamRequestHandler):
             def handle(self):
                 self.rfile.readline()
-                self.wfile.write(b'{"ok": true, "value": NaN}\n')
+                self.wfile.write(payload)
 
-        srv = socketserver.ThreadingUnixStreamServer(path, Nan)
+        srv = socketserver.ThreadingUnixStreamServer(path, Raw)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
-        reply = server.handle({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
-                               "params": {"name": "boardctl_status", "arguments": {}}}, path)
+        return server.handle({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                              "params": {"name": "boardctl_status", "arguments": {}}}, path)
+
+    def assertMalformedIsError(self, reply):
         self.assertNotIn("error", reply)
         self.assertTrue(reply["result"]["isError"])
         self.assertIn("malformed reply", reply["result"]["content"][0]["text"])
+
+    def test_daemon_nan_is_a_malformed_reply_not_a_result(self):
+        self.assertMalformedIsError(self._reply_from_daemon(b'{"ok": true, "value": NaN}\n'))
+
+    def test_daemon_overflowing_float_is_malformed_for_ok_true_and_ok_false(self):
+        for payload in (b'{"ok": true, "value": 1e999}\n', b'{"ok": false, "error": 1e999}\n',
+                        b'{"ok": true, "value": -1e999}\n'):
+            with self.subTest(payload=payload):
+                self.assertMalformedIsError(self._reply_from_daemon(payload))
+
+    def test_overflowing_float_in_params_is_parse_error_and_never_sent(self):
+        for number in ("1e999", "-1e999"):
+            with self.subTest(number=number):
+                line = ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"boardctl_set",'
+                        '"arguments":{"key":"fan/cpu","value":' + number + ',"confirmed":true}}}')
+                self.assertEqual(server.handle_line(line, self.sock)["error"]["code"], -32700)
+        self.assertEqual(self.daemon.requests, [])
 
     def test_unserializable_reply_becomes_internal_error_with_null_id(self):
         def nan_result(method, params, socket_path):

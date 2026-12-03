@@ -28,8 +28,16 @@ def _reject_constant(name):
     raise ValueError(f"non-JSON constant {name}")
 
 
+def _reject_float(text):
+    """A number that overflows to infinity is not finite, so it is not JSON either."""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite number {text}")
+    return value
+
+
 def _loads(text):
-    return json.loads(text, parse_constant=_reject_constant)
+    return json.loads(text, parse_constant=_reject_constant, parse_float=_reject_float)
 
 
 def _internal_error(req_id):
