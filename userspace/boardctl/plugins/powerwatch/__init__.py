@@ -1,22 +1,26 @@
 """boardctl powerwatch plugin: the newest row of the local power log, read from the tail of its file.
 
 Read-only and threadless. It reads only the newest power-*.csv under root/log_dir by mtime: the header from the first
-4 KiB, and the last complete line from the final 4 KiB. It writes nothing and opens no network or vault. A row whose
-time is older than 30 s reads as None for every key except age_s.
+4 KiB, and the last complete line from the final 4 KiB. It writes nothing and opens no network or vault. The row's date comes from the file name
+(power-YYYYMMDD-HHMM.csv or power-YYYYMMDD.csv) and its time from the HH:MM:SS column. A row more than 30 s old, or more
+than 30 s in the future (clock or name skew), reads as None for every key except age_s. When the age cannot be computed (no date in the name, or a bad time), every key reads
+as None, age_s included.
 """
 import glob
 import math
 import os
+import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from userspace.boardctl.plugin import Plugin
 
 LOG_DIR = "var/log/ultra-power"
 PATTERN = "power-*.csv"
+NAME_RE = re.compile(r"power-(\d{8})(?:-(\d{4}))?\.csv")
 CHUNK = 4096
 STALE_S = 30
-TIME_FMT = "%Y-%m-%d %H:%M:%S"
+TIME_FMT = "%H:%M:%S"
 
 
 # Helpers are copied from nic and the other plugins, not shared: each plugin must turn off alone.
@@ -55,9 +59,27 @@ def _last_line(path):
     return pieces[-1].decode("utf-8", "replace") if pieces else None
 
 
-def _epoch(columns, fields):
+def _file_start(path):
+    """Local start of power-YYYYMMDD-HHMM.csv or power-YYYYMMDD.csv (midnight without HHMM); None for any other name."""
+    match = NAME_RE.fullmatch(os.path.basename(path))
+    if match is None:
+        return None
+    try:
+        return datetime.strptime(match.group(1) + (match.group(2) or "0000"), "%Y%m%d%H%M")
+    except ValueError:
+        return None
+
+
+def _epoch(start, columns, fields):
+    """Epoch of the row's HH:MM:SS on the file's date. A time before the file's start means midnight passed: add a day."""
+    if start is None:
+        return None
     try:  # a header without a time column raises ValueError from list.index, caught here with a bad parse
-        return datetime.strptime(fields[columns.index("time")], TIME_FMT).timestamp()
+        clock = datetime.strptime(fields[columns.index("time")], TIME_FMT).time()
+        ts = datetime.combine(start.date(), clock)
+        if ts < start:
+            ts += timedelta(days=1)
+        return ts.timestamp()
     except (ValueError, OverflowError, OSError):
         return None
 
@@ -85,9 +107,9 @@ class PowerwatchPlugin(Plugin):
         fields = [f.strip() for f in last.split(",")]
         if len(fields) < len(columns):
             return {}
-        ts = _epoch(columns, fields)
+        ts = _epoch(_file_start(path), columns, fields)
         now = self.clock()
-        stale = ts is not None and now - ts > STALE_S
+        stale = ts is None or not -STALE_S <= now - ts <= STALE_S
         out = {}
         for column, text in zip(columns, fields):
             if column != "time":
