@@ -8,7 +8,9 @@ import unittest
 from datetime import datetime
 from unittest import mock
 
-from userspace.boardctl.plugins.powerwatch import PowerwatchPlugin, TIME_FMT, STALE_S
+from userspace.boardctl.plugins.powerwatch import (
+    CHUNK, LOG_DIR, PATTERN, PLUGIN, STALE_S, TIME_FMT, PowerwatchPlugin, _epoch, _last_line, _newest,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_SRC = os.path.join(HERE, "__init__.py")
@@ -207,6 +209,82 @@ class PowerwatchTests(unittest.TestCase):
     def test_flip_plugin_imports_nothing_from_other_plugins_or_clients(self):
         with open(PLUGIN_SRC) as f:
             self.assertIsNone(FORBIDDEN_IMPORT.search(f.read()))
+
+    def test_shipped_constants_hold_their_values(self):
+        self.assertEqual(LOG_DIR, "var/log/ultra-power")
+        self.assertEqual(PATTERN, "power-*.csv")
+        self.assertEqual(CHUNK, 4096)
+        self.assertEqual(STALE_S, 30)
+        self.assertEqual(TIME_FMT, "%Y-%m-%d %H:%M:%S")
+
+    def test_shipped_stale_window_at_literal_ages(self):
+        self.put("power-1.csv", HEADER + "\n" + row(30) + "\n")
+        self.assertEqual(self.plugin.read()["powerwatch.bw_w"], 12.5)
+        self.put("power-1.csv", HEADER + "\n" + row(31) + "\n")
+        out = self.plugin.read()
+        self.assertIsNone(out["powerwatch.bw_w"])
+        self.assertEqual(out["powerwatch.age_s"], 31)
+
+    def test_pattern_matches_only_power_dash_csv(self):
+        self.put("power-1.csv", HEADER + "\n" + row(5, bw_w="1") + "\n", mtime=NOW - 100)
+        self.put("powerX.csv", HEADER + "\n" + row(5, bw_w="2") + "\n", mtime=NOW - 10)
+        self.assertEqual(self.plugin.read()["powerwatch.bw_w"], 1)
+
+    def test_newest_by_mtime_not_creation_order(self):
+        self.put("power-1.csv", HEADER + "\n" + row(5, bw_w="2") + "\n", mtime=NOW - 10)
+        self.put("power-9.csv", HEADER + "\n" + row(5, bw_w="1") + "\n", mtime=NOW - 100)
+        self.assertEqual(self.plugin.read()["powerwatch.bw_w"], 2)
+
+    def test_newest_direct_none_for_empty_dir_and_newest_path(self):
+        self.assertIsNone(_newest(self.dir))
+        self.put("power-1.csv", "x", mtime=NOW - 100)
+        self.put("power-2.csv", "x", mtime=NOW - 10)
+        self.assertEqual(_newest(self.dir), os.path.join(self.dir, "power-2.csv"))
+
+    def test_epoch_parses_shipped_format_and_needs_time_column(self):
+        self.assertEqual(_epoch(["time", "x"], ["2026-12-03 08:00:00", "1"]),
+                         datetime(2026, 12, 3, 8, 0, 0).timestamp())
+        self.assertIsNone(_epoch(["x"], ["2026-12-03 08:00:00"]))
+
+    def test_header_newline_at_last_byte_of_first_chunk_is_found(self):
+        head = "time,bw_w," + "x" * (CHUNK - 1 - len("time,bw_w,"))
+        self.assertEqual(len(head), CHUNK - 1)
+        self.put("power-1.csv", head + "\n" + stamp(5) + ",12.5,1\n")
+        out = self.plugin.read()
+        self.assertEqual(out["powerwatch.bw_w"], 12.5)
+        self.assertEqual(out["powerwatch.age_s"], 5)
+
+    def test_non_utf8_header_does_not_raise(self):
+        with open(os.path.join(self.dir, "power-1.csv"), "wb") as f:
+            f.write(b"time,bw_w,b\xffx\n" + row(5).encode() + b"\n")
+        self.assertEqual(self.plugin.read()["powerwatch.bw_w"], 12.5)
+
+    def test_line_one_byte_over_window_is_not_read(self):
+        full = row(5, bw_c="1" * (1 + CHUNK - len(row(5))))
+        self.assertEqual(len(full), CHUNK)
+        self.put("power-1.csv", HEADER + "\n" + full + "\n")
+        self.assertEqual(self.plugin.read(), {})
+
+    def test_last_line_direct_file_exactly_window_size(self):
+        path = self.put("power-1.csv", "a" * 4095 + "\n")
+        self.assertEqual(os.path.getsize(path), CHUNK)
+        self.assertEqual(_last_line(path), "a" * 4095)
+
+    def test_time_column_need_not_be_first(self):
+        self.put("power-1.csv", "bw_w,time\n12.5," + stamp(5) + "\n")
+        out = self.plugin.read()
+        self.assertEqual(out["powerwatch.age_s"], 5)
+        self.assertEqual(out["powerwatch.bw_w"], 12.5)
+
+    def test_padded_header_and_row_are_stripped(self):
+        self.put("power-1.csv", "bw_w, time\n12.5, " + stamp(5) + "\n")
+        out = self.plugin.read()
+        self.assertEqual(out["powerwatch.bw_w"], 12.5)
+        self.assertEqual(out["powerwatch.age_s"], 5)
+
+    def test_plugin_singleton_is_the_powerwatch_plugin(self):
+        self.assertIsInstance(PLUGIN, PowerwatchPlugin)
+        self.assertEqual(PLUGIN.name, "powerwatch")
 
 
 if __name__ == "__main__":
