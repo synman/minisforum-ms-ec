@@ -153,6 +153,15 @@ class LanesTests(unittest.TestCase):
         self.assertEqual(got["lanes.chat.requests_processing"], 2.0)
         self.assertEqual(got["lanes.chat.up"], 1)
 
+    def test_non_numeric_metric_fails_the_poll(self):
+        routes = healthy_routes()
+        routes["http://127.0.0.1:8080/metrics"] = "llamacpp:predicted_tokens_seconds abc\n"
+        plugin = self.make(routes)
+        plugin.set_lanes({"chat": 8080})
+        plugin.poll_once(0.0)
+        self.assertEqual(plugin.read()["lanes.chat.up"], 0)
+        self.assertIsNone(plugin.read()["lanes.chat.slots_total"])
+
     def test_non_finite_metric_reads_as_none(self):
         for bad in ("NaN", "+Inf", "-Inf", "1e999", "-1e999"):
             with self.subTest(bad=bad):

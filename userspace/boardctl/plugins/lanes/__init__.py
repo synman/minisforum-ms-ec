@@ -4,7 +4,8 @@ Read-only, no actuator. config["plugins"]["lanes"]["lanes"] maps a lane name to 
 key) or {"host": IPv4 or "localhost", "port": 1..65535, "key_file": optional absolute path}. A key file's first line
 is sent as a bearer key on each GET, re-read every poll. A daemon thread polls each lane's /slots and /metrics;
 read() returns the last poll and never does network itself. A failed lane, or a missing or empty key file, reads up
-0 with every other value None; a value older than 3 periods reads None; a malformed config gives no lanes.
+0 with every other value None, and so does a /slots that is not a JSON list or a metric that is not a number;
+a value older than 3 periods reads None; a malformed config gives no lanes.
 """
 import ipaddress
 import json
