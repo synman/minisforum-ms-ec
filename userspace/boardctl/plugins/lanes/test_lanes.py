@@ -1,14 +1,19 @@
-"""Tests for the lanes plugin: config lanes, slots and metrics mapping, timeouts, staleness, read-only, body cap."""
+"""Tests for the lanes plugin: config lanes, lane specs and bearer keys, slots and metrics mapping, timeouts,
+staleness, read-only, body cap."""
+import contextlib
+import io
 import json
+import logging
 import os
 import re
+import tempfile
 import threading
 import time
 import unittest
 from unittest import mock
 
 from userspace.boardctl.plugin import Plugin
-from userspace.boardctl.plugins.lanes import DOWN, MAX_BODY, PERIOD, PLUGIN, STALE, TIMEOUT, LanesPlugin, http_get
+from userspace.boardctl.plugins.lanes import DOWN, MAX_BODY, MAX_KEY, PERIOD, PLUGIN, STALE, TIMEOUT, LanesPlugin, http_get
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_SRC = os.path.join(HERE, "__init__.py")
@@ -34,9 +39,11 @@ class FakeGetter:
     def __init__(self, routes):
         self.routes = routes
         self.calls = []
+        self.headers = []
 
-    def __call__(self, url):
+    def __call__(self, url, headers=None):
         self.calls.append(url)
+        self.headers.append(dict(headers or {}))
         result = self.routes[url]
         if isinstance(result, Exception):
             raise result
@@ -256,9 +263,9 @@ class LanesTests(unittest.TestCase):
         routes = healthy_routes()
         inner = FakeGetter(routes)
 
-        def getter(url):
+        def getter(url, headers=None):
             seen.set()
-            return inner(url)
+            return inner(url, headers)
 
         plugin = LanesPlugin(lanes={"chat": 8080}, getter=getter, threaded=True)
         plugin.read()
@@ -309,7 +316,7 @@ class LanesTests(unittest.TestCase):
             with self.subTest(port=port):
                 plugin = self.make()
                 plugin.set_lanes({"chat": port})
-                self.assertEqual(plugin._lanes, {"chat": port})
+                self.assertEqual(plugin._lanes, {"chat": ("127.0.0.1", port, None)})
 
     def test_one_bad_entry_voids_all_lanes(self):
         for bad in ({"": 8080, "chat": 8080}, {1: 8080, "chat": 8080}, {"chat": 8080, "embed": 8081.0},
@@ -365,7 +372,7 @@ class LanesTests(unittest.TestCase):
         self.assertIsNone(plugin.read()["lanes.chat.up"])
 
     def test_poll_does_not_swallow_interrupts(self):
-        def getter(url):
+        def getter(url, headers=None):
             raise KeyboardInterrupt
 
         plugin = LanesPlugin(lanes={"chat": 8080}, clock=FakeClock(), getter=getter, threaded=False)
@@ -401,6 +408,102 @@ class LanesTests(unittest.TestCase):
 
     def test_stop_without_thread_is_safe(self):
         self.make().stop()
+
+    def key_path(self, text=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "key")
+        if text is not None:
+            open(path, "w").write(text)
+        return path
+
+    def test_object_spec_sends_bearer_on_both_gets(self):
+        path = self.key_path("sekrit-key-123\n")
+        routes = {"http://172.30.88.10:8080/slots": SLOTS, "http://172.30.88.10:8080/metrics": METRICS}
+        plugin = self.make(routes)
+        plugin.set_lanes({"chat": {"host": "172.30.88.10", "port": 8080, "key_file": path}})
+        plugin.poll_once(0.0)
+        self.assertEqual(self.getter.calls, ["http://172.30.88.10:8080/slots", "http://172.30.88.10:8080/metrics"])
+        self.assertEqual(self.getter.headers, [{"Authorization": "Bearer sekrit-key-123"}] * 2)
+        self.assertEqual(plugin.read()["lanes.chat.up"], 1)
+
+    def test_int_spec_unchanged(self):
+        plugin = self.make()
+        plugin.set_lanes({"chat": 8080})
+        plugin.poll_once(0.0)
+        self.assertEqual(self.getter.calls, ["http://127.0.0.1:8080/slots", "http://127.0.0.1:8080/metrics"])
+        self.assertEqual(self.getter.headers, [{}, {}])
+        self.assertEqual(plugin.read()["lanes.chat.up"], 1)
+
+    def test_key_file_first_line_stripped_and_capped(self):
+        plugin = self.make()
+        path = self.key_path("  first-line  \nsecond\n")
+        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "key_file": path}})
+        plugin.poll_once(0.0)
+        self.assertEqual(self.getter.headers[0], {"Authorization": "Bearer first-line"})
+        plugin = self.make()
+        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "key_file": self.key_path("k" * 5000)}})
+        plugin.poll_once(0.0)
+        self.assertEqual(self.getter.headers[0], {"Authorization": "Bearer " + "k" * MAX_KEY})
+
+    def test_missing_key_file_reads_down(self):
+        plugin = self.make()
+        missing = os.path.join(os.path.dirname(self.key_path()), "absent")
+        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "key_file": missing}})
+        plugin.poll_once(0.0)
+        self.assertEqual(self.getter.calls, [])
+        self.assertEqual(plugin.read()["lanes.chat.up"], 0)
+        self.assertIsNone(plugin.read()["lanes.chat.slots_total"])
+
+    def test_empty_key_file_reads_down(self):
+        plugin = self.make()
+        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "key_file": self.key_path("\n")}})
+        plugin.poll_once(0.0)
+        self.assertEqual(self.getter.calls, [])
+        self.assertEqual(plugin.read()["lanes.chat.up"], 0)
+
+    def test_malformed_object_spec_gives_no_lanes(self):
+        good_key = self.key_path("k\n")
+        bad_specs = [{"host": "10.0.0.256", "port": 8080}, {"host": "example.com", "port": 8080},
+                     {"host": "::1", "port": 8080}, {"host": 127, "port": 8080},
+                     {"host": "127.0.0.1", "port": 0}, {"host": "127.0.0.1", "port": True},
+                     {"host": "127.0.0.1"}, {"port": 8080}, {"host": "127.0.0.1", "port": 8080, "token": "x"},
+                     {"host": "127.0.0.1", "port": 8080, "key_file": "keys/chat"},
+                     {"host": "127.0.0.1", "port": 8080, "key_file": ""},
+                     {"host": "127.0.0.1", "port": 8080, "key_file": 5},
+                     {"host": "127.0.0.1", "port": 8080, "key_file": good_key, "extra": 1}]
+        for bad in bad_specs:
+            with self.subTest(bad=bad):
+                plugin = self.make()
+                plugin.set_lanes({"chat": bad})
+                plugin.poll_once(0.0)
+                self.assertEqual(plugin.read(), {})
+                self.assertEqual(self.getter.calls, [])
+
+    def test_key_never_in_readings_or_logs(self):
+        secret = "sk-TOPSECRET-42"
+        routes = healthy_routes()
+        routes["http://127.0.0.1:8081/slots"] = TimeoutError("timed out")
+        plugin = self.make(routes)
+        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "key_file": self.key_path(secret + "\n")},
+                          "embed": {"host": "127.0.0.1", "port": 8081, "key_file": self.key_path(secret + "\n")}})
+        records = []
+        root, handler = logging.getLogger(), logging.Handler()
+        handler.emit = records.append
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        self.addCleanup(root.removeHandler, handler)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            plugin.poll_once(0.0)
+            got = plugin.read()
+        self.assertEqual(self.getter.headers[0], {"Authorization": f"Bearer {secret}"})  # the key was sent
+        logged = "".join(r.getMessage() for r in records) + out.getvalue() + err.getvalue()
+        self.assertNotIn(secret, logged)
+        self.assertNotIn(secret, str(got))
+        self.assertNotIn(secret, repr(plugin))
+        self.assertEqual(got["lanes.chat.up"], 1)
+        self.assertEqual(got["lanes.embed.up"], 0)
 
     def test_flip_imports_nothing_from_other_plugins_or_clients(self):
         self.assertIsNone(FORBIDDEN_IMPORT.search(source()))

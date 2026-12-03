@@ -1,12 +1,15 @@
 """boardctl lanes plugin: read-only health and load of the local LLM lanes (llama.cpp servers).
 
-Read-only, no actuator. Lanes come from config["plugins"]["lanes"]["lanes"], a dict of lane name to a host port.
-A daemon thread polls each lane's /slots and /metrics on 127.0.0.1; read() returns the last poll and never does
-network itself. A lane whose poll fails reads up 0 with every other value None. Any value older than 3 periods
-reads None.
+Read-only, no actuator. config["plugins"]["lanes"]["lanes"] maps a lane name to a spec: an int port (127.0.0.1, no
+key) or {"host": IPv4 or "localhost", "port": 1..65535, "key_file": optional absolute path}. A key file's first line
+is sent as a bearer key on each GET, re-read every poll. A daemon thread polls each lane's /slots and /metrics;
+read() returns the last poll and never does network itself. A failed lane, or a missing or empty key file, reads up
+0 with every other value None; a value older than 3 periods reads None; a malformed config gives no lanes.
 """
+import ipaddress
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -18,12 +21,15 @@ PERIOD = 5.0
 STALE = 3 * PERIOD
 TIMEOUT = 1.0
 MAX_BODY = 1 << 20
+MAX_KEY = 4096
 DOWN = {"up": 0, "slots_total": None, "slots_busy": None, "tokens_per_s": None, "requests_processing": None}
+SPEC_KEYS = {"host", "port", "key_file"}
 
 
 # Helpers are copied from the other plugins, not shared: each plugin must turn off alone.
-def http_get(url):
-    with urllib.request.urlopen(url, timeout=TIMEOUT) as resp:
+def http_get(url, headers=None):
+    req = urllib.request.Request(url, headers=dict(headers or {}))
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
         return resp.read(MAX_BODY).decode("utf-8", "replace")
 
 
@@ -35,17 +41,54 @@ def _metric(text, name):
     return value if math.isfinite(value) else None  # NaN and inf are not JSON; the status must stay serializable
 
 
+def _read_key(path):
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(MAX_KEY)
+    except OSError:
+        return None
+    return raw.decode("utf-8", "replace").split("\n", 1)[0].strip() or None
+
+
+def _is_host(host):
+    if host == "localhost":
+        return True
+    try:
+        ipaddress.IPv4Address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _spec_from(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return ("127.0.0.1", value, None) if 1 <= value <= 65535 else None
+    if not isinstance(value, dict) or not set(value) <= SPEC_KEYS or not {"host", "port"} <= set(value):
+        return None
+    host, port, key_file = value["host"], value["port"], value.get("key_file")
+    if not isinstance(host, str) or not _is_host(host):
+        return None
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        return None
+    if key_file is not None and (not isinstance(key_file, str) or not os.path.isabs(key_file)):
+        return None
+    return (host, port, key_file)
+
+
 def _lanes_from(value):
-    """The lane map from a config value: a dict of name to port (1..65535). Anything malformed gives no lanes."""
+    """The lane map from a config value: a dict of name to lane spec. Anything malformed gives no lanes."""
     if not isinstance(value, dict):
         return {}
     lanes = {}
-    for name, port in value.items():
+    for name, spec in value.items():
         if not isinstance(name, str) or not name:
             return {}
-        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        parsed = _spec_from(spec)
+        if parsed is None:
             return {}
-        lanes[name] = port
+        lanes[name] = parsed
     return lanes
 
 
@@ -75,10 +118,17 @@ class LanesPlugin(Plugin):
             self.set_lanes(entry.get("lanes"))
         return super().enabled(config)
 
-    def _lane_values(self, port):
-        base = f"http://127.0.0.1:{port}"
-        slots = json.loads(self._getter(base + "/slots"))
-        metrics = self._getter(base + "/metrics")
+    def _lane_values(self, spec):
+        host, port, key_file = spec
+        headers = {}
+        if key_file is not None:
+            key = _read_key(key_file)
+            if key is None:
+                return dict(DOWN)
+            headers["Authorization"] = f"Bearer {key}"
+        base = f"http://{host}:{port}"
+        slots = json.loads(self._getter(base + "/slots", headers))
+        metrics = self._getter(base + "/metrics", headers)
         if not isinstance(slots, list):
             raise ValueError("/slots is not a list")
         return {
@@ -93,9 +143,9 @@ class LanesPlugin(Plugin):
         with self._lock:
             lanes = dict(self._lanes)
         values = {}
-        for name, port in lanes.items():
+        for name, spec in lanes.items():
             try:
-                values[name] = self._lane_values(port)
+                values[name] = self._lane_values(spec)
             except Exception:
                 values[name] = dict(DOWN)
         with self._lock:
