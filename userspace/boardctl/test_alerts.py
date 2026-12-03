@@ -532,6 +532,255 @@ class FuzzTests(unittest.TestCase):
                     failing.append(str(exc))
         self.assertEqual(failing, [])
 
+class Wire(Transport):
+    def __init__(self, sid="sess-1"):
+        super().__init__()
+        self.payloads, self.sid = [], sid
+
+    def __call__(self, payload, headers):
+        self.payloads.append((payload, dict(headers)))
+        if payload["method"] == "initialize":
+            return 200, self.sid, json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}})
+        return super().__call__(payload, headers)
+
+
+class Stop:
+    """is_set() is False for n calls, then True; wait() records the timeout it was given."""
+
+    def __init__(self, n):
+        self.n, self.waits = n, []
+
+    def is_set(self):
+        self.n -= 1
+        return self.n < 0
+
+    def wait(self, t):
+        self.waits.append(t)
+
+
+class SurvivorTests(unittest.TestCase):
+    def test_shipped_constants(self):
+        self.assertEqual((al.TIMEOUT_S, al.REPLY_CAP, al.VAULT_READ_BOUND_S), (5.0, 1 << 20, 0.5))
+        self.assertEqual((al.DEFAULT_PERIOD_S, al.MIN_PERIOD_S, al.DEFAULT_GAP_S, al.QUEUE_MAX), (15, 5, 300, 20))
+        self.assertEqual((al.BACKOFF_START_S, al.BACKOFF_MAX_S, al.TEXT_CAP), (60, 3600, 120))
+        self.assertEqual((al.DEFAULT_SOCKET, al.SIGNAL_URL, al.PROTOCOL, al.BEARER_ENTRY, al.VAULT_PATH, al.VAULT_CONFIG),
+                         ("/run/boardctl/boardctl.sock", "https://signal.shellware.com/mcp", "2025-06-18",
+                          "signal-mcp-bearer", "/opt/node-vault-mcp/services", "/etc/boardctl/vault/config.json"))
+
+    def test_reply_cap_boundary_and_refused_default(self):
+        base = {"ok": True, "p": ""}
+        pad = al.REPLY_CAP - len(json.dumps(base)) - 1  # the line, newline included, is exactly REPLY_CAP bytes
+        d = FakeDaemon(json.dumps(dict(base, p="x" * pad)).encode() + b"\n")
+        self.assertEqual(len(al.Client(d.path).call({"op": "status"})["p"]), pad)
+        d.close()
+        d = FakeDaemon(b'{"ok": false}\n')
+        with self.assertRaisesRegex(al.ClientError, "^refused$"):
+            al.Client(d.path).call({"op": "status"})
+        d.close()
+
+    def test_check_config_shape_and_messages(self):
+        good = {"period_s": 5, "min_gap_s": 0, "account_id": "a", "group_id": "g"}
+        cfg = lambda **kw: al.check_config({"clients": {"alerts": dict(good, **kw)}})  # noqa: E731
+        self.assertEqual(cfg(min_gap_s=7, group_id="G")[0], {"period_s": 5, "min_gap_s": 7, "account_id": "a", "group_id": "G"})
+        self.assertIsNone(cfg(min_gap_s=True)[0])
+        self.assertIsNone(al.check_config({"clients": "x"})[0])
+        self.assertEqual(cfg(period_s=4)[1], "period_s must be an integer of at least 5")
+        self.assertEqual(cfg(min_gap_s=-1)[1], "min_gap_s must be a non-negative integer")
+        self.assertEqual(al.check_config({})[1], "no alerts config object in status clients")
+        with contextlib.redirect_stderr(io.StringIO()) as buf:
+            make().step({"tripped": False})
+        self.assertIn("alerts: config: no alerts config object in status clients; nothing is sent", buf.getvalue())
+
+    def test_edges_none_sections_order_and_text(self):
+        none = {"tripped": False, "plugins": None, "budget": None}
+        self.assertEqual(al._edges(none, none), [])
+        self.assertEqual(al._edges({"plugins": {}, "budget": {}}, {"plugins": None, "budget": {"state": "running"}}), [])
+        now = {"tripped": True, "plugins": {"p": {"state": "faulted", "error": "bad"}, "q": {"state": "faulted"}},
+               "budget": {"state": "frozen"}}
+        self.assertEqual(al._edges(none, now), ["boardctl: over-temperature trip", "boardctl: plugin p faulted: bad",
+                                                "boardctl: plugin q faulted: ", "boardctl: power budget frozen: "])
+
+    def test_first_send_gap_and_vault_reads_only_when_due(self):
+        c = Clock(); c.t = 50.0  # inside the 300 s gap measured from time zero
+        a = make(clock=c)
+        a.step(status()); a.step(status(tripped=True)); a.pump()
+        self.assertEqual(len(a.transport.sends), 1)
+        c, reads = Clock(), []
+        a = al.Alerts(None, Transport(c), lambda: reads.append(1) or BEARER, c)
+        a.step(status()); a.pump()
+        a.step(status(tripped=True)); a.pump()
+        a.step(status()); a.step(status(tripped=True)); a.pump()
+        self.assertEqual(len(reads), 1)
+
+    def test_empty_bearer_and_config_lost_during_vault_read(self):
+        a = make(bearer="")
+        a.step(status()); a.step(status(tripped=True)); a.pump()
+        self.assertEqual((a.transport.calls, len(a.queue)), ([], 1))
+        a = make()
+        a.step(status()); a.step(status(tripped=True))
+        a.read_bearer = lambda: (a.step(status(cfg=False)), BEARER)[1]
+        a.pump()
+        self.assertEqual((a.transport.calls, len(a.queue)), ([], 1))
+
+    def test_drop_count_reported_once(self):
+        c = Clock(); a = make(clock=c)
+        a.step(status()); a.step(status(tripped=True)); a.pump()
+        for i in range(21):
+            a.step(status(plugins={f"p{i}": {"state": "faulted", "error": "e"}})); a.step(status())
+        c.t += 300
+        a.pump()
+        self.assertTrue(a.transport.sends[1]["body"].endswith("\n(1 older alerts dropped)"))
+        a.step(status()); a.step(status(tripped=True))
+        c.t += 300
+        a.pump()
+        self.assertEqual(a.transport.sends[2]["body"], "boardctl: over-temperature trip")
+
+    def test_failed_send_keeps_drops_order_and_trims_mid_send_arrivals(self):
+        c, box = Clock(), {}
+
+        class Racing(Transport):
+            raced = False
+
+            def __call__(self, payload, headers):
+                if payload["method"] == "tools/call" and not self.raced:
+                    self.raced = True
+                    for i in range(20):
+                        box["a"].step(status(plugins={f"n{i}": {"state": "faulted", "error": "e"}}))
+                        box["a"].step(status())
+                    return 503, None, ""  # the first send fails after 20 events arrived mid-send
+                return super().__call__(payload, headers)
+
+        box["a"] = a = make(Racing(c), c)
+        a.step(status())
+        for i in range(21):
+            a.step(status(plugins={f"p{i}": {"state": "faulted", "error": "e"}})); a.step(status())
+        a.pump()
+        self.assertEqual((a.dropped, a.dropped_total, len(a.queue), a.queue[0]),
+                         (21, 21, 20, "boardctl: plugin n0 faulted: e"))
+
+    def test_backoff_runs_from_send_start(self):
+        c = Clock(); tr = Transport(c); tr.fail = 1; a = make(tr, c)
+        a.step(status()); a.step(status(tripped=True))
+        real = tr.__call__
+
+        def slow(payload, headers):
+            c.t += 2 if payload["method"] == "tools/call" else 0
+            return real(payload, headers)
+
+        a.transport = slow
+        a.pump()
+        self.assertEqual(a.backoff_until, 1060)
+
+    def test_wire_payloads_headers_and_ids(self):
+        cfg = al.check_config(status())[0]
+        w = Wire()
+        make(w)._deliver(BEARER, cfg, "hello")
+        (init, h0), (note, _), (call, h2) = w.payloads
+        self.assertEqual(init, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "boardctl-alerts", "version": "1"}}})
+        self.assertEqual(note, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.assertEqual(call, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "signal_message_deliver", "arguments": {"account_id": "acct", "group_id": "grp", "body": "hello", "confirmed": True}}})
+        self.assertEqual(h0, {"Authorization": "Bearer " + BEARER, "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+        self.assertEqual(h2["Mcp-Session-Id"], "sess-1")
+        n = Wire(sid=None)
+        make(n)._deliver(BEARER, cfg, "x")
+        self.assertNotIn("Mcp-Session-Id", n.payloads[1][1])
+
+    def test_json_reply_forms_and_refusals(self):
+        self.assertEqual(al._json_reply('{"ok": true}'), {"ok": True})
+        for bad in ("nope", "[1]", "[" * 200000 + "]" * 200000):
+            with self.assertRaisesRegex(al.SendError, "^malformed signal reply$"): al._json_reply(bad)
+        err = json.dumps({"jsonrpc": "2.0", "id": 2, "error": {"code": -1}})
+        with self.assertRaisesRegex(al.SendError, "^signal refused the message$"):
+            make(lambda p, h: (200, None, err))._deliver(BEARER, al.check_config(status())[0], "x")
+
+    def test_post_status_codes_and_transport_exceptions(self):
+        a = make()
+        for code, text in ((403, r"^signal refused the bearer \(HTTP 403\)$"), (300, "^signal HTTP 300$"), (503, "^signal HTTP 503$")):
+            a.transport = lambda p, h, code=code: (code, None, "{}")
+            with self.assertRaisesRegex(al.AuthError if code == 403 else al.SendError, text): a._post({}, {})
+        a.transport = lambda p, h: (200, "sid", "body")
+        self.assertEqual(a._post({}, {}), ("sid", "body"))
+        a.transport = lambda p, h: 1 / 0
+        with self.assertRaisesRegex(al.SendError, r"^signal unreachable \(ZeroDivisionError\)$"): a._post({}, {})
+
+    def test_post_mcp_method_decode_and_no_redirect_opener(self):
+        resp = mock.MagicMock()
+        resp.__enter__.return_value = resp
+        resp.status, resp.headers, resp.read.return_value = 200, {}, b"ok\xff"
+        with mock.patch.object(al, "_OPENER") as opener:
+            opener.open.return_value = resp
+            self.assertEqual(al.post_mcp({"a": 1}, {}), (200, None, "ok�"))
+            self.assertEqual(opener.open.call_args[0][0].get_method(), "POST")
+        self.assertTrue(any(isinstance(h, al._NoRedirect) for h in al._OPENER.handlers))
+
+    def test_vault_path_once_appended_failures_and_bounded_daemon(self):
+        core = types.ModuleType("vault_secrets.core")
+        core.get_secret_value = lambda name: None
+        mods = {"vault_secrets": types.ModuleType("vault_secrets"), "vault_secrets.core": core}
+        with mock.patch.dict(sys.modules, mods), mock.patch.object(sys, "path", list(sys.path)), mock.patch.dict(os.environ, {}):
+            os.environ.pop("NVAULT_CONFIG", None)
+            self.assertIsNone(al._read_vault_raw())
+            self.assertIsNone(al._read_vault_raw())
+            self.assertEqual((sys.path.count(al.VAULT_PATH), sys.path[-1]), (1, al.VAULT_PATH))
+            core.get_secret_value = mock.Mock(side_effect=SystemExit(2))
+            self.assertIsNone(al._read_vault_raw())
+        bounded = al.BoundedCall(lambda: 1)
+        self.assertEqual(bounded(1), 1)
+        self.assertTrue(bounded.thread.daemon)
+
+    def test_serve_and_send_loop_timing_and_logs(self):
+        a = make()
+        a.period = lambda: 7
+        a.client = mock.Mock()
+        a.client.call.return_value = status()
+        st = Stop(1)
+        al.serve(a, st)
+        self.assertEqual((a.client.call.call_args_list, st.waits), ([mock.call({"op": "status"})], [7]))
+        for exc, text in ((al.ClientError("down"), "alerts: daemon: down"),
+                          (ValueError("odd"), "alerts: bad reply: ValueError: odd")):
+            b = make()
+            b.period = lambda: 0
+            b.client = mock.Mock()
+            b.client.call.side_effect = exc
+            with contextlib.redirect_stderr(io.StringIO()) as buf:
+                al.serve(b, Stop(1))
+            self.assertIn(text, buf.getvalue())
+        pumps = []
+
+        def pump():
+            pumps.append(1)
+            if len(pumps) == 1:
+                raise ValueError("bad")
+
+        a.pump = pump
+        st = Stop(2)
+        with contextlib.redirect_stderr(io.StringIO()) as buf:
+            al.send_loop(a, st)
+        self.assertEqual((len(pumps), st.waits), (2, [1, 1]))
+        self.assertIn("alerts: send loop: ValueError: bad", buf.getvalue())
+
+    def test_main_once_and_daemon_paths(self):
+        client = mock.Mock(); client.call.return_value = status()
+        with mock.patch.object(al, "Client", return_value=client) as cls:
+            self.assertEqual(al.main(["--once"]), 0)
+            cls.assert_called_once_with("/run/boardctl/boardctl.sock")
+            client.call.assert_called_once_with({"op": "status"})
+            client.call.side_effect = al.ClientError("down")
+            with contextlib.redirect_stderr(io.StringIO()) as buf:
+                self.assertEqual(al.main(["--once"]), 1)
+        self.assertIn("alerts: down", buf.getvalue())
+        handlers = {}
+        with mock.patch.object(al, "Client", return_value=client), mock.patch.object(al, "serve") as serve, \
+                mock.patch.object(al, "send_loop") as loop, mock.patch.object(al.threading, "Thread") as thread, \
+                mock.patch.object(al.signal, "signal", side_effect=lambda s, h: handlers.__setitem__(s, h)):
+            self.assertEqual(al.main([]), 0)
+        stop = serve.call_args[0][1]
+        self.assertEqual((set(handlers), stop.is_set()), ({al.signal.SIGTERM, al.signal.SIGINT}, False))
+        handlers[al.signal.SIGINT](None, None)
+        self.assertTrue(stop.is_set())
+        self.assertEqual((thread.call_args[1]["target"], thread.call_args[1]["daemon"]), (loop, True))
+        thread.return_value.start.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()
