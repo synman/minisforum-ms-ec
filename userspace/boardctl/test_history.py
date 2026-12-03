@@ -384,6 +384,35 @@ class HistoryTests(unittest.TestCase):
         self.assertTrue(received[0].endswith(b"\n"))
         self.assertEqual(reply, {"ok": True})
 
+    def test_reply_cap_is_one_mebibyte(self):
+        self.assertEqual(hist.REPLY_CAP, 1048576)
+
+    def test_reply_read_is_bounded_by_reply_cap(self):
+        conn = mock.MagicMock()
+        stream = conn.makefile.return_value.__enter__.return_value
+        stream.readline.return_value = b'{"ok": true}\n'
+        with mock.patch.object(hist.socket, "socket") as make:
+            make.return_value.__enter__.return_value = conn
+            Client("/unused").call({"op": "list"})
+        stream.readline.assert_called_once_with(hist.REPLY_CAP + 1)
+
+    def test_runaway_reply_is_logged_writes_nothing_and_next_loop_works(self):
+        long_line = b'{"ok": true, "pad": "' + b"x" * (hist.REPLY_CAP + 10 - 24) + b'"}\n'
+        self.assertEqual(len(long_line), hist.REPLY_CAP + 10)
+        deep, good = os.path.join(self.tmp, "big.sock"), os.path.join(self.tmp, "ok.sock")
+        thread, _ = serve_once(deep, long_line)
+        thread2, _ = serve_once(good, b'{"ok": true, "readings": {"ec/temp_cpu": 66}}\n')
+        feature = self.feature(client=Client(deep))
+        with self.assertLogs("history", "WARNING") as logs:
+            self.assertFalse(feature.poll_once())
+        thread.join(5)
+        self.assertIn("reply too long", logs.output[0])
+        self.assertEqual(segments(self.dir), [])
+        feature.client.path = good
+        self.assertTrue(feature.poll_once())
+        thread2.join(5)
+        self.assertEqual([row["r"] for row in read_history(self.dir)], [{"ec/temp_cpu": 66}])
+
     def test_segment_names_must_match_the_whole_name(self):
         feature = self.feature()
         feature.poll_once()

@@ -5,7 +5,8 @@ Run: python3 -m userspace.boardctl.history [--socket PATH] [--dir PATH] [--perio
 
 It is an API client of the boardctl daemon. It imports nothing from core, policy, drift, mcp or plugins;
 its client is a copy of policy.py Client.call. Each loop it sends op "list" and appends one line
-{"t": unix seconds, "r": readings} to the current segment. A socket failure or ok false skips that loop.
+{"t": unix seconds, "r": readings} to the current segment. A socket failure, a reply longer than
+REPLY_CAP (1 MiB), or ok false skips that loop.
 
 State model, in memory, rebuilt from the directory at the first write:
 - seg: the number of the current segment. The next write opens seg + 1 once the current segment has
@@ -35,6 +36,7 @@ log = logging.getLogger("history")
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 DEFAULT_DIR = "/var/lib/boardctl/history"
 TIMEOUT_S = 5.0
+REPLY_CAP = 1 << 20
 SEG_RE = re.compile(r"seg-(\d{12})\.jsonl$")
 
 
@@ -56,9 +58,11 @@ class Client:
                 sock.connect(self.path)
                 sock.sendall((json.dumps(req) + "\n").encode())
                 with sock.makefile("rb") as stream:
-                    line = stream.readline()
+                    line = stream.readline(REPLY_CAP + 1)
         except OSError as exc:
             raise ClientError(f"socket {self.path} unreachable: {exc}") from exc
+        if len(line) > REPLY_CAP:
+            raise ClientError("reply too long")
         try:
             reply = json.loads(line)
         except (ValueError, RecursionError) as exc:
