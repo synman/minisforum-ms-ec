@@ -394,12 +394,11 @@ class DriftTest(unittest.TestCase):
 
     def test_a_regex_the_engine_cannot_build_is_a_config_error_and_does_nothing(self):
         path = self.write("m", "version: 550.1\n")
-        cases = {"a{99999999999}": OverflowError, "(": re.error, "a{2,1}": re.error,
-                 "(" * 1000 + ")" * 1000: RecursionError}  # one input per exception the compile catch names
-        for pattern, exc_type in cases.items():
+        patterns = ["a{99999999999}", "(", "a{2,1}", "(?u)(?a)x", "(?a)(?u)(x)", "(" * 1000 + ")" * 1000]
+        for pattern in patterns:
             with self.subTest(pattern=pattern[:12]):
-                with self.assertRaises(exc_type):
-                    re.compile(pattern)  # the input really raises the type the catch names
+                with self.assertRaises(Exception):
+                    re.compile(pattern)  # each listed input makes re.compile raise
                 self.logs.clear()
                 self.daemon.requests.clear()
                 self.feature = Feature(Client(self.daemon.path), log=self.logs.append)
@@ -471,6 +470,25 @@ class BoundedReadTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         with self.assertRaisesRegex(drift.ClientError, "reply too long"):
             drift.Client(path).call({"op": "status"})
+
+    def test_a_deeply_nested_reply_is_malformed_and_step_returns(self):
+        tmp = tempfile.mkdtemp(prefix="drift-nest")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "s")
+
+        class Nested(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.rfile.readline()
+                self.wfile.write(b"[" * 200000 + b"]" * 200000 + b"\n")
+
+        server = socketserver.ThreadingUnixStreamServer(path, Nested)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        logs = []
+        feature = Feature(Client(path), log=logs.append)
+        self.assertEqual(feature.step(), drift.DEFAULT_PERIOD_S)  # D4: the loop ends, the process does not
+        self.assertEqual(logs, ["drift: daemon: malformed reply"])
 
 
 if __name__ == "__main__":

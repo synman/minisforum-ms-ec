@@ -75,7 +75,7 @@ class Client:
             raise ClientError("reply too long")
         try:
             reply = json.loads(line)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:  # a deeply nested reply exhausts the parser's stack: malformed
             raise ClientError("malformed reply") from exc
         if not isinstance(reply, dict):
             raise ClientError("malformed reply")
@@ -109,7 +109,7 @@ def _check_check(check):
         raise ConfigError(f"check {check['name']}: plugins must be a list of names")
     try:
         groups = re.compile(check["regex"]).groups
-    except (re.error, OverflowError, RecursionError) as exc:  # a regex the engine cannot build is a config fault
+    except Exception as exc:  # any compile failure (re.error, OverflowError, RecursionError, ValueError) is a config fault
         raise ConfigError(f"check {check['name']}: regex does not compile: {exc}") from exc
     if groups != 1:
         raise ConfigError(f"check {check['name']}: regex must have exactly one group")
