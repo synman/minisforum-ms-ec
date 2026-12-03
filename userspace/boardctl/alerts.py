@@ -78,7 +78,7 @@ class Client:
             raise ClientError("reply too long")
         try:
             reply = json.loads(line)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ClientError("malformed reply") from exc
         if not isinstance(reply, dict):
             raise ClientError("malformed reply")
@@ -143,7 +143,7 @@ def _json_reply(text):
     data = next((line[5:].strip() for line in text.splitlines() if line.startswith("data:")), text)
     try:
         doc = json.loads(data)
-    except ValueError:
+    except (ValueError, RecursionError):
         doc = None
     if not isinstance(doc, dict):
         raise SendError("malformed signal reply")

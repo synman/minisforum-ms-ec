@@ -251,7 +251,7 @@ class RuleTests(unittest.TestCase):
             a.step(status(tripped=True))
             a.pump()
             self.assertEqual((len(tr.sends), tr.sends[0]["confirmed"], a.queue), (1, True, []), sse)
-        for bad in ("[1]", "nope"):
+        for bad in ("[1]", "nope", "[" * 200000 + "]" * 200000):
             with self.assertRaises(al.SendError):
                 al._json_reply(bad)
 
@@ -361,7 +361,8 @@ class ClientTests(unittest.TestCase):
     def test_socket_client_replies_and_failures(self):
         cases = ((b'{"ok": true, "x": 1}\n', "ok"), (b'{"ok": false, "error": "nope"}\n', "nope"),
                  (b"not json\n", "malformed reply"), (b"[1]\n", "malformed reply"),
-                 (b"x" * (al.REPLY_CAP + 10), "reply too long"), (b"", "unreachable"))
+                 (b"x" * (al.REPLY_CAP + 10), "reply too long"), (b"", "unreachable"),
+                 (b"[" * 200000 + b"]" * 200000 + b"\n", "malformed reply"))
         for reply, expect in cases:
             d = FakeDaemon(reply)
             try:
@@ -374,6 +375,31 @@ class ClientTests(unittest.TestCase):
                 d.close()
         with self.assertRaisesRegex(al.ClientError, "unreachable"):
             al.Client(os.path.join(tempfile.gettempdir(), "no-such-alerts.sock")).call({"op": "status"})
+
+    def test_deep_daemon_reply_is_one_failed_loop_and_the_next_loop_runs(self):
+        class Replies:
+            """Sends each call to the next daemon in turn."""
+
+            def __init__(self, *paths):
+                self.paths = list(paths)
+
+            def call(self, req):
+                return al.Client(self.paths.pop(0)).call(req)
+
+        deep = FakeDaemon(b"[" * 200000 + b"]" * 200000 + b"\n")
+        good = FakeDaemon(json.dumps(dict(status(), ok=True)).encode() + b"\n")
+        try:
+            stop, buf = threading.Event(), io.StringIO()
+            a = make()
+            a.client, a.period = Replies(deep.path, good.path), lambda: 0
+            a.step = mock.Mock(side_effect=lambda _: stop.set())
+            with contextlib.redirect_stderr(buf):
+                al.serve(a, stop)
+            a.step.assert_called_once()
+            self.assertIn("daemon: malformed reply", buf.getvalue())
+        finally:
+            deep.close()
+            good.close()
 
 
 class VaultFlipTests(unittest.TestCase):
