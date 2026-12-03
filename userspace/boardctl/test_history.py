@@ -305,6 +305,120 @@ class HistoryTests(unittest.TestCase):
                 failures.append((seed, repr(exc)))
         self.assertEqual(failures, [], f"{len(failures)} failing seeds")
 
+    def test_shipped_constants_hold_their_shipped_values(self):
+        self.assertEqual(hist.DEFAULT_SOCKET, "/run/boardctl/boardctl.sock")
+        self.assertEqual(hist.DEFAULT_DIR, "/var/lib/boardctl/history")
+        self.assertEqual(hist.TIMEOUT_S, 5.0)
+        self.assertEqual(hist.SEG_RE.pattern, r"seg-(\d{12})\.jsonl$")
+
+    def test_main_defaults_socket_dir_period_and_cap(self):
+        with mock.patch.object(hist, "Client") as client, mock.patch.object(hist, "Feature") as feature, \
+                mock.patch.object(hist.logging, "basicConfig"), \
+                mock.patch.object(hist.time, "sleep", side_effect=Stop) as sleep:
+            with self.assertRaises(Stop):
+                hist.main([])
+        client.assert_called_once_with(hist.DEFAULT_SOCKET)
+        self.assertEqual(feature.call_args.args[1:], (hist.DEFAULT_DIR, 64 * 1024 * 1024))
+        sleep.assert_called_once_with(10)
+
+    def test_main_period_option_takes_fractional_seconds(self):
+        with mock.patch.object(hist, "Feature"), mock.patch.object(hist.logging, "basicConfig"), \
+                mock.patch.object(hist.time, "sleep", side_effect=Stop) as sleep:
+            with self.assertRaises(Stop):
+                hist.main(["--period", "2.5"])
+        sleep.assert_called_once_with(2.5)
+
+    def test_main_configures_info_logging_with_its_format(self):
+        with mock.patch.object(hist.logging, "basicConfig") as config, mock.patch.object(hist, "Feature"), \
+                mock.patch.object(hist.time, "sleep", side_effect=Stop):
+            with self.assertRaises(Stop):
+                hist.main(["--period", "0"])
+        config.assert_called_once_with(level=hist.logging.INFO, format="history: %(levelname)s %(message)s")
+
+    def test_default_clock_is_wall_time(self):
+        self.assertIs(Feature(FakeClient(), self.dir, 1).clock, hist.time.time)
+
+    def test_list_reply_without_readings_writes_an_empty_map(self):
+        class NoReadings:
+            def call(self, req):
+                return {"ok": True}
+
+        feature = self.feature(client=NoReadings())
+        self.assertTrue(feature.poll_once())
+        self.assertEqual(read_history(self.dir), [{"t": 1.0, "r": {}}])
+
+    def test_client_error_messages_name_the_cause(self):
+        with self.assertRaisesRegex(ClientError, "unreachable"):
+            Client(os.path.join(self.tmp, "absent.sock")).call({"op": "list"})
+        cases = [(b'{"ok": false, "error": "busy"}\n', "busy"), (b'{"ok": false}\n', "refused")]
+        for i, (reply, text) in enumerate(cases):
+            sock_path = os.path.join(self.tmp, f"e{i}.sock")
+            thread, _ = serve_once(sock_path, reply)
+            with self.assertRaisesRegex(ClientError, text):
+                Client(sock_path).call({"op": "list"})
+            thread.join(5)
+
+    def test_client_request_line_is_newline_terminated_and_reply_read_to_the_line(self):
+        sock_path = os.path.join(self.tmp, "nl.sock")
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(sock_path)
+        server.listen(1)
+        received = []
+        done = threading.Event()
+
+        def run():
+            conn, _ = server.accept()
+            with conn:
+                received.append(conn.makefile("rb").readline())
+                conn.sendall(b'{"ok": true}\n')
+                done.wait(10)  # keeps the connection open after the reply, as a live daemon does
+            server.close()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        try:
+            reply = Client(sock_path).call({"op": "list"})
+        finally:
+            done.set()
+            thread.join(5)
+        self.assertTrue(received[0].endswith(b"\n"))
+        self.assertEqual(reply, {"ok": True})
+
+    def test_segment_names_must_match_the_whole_name(self):
+        feature = self.feature()
+        feature.poll_once()
+        for stray in ["x-seg-000000000009.jsonl", "seg-000000000003.jsonl.bak"]:
+            open(os.path.join(self.dir, stray), "w").close()
+        self.assertEqual([n for n, _ in segments(self.dir)], [0])
+
+    def test_segment_rolls_exactly_at_an_eighth_of_cap(self):
+        line_len = len(json.dumps({"t": 1.0, "r": READINGS}, separators=(",", ":"))) + 1
+        feature = Feature(FakeClient(), self.dir, 8 * line_len, clock=lambda: 1.0)
+        for _ in range(4):
+            feature.poll_once()
+        self.assertEqual(len(segments(self.dir)), 4)
+        for _, path in segments(self.dir):
+            with open(path) as handle:
+                self.assertEqual(len(handle.read().splitlines()), 1)
+
+    def test_cap_keeps_a_total_equal_to_the_cap_and_never_exceeds_it(self):
+        line_len = len(json.dumps({"t": 1.0, "r": READINGS}, separators=(",", ":"))) + 1
+        cap = 8 * line_len
+        feature = Feature(FakeClient(), self.dir, cap, clock=lambda: 1.0)
+        for _ in range(8):
+            feature.poll_once()
+        self.assertEqual(total_bytes(self.dir), cap)
+        self.assertEqual(len(read_history(self.dir)), 8)
+        feature.poll_once()
+        self.assertLessEqual(total_bytes(self.dir), cap)
+        self.assertEqual(len(read_history(self.dir)), 8)
+
+    def test_tiny_cap_keeps_the_first_segment_at_zero(self):
+        feature = self.feature(cap=1)
+        feature.poll_once()
+        self.assertEqual([n for n, _ in segments(self.dir)], [0])
+        self.assertEqual(len(read_history(self.dir)), 1)
+
     def test_import_flip_module_imports_only_stdlib(self):
         with open(hist.__file__) as handle:
             tree = ast.parse(handle.read())
