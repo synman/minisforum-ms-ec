@@ -4,12 +4,15 @@ import json
 import os
 import pathlib
 import sys
+import threading
 import time
 import types
 import unittest
+import urllib.error
 import urllib.request
 from unittest import mock
 
+import userspace.boardctl.plugins.amt as amt_mod
 from userspace.boardctl.plugin import OwnerActive
 from userspace.boardctl.plugins.amt import (
     BODY_MAX, DEVICE, ENDPOINT, KEYS, PROTOCOL, STALE_S, TIMEOUT_S, VAULT_CONFIG, VAULT_ENTRY, AmtPlugin,
@@ -88,6 +91,8 @@ class PollFlowTests(unittest.TestCase):
         self.assertEqual(fake.calls[2]["msg"]["params"], {"name": "amt_status", "arguments": {"device": "ms-02-ultra"}})
         self.assertEqual(fake.calls[0]["url"], ENDPOINT)
         self.assertEqual(fake.calls[0]["headers"]["Accept"], "application/json, text/event-stream")
+        self.assertEqual(fake.calls[0]["headers"], {"Content-Type": "application/json",
+                         "Accept": "application/json, text/event-stream", "Authorization": "Bearer " + TOKEN})
         self.assertEqual(fake.calls[0]["headers"]["Authorization"], "Bearer " + TOKEN)
         self.assertEqual(fake.calls[0]["msg"]["params"]["protocolVersion"], "2025-06-18")
         self.assertEqual(p.read(), {"amt.reachable": 1, "amt.power_state": 2, "amt.age_s": 0})
@@ -180,6 +185,7 @@ class PacingTests(unittest.TestCase):
             p.poll_once(clk())
         self.assertEqual(len(fake.calls), 1)
         self.assertEqual(len(cm.records), 1)
+        self.assertIn("HTTP 401", cm.output[0])
 
     def test_403_also_stops_polling(self):
         fake, clk = FakeAmt(status=403), Clock()
@@ -205,6 +211,13 @@ class ReadTests(unittest.TestCase):
         p.poll_once(clk())
         clk.now += 42
         self.assertEqual(p.read()["amt.age_s"], 42)
+
+    def test_age_is_whole_seconds(self):
+        fake, clk = FakeAmt(), Clock()
+        p = make(fake, clk)
+        p.poll_once(clk())
+        clk.now += 42.7
+        self.assertIs(type(p.read()["amt.age_s"]), int)
 
     def test_failure_reads_reachable_zero_others_none(self):
         fake, clk = FakeAmt(status=500), Clock()
@@ -299,15 +312,336 @@ class ThreadTests(unittest.TestCase):
         self.assertIsNone(p._thread)
         self.assertEqual(fake.calls, [])
 
+    def test_read_waits_for_the_state_lock(self):
+        p = make()
+        got = []
+        with p._lock:
+            t = threading.Thread(target=lambda: got.append(p.read()), daemon=True)
+            t.start()
+            t.join(0.2)
+            blocked = t.is_alive()
+        t.join(2)
+        self.assertTrue(blocked)
+        self.assertEqual(len(got), 1)
+
+    def test_stop_without_a_thread_is_safe(self):
+        AmtPlugin(threaded=False).stop()
+
+    def test_stop_returns_within_the_join_bound_during_a_blocked_poll(self):
+        entered, gate = threading.Event(), threading.Event()
+
+        def blocked(url, headers, body, timeout):
+            entered.set()
+            gate.wait(3)
+            return 500, "", None
+        p = AmtPlugin(transport=blocked, vault=lambda: TOKEN, threaded=True)
+        p.read()
+        self.assertTrue(entered.wait(2))
+        t0 = time.monotonic()
+        p.stop()
+        elapsed = time.monotonic() - t0
+        gate.set()
+        self.assertLess(elapsed, 2.5)
+
     def test_stop_joins_within_two_seconds(self):
         fake = FakeAmt()
         p = AmtPlugin(transport=fake, vault=lambda: TOKEN, threaded=True)
         p.read()
         self.assertIsNotNone(p._thread)
+        self.assertTrue(p._thread.daemon)
         t0 = time.monotonic()
         p.stop()
         self.assertLess(time.monotonic() - t0, 2.5)
         self.assertFalse(p._thread.is_alive())
+
+
+class _Runaway(Clock):
+    """A clock that raises once a loop has called it too often, so a mutant that never stops cannot hang the run."""
+
+    def __init__(self, now):
+        super().__init__(now)
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+        if self.calls > 500:
+            raise RuntimeError("runaway loop")
+        return self.now
+
+
+class _StopAfter(threading.Event):
+    """The loop's stop event: it sets itself after n waits and raises if the loop keeps waiting."""
+
+    def __init__(self, n):
+        super().__init__()
+        self.n, self.waits = n, []
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if len(self.waits) >= self.n:
+            self.set()
+        if len(self.waits) > 20:
+            raise RuntimeError("runaway loop")
+        return self.is_set()
+
+
+def scripted(result):
+    """A transport whose tools/call reply carries the given result."""
+    def transport(url, headers, body, timeout):
+        method = json.loads(body)["method"]
+        if method == "tools/call":
+            return 200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": result}), None
+        if method == "initialize":
+            return 200, json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}), None
+        return 202, "", None
+    return transport
+
+
+GOOD = {"power": {"code": 2}}
+MALFORMED = [  # (amt_status result, the exception type the failed poll logs)
+    ({"isError": True, "content": [{"type": "text", "text": json.dumps(GOOD)}]}, "RuntimeError"),
+    ({"content": []}, "RuntimeError"),
+    ({"content": ["x"]}, "RuntimeError"),
+    ({"content": [{"type": "text", "text": None}]}, "JSONDecodeError"),
+    ({"content": [{"type": "text", "text": "[1]"}]}, "RuntimeError"),
+    ({"content": [{"type": "text", "text": json.dumps({"power": "x"})}]}, "RuntimeError"),
+    ({"content": [{"type": "text", "text": json.dumps({"power": {"code": True}})}]}, "RuntimeError"),
+]
+
+
+class ShippedValueTests(unittest.TestCase):
+    """Shipped constants, request literals and plugin defaults, each pinned to its literal value."""
+
+    def test_constants_at_shipped_values(self):
+        m = amt_mod
+        self.assertEqual(m.ENDPOINT, "https://amt.shellware.com/mcp")
+        self.assertEqual(m.DEVICE, "ms-02-ultra")
+        self.assertEqual(m.PROTOCOL, "2025-06-18")
+        self.assertEqual(m.TIMEOUT_S, 5)
+        self.assertEqual(m.BODY_MAX, 1 << 20)
+        self.assertEqual(m.PERIOD_S, 60)
+        self.assertEqual(m.BACKOFF_MAX_S, 3600)
+        self.assertEqual(m.STALE_S, 180)
+        self.assertEqual(m.JOIN_S, 2)
+        self.assertEqual(m.VAULT_READ_BOUND_S, 0.5)
+        self.assertEqual(m.VAULT_PATH, "/opt/node-vault-mcp/services")
+        self.assertEqual(m.VAULT_CONFIG, "/etc/boardctl/vault/config.json")
+        self.assertEqual(m.VAULT_ENTRY, "amt-mcp-bearer")
+        self.assertEqual(m.KEYS, ("amt.reachable", "amt.power_state", "amt.age_s"))
+
+    def test_request_bodies_exact(self):
+        self.assertEqual(amt_mod.INITIALIZE, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "boardctl", "version": "1"}}})
+        self.assertEqual(amt_mod.INITIALIZED, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.assertEqual(amt_mod.STATUS, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "amt_status", "arguments": {"device": "ms-02-ultra"}}})
+
+    def test_plugin_defaults(self):
+        d = AmtPlugin()
+        self.assertTrue(d._threaded)
+        self.assertIs(d.transport, amt_mod._post)
+        self.assertIs(d.vault, amt_mod.vault_bearer)
+        self.assertIs(d.clock, time.monotonic)
+        self.assertTrue(amt_mod.PLUGIN._threaded)
+
+
+class PostTests(unittest.TestCase):
+    def _opener(self, read=b"{}", raises=None):
+        opener = mock.MagicMock()
+        resp = opener.open.return_value.__enter__.return_value
+        resp.status = 200
+        resp.read.return_value = read
+        resp.headers.get.side_effect = lambda key: "sess-9" if key == "Mcp-Session-Id" else None
+        if raises is not None:
+            opener.open.side_effect = raises
+        return opener
+
+    def test_request_shape_timeout_and_reply(self):
+        opener = self._opener(read=b"\xff{}")
+        with mock.patch.object(urllib.request, "build_opener", return_value=opener) as build:
+            out = _post(ENDPOINT, {"A": "b"}, b"{}", 5)
+        build.assert_called_once_with(_NoRedirect)
+        req = opener.open.call_args.args[0]
+        self.assertEqual((req.get_method(), req.data, req.get_header("A")), ("POST", b"{}", "b"))
+        self.assertEqual(opener.open.call_args.kwargs, {"timeout": 5})
+        self.assertEqual(out, (200, "�{}", "sess-9"))
+
+    def test_http_error_status_and_capped_body_are_returned(self):
+        err = urllib.error.HTTPError(ENDPOINT, 401, "Unauthorized", {"Mcp-Session-Id": "s9"}, None)
+        err.read = mock.Mock(return_value=b"nope")
+        opener = mock.MagicMock()
+        opener.open.side_effect = err
+        with mock.patch.object(urllib.request, "build_opener", return_value=opener):
+            out = _post(ENDPOINT, {}, b"{}", 5)
+        self.assertEqual(out, (401, "nope", "s9"))
+        err.read.assert_called_once_with(BODY_MAX)
+
+
+class VaultPathTests(unittest.TestCase):
+    def _run_reader(self, core, path):
+        with mock.patch.dict(os.environ, {"NVAULT_CONFIG": VAULT_CONFIG}), \
+                mock.patch.dict(sys.modules, {"vault_secrets": types.ModuleType("vault_secrets"),
+                                              "vault_secrets.core": core}), \
+                mock.patch.object(sys, "path", path):
+            return _read_vault_raw()
+
+    def test_vault_path_is_appended_last(self):
+        core = types.ModuleType("vault_secrets.core")
+        core.get_secret_value = lambda name: TOKEN
+        path = list(sys.path)
+        self.assertEqual(self._run_reader(core, path), TOKEN)
+        self.assertIn(amt_mod.VAULT_PATH, path)
+        self.assertEqual(path[-1], amt_mod.VAULT_PATH)
+
+    def test_vault_failures_and_non_string_values_read_none(self):
+        core = types.ModuleType("vault_secrets.core")
+        for raised in (RuntimeError("boom"), SystemExit(1)):
+            def fail(name, error=raised):
+                raise error
+            core.get_secret_value = fail
+            self.assertIsNone(self._run_reader(core, list(sys.path)))
+        core.get_secret_value = lambda name: 123
+        self.assertIsNone(self._run_reader(core, list(sys.path)))
+
+
+class BoundedCallTests(unittest.TestCase):
+    def test_returns_the_value(self):
+        self.assertEqual(BoundedCall(lambda: 7)(1), 7)
+
+    def test_error_and_system_exit_are_reraised(self):
+        def boom():
+            raise ValueError("x")
+
+        def leave():
+            raise SystemExit(3)
+        with self.assertRaises(ValueError):
+            BoundedCall(boom)(1)
+        with self.assertRaises(SystemExit):
+            BoundedCall(leave)(1)
+
+    def test_blocked_call_refuses_the_next_one_at_once(self):
+        gate = threading.Event()
+        bc = BoundedCall(lambda: gate.wait(5))
+        with self.assertRaises(TimeoutError):
+            bc(0.05)
+        self.assertTrue(bc._thread.daemon)
+        t0 = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            bc(2)
+        self.assertLess(time.monotonic() - t0, 1)
+        gate.set()
+
+
+class VaultBearerTests(unittest.TestCase):
+    def test_reads_with_the_shipped_bound(self):
+        with mock.patch.object(amt_mod, "_VAULT_READ", return_value=TOKEN) as read:
+            self.assertEqual(amt_mod.vault_bearer(), TOKEN)
+        read.assert_called_once_with(0.5)
+
+    def test_timeout_is_owner_active(self):
+        with mock.patch.object(amt_mod, "_VAULT_READ", side_effect=TimeoutError("slow")):
+            with self.assertRaises(OwnerActive):
+                amt_mod.vault_bearer()
+
+    def test_reads_through_the_vault_reader(self):
+        with mock.patch.object(amt_mod, "_read_vault_raw", return_value=TOKEN):
+            self.assertEqual(amt_mod.vault_bearer(), TOKEN)
+
+
+class RunLoopTests(unittest.TestCase):
+    def test_run_polls_when_due_and_waits_from_the_post_poll_time(self):
+        fake, clk = FakeAmt(), _Runaway(0.0)
+
+        def transport(*args):
+            clk.now = 10.0
+            return fake(*args)
+        p = AmtPlugin(transport=transport, vault=lambda: TOKEN, clock=clk, threaded=False)
+        p._stop = _StopAfter(2)
+        p._run()
+        self.assertEqual(len(fake.calls), 3)
+        self.assertEqual(p._stop.waits, [50.0, 50.0])
+        self.assertEqual(p._next_at, 60)
+
+    def test_run_exits_at_once_after_an_auth_refusal(self):
+        fake = FakeAmt()
+        p = AmtPlugin(transport=fake, vault=lambda: TOKEN, clock=_Runaway(0.0), threaded=False)
+        p._auth_stopped = True
+        p._stop = _StopAfter(1)
+        p._run()
+        self.assertEqual((fake.calls, p._stop.waits), ([], []))
+
+    def test_run_waits_at_most_one_period(self):
+        fake = FakeAmt()
+        p = AmtPlugin(transport=fake, vault=lambda: TOKEN, clock=_Runaway(0.0), threaded=False)
+        p._next_at = 1000.0
+        p._stop = _StopAfter(1)
+        p._run()
+        self.assertEqual((fake.calls, p._stop.waits), ([], [60]))
+
+
+class MalformedReplyTests(unittest.TestCase):
+    def test_malformed_status_reply_is_a_failed_poll(self):
+        for result, logged in MALFORMED:
+            with self.subTest(result=result), self.assertLogs("boardctl.amt", level="WARNING") as cm:
+                p = AmtPlugin(transport=scripted(result), vault=lambda: TOKEN, clock=Clock(), threaded=False)
+                p.poll_once(1000.0)
+                self.assertEqual(p.read()["amt.reachable"], 0)
+                self.assertIn(f"({logged})", cm.output[0])
+
+    def test_unparseable_reply_is_a_failed_poll(self):
+        p = AmtPlugin(transport=lambda *args: (200, "not json", None), vault=lambda: TOKEN,
+                      clock=Clock(), threaded=False)
+        with self.assertLogs("boardctl.amt", level="WARNING") as cm:
+            p.poll_once(1000.0)
+        self.assertEqual(p.read()["amt.reachable"], 0)
+        self.assertIn("(JSONDecodeError)", cm.output[0])
+
+    def test_error_reply_to_initialize_stops_the_poll(self):
+        calls = []
+
+        def refuse(url, headers, body, timeout):
+            calls.append(json.loads(body)["method"])
+            return 200, json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -1, "message": "no"}}), None
+        p = AmtPlugin(transport=refuse, vault=lambda: TOKEN, clock=Clock(), threaded=False)
+        p.poll_once(1000.0)
+        self.assertEqual(calls, ["initialize"])
+        self.assertEqual(p.read()["amt.reachable"], 0)
+
+    def test_refused_notification_stops_the_poll(self):
+        calls = []
+
+        def transport(url, headers, body, timeout):
+            method = json.loads(body)["method"]
+            calls.append(method)
+            if method == "notifications/initialized":
+                return 500, "", None
+            return 200, json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}), None
+        p = AmtPlugin(transport=transport, vault=lambda: TOKEN, clock=Clock(), threaded=False)
+        p.poll_once(1000.0)
+        self.assertEqual(calls, ["initialize", "notifications/initialized"])
+        self.assertEqual(p.read()["amt.reachable"], 0)
+
+    def test_redirect_is_a_failure_even_with_a_valid_body(self):
+        body = json.dumps({"jsonrpc": "2.0", "id": 2,
+                           "result": {"content": [{"type": "text", "text": json.dumps(GOOD)}]}})
+        p = AmtPlugin(transport=lambda *args: (302, body, None), vault=lambda: TOKEN, clock=Clock(),
+                      threaded=False)
+        p.poll_once(1000.0)
+        self.assertEqual(p.read()["amt.reachable"], 0)
+
+    def test_request_body_is_bytes(self):
+        seen = []
+        p = AmtPlugin(transport=lambda url, headers, body, timeout: seen.append(body) or (500, "", None),
+                      vault=lambda: TOKEN, clock=Clock(), threaded=False)
+        p.poll_once(1000.0)
+        self.assertIsInstance(seen[0], bytes)
+
+    def test_missing_bearer_waits_a_full_period(self):
+        clk = Clock()
+        p = make(FakeAmt(), clk, vault=lambda: None)
+        p.poll_once(clk())
+        self.assertEqual(p._next_at, clk() + 60)
 
 
 if __name__ == "__main__":
