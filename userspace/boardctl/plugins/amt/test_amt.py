@@ -770,6 +770,16 @@ class CommandTests(unittest.TestCase):
             self.assertIsNone(reading["power_cmd"], text)
             self.assertIsNone(reading["next_boot_cmd"], text)
 
+    def test_claim_refuses_on_an_unreadable_record(self):
+        root = tempfile.mkdtemp(dir=TMP)
+        os.makedirs(os.path.join(root, os.path.dirname(FIRED)))
+        with open(os.path.join(root, FIRED), "w") as f:
+            f.write("not json")
+        fake = FakeAmt()
+        with self.assertRaises(Refused):
+            make(fake, root=root).claim("power_cmd")
+        self.assertEqual(sends(fake), [])
+
     def test_failed_save_refuses_and_sends_nothing(self):
         fake = FakeAmt()
         p = make(fake)
