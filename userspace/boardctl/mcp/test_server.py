@@ -373,6 +373,13 @@ class NonFiniteTest(Base):
     def test_daemon_nan_is_a_malformed_reply_not_a_result(self):
         self.assertMalformedIsError(self._reply_from_daemon(b'{"ok": true, "value": NaN}\n'))
 
+    def test_daemon_ok_must_be_boolean_true(self):
+        for payload in (b'{"ok": "false", "error": "x"}\n', b'{"ok": 1, "value": 1}\n'):
+            with self.subTest(payload=payload):
+                reply = self._reply_from_daemon(payload)
+                self.assertNotIn("error", reply)
+                self.assertTrue(reply["result"]["isError"])
+
     def test_daemon_overflowing_float_is_malformed_for_ok_true_and_ok_false(self):
         for payload in (b'{"ok": true, "value": 1e999}\n', b'{"ok": false, "error": 1e999}\n',
                         b'{"ok": true, "value": -1e999}\n'):

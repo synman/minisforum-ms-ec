@@ -2,7 +2,9 @@
 
 Class Feature. Its switch is its client registration (no unit in this packet); removable alone.
 The module imports nothing from core, policy, api or plugins: it speaks the daemon's
-newline-delimited JSON socket protocol itself (a copy of policy.py Client.call, 5 s timeout).
+newline-delimited JSON socket protocol itself. Its client is derived from policy.py Client.call, 5 s timeout,
+with four differences: a reply line is capped at REPLY_CAP, a reply nested past the parser's recursion limit
+is malformed, NaN and non-finite numbers are rejected as not JSON, and only a reply whose ok is true is success.
 Run: python3 -m userspace.boardctl.mcp.server [--socket PATH]
 Transport: newline-delimited JSON-RPC 2.0 on stdin and stdout; logs on stderr only.
 A write tool called without confirmed true sends nothing and returns the request it would send.
@@ -91,7 +93,7 @@ class ClientError(Exception):
 
 
 def daemon_call(path, req):
-    """One request, one reply, over the daemon socket. Copy of policy.py Client.call, 5 s timeout."""
+    """One request, one reply, over the daemon socket. Derived from policy.py Client.call, 5 s timeout; see the module header for its differences."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(TIMEOUT_S)
@@ -109,7 +111,7 @@ def daemon_call(path, req):
         raise ClientError("malformed reply") from exc
     if not isinstance(reply, dict):
         raise ClientError("malformed reply")
-    if not reply.get("ok"):
+    if reply.get("ok") is not True:
         raise ClientError(str(reply.get("error", "refused")))
     return reply
 
