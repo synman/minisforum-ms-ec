@@ -34,7 +34,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+# ProxyHandler({}) stops build_opener adding an env-reading proxy handler, so the bearer key never goes to a proxy.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
 def http_get(url, headers=None):

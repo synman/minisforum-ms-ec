@@ -7,11 +7,14 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 import urllib.error
+import urllib.request
 from unittest import mock
 
 from userspace.boardctl.plugin import Plugin
@@ -563,6 +566,18 @@ class LanesTests(unittest.TestCase):
         plugin.poll_once(0.0)
         self.assertEqual(self.getter.calls, ["http://localhost:8080/slots", "http://localhost:8080/metrics"])
         self.assertEqual(plugin.read()["lanes.chat.up"], 1)
+
+    def test_opener_ignores_proxy_environment(self):
+        proxy = "http://127.0.0.1:9"
+        env = dict(os.environ, http_proxy=proxy, https_proxy=proxy, all_proxy=proxy)
+        code = ("import urllib.request\n"
+                "import userspace.boardctl.plugins.lanes as m\n"
+                "print(sorted(set().union(*(h.proxies for h in m._OPENER.handlers "
+                "if isinstance(h, urllib.request.ProxyHandler)))))")
+        root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(HERE))))
+        out = subprocess.run([sys.executable, "-c", code], cwd=root, env=env, capture_output=True, text=True,
+                             check=True).stdout
+        self.assertEqual(out.strip(), "[]")
 
     def test_flip_imports_nothing_from_other_plugins_or_clients(self):
         self.assertIsNone(FORBIDDEN_IMPORT.search(source()))
