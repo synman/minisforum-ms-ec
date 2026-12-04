@@ -557,6 +557,34 @@ class BoundedCallTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             BoundedCall(leave)(1)
 
+    def test_two_callers_at_once_start_one_read(self):
+        """The lock covers the alive check and the start: without it, a second caller that arrives while the first
+        thread is assigned but not yet started would start a second read."""
+        real = threading.Thread
+
+        class SlowStart(real):
+            def start(self):
+                time.sleep(0.2)  # widen the gap between assigning the handle and starting it
+                super().start()
+        calls, gate = [], threading.Event()
+        call = BoundedCall(lambda: (calls.append(1), gate.wait(5)))
+        refused = []
+
+        def caller():
+            try:
+                call(0.05)
+            except TimeoutError:
+                refused.append(1)
+        outer = [real(target=caller), real(target=caller)]
+        with mock.patch.object(amt_mod.threading, "Thread", SlowStart):
+            for t in outer:
+                t.start()
+            for t in outer:
+                t.join(3)
+        gate.set()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(refused), 2)
+
     def test_blocked_call_refuses_the_next_one_at_once(self):
         gate = threading.Event()
         bc = BoundedCall(lambda: gate.wait(5))
