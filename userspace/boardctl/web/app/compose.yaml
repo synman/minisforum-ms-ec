@@ -4,5 +4,9 @@ services:
     image: docker-registry.shellware.com/boardctl-web:latest
     network_mode: host
     restart: unless-stopped
+    # The bridge token file is mode 0640, group boardctl-web. The container user (node) reads it
+    # through this supplementary group, so the group id must be supplied at deploy time.
+    group_add:
+      - "${BOARDCTL_WEB_GID:?set to the boardctl-web group id}"
     volumes:
       - /run/boardctl-web:/run/boardctl-web:ro

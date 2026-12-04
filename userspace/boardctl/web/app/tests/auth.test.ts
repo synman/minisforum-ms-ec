@@ -6,8 +6,12 @@ import { POST as loginOptions } from "@/app/api/auth/login/options/route";
 import { POST as loginVerify } from "@/app/api/auth/login/verify/route";
 import { POST as logout } from "@/app/api/auth/logout/route";
 import { SESSION_COOKIE, SESSION_TTL_MS, signSession, verifySession } from "@/lib/session";
-import { LOCK_MS, resetLockout } from "@/lib/lockout";
-import { clearChallenges } from "@/lib/webauthn";
+import { resetLockout } from "@/lib/lockout";
+import { clearChallenges, consumeChallenge, liveChallenges, MAX_CHALLENGES } from "@/lib/webauthn";
+
+// Spelled out, not imported from lib/, so a change to the production constants fails these tests.
+const LOCK_MS = 15 * 60 * 1000;
+const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 
 const bridge = new FakeBridge();
 
@@ -23,6 +27,11 @@ const cookieValue = (res: Response): string | null => {
   const m = new RegExp(`${SESSION_COOKIE}=([^;]+)`).exec(header);
   return m ? m[1] : null;
 };
+
+async function challengeFromLoginOptions(): Promise<string> {
+  const res = await loginOptions();
+  return ((await res.json()) as { challenge: string }).challenge;
+}
 
 /** One full sign-in attempt: fetch options, sign the challenge, verify. */
 async function attemptSignIn(auth: FakeAuthenticator, opts: { wrongKey?: boolean } = {}): Promise<Response> {
@@ -57,6 +66,15 @@ describe("enrollment (W6)", () => {
     expect(bridge.credentialPosts).toHaveLength(0);
   });
 
+  it("does not forward a valid registration to the bridge when the token is wrong", async () => {
+    const real = bridge.mint();
+    const auth = new FakeAuthenticator();
+    const options = (await (await registerOptions(jsonRequest({ t: real }))).json()) as { challenge: string };
+    const res = await registerVerify(jsonRequest({ t: "bogus", response: auth.register(options.challenge) }));
+    expect(res.status).toBe(403);
+    expect(bridge.credentialPosts.some((p) => (p as { enroll_token?: string }).enroll_token === "bogus")).toBe(false);
+  });
+
   it("stores exactly one credential per consumed token, and the token is then spent", async () => {
     const token = bridge.mint();
     const auth = new FakeAuthenticator();
@@ -68,6 +86,17 @@ describe("enrollment (W6)", () => {
     const posts = bridge.credentialPosts.filter((p) => (p as { enroll_token?: string }).enroll_token === token);
     expect(posts).toHaveLength(1);
     expect((await registerOptions(jsonRequest({ t: token }))).status).toBe(403);
+  });
+
+  it("refuses a registration without user verification", async () => {
+    const token = bridge.mint();
+    const auth = new FakeAuthenticator();
+    const options = (await (await registerOptions(jsonRequest({ t: token }))).json()) as { challenge: string };
+    const res = await registerVerify(
+      jsonRequest({ t: token, response: auth.register(options.challenge, { userVerified: false }) }),
+    );
+    expect(res.status).toBe(400);
+    expect(bridge.credentialPosts.some((p) => (p as { enroll_token?: string }).enroll_token === token)).toBe(false);
   });
 });
 
@@ -95,12 +124,35 @@ describe("passkey sign-in and sessions (W5)", () => {
     expect(stored?.counter).toBe(auth.counter);
   });
 
-  it("refuses a replayed challenge", async () => {
-    const optsRes = await loginOptions();
-    const { challenge } = (await optsRes.json()) as { challenge: string };
-    const response = auth.assert(challenge);
-    expect((await loginVerify(jsonRequest({ response }))).status).toBe(200);
-    expect((await loginVerify(jsonRequest({ response }))).status).toBe(401);
+  it("refuses a replayed challenge even with a fresh, valid, higher-counter assertion", async () => {
+    const challenge = await challengeFromLoginOptions();
+    expect((await loginVerify(jsonRequest({ response: auth.assert(challenge) }))).status).toBe(200);
+    expect((await loginVerify(jsonRequest({ response: auth.assert(challenge) }))).status).toBe(401);
+  });
+
+  it("consumes a challenge exactly once", () => {
+    const now = Date.now();
+    clearChallenges();
+    return loginOptions().then(async (res) => {
+      const { challenge } = (await res.json()) as { challenge: string };
+      expect(consumeChallenge(challenge, now)).toBe(true);
+      expect(consumeChallenge(challenge, now)).toBe(false);
+    });
+  });
+
+  it("refuses a challenge after its 5-minute expiry", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const start = new Date("2026-12-04T12:00:00Z");
+    vi.setSystemTime(start);
+    const challenge = await challengeFromLoginOptions();
+    vi.setSystemTime(start.getTime() + CHALLENGE_TTL_MS + 1000);
+    expect((await loginVerify(jsonRequest({ response: auth.assert(challenge) }))).status).toBe(401);
+  });
+
+  it("keeps at most 64 live challenges, dropping the oldest", async () => {
+    clearChallenges();
+    for (let i = 0; i < MAX_CHALLENGES + 30; i += 1) await loginOptions();
+    expect(liveChallenges()).toBe(MAX_CHALLENGES);
   });
 
   it("refuses a tampered cookie and a cookie past 7 days", () => {

@@ -6,7 +6,8 @@ import { GET as status } from "@/app/api/board/status/route";
 import { GET as list } from "@/app/api/board/list/route";
 import { POST as write } from "@/app/api/board/write/route";
 import { signSession, SESSION_COOKIE } from "@/lib/session";
-import { overview, splitRows, stockText, boardDrawW, actuatorRows } from "@/lib/board-model";
+import { daemonCall } from "@/lib/bridge";
+import { overview, splitRows, stockText, boardDrawW, actuatorRows, fanRows } from "@/lib/board-model";
 
 const bridge = new FakeBridge();
 const cookie = { cookie: `${SESSION_COOKIE}=${signSession("shell")}` };
@@ -66,6 +67,13 @@ describe("bridge surface (W3)", () => {
     const body = { op: "set", key: "nvml-gpu/blackwell", value: 75, persist: true, reason: "test" };
     expect((await write(postWrite(body))).status).toBe(200);
     expect(bridge.daemonCalls.at(-1)?.body).toEqual(body);
+  });
+
+  it("daemonCall refuses an op outside the seven without a bridge call", async () => {
+    const before = bridge.calls.length;
+    const reply = await daemonCall({ op: "reboot" });
+    expect(reply.status).toBe(400);
+    expect(bridge.calls.length).toBe(before);
   });
 
   it("only the seven daemon ops and only the four write ops ever reach the bridge", async () => {
@@ -134,21 +142,84 @@ describe("stock and rendering (W4, W7)", () => {
     }
   });
 
-  it("derives split draws from the readings contract", () => {
-    const status = { budget: { state: "on", split: { Blackwell: 110, Ada: 80, "CPU PL1": 100 } } };
+  it("derives split draws from the real plugin ids", () => {
+    const status = {
+      budget: {
+        state: "on",
+        split: {
+          "nvml-gpu/blackwell_power_limit_w": 110,
+          "nvml-gpu/ada_power_limit_w": 80,
+          "cpu-power/pl1_w": 100,
+          "cpu-power/pl2_w": 170,
+        },
+      },
+    };
     const list = {
       readings: {
         "nvml-gpu/blackwell_power_draw_w": 96,
         "nvml-gpu/ada_power_draw_w": 62,
-        "cpu/rapl.package0.power_w": 40,
-        "cpu/rapl.package1.power_w": 31,
+        "cpu/rapl.package-0.power_w": 40,
+        "cpu/rapl.package-1.power_w": 31,
       },
     };
     const rows = splitRows(status, list);
-    expect(rows.find((r) => r.key === "Blackwell")).toEqual({ key: "Blackwell", limit: 110, draw: 96 });
-    expect(rows.find((r) => r.key === "Ada")?.draw).toBe(62);
-    expect(rows.find((r) => r.key === "CPU PL1")?.draw).toBe(71);
+    expect(rows.find((r) => r.key === "nvml-gpu/blackwell_power_limit_w")).toEqual({
+      key: "nvml-gpu/blackwell_power_limit_w",
+      limit: 110,
+      draw: 96,
+    });
+    expect(rows.find((r) => r.key === "nvml-gpu/ada_power_limit_w")?.draw).toBe(62);
+    expect(rows.find((r) => r.key === "cpu-power/pl1_w")?.draw).toBe(71);
+    expect(rows.find((r) => r.key === "cpu-power/pl2_w")?.draw).toBe(71);
     expect(boardDrawW(list)).toBe(96 + 62 + 40 + 31);
     expect(boardDrawW({})).toBeNull();
+  });
+
+  it("takes Source from the request kind, or a dash when nothing requests the actuator", () => {
+    const list = {
+      actuators: {
+        "ec/pwm1": { value: 120, min: 0, max: 255, unit: "pwm", floor: 0, owner: "ec" },
+        "nvml-gpu/ada_power_limit_w": { value: 80, min: 50, max: 90, unit: "W", floor: 50, owner: "ultra" },
+      },
+    };
+    const status = { requests: { "ec/pwm1": { kind: "curve", value: 130 } } };
+    const rows = actuatorRows(list, status);
+    expect(rows.find((r) => r.key === "ec/pwm1")?.source).toBe("curve");
+    expect(rows.find((r) => r.key === "ec/pwm1")?.target).toBe("130");
+    expect(rows.find((r) => r.key === "nvml-gpu/ada_power_limit_w")?.source).toBe("—");
+  });
+
+  it("builds fan rows from the real ec and xe-b70 ids", () => {
+    const list = {
+      readings: { "ec/fan_cpu": 1840, "ec/pwm1": 120, "ec/fan_sys1": 1320, "ec/pwm2": 160, "xe-b70/fan": 97 },
+    };
+    const rows = fanRows(list, { requests: { "ec/pwm1": { kind: "policy: CPU curve" } } });
+    expect(rows.find((r) => r.name === "CPU Fan")).toEqual({
+      name: "CPU Fan",
+      rpm: "1840",
+      pwm: "120",
+      drivenBy: "policy: CPU curve",
+    });
+    expect(rows.find((r) => r.name === "SYS Fan 1")?.rpm).toBe("1320");
+    expect(rows.find((r) => r.name === "SYS Fan 2")?.rpm).toBe("—");
+    expect(rows.find((r) => r.name === "B70")?.pwm).toBe("97");
+  });
+
+  it("reads thermals and EcoFlow input from the real reading ids", () => {
+    const list = {
+      readings: {
+        "ec/temp_cpu": 61,
+        "nvml-fan/blackwell_temp": 52,
+        "nvml-fan/ada_temp": 47,
+        "xe-b70/temp_pkg": 58,
+        "ecoflow/input_watts": 312,
+        "ecoflow/soc_percent": 84,
+      },
+    };
+    const model = overview({}, list);
+    expect(model.cpuPackageC).toBe(61);
+    expect(model.hottestGpuC).toBe(58);
+    expect(model.ecoflowInputW).toBe(312);
+    expect(model.ecoflowBatteryPct).toBe(84);
   });
 });

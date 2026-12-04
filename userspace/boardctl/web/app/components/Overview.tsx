@@ -47,6 +47,14 @@ function infoFor(row: ActuatorRow): DialogInfo {
   return { now: row.now, stock: row.stock, range: row.range, min: row.min, max: row.max };
 }
 
+function celsius(v: number | null): string {
+  return v === null ? DASH : `${v} °C`;
+}
+
+function watts(v: number | null): string {
+  return v === null ? DASH : `${v} W`;
+}
+
 function Stat({ label, value, sub }: { label: string; value: string; sub: string }) {
   return (
     <Card variant="outlined" sx={{ flex: 1, minWidth: 180 }}>
@@ -140,10 +148,14 @@ export default function Overview() {
       {notice && <Alert severity={notice === "Sent." ? "success" : "error"} sx={{ mb: 2 }}>{notice}</Alert>}
 
       <Stack direction="row" spacing={2} sx={{ mb: 2, flexWrap: "wrap" }}>
-        <Stat label="Board draw" value={model.boardDraw === null ? DASH : `${model.boardDraw} W`} sub="GPU and CPU package readings" />
-        <Stat label="CPU package" value={DASH} sub="no temperature reading in contract" />
-        <Stat label="Hottest GPU" value={DASH} sub="no temperature reading in contract" />
-        <Stat label="EcoFlow input" value={DASH} sub="no EcoFlow reading in contract" />
+        <Stat label="Board draw" value={watts(model.boardDraw)} sub="GPU and CPU package readings" />
+        <Stat label="CPU package" value={celsius(model.cpuPackageC)} sub="ec/temp_cpu" />
+        <Stat label="Hottest GPU" value={celsius(model.hottestGpuC)} sub="Blackwell, Ada and B70 temperatures" />
+        <Stat
+          label="EcoFlow input"
+          value={watts(model.ecoflowInputW)}
+          sub={model.ecoflowBatteryPct === null ? DASH : `battery ${model.ecoflowBatteryPct}%`}
+        />
       </Stack>
 
       <Stack direction={{ xs: "column", md: "row" }} spacing={2} sx={{ mb: 2 }}>
@@ -183,16 +195,18 @@ export default function Overview() {
               <TableHead>
                 <TableRow>
                   <TableCell>Fan</TableCell>
+                  <TableCell align="right">RPM</TableCell>
                   <TableCell align="right">PWM</TableCell>
                   <TableCell>Driven by</TableCell>
                 </TableRow>
               </TableHead>
               <TableBody>
                 {model.fans.map((f) => (
-                  <TableRow key={f.key}>
-                    <TableCell>{f.key}</TableCell>
+                  <TableRow key={f.name}>
+                    <TableCell>{f.name}</TableCell>
+                    <TableCell align="right">{f.rpm}</TableCell>
                     <TableCell align="right">{f.pwm}</TableCell>
-                    <TableCell>{f.owner}</TableCell>
+                    <TableCell>{f.drivenBy}</TableCell>
                   </TableRow>
                 ))}
               </TableBody>

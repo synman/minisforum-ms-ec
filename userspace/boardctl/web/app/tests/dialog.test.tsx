@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import Overview from "@/components/Overview";
 import SetDialog from "@/components/SetDialog";
 import { canonicalJson } from "@/lib/board-model";
 import { CLOSED_DIALOG, previewText, reduce, type DialogEvent, type DialogInfo, type DialogState } from "@/lib/set-dialog";
@@ -21,7 +22,7 @@ function rng(seed: number): () => number {
   };
 }
 
-const KEYS = ["plugin/fan_cpu", "nvml-gpu/blackwell", "cpu/rapl", "fan/sys2"];
+const KEYS = ["ec/pwm1", "nvml-gpu/blackwell_power_limit_w", "cpu-power/pl1_w", "nvml-fan/ada_fan"];
 const VALUES = ["", "-", "12", "1x", "999999", "-5", "3.5", "0", "255", "00", " 7", "9007199254740993"];
 
 function randomInfo(r: () => number): DialogInfo {
@@ -89,18 +90,63 @@ describe("set dialog rendering", () => {
     const opened = reduce(CLOSED_DIALOG, {
       type: "open",
       mode: "set",
-      key: "plugin/fan_cpu",
+      key: "ec/pwm1",
       info: { now: "40", stock: "40", range: "0–255 pwm", min: 0, max: 255 },
     }).state;
     const typed = reduce(opened, { type: "type", value: "9999" }).state;
     const onEvent = vi.fn();
     render(<SetDialog state={typed} onEvent={onEvent} />);
     expect(screen.getByLabelText("Will send").textContent).toBe(
-      '{"key":"plugin/fan_cpu","op":"set","persist":true,"value":9999}',
+      '{"key":"ec/pwm1","op":"set","persist":true,"value":9999}',
     );
     expect(screen.getByText(/Outside the actuator range/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     expect(onEvent).toHaveBeenCalledTimes(1);
     expect(onEvent).toHaveBeenCalledWith({ type: "confirm" });
+  });
+});
+
+describe("mounted Overview (W1)", () => {
+  const STATUS = { plugins: {}, budget: { state: "on", split: {} }, requests: {}, tripped: null };
+  const LIST = {
+    readings: {},
+    actuators: {
+      "nvml-gpu/blackwell_power_limit_w": { value: 110, min: 50, max: 110, unit: "W", floor: 110, owner: "ultra" },
+    },
+  };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("posts exactly once per Confirm click, through the real component", async () => {
+    const writes: string[] = [];
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: { body?: string }) => {
+        if (url === "/api/board/status") return json(STATUS);
+        if (url === "/api/board/list") return json(LIST);
+        if (url === "/api/board/write") {
+          writes.push(init?.body ?? "");
+          return json({ ok: true });
+        }
+        return new Response("", { status: 404 });
+      }),
+    );
+    render(<Overview />);
+    const row = (await screen.findByText("nvml-gpu/blackwell_power_limit_w")).closest('[role="row"]') as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Set" }));
+    fireEvent.change(screen.getByLabelText("Value"), { target: { value: "75" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(writes).toHaveLength(1);
+    expect(JSON.parse(writes[0])).toEqual({
+      key: "nvml-gpu/blackwell_power_limit_w",
+      op: "set",
+      persist: true,
+      value: 75,
+    });
   });
 });

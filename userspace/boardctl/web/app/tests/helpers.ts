@@ -144,7 +144,8 @@ export class FakeAuthenticator {
     this.y = Buffer.from(jwk.y, "base64url");
   }
 
-  register(challenge: string): RegistrationResponseJSON {
+  /** `userVerified: false` clears the UV flag, to test requireUserVerification. */
+  register(challenge: string, opts: { userVerified?: boolean } = {}): RegistrationResponseJSON {
     const cose = new Map<number, unknown>([
       [1, 2],
       [3, -7],
@@ -156,7 +157,7 @@ export class FakeAuthenticator {
     credIdLen.writeUInt16BE(this.credId.length);
     const authData = Buffer.concat([
       sha256(this.rpId),
-      Buffer.from([0x45]),
+      Buffer.from([opts.userVerified === false ? 0x41 : 0x45]),
       Buffer.alloc(4),
       Buffer.alloc(16),
       credIdLen,

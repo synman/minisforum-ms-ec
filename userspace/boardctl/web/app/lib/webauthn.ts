@@ -1,6 +1,5 @@
 // WebAuthn wrappers: the single-use challenge store, the bridge's credential calls, and the
 // simplewebauthn option and verify calls. Server-side only.
-import { randomBytes } from "node:crypto";
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -31,16 +30,22 @@ export function rpConfig(): { rpID: string; origin: string } {
   };
 }
 
-// Challenges are single-use and expire after 5 minutes. Held in process memory.
+// Challenges are single-use, expire after 5 minutes and are capped at 64 live entries, so the
+// unauthenticated options routes cannot grow the store without bound. Held in process memory.
+export const MAX_CHALLENGES = 64;
 const challenges = new Map<string, number>();
 
-function issueChallenge(now: number = Date.now()): string {
+/** Stores a challenge: prunes expired entries, then drops the oldest past the cap. */
+function storeChallenge(challenge: string, now: number = Date.now()): void {
   for (const [key, expiry] of challenges) {
     if (expiry <= now) challenges.delete(key);
   }
-  const challenge = randomBytes(32).toString("base64url");
   challenges.set(challenge, now + CHALLENGE_TTL_MS);
-  return challenge;
+  while (challenges.size > MAX_CHALLENGES) {
+    const oldest = challenges.keys().next().value;
+    if (oldest === undefined) break;
+    challenges.delete(oldest);
+  }
 }
 
 /** True once for a live challenge; the challenge is gone after this call either way. */
@@ -48,6 +53,11 @@ export function consumeChallenge(challenge: string, now: number = Date.now()): b
   const expiry = challenges.get(challenge);
   challenges.delete(challenge);
   return expiry !== undefined && expiry > now;
+}
+
+/** Test seam: the number of live challenges. */
+export function liveChallenges(): number {
+  return challenges.size;
 }
 
 /** Test seam. */
@@ -98,7 +108,7 @@ export async function registrationOptions(existing: StoredCredential[], now: num
     authenticatorSelection: { residentKey: "preferred", userVerification: "required" },
     excludeCredentials: existing.map((c) => ({ id: c.id, transports: c.transports as never[] })),
   });
-  challenges.set(options.challenge, now + CHALLENGE_TTL_MS);
+  storeChallenge(options.challenge, now);
   return options;
 }
 
@@ -134,7 +144,7 @@ export async function authenticationOptions(creds: StoredCredential[], now: numb
     userVerification: "required",
     allowCredentials: creds.map((c) => ({ id: c.id, transports: c.transports as never[] })),
   });
-  challenges.set(options.challenge, now + CHALLENGE_TTL_MS);
+  storeChallenge(options.challenge, now);
   return options;
 }
 
