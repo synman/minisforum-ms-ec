@@ -530,7 +530,7 @@ The five keys `grid_bypass_disabled`, `ac_always_on`, `ac_output`, `ac_timeout_m
 
 Release and shutdown: each key is FREE, CLAIMED or DUE. `release()` makes a claimed key DUE, queues its sends and returns at once with the keys not yet restored. One restore pass is the only place a restore is planned. It runs after each release and again from the plugin's retry thread, backing off 5 s doubling to 300 s, while any key is DUE. A restore never moves a partner unless that partner is DUE too. A restore bounded by a FREE partner finishes at that bound and counts as restored; one bounded by a CLAIMED partner stays DUE until that partner is released. A claim voids sends queued under an earlier claim, and a newer send for the same key replaces an older one not yet sent. A restart treats a saved entry that no claim holds as DUE and restores it; those DUE entries found at restart are reported by `restored()` too, once their restore finishes. A key released as not yet restored is journaled `restored after release` by the core once its restore finishes, whichever pass finished it.
 
-`stop()` reads nothing. It runs restore passes for up to 15 s, waits on the queue, and returns the keys still DUE, so this plugin never takes more than that from the core's 20 s shutdown. The source is ecoflow-mcp (Go); each ported rule cites its file and line in `appapi.py`.
+`stop()` reads nothing. It runs restore passes for up to 9 s (`RELEASE_WAIT_S`), waits on the queue, and returns the keys still DUE, so this plugin never takes more than that from the core's 20 s shutdown. The source is ecoflow-mcp (Go); each ported rule cites its file and line in `appapi.py`.
 
 ## License
 
