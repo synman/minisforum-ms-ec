@@ -386,6 +386,21 @@ class ClientTests(unittest.TestCase):
             finally:
                 d.close()
 
+    def test_non_strict_numbers_are_malformed_and_finite_floats_parse(self):
+        for reply in (b'{"ok": true, "x": NaN}\n', b'{"ok": true, "x": Infinity}\n',
+                      b'{"ok": true, "x": -Infinity}\n', b'{"ok": true, "x": 1e999}\n'):
+            d = FakeDaemon(reply)
+            try:
+                with self.assertRaisesRegex(al.ClientError, "^malformed reply$"):
+                    al.Client(d.path).call({"op": "status"})
+            finally:
+                d.close()
+        d = FakeDaemon(b'{"ok": true, "x": 1.5}\n')
+        try:
+            self.assertEqual(al.Client(d.path).call({"op": "status"})["x"], 1.5)
+        finally:
+            d.close()
+
     def test_deep_daemon_reply_is_one_failed_loop_and_the_next_loop_runs(self):
         class Replies:
             """Sends each call to the next daemon in turn."""
@@ -570,10 +585,17 @@ class SurvivorTests(unittest.TestCase):
 
     def test_reply_cap_boundary_and_refused_default(self):
         base = {"ok": True, "p": ""}
-        pad = al.REPLY_CAP - len(json.dumps(base)) - 1  # the line, newline included, is exactly REPLY_CAP bytes
-        d = FakeDaemon(json.dumps(dict(base, p="x" * pad)).encode() + b"\n")
-        self.assertEqual(len(al.Client(d.path).call({"op": "status"})["p"]), pad)
-        d.close()
+        for extra, accepted in ((0, True), (1, False)):
+            pad = al.REPLY_CAP - len(json.dumps(base)) + extra  # the content, newline excluded, is REPLY_CAP + extra
+            d = FakeDaemon(json.dumps(dict(base, p="x" * pad)).encode() + b"\n")
+            try:
+                if accepted:
+                    self.assertEqual(len(al.Client(d.path).call({"op": "status"})["p"]), pad)
+                else:
+                    with self.assertRaisesRegex(al.ClientError, "reply too long"):
+                        al.Client(d.path).call({"op": "status"})
+            finally:
+                d.close()
         d = FakeDaemon(b'{"ok": false}\n')
         with self.assertRaisesRegex(al.ClientError, "^refused$"):
             al.Client(d.path).call({"op": "status"})
@@ -771,10 +793,10 @@ class SurvivorTests(unittest.TestCase):
 
     def test_main_once_and_daemon_paths(self):
         client = mock.Mock(); client.call.return_value = status()
-        with mock.patch.object(al, "Client", return_value=client) as cls:
+        with mock.patch.object(al, "Client", return_value=client) as cls, mock.patch.object(al.time, "sleep"):
             self.assertEqual(al.main(["--once"]), 0)
             cls.assert_called_once_with("/run/boardctl/boardctl.sock")
-            client.call.assert_called_once_with({"op": "status"})
+            self.assertEqual(client.call.call_args_list, [mock.call({"op": "status"})] * 2)
             client.call.side_effect = al.ClientError("down")
             with contextlib.redirect_stderr(io.StringIO()) as buf:
                 self.assertEqual(al.main(["--once"]), 1)
@@ -790,6 +812,28 @@ class SurvivorTests(unittest.TestCase):
         self.assertTrue(stop.is_set())
         self.assertEqual((thread.call_args[1]["target"], thread.call_args[1]["daemon"]), (loop, True))
         thread.return_value.start.assert_called_once_with()
+
+
+class OnceTests(unittest.TestCase):
+    def run_once(self, first, second):
+        client = mock.Mock()
+        client.call.side_effect = [first, second]
+        tr = Transport()
+        with mock.patch.object(al, "Client", return_value=client), mock.patch.object(al, "post_mcp", tr), \
+                mock.patch.object(al, "read_bearer", lambda: BEARER), mock.patch.object(al.time, "sleep") as sleep, \
+                contextlib.redirect_stderr(io.StringIO()) as buf:
+            code = al.main(["--once"])
+        return code, tr, sleep, client, buf.getvalue()
+
+    def test_once_sends_exactly_one_batch_when_the_second_status_trips(self):
+        code, tr, sleep, client, _ = self.run_once(status(), status(tripped=True))
+        self.assertEqual((code, sleep.call_args_list, len(client.call.call_args_list)), (0, [mock.call(15)], 2))
+        self.assertEqual([args["body"] for args in tr.sends], ["boardctl: over-temperature trip"])
+
+    def test_once_without_config_exits_zero_and_sends_nothing(self):
+        code, tr, sleep, client, err = self.run_once(status(cfg=False), status(tripped=True, cfg=False))
+        self.assertEqual((code, tr.sends, sleep.called, len(client.call.call_args_list)), (0, [], False, 1))
+        self.assertIn("nothing is sent", err)
 
 
 if __name__ == "__main__":

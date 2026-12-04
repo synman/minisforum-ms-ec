@@ -26,6 +26,7 @@ A malformed or missing config sends nothing, but edges are still queued.
 """
 import argparse
 import json
+import math
 import os
 import signal
 import socket
@@ -57,6 +58,17 @@ class AuthError(SendError):
     pass
 
 
+def _strict_constant(name):
+    raise ValueError(f"non-finite constant {name}")
+
+
+def _strict_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non-finite float")
+    return value
+
+
 class Client:
     """One request, one reply, over the daemon's Unix socket (policy.py Client.call, with a 1 MiB reply cap)."""
 
@@ -71,13 +83,14 @@ class Client:
                 sock.connect(self.path)
                 sock.sendall((json.dumps(req) + "\n").encode())
                 with sock.makefile("rb") as stream:
-                    line = stream.readline(REPLY_CAP + 1)
+                    line = stream.readline(REPLY_CAP + 2)
         except OSError as exc:
             raise ClientError(f"socket {self.path} unreachable: {exc}") from exc
-        if len(line) > REPLY_CAP:
+        body = line[:-1] if line.endswith(b"\n") else line
+        if len(body) > REPLY_CAP:
             raise ClientError("reply too long")
         try:
-            reply = json.loads(line)
+            reply = json.loads(body, parse_constant=_strict_constant, parse_float=_strict_float)
         except (ValueError, RecursionError) as exc:
             raise ClientError("malformed reply") from exc
         if not isinstance(reply, dict):
@@ -336,12 +349,17 @@ def send_loop(alerts, stop):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="alerts")
     parser.add_argument("--socket", default=DEFAULT_SOCKET)
-    parser.add_argument("--once", action="store_true", help="one status loop and one send step, then exit")
+    parser.add_argument("--once", action="store_true", help="two status loops period_s apart and one send step, then exit")
     args = parser.parse_args(argv)
     client = Client(args.socket)
     alerts = Alerts(client, post_mcp, read_bearer)
     if args.once:
         try:
+            alerts.step(client.call({"op": "status"}))
+            if alerts.cfg is None:
+                print("alerts: no alerts config; nothing is sent", file=sys.stderr)
+                return 0
+            time.sleep(alerts.period())
             alerts.step(client.call({"op": "status"}))
         except ClientError as exc:
             print(f"alerts: {exc}", file=sys.stderr)
