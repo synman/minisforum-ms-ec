@@ -61,19 +61,22 @@ EST = datetime.timezone(datetime.timedelta(hours=-5))
 
 
 class Clock:
-    """Each call returns the current time and advances one minute, so every swap start is later than the last."""
+    """Each call returns the current time. Ticking clocks advance one minute per call, so every swap start is later
+    than the last; the fuzz uses a still clock and advances it once per action instead."""
 
-    def __init__(self):
+    def __init__(self, ticking=True):
         self.t = datetime.datetime(2026, 12, 4, 10, 0, tzinfo=EST)
+        self.ticking = ticking
 
     def __call__(self):
         now = self.t
-        self.t += datetime.timedelta(minutes=1)
+        if self.ticking:
+            self.t += datetime.timedelta(minutes=1)
         return now
 
 
 class Rig:
-    def __init__(self, test):
+    def __init__(self, test, ticking=True):
         self.dir = tempfile.mkdtemp()
         test.addCleanup(shutil.rmtree, self.dir, True)
         self.lib = os.path.join(self.dir, "lib") + "/"
@@ -90,7 +93,7 @@ class Rig:
         self.backups = os.path.join(self.dir, "backups")
         self.state = os.path.join(self.dir, "state", "state.json")
         self.swap_conf = os.path.join(self.dir, "state", "swap.conf")
-        self.clock = Clock()
+        self.clock = Clock(ticking)
         self.runs = []
         self.holders = []
         self.fail_runner = False
@@ -124,6 +127,11 @@ class Rig:
         with open(self.state) as f:
             return json.load(f)
 
+    def expire(self):
+        """Move the clock past the swap deadline: 211 s after the pending swap's start."""
+        started = datetime.datetime.fromisoformat(self.state_doc()["swap"]["started"])
+        self.clock.t = started + datetime.timedelta(seconds=211)
+
     def result(self, text):
         """Append a swap result line 30 s after the pending swap's recorded start."""
         started = datetime.datetime.fromisoformat(self.state_doc()["swap"]["started"])
@@ -136,8 +144,6 @@ class FakeNvml:
     def power_max_limit_w(self, addr):
         return 110.0
 
-    def vbios_version(self, addr):
-        return "95.04.53.00.05"
 
 
 class NvbiosTest(unittest.TestCase):
@@ -188,7 +194,7 @@ class NvbiosTest(unittest.TestCase):
         self.assertEqual(self.rig.read(os.path.join(self.rig.backups, backups[0])), before)
         # Comments and the Ada fields stay byte-equal; only the Blackwell image name changes.
         self.assertEqual(self.rig.read(self.rig.override), before.replace("gpu0-bw-110cap.bin", "gpu0-bw-100cap.bin"))
-        self.assertEqual(self.rig.runs, [["systemd-run", "--unit=nvbios-swap", "--property=RuntimeMaxSec=180",
+        self.assertEqual(self.rig.runs, [["systemd-run", "--unit=nvbios-swap", "--collect", "--property=RuntimeMaxSec=180",
                                           "/opt/swap-live.sh", self.rig.swap_conf]])
 
     def test_size_follows_the_new_image_and_other_card_is_unchanged(self):
@@ -279,6 +285,7 @@ class NvbiosTest(unittest.TestCase):
                  - datetime.timedelta(minutes=1)).isoformat()
         with open(self.rig.log, "a") as f:
             f.write(f"{early} swap: SWAP-OK\n")
+        self.rig.expire()
         reading = self.rig.make().read()
         self.assertEqual(reading["blackwell.faulted"], 1)
         self.assertEqual(self.rig.read(self.rig.override), before)
@@ -291,6 +298,8 @@ class NvbiosTest(unittest.TestCase):
                 before = rig.read(rig.override)
                 plugin.set("blackwell", plugin._names("blackwell").index("gpu0-bw-100cap.bin"))
                 rig.result(line)
+                if line is None:
+                    rig.expire()
                 reading = rig.make().read()
                 self.assertEqual(rig.read(rig.override), before)
                 self.assertEqual(reading["blackwell.faulted"], 1)
@@ -328,12 +337,6 @@ class NvbiosTest(unittest.TestCase):
         self.assertTrue(rig.state_doc()["faulted"]["blackwell"]["reason"].endswith("SWAP-ABORTED"))
         self.assertEqual(len(rig.runs), 2)
 
-    def test_status_names_the_images_and_reads_the_vbios_version(self):
-        status = self.plugin.status()
-        self.assertEqual(status["ada"]["target"], "gpu1-ada-85cap-fan8000.bin")
-        self.assertEqual(status["ada"]["images"], self.names("ada"))
-        self.assertEqual(status["ada"]["vbios_version"], "95.04.53.00.05")
-
     def test_swap_conf_is_refused_without_a_swap_script(self):
         self.plugin.configure(swap_script=None, lib_dir=self.rig.lib, override=self.rig.override,
                               backup_dir=self.rig.backups, state=self.rig.state, base_conf=self.rig.base)
@@ -341,6 +344,37 @@ class NvbiosTest(unittest.TestCase):
         with self.assertRaisesRegex(Refused, "no swap script"):
             self.plugin.set("blackwell", 0)
         self.assert_untouched(before)
+
+    def test_swap_aborted_with_no_restart_resolves_on_the_next_read(self):
+        before = self.rig.read(self.rig.override)
+        self.plugin.set("blackwell", self.names("blackwell").index("gpu0-bw-100cap.bin"))
+        self.rig.result("SWAP-ABORTED")
+        reading = self.plugin.read()  # the same instance: no restart
+        self.assertEqual(self.rig.read(self.rig.override), before)
+        self.assertTrue(self.rig.state_doc()["faulted"]["blackwell"]["reason"].endswith("SWAP-ABORTED"))
+        self.assertEqual(reading["blackwell.faulted"], 1)
+        self.assertEqual(len(self.rig.runs), 2)
+
+    def test_missing_result_line_resolves_after_the_limit(self):
+        before = self.rig.read(self.rig.override)
+        self.plugin.set("blackwell", self.names("blackwell").index("gpu0-bw-100cap.bin"))
+        self.rig.expire()
+        self.plugin.read()
+        self.assertEqual(self.rig.read(self.rig.override), before)
+        self.assertIn("no result line", self.rig.state_doc()["faulted"]["blackwell"]["reason"])
+        self.assertEqual(len(self.rig.runs), 2)
+
+    def test_missing_result_line_before_the_limit_stays_pending(self):
+        before = self.rig.read(self.rig.override)
+        self.plugin.set("blackwell", self.names("blackwell").index("gpu0-bw-100cap.bin"))
+        started = datetime.datetime.fromisoformat(self.rig.state_doc()["swap"]["started"])
+        self.rig.clock.t = started + datetime.timedelta(seconds=200)
+        reading = self.plugin.read()
+        self.assertEqual((reading["blackwell.pending"], reading["blackwell.faulted"]), (1, 0))
+        self.assertNotEqual(self.rig.read(self.rig.override), before)  # the new image stays in the file
+        self.assertEqual(len(self.rig.runs), 1)
+        with self.assertRaisesRegex(Refused, "already running"):
+            self.plugin.set("ada", self.names("ada").index("gpu1-ada-75cap-fan8000.bin"))
 
     def test_repeated_write_of_the_held_image_writes_nothing(self):
         index = self.names("blackwell").index("gpu0-bw-100cap.bin")
@@ -438,29 +472,51 @@ class NvbiosTest(unittest.TestCase):
         self.assertIsNone(self.rig.make().read()["blackwell_vbios_image"])
 
     def test_fuzz_invariants_over_300_seeds(self):
-        totals = {"distinct": 0, "swaps": 0, "held": 0, "faults": 0}
+        totals = {"distinct": 0, "swaps": 0, "held": 0, "faults": 0, "live": 0}
         for seed in range(300):
             with self.subTest(seed=seed):
                 for key, value in self._fuzz(seed).items():
                     totals[key] += value
-        # Non-vacuity: the run must reach swaps, repeated writes of a held image and faults seen at a restart.
-        self.assertGreater(totals["swaps"], 0)
-        self.assertGreater(totals["held"], 0)
-        self.assertGreater(totals["faults"], 0)
+        # Non-vacuity: the run must reach swaps, repeated writes of a held image, faults, and swaps that resolved
+        # without a restart.
+        for key in ("swaps", "held", "faults", "live"):
+            self.assertGreater(totals[key], 0, key)
 
     def _fuzz(self, seed):
         rnd = random.Random(seed)
-        rig = Rig(self)
+        rig = Rig(self, ticking=False)
         plugin = rig.make()
         cards = ("blackwell", "ada")
         core = {c: rnd.randrange(len(plugin._names(c))) for c in cards}  # the core's target per card
         last = {c: None for c in cards}  # the image each card was last asked for
         blocked = {c: None for c in cards}  # the faulted image this run knows of, cleared by an accepted set
-        counts = {"distinct": 0, "swaps": 0, "held": 0, "faults": 0}
+        counts = {"distinct": 0, "swaps": 0, "held": 0, "faults": 0, "live": 0}
         pre_set = rig.read(rig.override)
+
+        def settle(read_fn, live):
+            """One read on the instance. When it resolves a pending swap, judge the file and the fault marks."""
+            nonlocal pre_set
+            pending = rig.state_doc()["swap"]
+            before = rig.read(rig.override)
+            read_fn()
+            after = rig.state_doc()["swap"]
+            if pending is None or (after is not None and after["started"] == pending["started"]):
+                return  # nothing resolved
+            if live:
+                counts["live"] += 1
+            if not pending["reload"]:
+                if pending["card"] in rig.state_doc()["faulted"]:
+                    self.assertEqual(rig.read(rig.override), pre_set)  # V4: a failed swap ends with the previous file
+                else:
+                    self.assertEqual(rig.read(rig.override), before)  # a completed swap writes nothing at resolve
+            for card in cards:
+                fault = rig.state_doc()["faulted"].get(card)
+                blocked[card] = fault["image"] if fault else None
+                counts["faults"] += 1 if fault else 0
 
         def request(card, index, via):
             nonlocal pre_set
+            settle(plugin.read, live=True)  # a due resolve lands before the request is judged
             names = plugin._names(card)
             if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(names):
                 if names[index] != last[card]:
@@ -502,8 +558,8 @@ class NvbiosTest(unittest.TestCase):
         def via_core(card, index):
             return plugin.write(f"{card}_vbios_image", index)
 
-        for _ in range(12):
-            action = rnd.choice(["set", "set", "holder", "result", "restart", "retarget"])
+        for _ in range(14):
+            action = rnd.choice(["set", "set", "holder", "result", "read", "tick", "restart", "retarget"])
             if action == "set":
                 card = rnd.choice(cards)
                 request(card, rnd.randint(-1, len(plugin._names(card))), via_set)
@@ -512,31 +568,25 @@ class NvbiosTest(unittest.TestCase):
             elif action == "result":
                 if rig.state_doc()["swap"] is not None:
                     rig.result(rnd.choice(["SWAP-OK"] * 3 + RESULTS + [None]))
+            elif action == "read":
+                settle(plugin.read, live=True)  # a swap can end with no restart
+            elif action == "tick":
+                rig.clock.t += datetime.timedelta(seconds=rnd.choice([30, 120, 240]))
             elif action == "retarget":
                 card = rnd.choice(cards)
                 core[card] = rnd.randrange(len(plugin._names(card)))
-            else:
-                pending = rig.state_doc()["swap"]
-                for card in cards:  # the shutdown releases of the old run: they write nothing
+            else:  # restart: the old run's shutdown releases write nothing, then the new run reads and writes
+                for card in cards:
                     state_before = rig.read(rig.state) if os.path.exists(rig.state) else None
                     override_before = rig.read(rig.override)
                     plugin.release(f"{card}_vbios_image")
                     self.assertEqual(rig.read(rig.state) if os.path.exists(rig.state) else None, state_before)
                     self.assertEqual(rig.read(rig.override), override_before)
-                before = rig.read(rig.override)
                 plugin = rig.make()
-                plugin.read()
-                if pending is not None and not pending["reload"]:
-                    if pending["card"] in rig.state_doc()["faulted"]:
-                        self.assertEqual(rig.read(rig.override), pre_set)  # V4: a failed swap ends with the previous file
-                    else:
-                        self.assertEqual(rig.read(rig.override), before)  # a completed swap writes nothing at start
-                for card in cards:  # the mark the restart resolved, which the run must now respect
-                    fault = rig.state_doc()["faulted"].get(card)
-                    blocked[card] = fault["image"] if fault else None
-                    counts["faults"] += 1 if fault else 0
+                settle(plugin.read, live=False)
                 for card in cards:  # the core writes each claimed target again on every restart
                     request(card, core[card], via_core)
+            rig.clock.t += datetime.timedelta(minutes=1)  # each action ends a minute later: swap starts stay distinct
             self._assert_v1(rig)
         return counts
 

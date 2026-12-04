@@ -5,8 +5,9 @@ files in the library dir matching gpu0-*.bin (Blackwell) or gpu1-*.bin (Ada). A 
 index is out of range, the file is missing or unreadable, a process holds a card, the other card is pending, a swap is
 already running, or the rewritten override file would hold a Size that is not its image's size. Otherwise it backs the
 override file up, rewrites only that card's Size and Image atomically, writes a swap conf, starts swap-live.sh as a
-transient unit and returns at once. The next plugin start reads the swap log: the last result line after the swap's
-recorded start decides. SWAP-OK completes the swap. Any other result, or none, restores the backup, runs one reload of
+transient unit and returns at once. A pending swap resolves on the next read or set: the last result line after the swap's
+recorded start decides as soon as it is logged, and a swap with no line counts as failed once
+SWAP_LIMIT plus 30 s has passed since its start. SWAP-OK completes the swap. Any other result, or none, restores the backup, runs one reload of
 the previous image and faults the key with the result line as its reason. Nothing is written at boot, and release
 writes nothing. Off by default.
 """
@@ -35,6 +36,8 @@ OPT_IMAGE = "options nvidia NVreg_RegistryBinaryFilePerDevice"
 SIZE_KEY = "RmLinuxVbiosOverrideSize="
 IMAGE_KEY = "RmLinuxVbiosOverrideImage="
 SWAP_LIMIT = 180
+RESULT_GRACE = 30
+SWAP_DEADLINE = datetime.timedelta(seconds=SWAP_LIMIT + RESULT_GRACE)
 ADDED_STOP = ["boardctl.service", "boardctl-policy.service"]
 SWAP_LINE = re.compile(r"(\S+) swap: (SWAP-OK|SWAP-NOT-LIVE|SWAP-ROLLED-BACK|SWAP-ABORTED)")
 
@@ -136,18 +139,15 @@ class _NvidiaSmi:
     """NVML readings through nvidia-smi, one card matched by its PCI address."""
 
     def _row(self, addr):
-        out = _smi(["--query-gpu=pci.bus_id,power.max_limit,vbios_version", "--format=csv,noheader,nounits"])
+        out = _smi(["--query-gpu=pci.bus_id,power.max_limit", "--format=csv,noheader,nounits"])
         for line in out.splitlines():
             cols = [c.strip() for c in line.split(",")]
-            if len(cols) == 3 and cols[0].lower().endswith(addr.lower()[4:]):
+            if len(cols) == 2 and cols[0].lower().endswith(addr.lower()[4:]):
                 return cols
         raise RuntimeError(f"no NVML card at {addr}")
 
     def power_max_limit_w(self, addr):
         return float(self._row(addr)[1])
-
-    def vbios_version(self, addr):
-        return self._row(addr)[2]
 
 
 def _run(argv):
@@ -163,7 +163,6 @@ class NvbiosPlugin(Plugin):
         self._holders = holders or _smi_holders
         self._runner = runner or _run
         self.clock = clock or _now
-        self._resolved = False
         self.configure()
 
     def configure(self, lib_dir=LIB_DIR, override=OVERRIDE, backup_dir=BACKUP_DIR, log=LOG, state=STATE,
@@ -249,7 +248,7 @@ class NvbiosPlugin(Plugin):
 
     def _start_swap(self):
         _atomic_write(self.swap_conf, self._swap_conf_text())
-        self._runner(["systemd-run", "--unit=nvbios-swap", f"--property=RuntimeMaxSec={SWAP_LIMIT}",
+        self._runner(["systemd-run", "--unit=nvbios-swap", "--collect", f"--property=RuntimeMaxSec={SWAP_LIMIT}",
                       self.swap_script, self.swap_conf])
 
     # Start: resolve a swap that a previous set started
@@ -297,10 +296,16 @@ class NvbiosPlugin(Plugin):
         self._save(state)
         self._start_swap()
 
-    def _start_once(self):
-        if not self._resolved:
-            self._resolved = True
-            self._resolve()
+    def _resolve_due(self):
+        """Resolves a pending swap once its result line is logged, or once SWAP_LIMIT plus 30 s has passed since its
+        start with no result line (a missing line is a failure). Until then the swap stays pending."""
+        swap = self._load()["swap"]
+        if swap is None:
+            return
+        if self._result(swap["started"]) is None:
+            if self.clock() - datetime.datetime.fromisoformat(swap["started"]) < SWAP_DEADLINE:
+                return
+        self._resolve()
 
     # Plugin contract
 
@@ -313,10 +318,10 @@ class NvbiosPlugin(Plugin):
         return out
 
     def claim(self, actuator_id):
-        self._start_once()
+        self._resolve_due()
 
     def read(self):
-        self._start_once()
+        self._resolve_due()
         state = self._load()
         out = {}
         for card, addr in self.addresses.items():
@@ -332,14 +337,6 @@ class NvbiosPlugin(Plugin):
             out[f"{card}.power_max_limit_w"] = self.nvml.power_max_limit_w(addr)
         return out
 
-    def status(self):
-        """Image names and the card's driver VBIOS version, for the status clients."""
-        state = self._load()
-        return {card: {"images": self._names(card), "target": self._target(card),
-                       "loaded": self._loaded(state, card), "pending": self._pending(state, card),
-                       "faulted": state["faulted"].get(card), "vbios_version": self.nvml.vbios_version(addr)}
-                for card, addr in self.addresses.items()}
-
     def write(self, actuator_id, value):
         card = actuator_id[: -len("_vbios_image")]
         if card not in self.addresses:
@@ -353,7 +350,7 @@ class NvbiosPlugin(Plugin):
         return None
 
     def set(self, card, index):
-        self._start_once()  # a swap from an earlier run is resolved before any new request
+        self._resolve_due()  # a due or logged swap resolves before any new request
         if self.swap_script is None:
             raise Refused("no swap script is configured")
         state = self._load()
