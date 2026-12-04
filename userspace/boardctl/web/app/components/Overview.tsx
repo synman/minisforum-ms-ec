@@ -1,51 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { Alert, Box, Button, Card, CardContent, Chip, LinearProgress, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
 import { DataGrid, type GridColDef } from "@mui/x-data-grid";
 import { DASH, overview, type ActuatorRow } from "@/lib/board-model";
-import { CLOSED_DIALOG, reduce, type DialogEvent, type DialogInfo, type DialogMode, type DialogState } from "@/lib/set-dialog";
 import SetDialog from "./SetDialog";
-
-const POLL_MS = 2000;
-
-function usePoll(url: string): { data: unknown; stale: boolean } {
-  const [data, setData] = useState<unknown>(null);
-  const [stale, setStale] = useState(false);
-  useEffect(() => {
-    let alive = true;
-    const tick = async () => {
-      try {
-        const res = await fetch(url, { cache: "no-store" });
-        if (res.status === 401) {
-          window.location.assign("/signin");
-          return;
-        }
-        const body = (await res.json()) as unknown;
-        if (!res.ok || (typeof body === "object" && body !== null && (body as { ok?: unknown }).ok === false)) {
-          throw new Error(`status ${res.status}`);
-        }
-        if (alive) {
-          setData(body);
-          setStale(false);
-        }
-      } catch {
-        if (alive) setStale(true);
-      }
-    };
-    void tick();
-    const id = setInterval(tick, POLL_MS);
-    return () => {
-      alive = false;
-      clearInterval(id);
-    };
-  }, [url]);
-  return { data, stale };
-}
-
-function infoFor(row: ActuatorRow): DialogInfo {
-  return { now: row.now, stock: row.stock, range: row.range, min: row.min, max: row.max };
-}
+import { usePoll } from "./usePoll";
+import { useBoardWrite } from "./useBoardWrite";
 
 function celsius(v: number | null): string {
   return v === null ? DASH : `${v} °C`;
@@ -70,44 +31,9 @@ function Stat({ label, value, sub }: { label: string; value: string; sub: string
 export default function Overview() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
-  const [dialog, setDialog] = useState<DialogState>(CLOSED_DIALOG);
-  const [notice, setNotice] = useState<string | null>(null);
   const model = useMemo(() => overview(status.data, list.data), [status.data, list.data]);
   const stale = status.stale || list.stale;
-
-  // Keep an open dialog's "Now", stock and range current. Refresh never writes.
-  useEffect(() => {
-    const info = model.actuators.find((a) => a.key === dialog.key);
-    if (dialog.open && info) {
-      setDialog((prev) => reduce(prev, { type: "refresh", info: infoFor(info) }).state);
-    }
-  }, [model.actuators, dialog.open, dialog.key]);
-
-  const open = (mode: DialogMode, row: ActuatorRow) => {
-    setNotice(null);
-    setDialog(reduce(CLOSED_DIALOG, { type: "open", mode, key: row.key, info: infoFor(row) }).state);
-  };
-
-  const onEvent = (ev: DialogEvent) => {
-    const r = reduce(dialog, ev);
-    setDialog(r.state);
-    if (r.effect) void postWrite(r.effect.body);
-  };
-
-  const postWrite = async (body: string) => {
-    try {
-      const res = await fetch("/api/board/write", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body,
-        cache: "no-store",
-      });
-      const reply = (await res.json().catch(() => null)) as { ok?: unknown; error?: unknown } | null;
-      setNotice(res.ok && reply?.ok !== false ? "Sent." : `Not sent: ${String(reply?.error ?? res.status)}`);
-    } catch {
-      setNotice("Not sent: the board is unreachable.");
-    }
-  };
+  const { dialog, notice, open, onEvent } = useBoardWrite(model.actuators);
 
   const columns: GridColDef<ActuatorRow>[] = [
     { field: "key", headerName: "Key", flex: 1.4 },

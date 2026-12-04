@@ -1,0 +1,160 @@
+// @vitest-environment jsdom
+// Component contracts with a stubbed fetch: P1 (preview and confirm), P4 (stale expect), P5 (malformed
+// shapes never throw) and P6 (the plugin switch posts the previewed string).
+import type { ReactElement } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import Fans from "@/components/views/Fans";
+import Plugins from "@/components/views/Plugins";
+import Power from "@/components/views/Power";
+import Gpus from "@/components/views/Gpus";
+import Cpu from "@/components/views/Cpu";
+import Ecoflow from "@/components/views/Ecoflow";
+import Journal from "@/components/views/Journal";
+import History from "@/components/views/History";
+import Alerts from "@/components/views/Alerts";
+import Config from "@/components/views/Config";
+import { pluginBody } from "@/lib/pages-model";
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+const CONFIG = {
+  doc: {
+    budget_w: 400,
+    clients: {
+      alerts: { hot: { above: 90 } },
+      policy: {
+        profile: "quiet",
+        profiles: { quiet: { "ec/pwm1": { input: "ec/temp_cpu", points: [[30, 40], [60, 120], [90, 200]], hysteresis: 3 } } },
+      },
+    },
+  },
+  expect: "sig-1",
+};
+const LIST = {
+  readings: { "ec/pwm1": 120, "ec/temp_cpu": 61, "ec/fan_cpu": 1800 },
+  actuators: { "ec/pwm1": { unit: "pwm", min: 0, max: 200, safe: 0, value: 120, floor: 0 } },
+};
+const STATUS = {
+  plugins: { ec: { state: "off", error: null }, xe: { state: "running", error: null } },
+  requests: { "ec/pwm1": { kind: "policy", value: 120 } },
+  budget: { state: "ok", reason: "within budget", split: { "cpu-power/pl1_w": 100 } },
+};
+
+type Routes = Record<string, unknown>;
+
+/** Serves the board routes; every /api/board/write call is recorded and answered with `writeReply`. */
+function serve(routes: Routes, writes: string[], writeReply: unknown = { ok: true }) {
+  const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === "/api/board/write") {
+      writes.push(String(init?.body));
+      return new Response(JSON.stringify(writeReply), { status: 200 });
+    }
+    return new Response(JSON.stringify(routes[url] ?? {}), { status: 200 });
+  });
+  vi.stubGlobal("fetch", fn);
+  return fn;
+}
+
+const ROUTES: Routes = { "/api/board/status": STATUS, "/api/board/list": LIST, "/api/board/config": CONFIG };
+
+describe("P1: a curve is never sent without Preview and Confirm", () => {
+  it("disables Save until a preview exists, then sends one config_put per Confirm", async () => {
+    const writes: string[] = [];
+    serve(ROUTES, writes);
+    render(<Fans />);
+    await screen.findByText(/ec\/pwm1 curve/);
+    const save = screen.getByRole("button", { name: "Save curve" });
+    expect((save as HTMLButtonElement).disabled).toBe(true);
+
+    const point = screen.getByRole("slider", { name: "point 1" });
+    fireEvent.keyDown(point, { key: "ArrowUp" });
+    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Save curve" }));
+    const confirm = await screen.findByRole("button", { name: "Confirm" });
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(writes.length).toBe(1));
+
+    const body = JSON.parse(writes[0]);
+    expect(body.op).toBe("config_put");
+    expect(body.expect).toBe("sig-1");
+    expect(body.doc.clients.policy.profiles.quiet["ec/pwm1"].points[1]).toEqual([60, 121]);
+  });
+});
+
+describe("P4: a stale expect reloads and never resends", () => {
+  it("shows the changed-config notice and sends nothing more", async () => {
+    const writes: string[] = [];
+    const fn = serve(ROUTES, writes, { ok: false, error: "the config entry changed since it was read; nothing was written, read it again" });
+    render(<Fans />);
+    await screen.findByText(/ec\/pwm1 curve/);
+    fireEvent.keyDown(screen.getByRole("slider", { name: "point 0" }), { key: "ArrowUp" });
+    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Save curve" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    await screen.findByText(/The config changed since it was read/);
+    const configReads = fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
+    await new Promise((r) => setTimeout(r, 2300));
+    expect(writes.length).toBe(1);
+    expect(fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length).toBeGreaterThan(configReads);
+  });
+});
+
+describe("P6: a plugin switch posts exactly the previewed object", () => {
+  it("posts the same string the dialog showed", async () => {
+    const writes: string[] = [];
+    serve(ROUTES, writes);
+    render(<Plugins />);
+    fireEvent.click(await screen.findByRole("button", { name: "Turn on" }));
+    const previewed = (await screen.findByText(pluginBody("ec", true))).textContent;
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    await waitFor(() => expect(writes.length).toBe(1));
+    expect(writes[0]).toBe(previewed);
+    expect(writes[0]).toBe(pluginBody("ec", true));
+  });
+});
+
+const MALFORMED: unknown[] = [
+  null,
+  [],
+  "x",
+  0,
+  { ok: false },
+  { plugins: { a: null }, budget: { split: [1, 2] } },
+  { readings: "x", actuators: { k: null }, requests: [] },
+  { doc: 3, expect: 4 },
+  { doc: { clients: { policy: { profile: "q", profiles: { q: { "ec/pwm1": { points: "bad" } } } } } }, expect: "e" },
+  { doc: { clients: { alerts: [1, 2] } }, readings: { "ec/temp_cpu": "hot" }, journal: "x" },
+];
+
+const VIEWS: [string, () => ReactElement][] = [
+  ["Power", () => <Power />],
+  ["Fans", () => <Fans />],
+  ["GPUs", () => <Gpus />],
+  ["CPU", () => <Cpu />],
+  ["EcoFlow", () => <Ecoflow />],
+  ["Plugins", () => <Plugins />],
+  ["Journal", () => <Journal />],
+  ["History", () => <History />],
+  ["Alerts", () => <Alerts />],
+  ["Config", () => <Config />],
+];
+
+describe("P5: every page renders for 10 malformed shapes without throwing", () => {
+  for (const [name, view] of VIEWS) {
+    it(`${name} survives every malformed shape`, async () => {
+      for (const shape of MALFORMED) {
+        const everywhere = Object.fromEntries(Object.keys(ROUTES).map((k) => [k, shape]));
+        serve(everywhere, []);
+        const { unmount } = render(view());
+        await new Promise((r) => setTimeout(r, 15));
+        unmount();
+      }
+    });
+  }
+});

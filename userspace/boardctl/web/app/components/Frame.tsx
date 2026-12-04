@@ -1,12 +1,26 @@
 "use client";
 
 import type { ReactNode } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AppBar, Box, Button, Drawer, List, ListItemButton, ListItemText, Toolbar, Typography } from "@mui/material";
 
-const NAV = ["Overview", "Power budget", "Fans and curves", "GPUs", "CPU", "EcoFlow", "Plugins", "Journal", "History", "Alerts", "Config"];
+// slug "" is the Overview at "/"; every other entry is served by app/[view]/page.tsx.
+export const NAV = [
+  { slug: "", label: "Overview" },
+  { slug: "power", label: "Power budget" },
+  { slug: "fans", label: "Fans and curves" },
+  { slug: "gpus", label: "GPUs" },
+  { slug: "cpu", label: "CPU" },
+  { slug: "ecoflow", label: "EcoFlow" },
+  { slug: "plugins", label: "Plugins" },
+  { slug: "journal", label: "Journal" },
+  { slug: "history", label: "History" },
+  { slug: "alerts", label: "Alerts" },
+  { slug: "config", label: "Config" },
+];
 
-export default function Frame({ user, children }: { user: string; children: ReactNode }) {
+export default function Frame({ user, active, children }: { user: string; active: string; children: ReactNode }) {
   const router = useRouter();
   const signOut = async () => {
     await fetch("/api/auth/logout", { method: "POST" });
@@ -24,8 +38,13 @@ export default function Frame({ user, children }: { user: string; children: Reac
       <Drawer variant="permanent" sx={{ width: 180, "& .MuiDrawer-paper": { width: 180, mt: "48px" } }}>
         <List dense>
           {NAV.map((item) => (
-            <ListItemButton key={item} selected={item === "Overview"} disabled={item !== "Overview"}>
-              <ListItemText primary={item} />
+            <ListItemButton
+              key={item.label}
+              component={Link}
+              href={item.slug === "" ? "/" : `/${item.slug}`}
+              selected={item.slug === active}
+            >
+              <ListItemText primary={item.label} />
             </ListItemButton>
           ))}
         </List>

@@ -46,7 +46,7 @@ export function splitDraw(key: string, readings: Obj): number | null {
   return null;
 }
 
-function cpuPackageDraws(readings: Obj): number[] {
+export function cpuPackageDraws(readings: Obj): number[] {
   const out: number[] = [];
   for (const [k, v] of Object.entries(readings)) {
     const n = finiteNumber(v);
