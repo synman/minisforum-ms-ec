@@ -4,7 +4,7 @@ Class Alerts. Its switch is its own unit, which is not in this packet. Removable
 Run: python3 -m userspace.boardctl.alerts [--socket PATH] [--once]
 --once exits 0 after a sent batch or with nothing queued, and 1 when events are queued but not sent (not due, or
 sends stopped), a send fails or the bearer is missing. A missing config, at either status read, exits 1 with nothing
-sent, since nothing can be sent.
+sent, since nothing can be sent. A failed status read (a lost socket or a malformed daemon reply) exits 1.
 
 State model (memory only, never persisted):
 - prev: the previous status. The first loop records it and raises nothing.
