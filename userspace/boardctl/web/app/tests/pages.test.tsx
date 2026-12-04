@@ -87,6 +87,20 @@ describe("P1: a curve is never sent without Preview and Confirm", () => {
     expect(body.expect).toBe("sig-1");
     expect(body.doc.clients.policy.profiles.quiet["ec/pwm1"].points[1]).toEqual([60, 121]);
   });
+
+  it("drops a preview when its curve is edited, so Save never sends points that were not previewed", async () => {
+    const writes: string[] = [];
+    serve(ROUTES, writes);
+    render(<Fans />);
+    await screen.findByText(/ec\/pwm1 curve/);
+    const point = screen.getByRole("slider", { name: "point 1" });
+    fireEvent.keyDown(point, { key: "ArrowUp" });
+    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+    await waitFor(() => expect((screen.getByRole("button", { name: "Save curve" }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.keyDown(point, { key: "ArrowUp" });
+    await waitFor(() => expect((screen.getByRole("button", { name: "Save curve" }) as HTMLButtonElement).disabled).toBe(true));
+    expect(writes.length).toBe(0);
+  });
 });
 
 describe("P3: a curve outside the actuator's range never previews", () => {
