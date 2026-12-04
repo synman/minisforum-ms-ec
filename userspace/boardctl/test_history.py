@@ -1,5 +1,6 @@
 """History module tests: one test per rule, the cap after every write, a seeded fuzz, and an import flip test.
 All paths are temp dirs; the fake daemon is a Unix socket in a temp dir."""
+import argparse
 import ast
 import json
 import os
@@ -330,15 +331,22 @@ class HistoryTests(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         hist.main(["--period", bad])
                 feature.assert_not_called()
+        self.assertEqual((hist._period("0"), hist._period("86400")), (0.0, 86400.0))
+        with self.assertRaisesRegex(argparse.ArgumentTypeError, r"^--period must be 0 to 86400 seconds, not -1$"):
+            hist._period("-1")
 
     def test_main_cap_mb_takes_whole_megabytes_only(self):
         with mock.patch.object(hist, "Client"), mock.patch.object(hist, "Feature") as feature, \
                 mock.patch.object(hist.logging, "basicConfig"), mock.patch("sys.stderr"), \
                 mock.patch.object(hist.time, "sleep", side_effect=Stop):
-            for bad in ("1.5", "0", "-1"):
+            for bad in ("1.5", "0", "-1", "4097"):
                 with self.subTest(cap=bad), self.assertRaises(SystemExit):
                     hist.main(["--cap-mb", bad])
         feature.assert_not_called()
+        self.assertEqual((hist._cap_mb("1"), hist._cap_mb("4096")), (1, 4096))
+        with self.assertRaisesRegex(argparse.ArgumentTypeError,
+                                    r"^--cap-mb must be a whole number of megabytes, 1 to 4096, not 0$"):
+            hist._cap_mb("0")
 
     def test_main_period_option_takes_fractional_seconds(self):
         with mock.patch.object(hist, "Feature"), mock.patch.object(hist.logging, "basicConfig"), \

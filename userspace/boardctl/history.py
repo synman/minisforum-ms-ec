@@ -197,11 +197,15 @@ def _period(text):
     return value
 
 
+MAX_CAP_MB = 4096  # 4 GiB, far above the 64 MB default
+
+
 def _cap_mb(text):
-    """The ring's cap in whole megabytes, 1 or more, else argparse refuses it."""
+    """The ring's cap in whole megabytes, 1 to MAX_CAP_MB, else argparse refuses it: a larger cap would let the ring
+    fill the disk before it prunes."""
     value = int(text)
-    if value < 1:
-        raise argparse.ArgumentTypeError(f"--cap-mb must be a whole number of megabytes, 1 or more, not {text}")
+    if not 1 <= value <= MAX_CAP_MB:
+        raise argparse.ArgumentTypeError(f"--cap-mb must be a whole number of megabytes, 1 to {MAX_CAP_MB}, not {text}")
     return value
 
 
