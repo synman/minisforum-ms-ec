@@ -185,11 +185,20 @@ class Feature:
             os.remove(path)
 
 
+def _period(text):
+    """A poll period in seconds: a finite number, 0 or more, else argparse refuses it (time.sleep raises on a
+    negative or NaN period). NaN fails both comparisons."""
+    value = float(text)
+    if not 0 <= value < float("inf"):
+        raise argparse.ArgumentTypeError(f"--period must be a finite number, 0 or more, not {text}")
+    return value
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Record daemon readings to a bounded history ring.")
     parser.add_argument("--socket", default=DEFAULT_SOCKET)
     parser.add_argument("--dir", default=DEFAULT_DIR)
-    parser.add_argument("--period", type=float, default=10)
+    parser.add_argument("--period", type=_period, default=10)
     parser.add_argument("--cap-mb", type=int, default=64)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="history: %(levelname)s %(message)s")

@@ -321,6 +321,16 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(feature.call_args.args[1:], (hist.DEFAULT_DIR, 64 * 1024 * 1024))
         sleep.assert_called_once_with(10)
 
+    def test_main_period_must_be_finite_and_not_negative(self):
+        for bad in ("-1", "nan", "inf"):
+            with self.subTest(period=bad):
+                with mock.patch.object(hist, "Client"), mock.patch.object(hist, "Feature") as feature, \
+                        mock.patch.object(hist.logging, "basicConfig"), mock.patch("sys.stderr"), \
+                        mock.patch.object(hist.time, "sleep", side_effect=Stop):
+                    with self.assertRaises(SystemExit):
+                        hist.main(["--period", bad])
+                feature.assert_not_called()
+
     def test_main_cap_mb_takes_whole_megabytes_only(self):
         with mock.patch.object(hist, "Client"), mock.patch.object(hist, "Feature") as feature, \
                 mock.patch.object(hist.logging, "basicConfig"), mock.patch("sys.stderr"), \
