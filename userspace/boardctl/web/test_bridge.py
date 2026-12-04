@@ -10,6 +10,7 @@ import os
 import random
 import secrets
 import socket
+import sys
 import stat
 import tempfile
 import threading
@@ -409,6 +410,29 @@ class LifecycleTests(BridgeCase):
         self.assertNotIn("deadbeef", " ".join(argv))
         self.assertEqual(json.loads(kwargs["input"]), {"sha256": "deadbeef", "expires": 5})
         self.assertEqual(kwargs["env"]["NVAULT_CONFIG"], vault_config)
+
+    def test_a_vault_read_blocked_past_its_bound_refuses_within_the_bound(self):
+        """VAULT_READ_BOUND_S at its shipped 0.5 s: a library read that blocks is refused, and the call returns in time."""
+        self.assertEqual(b.VAULT_READ_BOUND_S, 0.5)
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = os.path.join(tmp, "lib", "vault_secrets")
+            os.makedirs(pkg)
+            _write(pkg, "__init__.py", "")
+            _write(pkg, "core.py", "import time\n\ndef get_secret_value(entry):\n    time.sleep(3)\n    return None\n")
+            store = b.VaultStore(vault_config=_vault_config(tmp), lib=os.path.join(tmp, "lib"))
+            lib = os.path.join(tmp, "lib")
+            with mock.patch.dict(os.environ), mock.patch.dict("sys.modules"), \
+                    mock.patch.object(sys, "path", [lib] + sys.path):
+                for name in ("NVAULT_CONFIG",) + b.VAULT_ENV_OVERRIDES:
+                    os.environ.pop(name, None)
+                for name in [m for m in list(sys.modules) if m.startswith("vault_secrets")]:
+                    del sys.modules[name]
+                start = time.monotonic()
+                with self.assertRaisesRegex(b.StoreError, "did not finish in 0.5 s"):
+                    store.read_text(b.PASSKEY_ENTRY)
+                self.assertLess(time.monotonic() - start, 1.5)
+                with self.assertRaisesRegex(b.StoreError, "still blocked"):  # no second read starts meanwhile
+                    store.read_text(b.PASSKEY_ENTRY)
 
     def test_vault_config_the_library_would_not_honour_refuses_before_any_vault_call(self):
         """As config.py: a missing, non-JSON or incomplete vault config, a missing data file, or an env override refuses."""
