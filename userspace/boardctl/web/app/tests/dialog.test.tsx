@@ -119,6 +119,28 @@ describe("mounted Overview (W1)", () => {
     vi.unstubAllGlobals();
   });
 
+  it("shows temperatures in °C, and stale when the list poll fails while status answers", async () => {
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url === "/api/board/status") return json(STATUS);
+        if (url === "/api/board/list") return json({ ok: false, error: "bridge down" }, 502);
+        return new Response("", { status: 404 });
+      }),
+    );
+    render(<Overview />);
+    expect(await screen.findByText("stale")).toBeTruthy();
+    cleanup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => (url === "/api/board/status" ? json(STATUS) : json({ ...LIST, readings: { "ec/temp_cpu": 51 } }))),
+    );
+    render(<Overview />);
+    expect(await screen.findByText("51 °C")).toBeTruthy();
+    expect(screen.queryByText("stale")).toBeNull();
+  });
+
   it("posts exactly once per Confirm click, through the real component", async () => {
     const writes: string[] = [];
     const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
