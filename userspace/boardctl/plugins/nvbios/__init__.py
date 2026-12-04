@@ -1,0 +1,395 @@
+"""boardctl nvbios plugin: swaps each RTX card's VBIOS image through the NVIDIA module override in modprobe.d.
+
+Two actuators, blackwell_vbios_image and ada_vbios_image, each an integer index into that card's image list: the sorted
+files in the library dir matching gpu0-*.bin (Blackwell) or gpu1-*.bin (Ada). A set refuses before any write when the
+index is out of range, the file is missing or unreadable, a process holds a card, the other card is pending, a swap is
+already running, or the rewritten override file would hold a Size that is not its image's size. Otherwise it backs the
+override file up, rewrites only that card's Size and Image atomically, writes a swap conf, starts swap-live.sh as a
+transient unit and returns at once. The next plugin start reads the swap log: the last result line after the swap's
+recorded start decides. SWAP-OK completes the swap. Any other result, or none, restores the backup, runs one reload of
+the previous image and faults the key with the result line as its reason. Nothing is written at boot, and release
+writes nothing. Off by default.
+"""
+import datetime
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+
+from userspace.boardctl.plugin import Actuator, Plugin, Refused
+
+LIB_DIR = "/usr/lib/firmware/nvidia/615.71.10/vbios-override/"
+OVERRIDE = "/etc/modprobe.d/nvidia-vbios-override.conf"
+BACKUP_DIR = "/root/config-backups"
+LOG = "/var/log/rtx-power.log"
+STATE = "/var/lib/boardctl/nvbios/state.json"
+SWAP_CONF = "/var/lib/boardctl/nvbios/swap.conf"
+BASE_CONF = "/etc/rtx-power.conf"
+PATTERNS = {"blackwell": "gpu0-*.bin", "ada": "gpu1-*.bin"}
+ADDRESSES = {"blackwell": "0000:02:00.0", "ada": "0000:03:00.0"}
+OPT_DWORDS = "options nvidia NVreg_RegistryDwordsPerDevice"
+OPT_IMAGE = "options nvidia NVreg_RegistryBinaryFilePerDevice"
+SIZE_KEY = "RmLinuxVbiosOverrideSize="
+IMAGE_KEY = "RmLinuxVbiosOverrideImage="
+SWAP_LIMIT = 180
+ADDED_STOP = ["boardctl.service", "boardctl-policy.service"]
+SWAP_LINE = re.compile(r"(\S+) swap: (SWAP-OK|SWAP-NOT-LIVE|SWAP-ROLLED-BACK|SWAP-ABORTED)")
+
+
+def _now():
+    return datetime.datetime.now().astimezone()
+
+
+def _read(path):
+    with open(path, newline="") as f:
+        return f.read()
+
+
+def _atomic_write(path, text):
+    """Write text to a temp file in path's directory, fsync it, then rename it over path."""
+    folder = os.path.dirname(os.path.abspath(path))
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + os.path.basename(path) + ".")
+    try:
+        with os.fdopen(fd, "w", newline="") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.exists(path):
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def _option(lines, opt):
+    """(line index, tokens) of the one option line for opt: its quoted value split on ';'."""
+    hits = [i for i, line in enumerate(lines) if line.startswith(opt + "=")]
+    if len(hits) != 1:
+        raise ValueError(f"{opt} must be on exactly one line")
+    m = re.fullmatch(re.escape(opt) + r'="([^"]*)"', lines[hits[0]].rstrip())
+    if m is None:
+        raise ValueError(f"{opt} is not one quoted value")
+    return hits[0], m.group(1).split(";")
+
+
+def _slot(tokens, addr, key):
+    """Index of the one token starting with key inside the pci=<addr> section."""
+    if f"pci={addr}" not in tokens:
+        raise ValueError(f"no pci={addr} section")
+    start = tokens.index(f"pci={addr}")
+    end = start + 1
+    while end < len(tokens) and not tokens[end].startswith("pci="):
+        end += 1
+    hits = [j for j in range(start + 1, end) if tokens[j].startswith(key)]
+    if len(hits) != 1:
+        raise ValueError(f"pci={addr} needs exactly one {key.rstrip('=')}")
+    return hits[0]
+
+
+def _pairs(text, addresses):
+    """Each card's (Size, image file name) as the override file states them."""
+    lines = text.split("\n")
+    _, dwords = _option(lines, OPT_DWORDS)
+    _, images = _option(lines, OPT_IMAGE)
+    out = {}
+    for card, addr in addresses.items():
+        size = dwords[_slot(dwords, addr, SIZE_KEY)][len(SIZE_KEY):]
+        image = images[_slot(images, addr, IMAGE_KEY)][len(IMAGE_KEY):]
+        if not size.isdigit():
+            raise ValueError(f"{card}: Size {size!r} is not a number")
+        out[card] = (int(size), image.rsplit("/", 1)[-1])
+    return out
+
+
+def _with_card(text, addr, name, size):
+    """The override text with only this card's Size and Image changed; every other line and token is kept."""
+    lines = text.split("\n")
+    i, dwords = _option(lines, OPT_DWORDS)
+    dwords[_slot(dwords, addr, SIZE_KEY)] = f"{SIZE_KEY}{size}"
+    lines[i] = f'{OPT_DWORDS}="{";".join(dwords)}"'
+    j, images = _option(lines, OPT_IMAGE)
+    k = _slot(images, addr, IMAGE_KEY)
+    old = images[k][len(IMAGE_KEY):]
+    folder = old.rsplit("/", 1)[0] + "/" if "/" in old else ""
+    images[k] = IMAGE_KEY + folder + name
+    lines[j] = f'{OPT_IMAGE}="{";".join(images)}"'
+    return "\n".join(lines)
+
+
+def _smi(args):
+    return subprocess.run(["nvidia-smi", *args], capture_output=True, text=True, check=True).stdout
+
+
+def _smi_holders():
+    """The PIDs holding either card, from the compute-apps query."""
+    out = _smi(["--query-compute-apps=pid", "--format=csv,noheader"])
+    return [line for line in out.splitlines() if line.strip().isdigit()]
+
+
+class _NvidiaSmi:
+    """NVML readings through nvidia-smi, one card matched by its PCI address."""
+
+    def _row(self, addr):
+        out = _smi(["--query-gpu=pci.bus_id,power.max_limit,vbios_version", "--format=csv,noheader,nounits"])
+        for line in out.splitlines():
+            cols = [c.strip() for c in line.split(",")]
+            if len(cols) == 3 and cols[0].lower().endswith(addr.lower()[4:]):
+                return cols
+        raise RuntimeError(f"no NVML card at {addr}")
+
+    def power_max_limit_w(self, addr):
+        return float(self._row(addr)[1])
+
+    def vbios_version(self, addr):
+        return self._row(addr)[2]
+
+
+def _run(argv):
+    subprocess.run(argv, check=True, capture_output=True, text=True)
+
+
+class NvbiosPlugin(Plugin):
+    name = "nvbios"
+    default_enabled = False
+
+    def __init__(self, nvml=None, holders=None, runner=None, clock=None):
+        self.nvml = nvml or _NvidiaSmi()
+        self._holders = holders or _smi_holders
+        self._runner = runner or _run
+        self.clock = clock or _now
+        self._resolved = False
+        self.configure()
+
+    def configure(self, lib_dir=LIB_DIR, override=OVERRIDE, backup_dir=BACKUP_DIR, log=LOG, state=STATE,
+                  swap_conf=SWAP_CONF, base_conf=BASE_CONF, swap_script=None, addresses=None):
+        self.lib_dir = lib_dir
+        self.override_path = override
+        self.backup_dir = backup_dir
+        self.log_path = log
+        self.state_path = state
+        self.listing_path = os.path.join(os.path.dirname(state), "listing.json")
+        self.swap_conf = swap_conf
+        self.base_conf = base_conf
+        self.swap_script = swap_script
+        self.addresses = dict(ADDRESSES if addresses is None else addresses)
+
+    def enabled(self, config):
+        entry = config.get("plugins", {}).get(self.name)
+        if isinstance(entry, dict) and isinstance(entry.get("paths"), dict):
+            self.configure(**entry["paths"])
+        return super().enabled(config)
+
+    # Files and state
+
+    def _names(self, card):
+        return sorted(os.path.basename(p) for p in glob.glob(os.path.join(self.lib_dir, PATTERNS[card])))
+
+    def _target(self, card):
+        return _pairs(_read(self.override_path), self.addresses)[card][1]
+
+    def _load(self):
+        try:
+            with open(self.state_path) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return {"loaded": {}, "swap": None, "faulted": {}}
+
+    def _save(self, state):
+        _atomic_write(self.state_path, json.dumps(state, indent=1, sort_keys=True) + "\n")
+        listing = {card: self._names(card) for card in self.addresses}
+        _atomic_write(self.listing_path, json.dumps(listing, indent=1, sort_keys=True) + "\n")
+
+    def _loaded(self, state, card):
+        return state["loaded"][card] if card in state["loaded"] else self._target(card)
+
+    def _pending(self, state, card):
+        swap = state["swap"]
+        if swap is not None and swap["card"] == card:
+            return True
+        return self._loaded(state, card) != self._target(card)
+
+    def _checked(self, text):
+        """The override pairs, each Size equal to its image's file size (V1)."""
+        pairs = _pairs(text, self.addresses)
+        for card, (size, image) in pairs.items():
+            path = os.path.join(self.lib_dir, image)
+            if not os.path.isfile(path) or os.path.getsize(path) != size:
+                raise Refused(f"{card}: Size {size} does not match {image}")
+        return pairs
+
+    def _swap_conf_text(self):
+        """The base conf with the three overrides: no container stopped, no health container, and the boardctl units
+        added to STOP_SERVICES so the swap never stops a lane."""
+        lines = _read(self.base_conf).split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        base = {}
+        for line in lines:
+            m = re.fullmatch(r"([A-Z_]+)=(.*)", line)
+            if m:
+                base[m.group(1)] = m.group(2).strip().strip('"')
+        services = " ".join(dict.fromkeys(base.get("STOP_SERVICES", "").split() + ADDED_STOP))
+        over = {"STOP_CONTAINERS": "", "HEALTH_CONTAINER": "", "STOP_SERVICES": services}
+        out, seen = [], set()
+        for line in lines:
+            m = re.match(r"([A-Z_]+)=", line)
+            if m and m.group(1) in over:
+                out.append(f'{m.group(1)}="{over[m.group(1)]}"')
+                seen.add(m.group(1))
+            else:
+                out.append(line)
+        out += [f'{key}="{value}"' for key, value in over.items() if key not in seen]
+        return "\n".join(out) + "\n"
+
+    def _start_swap(self):
+        _atomic_write(self.swap_conf, self._swap_conf_text())
+        self._runner(["systemd-run", "--unit=nvbios-swap", f"--property=RuntimeMaxSec={SWAP_LIMIT}",
+                      self.swap_script, self.swap_conf])
+
+    # Start: resolve a swap that a previous set started
+
+    def _result(self, started):
+        """The last swap result line after started, or None."""
+        try:
+            with open(self.log_path) as f:
+                lines = f.read().splitlines()
+        except FileNotFoundError:
+            return None
+        start = datetime.datetime.fromisoformat(started)
+        found = None
+        for line in lines:
+            m = SWAP_LINE.fullmatch(line)
+            if m and datetime.datetime.fromisoformat(m.group(1)) > start:
+                found = line
+        return found
+
+    def _resolve(self):
+        state = self._load()
+        swap = state["swap"]
+        if swap is None:
+            return
+        card = swap["card"]
+        line = self._result(swap["started"])
+        if line is not None and line.split(" swap: ", 1)[1] == "SWAP-OK":
+            state["loaded"][card] = swap["image"]
+            if not swap["reload"]:
+                state["faulted"].pop(card, None)
+            state["swap"] = None
+            self._save(state)
+            return
+        state["faulted"][card] = line or f"{card}: no result line after {swap['started']}"
+        state["swap"] = None
+        if swap["reload"]:
+            self._save(state)
+            return
+        _atomic_write(self.override_path, _read(swap["backup"]))
+        state["swap"] = {"card": card, "image": swap["previous"], "previous": swap["previous"],
+                         "backup": swap["backup"], "started": self.clock().isoformat(), "reload": True}
+        self._save(state)
+        self._start_swap()
+
+    def _start_once(self):
+        if not self._resolved:
+            self._resolved = True
+            self._resolve()
+
+    # Plugin contract
+
+    def actuators(self):
+        out = []
+        for card in self.addresses:
+            count = len(self._names(card))
+            if count:
+                out.append(Actuator(f"{card}_vbios_image", "index", 0, count - 1, "handback", "firmware"))
+        return out
+
+    def claim(self, actuator_id):
+        self._start_once()
+
+    def read(self):
+        self._start_once()
+        state = self._load()
+        out = {}
+        for card, addr in self.addresses.items():
+            names = self._names(card)
+            target = self._target(card)
+            loaded = self._loaded(state, card)
+            out[f"{card}.target_index"] = names.index(target) if target in names else None
+            out[f"{card}.loaded_index"] = names.index(loaded) if loaded in names else None
+            out[f"{card}.pending"] = int(self._pending(state, card))
+            out[f"{card}.faulted"] = int(card in state["faulted"])
+            out[f"{card}.power_max_limit_w"] = self.nvml.power_max_limit_w(addr)
+        return out
+
+    def status(self):
+        """Image names and the card's driver VBIOS version, for the status clients."""
+        state = self._load()
+        return {card: {"images": self._names(card), "target": self._target(card),
+                       "loaded": self._loaded(state, card), "pending": self._pending(state, card),
+                       "faulted": state["faulted"].get(card), "vbios_version": self.nvml.vbios_version(addr)}
+                for card, addr in self.addresses.items()}
+
+    def write(self, actuator_id, value):
+        card = actuator_id[: -len("_vbios_image")]
+        if card not in self.addresses:
+            raise ValueError(f"unknown actuator {actuator_id}")
+        return self.set(card, value)
+
+    def release(self, actuator_id):
+        """Writes nothing: the file and the card stay as they are."""
+        return None
+
+    def set(self, card, index):
+        if self.swap_script is None:
+            raise Refused("no swap script is configured")
+        state = self._load()
+        names = self._names(card)
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(names):
+            raise Refused(f"{card}: index {index!r} is outside the {len(names)} images")
+        name = names[index]
+        path = os.path.join(self.lib_dir, name)
+        try:
+            with open(path, "rb"):
+                pass
+        except OSError as exc:
+            raise Refused(f"{card}: {name} is missing or unreadable: {exc}") from exc
+        if self._holders():
+            raise Refused("a process holds an NVIDIA card: no swap")
+        other = next(c for c in self.addresses if c != card)
+        if self._pending(state, other):
+            raise Refused(f"{other} is pending: no swap")
+        if state["swap"] is not None:
+            raise Refused("a swap is already running")
+        original = _read(self.override_path)
+        try:
+            updated = _with_card(original, self.addresses[card], name, os.path.getsize(path))
+            self._checked(updated)
+        except ValueError as exc:
+            raise Refused(str(exc)) from exc
+        stamp = self.clock()
+        loaded = {c: self._loaded(state, c) for c in self.addresses}
+        backup = os.path.join(self.backup_dir, "nvidia-vbios-override.conf.pre-nvbios-"
+                              + stamp.astimezone(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"))
+        _atomic_write(backup, original)
+        _atomic_write(self.override_path, updated)
+        state["loaded"] = loaded
+        state["swap"] = {"card": card, "image": name, "previous": loaded[card], "backup": backup,
+                         "started": stamp.isoformat(), "reload": False}
+        self._save(state)
+        try:
+            self._start_swap()
+        except Exception as exc:
+            _atomic_write(self.override_path, original)
+            state["swap"] = None
+            self._save(state)
+            raise Refused(f"the swap did not start: {exc}") from exc
+        return "swap started"
+
+
+PLUGIN = NvbiosPlugin()
