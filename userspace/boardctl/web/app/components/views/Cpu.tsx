@@ -22,7 +22,7 @@ export default function Cpu() {
       <Stack direction={{ xs: "column", md: "row" }} spacing={2} sx={{ mb: 2 }}>
         <Panel title="Package temperature">
           <Typography variant="h5">{m.packageC === DASH ? DASH : `${m.packageC} °C`}</Typography>
-          <Typography variant="caption" color="text.secondary">ec/temp_cpu, trip at 95 °C</Typography>
+          <Typography variant="caption" color="text.secondary">ec/temp_cpu</Typography>
         </Panel>
         <Panel title="Package power">
           <Typography variant="h5">{m.packageW === DASH ? DASH : `${m.packageW} W`}</Typography>

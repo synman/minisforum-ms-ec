@@ -6,7 +6,7 @@ export default function History() {
   return (
     <Panel title="History">
       <Typography variant="body2" color="text.secondary">
-        The history module has no API read, so this page has no series to chart. The on-disk ring is read by the CLI only.
+        The history module has no API read, so this page has no series to chart. Its on-disk ring has no reader outside its own tests yet.
       </Typography>
     </Panel>
   );

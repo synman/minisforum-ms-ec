@@ -67,6 +67,7 @@ PASSKEY_ENTRY = "boardctl-web-passkeys"
 ENROLL_ENTRY = "boardctl-web-enroll"
 VAULT_CONFIG = "/etc/boardctl/vault/config.json"  # NVAULT_CONFIG as in config.py and alerts.py
 VAULT_LIB = "/opt/node-vault-mcp/services"  # vault_secrets.core is imported from here; secrets.py sits beside it
+VAULT_ENV_OVERRIDES = ("NVAULT_VAULT_PATH", "NVAULT_MASTER_KEY_FILE")  # as config.py: either overrides the vault config
 VAULT_READ_BOUND_S = 0.5  # a read past this is refused; the vault lock can block a read
 VAULT_WRITE_TIMEOUT_S = 10.0
 CRED_KEYS = ("id", "publicKey", "counter", "transports")
@@ -133,9 +134,31 @@ class VaultStore:
         self._reader = None  # the one read in flight: while it is blocked on the vault lock, no second read starts
 
     def _bind(self):
-        """NVAULT_CONFIG is set only when absent. One that names another vault config refuses the call."""
+        """NVAULT_CONFIG is set only when absent. One that names another vault config refuses the call, and so does a
+        vault config the library would not honour (copied from config.py VaultStore._check_vault_config): otherwise the
+        library falls back to its own default vault, a different one. Messages name the config, never its content."""
         if os.environ.setdefault("NVAULT_CONFIG", self.vault_config) != self.vault_config:
             raise StoreError("NVAULT_CONFIG names another vault config; refused")
+        try:
+            with open(self.vault_config, encoding="utf-8") as handle:
+                raw = handle.read()
+        except OSError as exc:
+            reason = exc.strerror or type(exc).__name__
+            raise StoreError(f"the vault config {self.vault_config} is missing or unreadable ({reason}); refused") from None
+        data = _loads(raw)
+        if data is _UNPARSED:
+            raise StoreError(f"the vault config {self.vault_config} is not JSON; refused")
+        if not isinstance(data, dict):
+            raise StoreError(f"the vault config {self.vault_config} is not a JSON object; refused")
+        for field in ("vault_path", "master_key_file"):
+            if not (isinstance(data.get(field), str) and data[field]):
+                raise StoreError(f"the vault config {self.vault_config} names no {field}; refused")
+        data_file = os.path.expanduser(data["vault_path"])
+        if not os.path.exists(data_file):  # a missing file reads as an empty vault, so the call is refused instead
+            raise StoreError(f"the vault data file {data_file} named by {self.vault_config} is missing; refused")
+        for name in VAULT_ENV_OVERRIDES:
+            if name in os.environ:
+                raise StoreError(f"{name} is set and overrides the vault config {self.vault_config}; refused")
 
     def read_text(self, entry):
         """The entry's exact text, or None when it is absent. One read; every failure raises StoreError."""

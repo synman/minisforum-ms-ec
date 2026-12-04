@@ -31,6 +31,20 @@ ALLOWED_FUZZ_STATUS = {200, 400, 401, 403, 404, 409, 413}
 SEED_CRED = {"id": "c1", "publicKey": "pk-1", "counter": 5, "transports": ["usb"], "created": 1}
 
 
+
+def _write(tmp, name, text):
+    path = os.path.join(tmp, name)
+    with open(path, "w") as handle:
+        handle.write(text)
+    return path
+
+
+def _vault_config(tmp):
+    """A vault config the library would honour: a JSON object naming an existing data file and a master key file."""
+    data = _write(tmp, "vault.bin", "")
+    return _write(tmp, "config.json", json.dumps({"vault_path": data, "master_key_file": os.path.join(tmp, "master.key")}))
+
+
 class FakeClock:
     def __init__(self, now):
         self.now = now
@@ -365,14 +379,50 @@ class LifecycleTests(BridgeCase):
             calls.append((argv, kwargs))
             return subprocess_result(0)
 
-        store = b.VaultStore(vault_config="/nonexistent/config.json", lib="/nonexistent/lib", runner=runner)
-        with mock.patch.dict(os.environ):  # save() sets NVAULT_CONFIG when absent; keep the test process environment clean
-            os.environ.pop("NVAULT_CONFIG", None)
-            store.save(b.ENROLL_ENTRY, {"sha256": "deadbeef", "expires": 5})
+        with tempfile.TemporaryDirectory() as tmp:
+            vault_config = _vault_config(tmp)
+            store = b.VaultStore(vault_config=vault_config, lib="/nonexistent/lib", runner=runner)
+            with mock.patch.dict(os.environ):  # save() sets NVAULT_CONFIG when absent; keep the test process environment clean
+                for name in ("NVAULT_CONFIG",) + b.VAULT_ENV_OVERRIDES:
+                    os.environ.pop(name, None)
+                store.save(b.ENROLL_ENTRY, {"sha256": "deadbeef", "expires": 5})
         argv, kwargs = calls[0]
         self.assertNotIn("deadbeef", " ".join(argv))
         self.assertEqual(json.loads(kwargs["input"]), {"sha256": "deadbeef", "expires": 5})
-        self.assertEqual(kwargs["env"]["NVAULT_CONFIG"], "/nonexistent/config.json")
+        self.assertEqual(kwargs["env"]["NVAULT_CONFIG"], vault_config)
+
+    def test_vault_config_the_library_would_not_honour_refuses_before_any_vault_call(self):
+        """As config.py: a missing, non-JSON or incomplete vault config, a missing data file, or an env override refuses."""
+        calls = []
+
+        def runner(argv, **kwargs):
+            calls.append(argv)
+            return subprocess_result(0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            good = _vault_config(tmp)
+            cases = {
+                "missing": os.path.join(tmp, "absent.json"),
+                "not JSON": _write(tmp, "bad.json", "{not json"),
+                "not an object": _write(tmp, "list.json", "[]"),
+                "no vault_path": _write(tmp, "novp.json", json.dumps({"master_key_file": "k"})),
+                "no master_key_file": _write(tmp, "nokey.json", json.dumps({"vault_path": os.path.join(tmp, "vault.bin")})),
+                "data file missing": _write(tmp, "nodata.json", json.dumps({"vault_path": os.path.join(tmp, "gone.bin"),
+                                                                            "master_key_file": "k"})),
+            }
+            for label, path in cases.items():
+                with self.subTest(label), mock.patch.dict(os.environ):
+                    for name in ("NVAULT_CONFIG",) + b.VAULT_ENV_OVERRIDES:
+                        os.environ.pop(name, None)
+                    with self.assertRaises(b.StoreError):
+                        b.VaultStore(vault_config=path, lib="/nonexistent/lib", runner=runner).save(b.ENROLL_ENTRY, {})
+            for name in b.VAULT_ENV_OVERRIDES:
+                with self.subTest(name), mock.patch.dict(os.environ):
+                    os.environ.pop("NVAULT_CONFIG", None)
+                    os.environ[name] = "/elsewhere"
+                    with self.assertRaises(b.StoreError):
+                        b.VaultStore(vault_config=good, lib="/nonexistent/lib", runner=runner).save(b.ENROLL_ENTRY, {})
+        self.assertEqual(calls, [])
 
 
 class ConfigAndMalformedTests(BridgeCase):
