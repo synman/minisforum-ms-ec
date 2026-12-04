@@ -602,7 +602,7 @@ class StoreSerializationTests(BridgeCase):
 
 
 class ForwardCapTests(BridgeCase):
-    """The forwarded line, not the raw body, is capped at the daemon's readline(65536) (contract, amended 10:16 EST)."""
+    """The forwarded line, not the raw body, is capped at the daemon's readline(65536) (contract, amended 10:12 EST)."""
 
     def test_non_ascii_line_over_the_cap_is_413_and_forwards_nothing(self):
         body = {"op": "set", "v": "é" * 20000}  # 40000 raw UTF-8 bytes; 120000 once ensure_ascii escapes them
