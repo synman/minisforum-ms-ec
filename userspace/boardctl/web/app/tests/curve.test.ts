@@ -53,8 +53,9 @@ describe("placePoint and nudgePoint snap and never break the curve", () => {
     expect(placePoint([[30, 40], [60, 120]], 1, 60, 900, BOUNDS)[1][1]).toBe(200);
   });
   it("returns the points unchanged when there is no whole degree left", () => {
-    const pts: Point[] = [[30, 40], [31, 50], [32, 60]];
-    expect(placePoint(pts, 1, 99, 50, BOUNDS)).toEqual(pts);
+    // neighbours 30 and 31 leave no whole degree between them: lo 31 is above hi 30, the guard's own case
+    const pts: Point[] = [[30, 40], [30.5, 50], [31, 60]];
+    expect(placePoint(pts, 1, 99, 120, BOUNDS)).toBe(pts);
   });
   it("nudges one step per key press", () => {
     expect(nudgePoint([[30, 40], [60, 120]], 1, -1, 0, BOUNDS)[1]).toEqual([59, 120]);
