@@ -185,12 +185,15 @@ class Feature:
             os.remove(path)
 
 
+MAX_PERIOD_S = 86400  # one day; time.sleep overflows far above this
+
+
 def _period(text):
-    """A poll period in seconds: a finite number, 0 or more, else argparse refuses it (time.sleep raises on a
-    negative or NaN period). NaN fails both comparisons."""
+    """A poll period in seconds, 0 to MAX_PERIOD_S, else argparse refuses it: time.sleep raises on a negative or NaN
+    period and overflows on a huge one. NaN fails both comparisons. 0 means no pause between polls."""
     value = float(text)
-    if not 0 <= value < float("inf"):
-        raise argparse.ArgumentTypeError(f"--period must be a finite number, 0 or more, not {text}")
+    if not 0 <= value <= MAX_PERIOD_S:
+        raise argparse.ArgumentTypeError(f"--period must be 0 to {MAX_PERIOD_S} seconds, not {text}")
     return value
 
 

@@ -321,8 +321,8 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(feature.call_args.args[1:], (hist.DEFAULT_DIR, 64 * 1024 * 1024))
         sleep.assert_called_once_with(10)
 
-    def test_main_period_must_be_finite_and_not_negative(self):
-        for bad in ("-1", "nan", "inf"):
+    def test_main_period_must_be_0_to_a_day(self):
+        for bad in ("-1", "nan", "inf", "86400.5", "1e10"):
             with self.subTest(period=bad):
                 with mock.patch.object(hist, "Client"), mock.patch.object(hist, "Feature") as feature, \
                         mock.patch.object(hist.logging, "basicConfig"), mock.patch("sys.stderr"), \
