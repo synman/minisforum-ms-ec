@@ -4,7 +4,9 @@ Read-only and threadless. It reads only the newest power-*.csv under root/log_di
 4 KiB, and the last complete line from the final 4 KiB. It writes nothing and opens no network or vault. The row's date comes from the file name
 (power-YYYYMMDD-HHMM.csv or power-YYYYMMDD.csv) and its time from the HH:MM:SS column. A row more than 30 s old, or more
 than 30 s in the future (clock or name skew), reads as None for every key except age_s. When the age cannot be computed (no date in the name, or a bad time), every key reads
-as None, age_s included.
+as None, age_s included. No file, a read error, a file with no complete data row, or a row shorter than the
+header gives no readings at all (an empty dict), since the keys come from that file's header. The logger starts a new
+file at each service start and each local midnight (/opt/ultra-power/powerwatch.py), so one file never spans two days.
 """
 import glob
 import math
