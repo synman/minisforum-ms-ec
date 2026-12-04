@@ -7,6 +7,7 @@ import PreviewConfirm from "@/components/PreviewConfirm";
 import { Enroll, SignIn } from "@/components/AuthForms";
 import Journal from "@/components/views/Journal";
 import Frame from "@/components/Frame";
+import EnrollPage from "@/app/enroll/page";
 
 const nav = vi.hoisted(() => ({ replace: vi.fn() }));
 const webauthn = vi.hoisted(() => ({ startAuthentication: vi.fn(), startRegistration: vi.fn() }));
@@ -127,5 +128,15 @@ describe("Frame", () => {
     await vi.waitFor(() => expect(nav.replace).toHaveBeenCalledWith("/signin"));
     const calls = (fetch as unknown as { mock: { calls: [string, RequestInit][] } }).mock.calls;
     expect(calls.map(([u, i]) => `${i?.method} ${u}`)).toEqual(["POST /api/auth/logout"]);
+  });
+});
+
+describe("enroll page", () => {
+  it("hands the link's token to the form, and a missing or repeated t to none", async () => {
+    render(await EnrollPage({ searchParams: Promise.resolve({ t: "tok" }) }));
+    expect(screen.getByRole("button", { name: "Add passkey" })).toBeTruthy();
+    cleanup();
+    render(await EnrollPage({ searchParams: Promise.resolve({ t: ["a", "b"] }) }));
+    expect(screen.getByText("This link is missing its token.")).toBeTruthy();
   });
 });
