@@ -3,8 +3,9 @@
 Read-only, no actuator. config["plugins"]["lanes"]["lanes"] maps a lane name to a spec: an int port (127.0.0.1, no
 key) or {"host": "localhost" or an IPv4 address in 127.0.0.0/8 or 172.16.0.0/12, "port": 1..65535, "key_file": optional
 absolute path}. Any other host, such as a LAN or public address, gives no lanes. A lane with a key file is polled only
-while its host is loopback, or the most specific /proc/net/route route containing the host has no gateway (a directly
-linked network, such as a Docker bridge); else it reads up 0 and the key is not sent. Policy rules (ip rule) are not
+while its host is loopback, or the most specific /proc/net/route route containing the host has no gateway and its
+interface is a Docker bridge (docker0 or br-<12 hex>); else it reads up 0 and the key is not sent, so a tunnel or NIC
+route in 172.16.0.0/12 never carries it. Policy rules (ip rule) are not
 read, so that claim covers the main routing table only. A key file's first line is sent as a bearer key on each GET,
 re-read every poll.
 A daemon thread polls each lane's /slots and /metrics; read() returns the last poll and never does network itself.
@@ -30,7 +31,7 @@ STALE = 3 * PERIOD
 TIMEOUT = 1.0
 MAX_BODY = 1 << 20
 MAX_KEY = 4096
-ROUTES = "/proc/net/route"  # the kernel's IPv4 routing table: a keyed lane must sit on a directly linked route
+ROUTES = "/proc/net/route"  # the kernel's IPv4 routing table: a keyed lane must sit on a Docker bridge route
 DOWN = {"up": 0, "slots_total": None, "slots_busy": None, "tokens_per_s": None, "requests_processing": None}
 SPEC_KEYS = {"host", "port", "key_file"}
 
@@ -71,12 +72,14 @@ def _read_key(path):
 
 
 _LAN_NET = ipaddress.ip_network("172.16.0.0/12")  # the Docker private range the live lanes sit in
+_BRIDGE = re.compile(r"docker0|br-[0-9a-f]{12}")  # Docker's default bridge and its user-defined network bridges
 
 
 def _on_link(host):
-    """True when host is loopback, or the most specific route in ROUTES containing host has no gateway (a directly
-    linked network, such as a Docker bridge). The default route is compared too; ties go to the lowest metric. Only the
-    main table is read, not policy rules (ip rule). An unreadable table is False: fail closed."""
+    """True when host is loopback, or the most specific route in ROUTES containing host has no gateway and its
+    interface is a Docker bridge (docker0 or br-<12 hex>), never a tunnel or a NIC. The default route is compared too;
+    ties go to the lowest metric. Only the main table is read, not policy rules (ip rule). An unreadable table is
+    False: fail closed."""
     if host == "localhost":
         return True
     addr = ipaddress.IPv4Address(host)
@@ -103,8 +106,8 @@ def _on_link(host):
             continue
         rank = (net.prefixlen, -metric)
         if best is None or rank > best[0]:
-            best = (rank, cols[2])
-    return best is not None and best[1] == "00000000"
+            best = (rank, cols[2], cols[0])
+    return best is not None and best[1] == "00000000" and _BRIDGE.fullmatch(best[2]) is not None
 
 
 def _is_host(host):

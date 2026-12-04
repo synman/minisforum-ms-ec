@@ -86,7 +86,7 @@ class CountingLock:
 ROUTE_TABLE = ("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
                "eno3\t00000000\t0133970A\t0003\t0\t0\t1002\t00000000\t0\t0\t0\n"
                "eno3\t0033970A\t00000000\t0001\t0\t0\t1002\t00FFFFFF\t0\t0\t0\n"
-               "br-f9d6\t00581EAC\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+               "br-f9d6d1509a54\t00581EAC\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
                "eno3\t000014AC\t0133970A\t0003\t0\t0\t0\t0000FFFF\t0\t0\t0\n")  # 172.20.0.0/16 via the LAN gateway
 
 
@@ -136,6 +136,27 @@ class LanesTests(unittest.TestCase):
         self.assertEqual(self.getter.calls, ["http://172.30.88.10:8080/slots", "http://172.30.88.10:8080/metrics"])
         self.assertEqual(plugin.read()["lanes.chat.up"], 1)
 
+    def test_a_gateway_less_route_that_is_not_a_docker_bridge_sends_no_key(self):
+        path = os.path.join(os.path.dirname(self.route_file), "key")
+        with open(path, "w") as f:
+            f.write("k\n")
+        for iface in ("wg0", "tun0", "eno3", "br-f9d6", "docker1"):
+            with self.subTest(iface=iface):
+                with open(self.route_file, "w") as f:  # 172.31.0.0/16, linked with no gateway
+                    f.write(ROUTE_TABLE + f"{iface}\t00001FAC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n")
+                plugin = self.make({})
+                plugin.set_lanes({"chat": {"host": "172.31.0.5", "port": 8080, "key_file": path}})
+                plugin.poll_once(0.0)
+                self.assertEqual(self.getter.calls, [])
+                self.assertEqual(plugin.read()["lanes.chat.up"], 0)
+        with open(self.route_file, "w") as f:
+            f.write(ROUTE_TABLE + "docker0\t00001FAC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n")
+        routes = {"http://172.31.0.5:8080/slots": SLOTS, "http://172.31.0.5:8080/metrics": METRICS}
+        plugin = self.make(routes)
+        plugin.set_lanes({"chat": {"host": "172.31.0.5", "port": 8080, "key_file": path}})
+        plugin.poll_once(0.0)
+        self.assertEqual(plugin.read()["lanes.chat.up"], 1)
+
     def test_equal_prefix_tie_goes_to_lowest_metric(self):
         path = os.path.join(os.path.dirname(self.route_file), "key")
         with open(path, "w") as f:
@@ -143,7 +164,7 @@ class LanesTests(unittest.TestCase):
         header = ROUTE_TABLE.splitlines(True)[0]
         with open(self.route_file, "w") as f:
             f.write(header + "eno3\t00581EAC\t0133970A\t0003\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
-                    + "br-f9d6\t00581EAC\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n")
+                    + "br-f9d6d1509a54\t00581EAC\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n")
         routes = {"http://172.30.88.10:8080/slots": SLOTS, "http://172.30.88.10:8080/metrics": METRICS}
         plugin = self.make(routes)
         plugin.set_lanes({"chat": {"host": "172.30.88.10", "port": 8080, "key_file": path}})
