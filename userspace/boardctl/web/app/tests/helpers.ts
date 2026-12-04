@@ -15,6 +15,8 @@ export type Call = { method: string; path: string; body: unknown; authorized: bo
 type Stored = { id: string; publicKey: string; counter: number; transports: string[]; created: number };
 
 export class FakeBridge {
+  /** When set, GET /auth/credentials answers 503, as the bridge does when the vault read fails. */
+  credentialsDown = false;
   server!: Server;
   token = randomBytes(32).toString("hex");
   enroll: { sha256: string; expires: number } | null = null;
@@ -74,7 +76,9 @@ export class FakeBridge {
       return send(200, { ok: true, op });
     }
     if (req.method === "GET" && path === "/config") return send(200, { doc: { budget_w: 400 }, expect: "sig" });
-    if (req.method === "GET" && path === "/auth/credentials") return send(200, { credentials: this.creds });
+    if (req.method === "GET" && path === "/auth/credentials") {
+      return this.credentialsDown ? send(503, { ok: false, error: "store unavailable" }) : send(200, { credentials: this.creds });
+    }
     if (req.method === "POST" && path === "/auth/enroll-check") {
       const token = (body as { enroll_token?: unknown } | null)?.enroll_token;
       return send(200, { valid: this.tokenValid(token, Date.now()) });

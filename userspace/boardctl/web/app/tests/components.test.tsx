@@ -6,6 +6,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import PreviewConfirm from "@/components/PreviewConfirm";
 import { Enroll, SignIn } from "@/components/AuthForms";
 import Journal from "@/components/views/Journal";
+import Frame from "@/components/Frame";
 
 const nav = vi.hoisted(() => ({ replace: vi.fn() }));
 const webauthn = vi.hoisted(() => ({ startAuthentication: vi.fn(), startRegistration: vi.fn() }));
@@ -115,5 +116,16 @@ describe("Journal", () => {
     fireEvent.change(await screen.findByLabelText("Filter"), { target: { value: "nvml" } });
     const pre = await screen.findByText(/nvml\/fan0/);
     expect(pre.textContent).not.toContain("ec/pwm1");
+  });
+});
+
+describe("Frame", () => {
+  it("Sign out posts the logout, then goes to /signin", async () => {
+    answer(200, { ok: true });
+    render(<Frame user="shell" active="overview">x</Frame>);
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await vi.waitFor(() => expect(nav.replace).toHaveBeenCalledWith("/signin"));
+    const calls = (fetch as unknown as { mock: { calls: [string, RequestInit][] } }).mock.calls;
+    expect(calls.map(([u, i]) => `${i?.method} ${u}`)).toEqual(["POST /api/auth/logout"]);
   });
 });
