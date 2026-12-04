@@ -122,7 +122,6 @@ class LanesTests(unittest.TestCase):
         path = os.path.join(os.path.dirname(self.route_file), "key")
         with open(path, "w") as f:
             f.write("k\n")
-        # 172.30.88.128/25 via the LAN gateway sits inside the linked 172.30.88.0/24: the /25 decides
         with open(self.route_file, "w") as f:
             f.write(ROUTE_TABLE + "eno3\t80581EAC\t0133970A\t0003\t0\t0\t0\t80FFFFFF\t0\t0\t0\n")
         plugin = self.make({})
@@ -141,7 +140,6 @@ class LanesTests(unittest.TestCase):
         path = os.path.join(os.path.dirname(self.route_file), "key")
         with open(path, "w") as f:
             f.write("k\n")
-        # the gatewayed /24 is listed first with metric 100; the linked /24 with metric 0 wins the tie
         header = ROUTE_TABLE.splitlines(True)[0]
         with open(self.route_file, "w") as f:
             f.write(header + "eno3\t00581EAC\t0133970A\t0003\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
