@@ -861,7 +861,7 @@ class CommandTests(unittest.TestCase):
         leak = "SECRET-REPLY-TEXT"
         replies = {
             "isError": tool_reply(200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {
-                "isError": True, "content": [{"type": "text", "text": leak}]}})),
+                "isError": True, "content": [{"type": "text", "text": "unknown_device:" + leak}]}})),
         }
         for name, transport in replies.items():
             with self.subTest(name):
@@ -1077,8 +1077,10 @@ class ThreadedSendTests(unittest.TestCase):
             "transport error on the call": (boom, 2),
             "json-rpc error": (lambda: (200, json.dumps({"jsonrpc": "2.0", "id": 2,
                                                          "error": {"code": -1, "message": "no"}}), None), 2),
-            "isError with no step": (lambda: (200, json.dumps({"jsonrpc": "2.0", "id": 2,
-                                                               "result": {"isError": True}}), None), 0),
+            "isError with no text": (lambda: (200, json.dumps({"jsonrpc": "2.0", "id": 2,
+                                                               "result": {"isError": True}}), None), 2),
+            "isError refused before the send": (lambda: (200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {
+                "isError": True, "content": [{"type": "text", "text": "power_state_not_available: x"}]}}), None), 0),
             "isError after a step": (lambda: (200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {
                 "isError": True, "content": [{"type": "text", "text": "power_failed:completed=put:x"}]}}), None), 2),
             "HTTP 500": (lambda: (500, "", None), 2),
@@ -1153,6 +1155,16 @@ class ThreadedSendTests(unittest.TestCase):
         threading.Timer(0.3, gate.set).start()  # the send fails after stop() has begun
         self.assertEqual(p.stop(), ["power_cmd 213 dropped", "power_cmd 113 outcome unknown"])
         self.assertEqual(p.read()["power_cmd_ok"], 0)
+
+    def test_stop_never_lists_a_settled_command_as_in_flight_too(self):
+        gate = threading.Event()
+        p = self._plugin(Remote(gate=gate))
+        self.addCleanup(gate.set)
+        p.write("power_cmd", 113)  # in flight, held at the gate
+        self.assertTrue(wait_until(lambda: p._in_flight is not None))
+        p._stop.set()
+        p._outcome(p._in_flight, 2)  # settled before the sender's finally runs, as when stop()'s join timed out
+        self.assertEqual(p.stop(), ["power_cmd 113 outcome unknown"])
 
     def test_queued_commands_are_sent_in_order(self):
         remote = Remote()
@@ -1267,10 +1279,20 @@ class OutcomeTests(unittest.TestCase):
         self.assertIn("sent, outcome unknown: check the host before resending", "\n".join(cm.output))
         self.assertEqual(record(p.root), {"power_cmd": 213})
 
-    def test_isError_reads_two_only_when_a_step_ran(self):
+    def test_isError_reads_zero_only_for_a_named_pre_send_refusal(self):
         cases = {
-            "power_failed:completed=none:boom": 0,
-            "confirmation_required: amt_power restart": 0,
+            "confirmation_required: this asks the host to restart. Nothing was done.": 0,
+            "power_state_not_available: AMT does not offer restart now. Nothing was sent.": 0,
+            "'unknown_device:nope'": 0,
+            "unknown_power_action:'x'": 0,
+            "unknown_boot_option:'x'": 0,
+            "boot_option_needs_bool:bios_pause": 0,
+            "boot_target_not_allowed:'usb'": 0,
+            "missing or wrong bearer (Authorization: Bearer <token>); the call was refused and nothing ran": 0,
+            "wsman_empty_body:CIM_PowerManagementService.RequestPowerStateChange": 2,
+            "wsman_unreachable:TimeoutError": 2,
+            "power_failed:completed=none:boom": 2,
+            "boot_sequence_failed:completed=none:wsman_incomplete_read": 2,
             "boot_sequence_failed:completed=clear_boot_order,put:x": 2,
             "boot_readback_mismatch:pxe:completed=clear_boot_order,put,set_boot_config_role": 2,
             "wsman_return_value:CIM_BootService.SetBootConfigRole:5": 2,

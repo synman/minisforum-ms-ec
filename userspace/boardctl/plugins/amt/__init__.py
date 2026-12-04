@@ -11,12 +11,14 @@ order, so write() never waits on the network. Each setter's outcome is read as p
 the newest command queued for it. 1 only when amt-mcp's reply says the action was applied (amt_power: applied is
 exactly true; amt_set_next_boot: target echoes the requested target). 2 when the command was sent and its outcome is
 unknown: once the tools/call POST has been handed to the transport, every failure is 2 except a 401 or 403. That covers
-a transport error, a non-2xx status, an empty, malformed or non-object body, a JSON-RPC error, an isError whose text
-shows steps already ran (completed= not followed by none, boot_readback_mismatch or wsman_return_value), an amt_power
-reply whose applied is not true, and an amt_set_next_boot reply with no target. 0 for every other outcome: a failure
-before the tools/call POST (the handshake), a 401 or 403 (refused before dispatch), an isError whose text shows no
-step ran (a refusal such as confirmation_required), an amt_set_next_boot target naming another action, and a dropped
-command. None reads "no outcome known in this run: queued, in flight, or nothing sent since the plugin started". A 2
+a transport error, a non-2xx status, an empty, malformed or non-object body, a JSON-RPC error, every isError but a
+named refusal (below), an amt_power reply whose applied is not true, and an amt_set_next_boot reply with no target.
+An isError reads 2 even when AMT may have refused the action outright, such as a non-zero ReturnValue: the plugin
+cannot tell that from a lost reply, and 2 asks for a check before a resend. 0 for every other outcome: a failure
+before the tools/call POST (the handshake), a 401 or 403 (refused before dispatch), an isError naming one of amt-mcp's
+refusals raised before any request goes to AMT (confirmation_required, power_state_not_available, unknown_device,
+unknown_power_action, unknown_boot_option, boot_option_needs_, boot_target_not_allowed, or the bearer gate's
+"nothing ran"), an amt_set_next_boot target naming another action, and a dropped command. None reads "no outcome known in this run: queued, in flight, or nothing sent since the plugin started". A 2
 is logged as "sent, outcome unknown: check the host before resending", since a retry can repeat the action. The
 setter's tools/call waits SEND_TIMEOUT_S, since amt_power reads the power state back about 8 s later; every other
 request waits TIMEOUT_S. release(setter) drops every queued command for that setter unsent, with a WARNING and its
@@ -141,11 +143,17 @@ def _sent_reply(status, text):
     return reply
 
 
-def _steps_ran(result):
-    """True when an isError's text shows steps were already sent: amt_write.py's _wrap completed= list (not none),
-    the boot readback mismatch, or wsman_return_value. A refusal before anything ran carries none of these."""
+PRE_SEND_REFUSAL = re.compile(r"\b(?:confirmation_required|power_state_not_available|unknown_device|unknown_power_action"
+                              r"|unknown_boot_option|boot_option_needs_\w+|boot_target_not_allowed)\b|\bnothing ran\b")
+
+
+def _refused_before_send(result):
+    """True only when an isError's text names an amt-mcp refusal raised before any request goes to AMT: the
+    confirmation guard, the offered-states check, the device, action and boot-option validators (amt_write.py,
+    amt_tools.py, amt_registry.py), or the bearer gate's "nothing ran" (amt_gate.py). Any other error text, including
+    a transport or parse failure while AMT was being called, may follow a delivered request."""
     text = " ".join(str(item.get("text") or "") for item in (result.get("content") or []) if isinstance(item, dict))
-    return re.search(r"completed=(?!none\b)|boot_readback_mismatch|wsman_return_value", text) is not None
+    return PRE_SEND_REFUSAL.search(text) is not None
 
 
 def _read_vault_raw():
@@ -380,6 +388,8 @@ class AmtPlugin(Plugin):
     def _outcome(self, command, ok):
         """Sets the setter's reading, but only while this command is still the newest queued for it."""
         with self._lock:
+            if self._in_flight is command:  # settled: no longer in flight, in the same hold that may list it below
+                self._in_flight = None
             if self._last.get(command["aid"]) is command:
                 self._ok[command["aid"]] = ok
             if ok == 2 and self._stop.is_set():
@@ -559,7 +569,8 @@ class AmtPlugin(Plugin):
 
     def _send(self, bearer, name, arguments):
         """One setter command: the handshake, then tools/call with confirmed=True. A failure before the tools/call POST
-        raises plainly (outcome 0); after it, every failure but a 401 or 403 is an _OutcomeUnknown. Returns the
+        raises plainly (outcome 0); after it, every failure but a 401 or 403 or a named pre-send refusal is an
+        _OutcomeUnknown. Returns the
         tools/call result, which _applied reads."""
         session = self._open(bearer)
         reply, _ = self._call(bearer, session, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -569,9 +580,9 @@ class AmtPlugin(Plugin):
         if not isinstance(result, dict):
             raise _OutcomeUnknown("reply has no result")
         if result.get("isError"):
-            if _steps_ran(result):
-                raise _OutcomeUnknown("tool error after steps ran")
-            raise RuntimeError("tool refused before any step ran")
+            if _refused_before_send(result):
+                raise RuntimeError("tool refused before any request went to AMT")
+            raise _OutcomeUnknown("tool error not shown to precede the send")
         return result
 
     def _fired_path(self):
