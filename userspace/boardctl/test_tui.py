@@ -21,19 +21,19 @@ def fixture(floor=3.5):
     status = {
         "ok": True, "tripped": False,
         "plugins": {"ec": {"state": "running", "error": None, "retry_in_s": None},
-                    "nvml_gpu": {"state": "retrying", "error": "no nvml", "retry_in_s": 5},
-                    "cpu_power": {"state": "stopped", "error": None, "retry_in_s": None}},
+                    "nvml_gpu": {"state": "faulted", "error": "no nvml", "retry_in_s": 5},
+                    "cpu-power": {"state": "off", "error": None, "retry_in_s": None}},
         "claims": {"ec/pwm2": "ec"},
-        "budget": {"state": "enforcing", "reason": "", "split": {"cpu_power/pl1_w": 65}},
+        "budget": {"state": "enforcing", "reason": "", "split": {"cpu-power/pl1_w": 65}},
         "requests": {"ec/pwm2": {"kind": "operator", "value": 120}},
         "transient": False, "waits": {},
     }
     listing = {
         "ok": True,
         "readings": {"ec/temp_cpu": 61.0, "ec/fan_cpu": 1450, "ec/pwm2": 120,
-                     "nvml-gpu/ada_temp": 55, "cpu_power/pl1_w": 48.0},
+                     "nvml-gpu/ada_temp": 55, "cpu/rapl.package-0.power_w": 48.0},
         "actuators": {
-            "cpu_power/pl1_w": {"unit": "W", "min": 20, "max": 95, "safe": "handback", "value": 65,
+            "cpu-power/pl1_w": {"unit": "W", "min": 20, "max": 95, "safe": "handback", "value": 65,
                                 "floor": None, "owner": None},
             "ec/pwm1": {"unit": "pwm", "min": 0, "max": 255, "safe": "full", "value": 0,
                         "floor": 0, "owner": None},
@@ -112,7 +112,7 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(requests, [])
         self.assertEqual(state["mode"], tui.CONFIRM)
         state, requests = press(state, model, ENTER)
-        self.assertEqual(requests, [{"op": "set", "key": "ec/pwm2", "value": 120.0, "persist": True}])
+        self.assertEqual(requests, [{"op": "set", "key": "ec/pwm2", "value": 120, "persist": True}])
         self.assertEqual(state["mode"], tui.BROWSE)
 
     def test_non_number_stays_in_set_edit_with_error(self):
@@ -121,16 +121,16 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(state["mode"], tui.SET_EDIT)
         self.assertIsNotNone(state["form"]["error"])
 
-    def test_value_field_accepts_one_leading_sign_and_one_dot(self):
+    def test_value_field_accepts_one_leading_sign_and_no_dot(self):
         state, _ = press(tui.new_state(), fixture(), ord("s"), ord("-"), ord("1"), ord("-"),
-                         ord("."), ord("."), ord("5"))
-        self.assertEqual(state["form"]["value"], "-1.5")
+                         ord("."), ord("5"))
+        self.assertEqual(state["form"]["value"], "-15")
 
     def test_persist_toggle_and_reason_reach_the_request(self):
         model = fixture()
         state, _ = press(tui.new_state(), model, ord("s"), ord("5"), TAB, SPACE, TAB, *keys_of("ab"), ENTER)
         state, requests = press(state, model, ENTER)
-        self.assertEqual(requests, [{"op": "set", "key": "cpu_power/pl1_w", "value": 5.0,
+        self.assertEqual(requests, [{"op": "set", "key": "cpu-power/pl1_w", "value": 5,
                                      "persist": False, "reason": "ab"}])
 
     def test_reason_is_capped_at_200_characters(self):
@@ -150,7 +150,7 @@ class TransitionTests(unittest.TestCase):
         state, _ = press(tui.new_state(), model, ord("s"), *keys_of("300"), ENTER)
         self.assertIsNotNone(state["confirm"]["warn"])
         state, requests = press(state, model, ENTER)
-        self.assertEqual(requests[0]["value"], 300.0)
+        self.assertEqual(requests[0]["value"], 300)
 
     def test_esc_in_set_edit_sends_nothing(self):
         state, requests = press(tui.new_state(), fixture(), ord("s"), ESC)
@@ -169,14 +169,15 @@ class TransitionTests(unittest.TestCase):
         state, requests = press(state, model, ENTER)
         self.assertEqual(requests, [{"op": "clear", "key": "ec/pwm2", "persist": True}])
 
-    def test_plugin_toggle_is_off_for_running_and_on_for_stopped(self):
-        model = fixture()
-        state, _ = press(tui.new_state(), model, ord("2"), DOWN, ord("p"))
-        self.assertEqual(state["confirm"]["request"], {"op": "plugin", "name": "ec", "enabled": False})
-        state, _ = press(tui.new_state(), model, ord("2"), ord("p"))
-        self.assertEqual(state["confirm"]["request"], {"op": "plugin", "name": "cpu_power", "enabled": True})
+    def test_plugin_toggle_sends_on_only_for_off_and_skipped(self):
+        for plugin_state, enabled in (("running", False), ("faulted", False), ("off", True),
+                                      ("skipped", True), ("mystery", False)):
+            model = {"status": {"plugins": {"p": {"state": plugin_state}}}, "list": {}}
+            state, _ = press(tui.new_state(), model, ord("2"), ord("p"))
+            self.assertEqual(state["confirm"]["request"], {"op": "plugin", "name": "p", "enabled": enabled},
+                             plugin_state)
         state, requests = press(state, model, ENTER)
-        self.assertEqual(requests, [{"op": "plugin", "name": "cpu_power", "enabled": True}])
+        self.assertEqual(requests, [{"op": "plugin", "name": "p", "enabled": False}])
 
     def test_p_does_nothing_off_the_plugins_tab(self):
         state, requests = press(tui.new_state(), fixture(), ord("p"))
@@ -222,7 +223,7 @@ class RenderTests(unittest.TestCase):
         for floor, expected in ((3.5, "3.5"), (None, "—")):
             lines = tui.render(dict(fixture(floor=floor), ui=tui.new_state()), 200, 60)
             rows = {key: [line for line in lines if key in line and ".." in line] for key in
-                    ("cpu_power/pl1_w", "ec/pwm1", "ec/pwm2")}
+                    ("cpu-power/pl1_w", "ec/pwm1", "ec/pwm2")}
             for key, matches in rows.items():
                 self.assertEqual(len(matches), 1, key)
                 if key == "ec/pwm2":
@@ -272,9 +273,9 @@ class ClientFailureTests(unittest.TestCase):
         good = fixture()
         client = FakeClient(status=good["status"], listing=good["list"])
         model = tui.new_model("ms02")
-        tui.poll(client, model, 1000.0)
+        tui.poll(client, model, 1000.0, 1000.0)
         failing = FakeClient(fail=("status", "list"))
-        tui.poll(failing, model, 1007.0)
+        tui.poll(failing, model, 1007.0, 1007.0)
         self.assertEqual(model["status"], good["status"])
         self.assertEqual(model["stale_s"], 7)
         lines = tui.render(dict(model, ui=tui.new_state()), 200, 60)
@@ -282,7 +283,7 @@ class ClientFailureTests(unittest.TestCase):
 
     def test_send_failure_is_journaled_not_raised(self):
         state = tui.new_state()
-        tui.send(FakeClient(fail=("set",)), {"op": "set", "key": "ec/pwm2", "value": 120.0, "persist": True},
+        tui.send(FakeClient(fail=("set",)), {"op": "set", "key": "ec/pwm2", "value": 120, "persist": True},
                  state, "12:00:00")
         self.assertEqual(state["journal"], ["12:00:00 set ec/pwm2 120 boom"])
 
@@ -301,9 +302,54 @@ class ClientFailureTests(unittest.TestCase):
         self.assertEqual(len(history["ec/temp_cpu"]), tui.HISTORY_LEN)
         self.assertEqual(history["ec/temp_cpu"][-1], 99.0)
 
-    def test_parse_number_rejects_infinity_from_long_digits(self):
-        self.assertIsNone(tui.parse_number("1" * 400))
-        self.assertEqual(tui.parse_number("+.5"), 0.5)
+    def test_parse_int_takes_whole_numbers_only(self):
+        self.assertEqual(tui.parse_int("+5"), 5)
+        self.assertEqual(tui.parse_int("-12"), -12)
+        for text in ("1.5", "-", "+", "", "1e3", "5 "):
+            self.assertIsNone(tui.parse_int(text), text)
+        self.assertIsNone(tui.parse_int("1" * 5000))
+
+
+class ReworkTests(unittest.TestCase):
+    def test_set_value_is_sent_as_int(self):
+        model = fixture()
+        state, _ = press(tui.new_state(), model, DOWN, DOWN, ord("s"), *keys_of("120"), ENTER)
+        state, requests = press(state, model, ENTER)
+        self.assertIs(type(requests[0]["value"]), int)
+        self.assertEqual(json.dumps(requests[0], sort_keys=True),
+                         '{"key": "ec/pwm2", "op": "set", "persist": true, "value": 120}')
+
+    def test_dotted_value_is_refused_in_set_edit_with_inline_error(self):
+        state, _ = press(tui.new_state(), fixture(), ord("s"))
+        state, _ = press(state, fixture(), ord("1"), ord("."), ord("5"))
+        self.assertEqual(state["form"]["value"], "15")  # the field takes no dot
+        state["form"]["value"] = "1.5"  # a dotted value can only arrive by other means
+        state, requests = press(state, fixture(), ENTER)
+        self.assertEqual(requests, [])
+        self.assertEqual(state["mode"], tui.SET_EDIT)
+        self.assertEqual(state["form"]["error"], "value must be a whole number")
+
+    def test_power_draw_and_bar_for_each_key(self):
+        model = {"status": {"budget": {"state": "enforcing", "split": {
+            "cpu-power/pl1_w": 100, "cpu-power/pl2_w": 80,
+            "nvml-gpu/blackwell_power_limit_w": 200, "nvml-gpu/ada_power_limit_w": 150,
+            "other/pl9_w": 10}}},
+            "list": {"readings": {"cpu/rapl.package-0.power_w": 50.0, "cpu/rapl.core.power_w": 9.0,
+                                  "nvml-gpu/blackwell_power_draw_w": 100, "nvml-gpu/ada_power_draw_w": 30,
+                                  "nvml-gpu/ada_power_limit_w": 150}}}
+        self.assertEqual(tui.power_lines(model), [
+            "cpu-power/pl1_w 100 W █████░░░░░ 50 W",
+            "cpu-power/pl2_w 80 W ██████░░░░ 50 W",
+            "nvml-gpu/ada_power_limit_w 150 W ██░░░░░░░░ 30 W",
+            "nvml-gpu/blackwell_power_limit_w 200 W █████░░░░░ 100 W",
+            "other/pl9_w 10 W ░░░░░░░░░░ — W",
+        ])
+
+    def test_due_polls_only_after_the_period(self):
+        self.assertTrue(tui.due(None, 5.0, 1.0))
+        self.assertFalse(tui.due(5.0, 5.5, 1.0))
+        self.assertFalse(tui.due(5.0, 5.999, 1.0))
+        self.assertTrue(tui.due(5.0, 6.0, 1.0))
 
 
 def _fuzz_seed(seed):
@@ -333,6 +379,8 @@ def _fuzz_seed(seed):
             problems.append((step, "T2 sent object differs from shown object"))
         if request.get("op") not in OPS:
             problems.append((step, "T3 op outside the allowed set"))
+        if request.get("op") == "set" and type(request.get("value")) is not int:
+            problems.append((step, "set value is not an int"))
         tui.send(client, request, state, "00:00:00")
     if any(sent.get("op") not in OPS for sent in client.sent):
         problems.append((FUZZ_STEPS, "T3 recorded op outside the allowed set"))
@@ -371,8 +419,8 @@ class SocketTests(unittest.TestCase):
             worker.start()
             client = tui.Client(path)
             model = tui.new_model("test")
-            tui.poll(client, model, 1000.0)
-            tui.send(client, {"op": "set", "key": "ec/pwm2", "value": 120.0, "persist": True},
+            tui.poll(client, model, 1000.0, 1000.0)
+            tui.send(client, {"op": "set", "key": "ec/pwm2", "value": 120, "persist": True},
                      state, "12:00:00")
             worker.join(5)
         self.assertEqual(seen, ["status", "list", "set"])

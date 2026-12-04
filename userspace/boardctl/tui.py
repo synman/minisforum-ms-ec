@@ -12,16 +12,19 @@ State model (one thread; the only timer is the curses input timeout of --period)
   request. On the plugins tab (2), p opens CONFIRM with a toggle for the selected plugin. / opens FILTER,
   ? opens HELP, q quits. Tab cycles the tabs, 1 2 3 pick one, up and down move the selection.
 - FILTER: edits the actuator key filter. Enter keeps it; Esc clears it. Both return to BROWSE.
-- SET_EDIT: a form with a value field, a persist checkbox and a reason field. Tab moves focus, Space
-  toggles persist. Enter goes to CONFIRM when the value parses as a number, else shows an inline error.
-  Esc returns to BROWSE with nothing sent.
+- SET_EDIT: a form with a value field, a persist checkbox and a reason field. The value field takes
+  digits with one leading + or -, no dot, and parses to an int (the daemon's set takes ints only). Tab
+  moves focus, Space toggles persist. Enter goes to CONFIRM when the value parses as an int, else shows
+  an inline error. Esc returns to BROWSE with nothing sent.
 - CONFIRM: shows the exact request as json.dumps(sort_keys=True). Enter sends that object once and
   returns to BROWSE. Esc returns to BROWSE with nothing sent.
 - HELP: any key returns to BROWSE.
+- Refresh: status and list are polled only when due(last_poll, now, period) holds, on the monotonic
+  clock. Any other key between polls only re-renders, so a dead socket never stalls a keystroke.
 
 Invariants (pinned by test_tui.py):
 - T1 a write is produced only by an Enter in CONFIRM, one write per such Enter.
-- T2 the object sent equals the object shown in CONFIRM.
+- T2 the object sent equals the object shown in CONFIRM, and a set value is an int.
 - T3 only the status, list, set, clear and plugin ops are sent.
 - T4 every actuator row and every set dialog shows the stock value (floor), or a dash.
 - T5 rendering never raises for any status or list shape, at 40x12 and 200x60.
@@ -31,6 +34,7 @@ The stock value is displayed and never used to refuse or clamp a value: the daem
 """
 import argparse
 import curses
+import fnmatch
 import json
 import math
 import re
@@ -60,6 +64,14 @@ PANEL_RULES = (
     ("gpus", lambda key: key.startswith(("nvml-gpu/", "nvml-fan/", "xe-b70", "igpu/"))),
 )
 PREDICATES = dict(PANEL_RULES)
+# A power-budget key -> where its draw comes from: a literal reading key, or a glob matched against
+# reading keys (the first match wins). A key not in this table shows a dash for its draw.
+POWER_DRAW = (
+    ("nvml-gpu/blackwell_power_limit_w", "nvml-gpu/blackwell_power_draw_w"),
+    ("nvml-gpu/ada_power_limit_w", "nvml-gpu/ada_power_draw_w"),
+    ("cpu-power/pl1_w", "cpu/rapl.*package*.power_w"),
+    ("cpu-power/pl2_w", "cpu/rapl.*package*.power_w"),
+)
 ACT_HEADER = ("KEY", "NOW", "TARGET", "STOCK", "RANGE", "OWNER", "SOURCE")
 ACT_COLS = (24, 10, 10, 10, 14, 10, 10)
 PLUGIN_HEADER = ("NAME", "STATE", "KEYS", "ERROR")
@@ -78,7 +90,7 @@ HELP_LINES = (
     "CONFIRM   Enter sends the request shown, once  Esc cancels",
     "Stock values are shown, never enforced: the daemon owns range checks",
 )
-_NUMBER = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)\Z")
+_INT = re.compile(r"[+-]?[0-9]+\Z")
 
 
 def _reject_constant(name):
@@ -157,12 +169,14 @@ def _show(value):
     return value if isinstance(value, str) else "—"
 
 
-def parse_number(text):
-    """A finite float from the value field, or None."""
-    if not _NUMBER.match(text):
+def parse_int(text):
+    """An int from the value field, or None. The daemon's set takes ints only."""
+    if not _INT.match(text):
         return None
-    number = float(text)
-    return number if math.isfinite(number) else None
+    try:
+        return int(text)
+    except ValueError:
+        return None
 
 
 def _readings(model):
@@ -192,11 +206,20 @@ def _current(keys, selected):
 
 
 def _draw_for(key, readings):
-    name = key.split("/")[-1]
+    source = dict(POWER_DRAW).get(key)
+    if source is None:
+        return None
     for rkey, value in readings:
-        if rkey.endswith("_w") and (rkey == key or rkey.split("/")[-1] == name):
+        if fnmatch.fnmatchcase(rkey, source):
             return _num(value)
     return None
+
+
+def power_lines(model):
+    """One power-budget line per split key: its limit, a bar of draw against it, and its draw."""
+    split = _dict(_dict(model.get("status")).get("budget")).get("split")
+    readings = _readings(model)
+    return [_power_line(key, _num(watts), _draw_for(key, readings)) for key, watts in _items(split)]
 
 
 def _spark(values):
@@ -227,8 +250,10 @@ def new_model(host="?"):
             "stale_s": None, "clock": "--:--:--", "host": host}
 
 
-def poll(client, model, now):
-    """Fetch status and list. A failure keeps the last good reply on screen and sets the error."""
+def poll(client, model, now, wall):
+    """Fetch status and list. A failure keeps the last good reply on screen and sets the error.
+
+    now is the monotonic clock, used for staleness; wall is the epoch time shown in the header."""
     errors = []
     for op in ("status", "list"):
         try:
@@ -244,8 +269,13 @@ def poll(client, model, now):
     model["error"] = "; ".join(errors) or None
     good_at = model["good_at"]
     model["stale_s"] = int(now - good_at) if errors and good_at is not None else None
-    model["clock"] = time.strftime("%H:%M:%S", time.localtime(now))
+    model["clock"] = time.strftime("%H:%M:%S", time.localtime(wall))
     return model
+
+
+def due(last_poll, now, period):
+    """True when a poll is owed: never polled, or period seconds have passed since the last poll."""
+    return last_poll is None or now - last_poll >= period
 
 
 # ---------------------------------------------------------------- state machine
@@ -315,7 +345,7 @@ def _open_set(state, key, model):
 
 def _open_plugin(state, model, name):
     entry = dict(_plugins(model)).get(name, {})
-    enabled = entry.get("state") not in ("running", "retrying")
+    enabled = entry.get("state") in ("off", "skipped")
     _open_confirm(state, {"op": "plugin", "name": name, "enabled": enabled})
 
 
@@ -332,11 +362,7 @@ def _set_request(form, number):
 def _value_accepts(text, ch):
     if ch in "0123456789":
         return True
-    if ch == ".":
-        return "." not in text
-    if ch in "+-":
-        return text == ""
-    return False
+    return ch in "+-" and text == ""
 
 
 def _browse(state, code, model):
@@ -387,9 +413,9 @@ def _set_edit(state, code):
     elif code == TAB:
         form["focus"] = (form["focus"] + 1) % 3
     elif code in ENTER_KEYS:
-        number = parse_number(form["value"])
+        number = parse_int(form["value"])
         if number is None:
-            form["error"] = "value must be a number"
+            form["error"] = "value must be a whole number"
         else:
             request, warn = _set_request(form, number)
             _open_confirm(state, request, warn)
@@ -528,9 +554,7 @@ def _panel_block(model, width):
     readings = _readings(model)
     history = _dict(model.get("history"))
     actuators = dict(_actuator_items(model))
-    budget_lines = [f"{_show(budget.get('state'))} {_show(budget.get('reason'))}"]
-    for key, watts in _items(budget.get("split")):
-        budget_lines.append(_power_line(key, _num(watts), _draw_for(key, readings)))
+    budget_lines = [f"{_show(budget.get('state'))} {_show(budget.get('reason'))}"] + power_lines(model)
     thermals, fans, gpus = [], [], []
     for key, value in readings:
         if PREDICATES["thermals"](key):
@@ -693,10 +717,16 @@ def _run(stdscr, client, host, period):
         curses.curs_set(0)
     except curses.error:
         pass
+    if hasattr(curses, "set_escdelay"):
+        curses.set_escdelay(25)
     stdscr.timeout(max(1, int(period * 1000)))
     state, model = new_state(), new_model(host)
+    last_poll = None
     while not state["quit"]:
-        poll(client, model, time.time())
+        now = time.monotonic()
+        if due(last_poll, now, period):
+            poll(client, model, now, time.time())
+            last_poll = now
         height, width = stdscr.getmaxyx()
         frame = render(dict(model, ui=state), width, height)
         stdscr.erase()
