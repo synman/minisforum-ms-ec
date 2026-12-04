@@ -72,16 +72,18 @@ def _file_start(path):
         return None
 
 
-def _epoch(start, columns, fields):
-    """Epoch of the row's HH:MM:SS on the file's date. A time before the file's start means midnight passed: add a day."""
+def _epoch(start, columns, fields, now):
+    """Epoch of the row's HH:MM:SS on the file's date. A time before the file's start means midnight passed: add a day.
+    In a repeated local hour (DST fall-back) the naive time has two instants; the one nearer the clock's now is taken."""
     if start is None:
         return None
     try:  # a header without a time column raises ValueError from list.index, caught here with a bad parse
         clock = datetime.strptime(fields[columns.index("time")], TIME_FMT).time()
-        ts = datetime.combine(start.date(), clock)
-        if ts < start:
-            ts += timedelta(days=1)
-        return ts.timestamp()
+        dt = datetime.combine(start.date(), clock)
+        if dt < start:
+            dt += timedelta(days=1)
+        candidates = (dt.replace(fold=0).timestamp(), dt.replace(fold=1).timestamp())
+        return min(candidates, key=lambda ts: abs(now - ts))
     except (ValueError, OverflowError, OSError):
         return None
 
@@ -109,8 +111,8 @@ class PowerwatchPlugin(Plugin):
         fields = [f.strip() for f in last.split(",")]
         if len(fields) < len(columns):
             return {}
-        ts = _epoch(_file_start(path), columns, fields)
         now = self.clock()
+        ts = _epoch(_file_start(path), columns, fields, now)
         stale = ts is None or not -STALE_S <= now - ts <= STALE_S
         out = {}
         for column, text in zip(columns, fields):

@@ -6,7 +6,7 @@ import re
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 
 from userspace.boardctl.plugins.powerwatch import (
     CHUNK, LOG_DIR, PATTERN, PLUGIN, STALE_S, TIME_FMT, PowerwatchPlugin, _epoch, _file_start, _last_line, _newest,
@@ -263,9 +263,42 @@ class PowerwatchTests(unittest.TestCase):
 
     def test_epoch_combines_file_date_and_needs_time_column(self):
         start = datetime(2026, 12, 3)
-        self.assertEqual(_epoch(start, ["time", "x"], ["08:00:00", "1"]), datetime(2026, 12, 3, 8).timestamp())
-        self.assertIsNone(_epoch(start, ["x"], ["08:00:00"]))
-        self.assertIsNone(_epoch(None, ["time"], ["08:00:00"]))
+        self.assertEqual(_epoch(start, ["time", "x"], ["08:00:00", "1"], 0), datetime(2026, 12, 3, 8).timestamp())
+        self.assertIsNone(_epoch(start, ["x"], ["08:00:00"], 0))
+        self.assertIsNone(_epoch(None, ["time"], ["08:00:00"], 0))
+
+    def _tz(self, name):
+        old = os.environ.get("TZ")
+
+        def restore():
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+
+        os.environ["TZ"] = name
+        time.tzset()
+        self.addCleanup(restore)
+
+    def test_fall_back_repeated_hour_row_reads_age_from_nearer_instant(self):
+        self._tz("America/New_York")
+        self.put("power-20261101-0000.csv", HEADER + "\n" + row(0, time="01:30:10") + "\n")
+        est = datetime(2026, 11, 1, 6, 30, 15, tzinfo=timezone.utc).timestamp()  # second 01:30:15 EST
+        edt = datetime(2026, 11, 1, 5, 30, 15, tzinfo=timezone.utc).timestamp()  # first 01:30:15 EDT
+        for clock_now in (est, edt):
+            with self.subTest(clock_now=clock_now):
+                out = PowerwatchPlugin(root=self.root, clock=lambda: clock_now).read()
+                self.assertEqual(out["powerwatch.bw_w"], 12.5)
+                self.assertEqual(out["powerwatch.age_s"], 5)
+
+    def test_spring_forward_row_reads_age_5(self):
+        self._tz("America/New_York")
+        self.put("power-20260308-0000.csv", HEADER + "\n" + row(0, time="03:00:00") + "\n")
+        now = datetime(2026, 3, 8, 7, 0, 5, tzinfo=timezone.utc).timestamp()  # 03:00:05 EDT
+        out = PowerwatchPlugin(root=self.root, clock=lambda: now).read()
+        self.assertEqual(out["powerwatch.bw_w"], 12.5)
+        self.assertEqual(out["powerwatch.age_s"], 5)
 
     def test_header_newline_at_last_byte_of_first_chunk_is_found(self):
         head = "time,bw_w," + "x" * (CHUNK - 1 - len("time,bw_w,"))
