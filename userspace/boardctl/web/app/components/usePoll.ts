@@ -4,8 +4,11 @@ import { useEffect, useState } from "react";
 
 export const POLL_MS = 2000;
 
-/** Polls a board route every 2 s. A 401 leaves for sign-in. `reload` fetches again at once. */
-export function usePoll(url: string): { data: unknown; stale: boolean; reload: () => void } {
+/**
+ * Fetches a board route on mount, then every `everyMs` (null: only on mount and on `reload`). A 401 leaves
+ * for sign-in. Use null for the config: each read decrypts the vault under its file lock.
+ */
+export function usePoll(url: string, everyMs: number | null = POLL_MS): { data: unknown; stale: boolean; reload: () => void } {
   const [data, setData] = useState<unknown>(null);
   const [stale, setStale] = useState(false);
   const [nonce, setNonce] = useState(0);
@@ -31,11 +34,11 @@ export function usePoll(url: string): { data: unknown; stale: boolean; reload: (
       }
     };
     void tick();
-    const id = setInterval(tick, POLL_MS);
+    const id = everyMs === null ? null : setInterval(tick, everyMs);
     return () => {
       alive = false;
-      clearInterval(id);
+      if (id !== null) clearInterval(id);
     };
-  }, [url, nonce]);
+  }, [url, nonce, everyMs]);
   return { data, stale, reload: () => setNonce((n) => n + 1) };
 }

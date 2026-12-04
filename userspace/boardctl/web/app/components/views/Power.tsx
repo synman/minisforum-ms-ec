@@ -10,7 +10,7 @@ import { Panel } from "./Panel";
 export default function Power() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
-  const config = usePoll("/api/board/config");
+  const config = usePoll("/api/board/config", null);
   const m = useMemo(
     () => powerModel(status.data, list.data, configOf(config.data).doc),
     [status.data, list.data, config.data],
@@ -50,8 +50,9 @@ export default function Power() {
         </Table>
       </Panel>
       <Typography variant="body2">
-        Sum of limits {m.limitSum} W{m.cap === null ? " (no budget_w in the config entry)" : ` of ${m.cap} W cap`}
-        {m.capped === null ? "" : ` (${m.capped.toFixed(0)}%)`}
+        Budget sum (Blackwell + Ada + PL2): limits {m.limitSum} W, draw {m.drawSum} W
+        {m.cap === null ? " (no budget_w in the config entry)" : ` against budget_w ${m.cap} W`}
+        {m.capped === null ? "" : ` (${m.capped.toFixed(0)}% of budget)`}
       </Typography>
     </Box>
   );

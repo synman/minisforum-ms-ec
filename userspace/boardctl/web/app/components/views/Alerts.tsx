@@ -7,7 +7,7 @@ import { usePoll } from "@/components/usePoll";
 import { Panel } from "./Panel";
 
 export default function Alerts() {
-  const config = usePoll("/api/board/config");
+  const config = usePoll("/api/board/config", null);
   const rows = useMemo(() => alertRows(configOf(config.data).doc), [config.data]);
   return (
     <Panel title="Alert rules (read-only)">

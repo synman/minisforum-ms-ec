@@ -1,6 +1,6 @@
 // P2 and P6 at the model level: the one body a Confirm posts, and the plugin switch object.
 import { describe, expect, it } from "vitest";
-import { configPutBody, pluginBody, pluginRows, policyCurves } from "@/lib/pages-model";
+import { configPutBody, pluginBody, pluginRows, policyCurves, powerModel } from "@/lib/pages-model";
 
 const DOC = {
   budget_w: 400,
@@ -38,6 +38,14 @@ describe("P2: the sent doc is the fetched doc with exactly one curve changed", (
     expect(p?.profile).toBe("quiet");
     expect(p?.curves.map((c) => c.key)).toEqual(["ec/pwm1", "ec/pwm2"]);
   });
+  it("reads the active profile, not the first one", () => {
+    const doc = structuredClone(DOC);
+    doc.clients.policy.profile = "night";
+    (doc.clients.policy.profiles as Record<string, unknown>).night = { "cpu/x": { input: "a/b", points: [[1, 1], [2, 2]] } };
+    const p = policyCurves(doc);
+    expect(p?.profile).toBe("night");
+    expect(p?.curves.map((c) => c.key)).toEqual(["cpu/x"]);
+  });
 });
 
 describe("P6: a plugin switch sends exactly the previewed object", () => {
@@ -48,5 +56,20 @@ describe("P6: a plugin switch sends exactly the previewed object", () => {
   it("builds one canonical body per toggle", () => {
     expect(pluginBody("ec", true)).toBe('{"enabled":true,"name":"ec","op":"plugin"}');
     expect(pluginBody("ec", false)).toBe('{"enabled":false,"name":"ec","op":"plugin"}');
+  });
+});
+
+describe("the budget sum is B + A + PL2 against budget_w, never PL1", () => {
+  it("sums the Blackwell, Ada and PL2 limits and draws", () => {
+    const status = { budget: { state: "ok", reason: "r", split: {
+      "nvml-gpu/blackwell_power_limit_w": 110, "nvml-gpu/ada_power_limit_w": 80, "cpu-power/pl1_w": 100, "cpu-power/pl2_w": 170,
+    } } };
+    const list = { readings: {
+      "nvml-gpu/blackwell_power_draw_w": 96, "nvml-gpu/ada_power_draw_w": 62, "cpu/rapl.package-0.power_w": 38, "cpu-power/pl1_w": 99,
+    } };
+    const m = powerModel(status, list, { budget_w: 400 });
+    expect(m.limitSum).toBe(360);
+    expect(m.drawSum).toBe(96 + 62 + 38);
+    expect(m.cap).toBe(400);
   });
 });

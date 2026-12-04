@@ -80,10 +80,39 @@ describe("P1: a curve is never sent without Preview and Confirm", () => {
     fireEvent.click(confirm);
     await waitFor(() => expect(writes.length).toBe(1));
 
+    // A confirmed save clears its preview, so Save stays disabled and a second Confirm has nothing to send.
+    await waitFor(() => expect((screen.getByRole("button", { name: "Save curve" }) as HTMLButtonElement).disabled).toBe(true));
     const body = JSON.parse(writes[0]);
     expect(body.op).toBe("config_put");
     expect(body.expect).toBe("sig-1");
     expect(body.doc.clients.policy.profiles.quiet["ec/pwm1"].points[1]).toEqual([60, 121]);
+  });
+});
+
+describe("P3: a curve outside the actuator's range never previews", () => {
+  it("refuses Preview when a list refresh narrowed the range below a point", async () => {
+    const writes: string[] = [];
+    const narrowed = { ...LIST, actuators: { "ec/pwm1": { ...LIST.actuators["ec/pwm1"], max: 100 } } };
+    serve({ ...ROUTES, "/api/board/list": narrowed }, writes);
+    render(<Fans />);
+    await screen.findByText(/ec\/pwm1 curve/);
+    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+    await screen.findByText(/y is outside the actuator's range/);
+    expect((screen.getByRole("button", { name: "Save curve" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(writes.length).toBe(0);
+  });
+});
+
+describe("config is read once, then only on Reload", () => {
+  it("Config fetches on mount and again only when Reload is pressed", async () => {
+    const fn = serve(ROUTES, []);
+    render(<Config />);
+    await screen.findByText(/"budget_w": 400/);
+    await new Promise((r) => setTimeout(r, 2300));
+    const reads = () => fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
+    expect(reads()).toBe(1);
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(reads()).toBe(2));
   });
 });
 
@@ -96,12 +125,13 @@ describe("P4: a stale expect reloads and never resends", () => {
     fireEvent.keyDown(screen.getByRole("slider", { name: "point 0" }), { key: "ArrowUp" });
     fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
     fireEvent.click(await screen.findByRole("button", { name: "Save curve" }));
+    const reads = () => fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
+    const before = reads();
     fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
     await screen.findByText(/The config changed since it was read/);
-    const configReads = fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
+    expect(reads()).toBeGreaterThan(before);
     await new Promise((r) => setTimeout(r, 2300));
     expect(writes.length).toBe(1);
-    expect(fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length).toBeGreaterThan(configReads);
   });
 });
 

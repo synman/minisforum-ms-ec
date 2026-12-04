@@ -32,16 +32,22 @@ export function boundsOf(list: unknown, key: string): Bounds | null {
 
 // ---- power budget ----
 
+// The budget rule in budget.py: B + A + P2 <= budget_w. PL1 is never in the sum.
+export const BUDGET_SUM_KEYS = ["nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl2_w"];
+
 export function powerModel(status: unknown, list: unknown, doc: unknown) {
   const budget = asObject(asObject(status).budget);
   const rows = splitRows(status, list);
-  const limitSum = rows.reduce((acc, r) => acc + (r.limit ?? 0), 0);
+  const summed = rows.filter((r) => BUDGET_SUM_KEYS.includes(r.key));
+  const limitSum = summed.reduce((acc, r) => acc + (r.limit ?? 0), 0);
+  const drawSum = summed.reduce((acc, r) => acc + (r.draw ?? 0), 0);
   const cap = finiteNumber(asObject(doc).budget_w);
   return {
     state: text(budget.state) ?? DASH,
     reason: text(budget.reason) ?? DASH,
     rows,
     limitSum,
+    drawSum,
     cap,
     capped: cap !== null && cap > 0 ? Math.min(100, (limitSum / cap) * 100) : null,
   };

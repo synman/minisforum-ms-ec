@@ -73,6 +73,7 @@ export class FakeBridge {
       this.daemonCalls.push({ op, body });
       return send(200, { ok: true, op });
     }
+    if (req.method === "GET" && path === "/config") return send(200, { doc: { budget_w: 400 }, expect: "sig" });
     if (req.method === "GET" && path === "/auth/credentials") return send(200, { credentials: this.creds });
     if (req.method === "POST" && path === "/auth/enroll-check") {
       const token = (body as { enroll_token?: unknown } | null)?.enroll_token;

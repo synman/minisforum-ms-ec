@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Alert, Box, Button, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
 import { DASH, fanRows } from "@/lib/board-model";
 import { curveFault, diffRows, type DiffRow, type Point } from "@/lib/curve";
@@ -13,34 +13,35 @@ import { Panel } from "./Panel";
 
 type Preview = { body: string; rows: DiffRow[] };
 
+function withoutKey<T>(map: Record<string, T>, key: string): Record<string, T> {
+  const out = { ...map };
+  delete out[key];
+  return out;
+}
+
 export default function Fans() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
-  const config = usePoll("/api/board/config");
+  const config = usePoll("/api/board/config", null);
   const fans = useMemo(() => fanRows(list.data, status.data), [list.data, status.data]);
   const { doc, expect } = configOf(config.data);
   const policy = policyCurves(doc);
   const baseline = JSON.stringify(policy?.curves.map((c) => [c.key, c.points]) ?? null);
 
-  const [work, setWork] = useState<Record<string, Point[]>>({});
-  const [preview, setPreview] = useState<Record<string, Preview>>({});
+  // Edits and previews belong to one config baseline. A new baseline (a reload that moved the entry)
+  // leaves them behind by construction, so there is no effect to race with a user's first edit.
+  const [work, setWork] = useState<{ base: string; points: Record<string, Point[]> }>({ base: "", points: {} });
+  const [pv, setPv] = useState<{ base: string; map: Record<string, Preview> }>({ base: "", map: {} });
+  const edits = work.base === baseline ? work.points : {};
+  const preview = pv.base === baseline ? pv.map : {};
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; ok: boolean } | null>(null);
 
-  // The baseline is the config as read. A change to it (a poll that moved, or a reload) drops the edits.
-  useEffect(() => {
-    setWork({});
-    setPreview({});
-  }, [baseline]);
-
-  const pointsFor = (c: CurveEntry) => work[c.key] ?? c.points;
+  const pointsFor = (c: CurveEntry) => edits[c.key] ?? c.points;
 
   const edit = (key: string, next: Point[]) => {
-    setWork((w) => ({ ...w, [key]: next }));
-    setPreview((p) => {
-      const { [key]: _gone, ...rest } = p;
-      return rest;
-    });
+    setWork({ base: baseline, points: { ...edits, [key]: next } });
+    setPv({ base: baseline, map: withoutKey(preview, key) });
   };
 
   const previewCurve = (c: CurveEntry) => {
@@ -52,7 +53,7 @@ export default function Fans() {
     const body = policy === null ? null : configPutBody(doc, expect, policy.profile, c.key, pts);
     if (body === null) return setNotice({ text: `${c.key}: the config entry has no such curve, so nothing can be sent.`, ok: false });
     setNotice(null);
-    setPreview((p) => ({ ...p, [c.key]: { body, rows: diffRows(c.points, pts) } }));
+    setPv({ base: baseline, map: { ...preview, [c.key]: { body, rows: diffRows(c.points, pts) } } });
   };
 
   // One Confirm sends one config_put. A stale refusal reloads and is never retried.
@@ -60,10 +61,7 @@ export default function Fans() {
     const p = preview[key];
     setConfirmKey(null);
     if (!p) return;
-    setPreview((cur) => {
-      const { [key]: _sent, ...rest } = cur;
-      return rest;
-    });
+    setPv((cur) => ({ base: baseline, map: withoutKey(cur.base === baseline ? cur.map : {}, key) }));
     const r = await sendBoardWrite(p.body);
     if (r.ok) {
       setNotice({ text: `${key}: saved.`, ok: true });
@@ -81,6 +79,7 @@ export default function Fans() {
   return (
     <Box>
       {notice && <Alert severity={notice.ok ? "success" : "warning"} sx={{ mb: 2 }}>{notice.text}</Alert>}
+      <Button size="small" onClick={config.reload} sx={{ mb: 2 }}>Reload config</Button>
       <Panel title="Fans">
         <Table size="small">
           <TableHead>
