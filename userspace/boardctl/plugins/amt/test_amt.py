@@ -19,7 +19,7 @@ from unittest import mock
 import userspace.boardctl.plugins.amt as amt_mod
 from userspace.boardctl.plugin import OwnerActive, Refused
 from userspace.boardctl.plugins.amt import (
-    BODY_MAX, BOOT_TARGETS, CMD_MAX, DEVICE, ENDPOINT, FIRED, KEYS, POWER_ACTIONS, PROTOCOL, SEND_TIMEOUT_S, STALE_S,
+    BODY_MAX, BOOT_TARGETS, CMD_MAX, DEVICE, ENDPOINT, FIRED, KEYS, POWER_ACTIONS, PROTOCOL, SEND_TIMEOUT_S, SHUTDOWN_WINDOW_S, STALE_S,
     TIMEOUT_S, VAULT_CONFIG, VAULT_ENTRY, AmtPlugin, BoundedCall, _json_reply, _NoRedirect, _post, _read_vault_raw)
 
 TOKEN = "SECRET-TOKEN-7f3a9c"
@@ -432,6 +432,7 @@ class ShippedValueTests(unittest.TestCase):
     """Shipped constants, request literals and plugin defaults, each pinned to its literal value."""
 
     def test_constants_at_shipped_values(self):
+        self.assertEqual(SHUTDOWN_WINDOW_S, 30)
         m = amt_mod
         self.assertEqual(m.ENDPOINT, "https://amt.shellware.com/mcp")
         self.assertEqual(m.DEVICE, "ms-02-ultra")
@@ -859,11 +860,8 @@ class CommandTests(unittest.TestCase):
     def test_failed_reply_refuses_without_reply_text(self):
         leak = "SECRET-REPLY-TEXT"
         replies = {
-            "json-rpc error": tool_reply(200, json.dumps({"jsonrpc": "2.0", "id": 2,
-                                                          "error": {"code": -32000, "message": leak}})),
             "isError": tool_reply(200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {
                 "isError": True, "content": [{"type": "text", "text": leak}]}})),
-            "HTTP 500": tool_reply(500, leak),
         }
         for name, transport in replies.items():
             with self.subTest(name):
@@ -1078,9 +1076,14 @@ class ThreadedSendTests(unittest.TestCase):
         kinds = {  # kind -> (the tools/call's reply, the outcome it settles to)
             "transport error on the call": (boom, 2),
             "json-rpc error": (lambda: (200, json.dumps({"jsonrpc": "2.0", "id": 2,
-                                                         "error": {"code": -1, "message": "no"}}), None), 0),
-            "isError": (lambda: (200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"isError": True}}), None), 0),
-            "HTTP 500": (lambda: (500, "", None), 0),
+                                                         "error": {"code": -1, "message": "no"}}), None), 2),
+            "isError with no step": (lambda: (200, json.dumps({"jsonrpc": "2.0", "id": 2,
+                                                               "result": {"isError": True}}), None), 0),
+            "isError after a step": (lambda: (200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {
+                "isError": True, "content": [{"type": "text", "text": "power_failed:completed=put:x"}]}}), None), 2),
+            "HTTP 500": (lambda: (500, "", None), 2),
+            "empty body": (lambda: (200, "", None), 2), "malformed body": (lambda: (200, "not json", None), 2),
+            "non-object body": (lambda: (200, "[1]", None), 2),
             "HTTP 401": (lambda: (401, "", None), 0),
         }
         for kind, (setter, settle) in kinds.items():
@@ -1120,6 +1123,36 @@ class ThreadedSendTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: p._outbox.qsize() == 2))
         p.release("power_cmd")  # the core releases every key before stop()
         self.assertEqual(p.stop(), ["power_cmd 213 dropped", "power_cmd 313 dropped", "power_cmd 113 in flight"])
+
+    def test_stop_lists_only_releases_inside_the_shutdown_window(self):
+        gate = threading.Event()
+        clock = Clock(900.0)
+        p = AmtPlugin(transport=Remote(gate=gate), vault=lambda: TOKEN, clock=clock, threaded=True,
+                      root=tempfile.mkdtemp(dir=TMP))
+        self.addCleanup(p.stop)
+        self.addCleanup(gate.set)
+        p.write("power_cmd", 113)  # in flight, held at the gate
+        self.assertTrue(wait_until(lambda: p._in_flight is not None))
+        p.write("power_cmd", 213)
+        p.release("power_cmd")  # at 900: 100 s before the stop, outside the window
+        clock.now = 980.0
+        p.write("power_cmd", 313)
+        p.release("power_cmd")  # at 980: 20 s before the stop, inside the window
+        clock.now = 1000.0
+        self.assertEqual(p.stop(), ["power_cmd 313 dropped", "power_cmd 113 in flight"])
+
+    def test_stop_lists_an_outcome_unknown_settled_during_the_join(self):
+        gate = threading.Event()
+
+        def boom():
+            raise RuntimeError("socket reset")
+        p = self._plugin(Remote(setter=boom, gate=gate))
+        p.write("power_cmd", 113)  # in flight, held at the gate
+        self.assertTrue(wait_until(lambda: p._in_flight is not None))
+        p.write("power_cmd", 213)  # queued behind it
+        threading.Timer(0.3, gate.set).start()  # the send fails after stop() has begun
+        self.assertEqual(p.stop(), ["power_cmd 213 dropped", "power_cmd 113 outcome unknown"])
+        self.assertEqual(p.read()["power_cmd_ok"], 0)
 
     def test_queued_commands_are_sent_in_order(self):
         remote = Remote()
@@ -1200,7 +1233,7 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(p.read()["power_cmd_ok"], 1)
         self.assertEqual(p._last["power_cmd"]["value"], 213)
 
-    def test_refusals_before_a_send_leave_the_reading_none_and_an_http_error_reads_zero(self):
+    def test_refusals_before_a_send_leave_the_reading_none_and_an_http_error_after_it_reads_two(self):
         p = make(vault=lambda: None)
         with self.assertRaises(Refused):
             p.write("next_boot_cmd", 101)
@@ -1211,9 +1244,8 @@ class OutcomeTests(unittest.TestCase):
                 p.write("power_cmd", 113)
         self.assertIsNone(p.read()["power_cmd_ok"])
         p = make(tool_reply(500, ""))
-        with self.assertRaises(Refused):
-            p.write("power_cmd", 113)
-        self.assertEqual(p.read()["power_cmd_ok"], 0)
+        p.write("power_cmd", 113)  # sent: a 500 is an outcome unknown, not a Refused
+        self.assertEqual(p.read()["power_cmd_ok"], 2)
 
     def test_transport_failure_before_the_send_reads_zero_and_on_the_call_reads_two(self):
         def dead_handshake(url, headers, body, timeout):
@@ -1234,6 +1266,25 @@ class OutcomeTests(unittest.TestCase):
         self.assertEqual(p.read()["power_cmd_ok"], 2)
         self.assertIn("sent, outcome unknown: check the host before resending", "\n".join(cm.output))
         self.assertEqual(record(p.root), {"power_cmd": 213})
+
+    def test_isError_reads_two_only_when_a_step_ran(self):
+        cases = {
+            "power_failed:completed=none:boom": 0,
+            "confirmation_required: amt_power restart": 0,
+            "boot_sequence_failed:completed=clear_boot_order,put:x": 2,
+            "boot_readback_mismatch:pxe:completed=clear_boot_order,put,set_boot_config_role": 2,
+            "wsman_return_value:CIM_BootService.SetBootConfigRole:5": 2,
+        }
+        for text, settle in cases.items():
+            with self.subTest(text=text):
+                p = make(tool_reply(200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {
+                    "isError": True, "content": [{"type": "text", "text": text}]}})))
+                if settle == 0:
+                    with self.assertRaises(Refused):
+                        p.write("power_cmd", 113)
+                else:
+                    p.write("power_cmd", 113)
+                self.assertEqual(p.read()["power_cmd_ok"], settle)
 
     def test_docstring_says_a_journaled_ok_means_queued(self):
         self.assertIn("journals a write as ok when the command is queued", amt_mod.__doc__)
@@ -1256,12 +1307,11 @@ class OutcomeParseTests(unittest.TestCase):
         p.write(aid, value)  # unthreaded: the outcome is settled before write returns
         return p.read()[aid + "_ok"]
 
-    def test_amt_power_applied_true_is_one_false_is_zero_anything_else_is_unknown(self):
+    def test_amt_power_applied_true_is_one_anything_else_is_unknown(self):
         self.assertEqual(self._settle({"applied": True, "return_value": 0}), 1)
         self.assertEqual(self._settle({"applied": True, "return_value": 0}, structured=True), 1)
-        self.assertEqual(self._settle({"applied": False, "return_value": 4096}), 0)
-        for doc in ({"applied": "true"}, {"applied": 1}, {"applied": "unknown", "return_value": 4096},
-                    {"return_value": 0}, None):
+        for doc in ({"applied": False, "return_value": 4096}, {"applied": "true"}, {"applied": 1},
+                    {"applied": "unknown", "return_value": 4096}, {"return_value": 0}, None):
             with self.subTest(doc=doc):
                 self.assertEqual(self._settle(doc), 2)
 
