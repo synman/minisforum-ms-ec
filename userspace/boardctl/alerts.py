@@ -3,7 +3,7 @@
 Class Alerts. Its switch is its own unit, which is not in this packet. Removable alone: nothing imports it.
 Run: python3 -m userspace.boardctl.alerts [--socket PATH] [--once]
 --once exits 0 after a sent batch or with nothing queued, and 1 when a send fails, the bearer is missing or auth
-stops sends. A missing config exits 0 with nothing sent.
+stops sends. A missing config exits 1 with nothing sent, since nothing can be sent.
 
 State model (memory only, never persisted):
 - prev: the previous status. The first loop records it and raises nothing.
@@ -362,7 +362,7 @@ def main(argv=None):
             alerts.step(client.call({"op": "status"}))
             if alerts.cfg is None:
                 print("alerts: no alerts config; nothing is sent", file=sys.stderr)
-                return 0
+                return 1
             time.sleep(alerts.period())
             alerts.step(client.call({"op": "status"}))
         except ClientError as exc:

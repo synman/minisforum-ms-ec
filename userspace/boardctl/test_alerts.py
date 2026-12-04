@@ -854,9 +854,9 @@ class OnceTests(unittest.TestCase):
         self.assertEqual((code, sleep.call_args_list, len(client.call.call_args_list)), (0, [mock.call(15)], 2))
         self.assertEqual([args["body"] for args in tr.sends], ["boardctl: over-temperature trip"])
 
-    def test_once_without_config_exits_zero_and_sends_nothing(self):
+    def test_once_without_config_exits_one_and_sends_nothing(self):
         code, tr, sleep, client, err = self.run_once(status(cfg=False), status(tripped=True, cfg=False))
-        self.assertEqual((code, tr.sends, sleep.called, len(client.call.call_args_list)), (0, [], False, 1))
+        self.assertEqual((code, tr.sends, sleep.called, len(client.call.call_args_list)), (1, [], False, 1))
         self.assertIn("nothing is sent", err)
 
     def test_once_sent_batch_exits_zero_and_logs_it(self):
