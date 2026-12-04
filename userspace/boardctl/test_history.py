@@ -335,8 +335,9 @@ class HistoryTests(unittest.TestCase):
         with mock.patch.object(hist, "Client"), mock.patch.object(hist, "Feature") as feature, \
                 mock.patch.object(hist.logging, "basicConfig"), mock.patch("sys.stderr"), \
                 mock.patch.object(hist.time, "sleep", side_effect=Stop):
-            with self.assertRaises(SystemExit):
-                hist.main(["--cap-mb", "1.5"])
+            for bad in ("1.5", "0", "-1"):
+                with self.subTest(cap=bad), self.assertRaises(SystemExit):
+                    hist.main(["--cap-mb", bad])
         feature.assert_not_called()
 
     def test_main_period_option_takes_fractional_seconds(self):

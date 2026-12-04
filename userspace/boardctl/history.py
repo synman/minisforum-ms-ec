@@ -194,12 +194,20 @@ def _period(text):
     return value
 
 
+def _cap_mb(text):
+    """The ring's cap in whole megabytes, 1 or more, else argparse refuses it."""
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"--cap-mb must be a whole number of megabytes, 1 or more, not {text}")
+    return value
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Record daemon readings to a bounded history ring.")
     parser.add_argument("--socket", default=DEFAULT_SOCKET)
     parser.add_argument("--dir", default=DEFAULT_DIR)
     parser.add_argument("--period", type=_period, default=10)
-    parser.add_argument("--cap-mb", type=int, default=64)
+    parser.add_argument("--cap-mb", type=_cap_mb, default=64)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="history: %(levelname)s %(message)s")
     feature = Feature(Client(args.socket), args.dir, args.cap_mb * 1024 * 1024)
