@@ -1277,8 +1277,8 @@ class OutcomeParseTests(unittest.TestCase):
     def test_set_next_boot_outcome_is_the_target_echo(self):
         self.assertEqual(self._settle({"target": "pxe"}, aid="next_boot_cmd", value=101), 1)
         self.assertEqual(self._settle({"target": "clear"}, aid="next_boot_cmd", value=101), 0)
-        self.assertEqual(self._settle({"applied": True}, aid="next_boot_cmd", value=101), 0)
-        self.assertEqual(self._settle(None, aid="next_boot_cmd", value=101), 0)
+        self.assertEqual(self._settle({"applied": True}, aid="next_boot_cmd", value=101), 2)
+        self.assertEqual(self._settle(None, aid="next_boot_cmd", value=101), 2)
 
 
 class CrossThreadTests(unittest.TestCase):

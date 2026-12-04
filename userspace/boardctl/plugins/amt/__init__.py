@@ -10,8 +10,8 @@ the outcome readings report what happened after. A threaded plugin's daemon thre
 order, so write() never waits on the network. Each setter's outcome is read as power_cmd_ok and next_boot_cmd_ok from
 the newest command queued for it: 1 only when amt-mcp's reply says the action was applied (amt_power: applied is
 exactly true; amt_set_next_boot: target echoes the requested target); 2 when the request was sent and its outcome is
-unknown (amt_power applied is neither true nor false, or the tools/call POST raised after it was sent: a timeout or a
-connection error); 0 for every other reply, for a failure before the request was sent, and for a dropped command. A 2
+unknown (amt_power applied is neither true nor false, an amt_set_next_boot reply names no target, or the tools/call
+POST raised after it was sent: a timeout or a connection error); 0 for every other reply, for a failure before the request was sent, and for a dropped command. A 2
 is logged as "sent, outcome unknown: check the host before resending", since a retry can repeat the action. None reads
 "no outcome known in this run: queued, in flight, or nothing sent since the plugin started". The setter's tools/call
 waits SEND_TIMEOUT_S, since amt_power reads the power state back about 8 s after the send; every other request waits
@@ -321,8 +321,9 @@ class AmtPlugin(Plugin):
 
     def _applied(self, command, result):
         """1 only when amt-mcp's reply says the command was applied: amt_power's applied is exactly true, and
-        amt_set_next_boot's target echoes the requested one. amt_power's applied that is neither true nor false is 2:
-        the request was sent and the outcome is unknown. Any other reply reads 0, logged with the reason."""
+        amt_set_next_boot's target echoes the requested one. amt_power's applied that is neither true nor false, or an
+        amt_set_next_boot reply with no target, is 2: the request was sent and the outcome is unknown. A reply naming
+        another target, or applied false, reads 0, logged with the reason."""
         doc = _tool_doc(result)
         if command["tool"] == "amt_power":
             applied = doc.get("applied") if doc is not None else None
@@ -336,11 +337,16 @@ class AmtPlugin(Plugin):
             log.warning("amt: amt_power %s (cmd %d) sent, outcome unknown: check the host before resending "
                         "(return_value %s)", command["action"], command["value"], ret)
             return 2
-        applied = doc is not None and doc.get("target") == command["action"]
-        if not applied:
-            log.warning("amt: amt_set_next_boot %s (cmd %d) not confirmed by the reply", command["action"],
-                        command["value"])
-        return 1 if applied else 0
+        target = doc.get("target") if doc is not None else None
+        if target == command["action"]:
+            return 1
+        if target is None:  # sent, but the reply names no target: the same unknown as amt_power's
+            log.warning("amt: amt_set_next_boot %s (cmd %d) sent, outcome unknown: check the host before resending",
+                        command["action"], command["value"])
+            return 2
+        log.warning("amt: amt_set_next_boot %s (cmd %d) reply names target %s", command["action"], command["value"],
+                    target)
+        return 0
 
     def _outcome(self, command, ok):
         """Sets the setter's reading, but only while this command is still the newest queued for it."""
