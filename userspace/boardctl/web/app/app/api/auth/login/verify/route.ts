@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { takeAuthCall } from "@/lib/pace";
 import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
 import {
   SESSION_COOKIE,
@@ -11,6 +12,9 @@ import { isLocked, recordFailure, recordSuccess } from "@/lib/lockout";
 import { listCredentials, storeCounter, verifyAuthentication } from "@/lib/webauthn";
 
 export async function POST(request: Request) {
+  if (!takeAuthCall()) {
+    return NextResponse.json({ ok: false, error: "too many sign-in calls, wait a minute" }, { status: 429 });
+  }
   if (isLocked()) {
     return NextResponse.json({ ok: false, error: "sign-in locked" }, { status: 429 });
   }

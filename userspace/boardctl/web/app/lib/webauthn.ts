@@ -10,6 +10,7 @@ import {
 } from "@simplewebauthn/server";
 import { isoBase64URL } from "@simplewebauthn/server/helpers";
 import { bridgeCall } from "./bridge";
+import { processState } from "./process-state";
 
 export const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 export const RP_NAME = "Board Center";
@@ -33,7 +34,7 @@ export function rpConfig(): { rpID: string; origin: string } {
 // Challenges are single-use, expire after 5 minutes and are capped at 64 live entries, so the
 // unauthenticated options routes cannot grow the store without bound. Held in process memory.
 export const MAX_CHALLENGES = 64;
-const challenges = new Map<string, number>();
+const challenges = processState("challenges", () => new Map<string, number>());
 
 /** Stores a challenge: prunes expired entries, then drops the oldest past the cap. */
 function storeChallenge(challenge: string, now: number = Date.now()): void {
@@ -65,11 +66,25 @@ export function clearChallenges(): void {
   challenges.clear();
 }
 
-export async function listCredentials(): Promise<StoredCredential[] | null> {
+// The credential list, cached for CREDENTIAL_CACHE_MS so the auth routes do not decrypt the vault per call. Any
+// credential or counter write drops the cache, so a verify never checks a counter older than the last one stored.
+export const CREDENTIAL_CACHE_MS = 5000;
+const credentialCache = processState("credential-cache", () => ({ at: 0, list: null as StoredCredential[] | null }));
+
+export function dropCredentialCache(): void {
+  credentialCache.at = 0;
+  credentialCache.list = null;
+}
+
+export async function listCredentials(now: number = Date.now()): Promise<StoredCredential[] | null> {
+  if (credentialCache.list !== null && now - credentialCache.at < CREDENTIAL_CACHE_MS) return credentialCache.list;
   const reply = await bridgeCall("/auth/credentials", { method: "GET" });
   if (reply.status !== 200) return null;
   const list = (reply.body as { credentials?: unknown } | null)?.credentials;
-  return Array.isArray(list) ? (list as StoredCredential[]) : null;
+  if (!Array.isArray(list)) return null;
+  credentialCache.at = now;
+  credentialCache.list = list as StoredCredential[];
+  return credentialCache.list;
 }
 
 export async function enrollTokenValid(token: string): Promise<boolean> {
@@ -89,11 +104,13 @@ export async function storeCredential(token: string, credential: StoredCredentia
       },
     },
   });
+  dropCredentialCache();
   return reply.status === 200;
 }
 
 export async function storeCounter(id: string, counter: number): Promise<boolean> {
   const reply = await bridgeCall("/auth/counter", { json: { id, counter } });
+  dropCredentialCache();
   return reply.status === 200;
 }
 

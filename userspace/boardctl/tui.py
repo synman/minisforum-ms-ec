@@ -73,7 +73,14 @@ POWER_DRAW = (
     ("cpu-power/pl2_w", "cpu/rapl.*package*.power_w"),
 )
 ACT_HEADER = ("KEY", "NOW", "TARGET", "STOCK", "RANGE", "OWNER", "SOURCE")
-ACT_COLS = (24, 10, 10, 10, 14, 10, 10)
+ACT_FIXED = (6, 6, 6, 10, 8, 8)  # NOW TARGET STOCK RANGE OWNER SOURCE; KEY takes the rest of the line
+ACT_KEY_MIN = 16
+
+
+def _act_cols(width):
+    """Column widths for the actuators table: every column fits an 80-column terminal, and KEY grows with the width."""
+    key = max(ACT_KEY_MIN, width - 2 - sum(ACT_FIXED) - len(ACT_FIXED))
+    return (key,) + ACT_FIXED
 PLUGIN_HEADER = ("NAME", "STATE", "KEYS", "ERROR")
 PLUGIN_COLS = (16, 12, 6, 30)
 FOOTERS = {
@@ -581,7 +588,7 @@ def _filter_title(ui):
     return f"actuators (filter: {ui['filter']}{cursor})"
 
 
-def _actuator_rows(model, ui):
+def _actuator_rows(model, ui, width):
     requests = _requests(model)
     keys = _visible(model, ui["filter"])
     selected = _current(keys, ui["sel"])
@@ -595,16 +602,16 @@ def _actuator_rows(model, ui):
                  _show(req.get("kind")))
         if key == selected:
             anchor = len(rows)
-        rows.append(("▶ " if key == selected else "  ") + _columns(cells, ACT_COLS))
+        rows.append(("▶ " if key == selected else "  ") + _columns(cells, _act_cols(width)))
     return rows, anchor
 
 
 def _main_body(model, ui, width, avail):
     panels = _panel_block(model, width)
     journal = _journal_block(ui, 2, width)
-    rows, anchor = _actuator_rows(model, ui)
+    rows, anchor = _actuator_rows(model, ui, width)
     room = avail - len(panels) - 2 - len(journal)
-    table = [_rule(_filter_title(ui), width), _fit("  " + _columns(ACT_HEADER, ACT_COLS), width)]
+    table = [_rule(_filter_title(ui), width), _fit("  " + _columns(ACT_HEADER, _act_cols(width)), width)]
     return panels + table + _window(rows, anchor, room) + journal
 
 

@@ -393,7 +393,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _json_body(self):
         """The parsed JSON object body. A body over MAX_BODY is refused unread."""
         declared = self.headers.get("Content-Length", "")
-        if not declared.isdigit():
+        if not (declared.isascii() and declared.isdecimal()):  # isdigit() takes "²", which int() refuses
             raise _Reject(400, "missing or bad Content-Length")
         length = int(declared)
         if length > MAX_BODY:

@@ -325,6 +325,25 @@ class LifecycleTests(BridgeCase):
             sock.sendall(b"POST /api HTTP/1.0\r\nAuthorization: " + self.auth.encode() + b"\r\nContent-Length: 100\r\n\r\n{")
         self.assert_alive()
 
+    def test_non_decimal_content_length_is_400_not_500(self):
+        """isdigit() accepts a superscript two, which int() refuses: the guard must use isdecimal on ASCII only."""
+        for declared in ("\u00b2".encode("latin-1"), b"-1", b"1e3", b" "):
+            with self.subTest(declared=declared), socket.create_connection((b.HOST, self.port), timeout=CLIENT_TIMEOUT_S) as sock:
+                sock.sendall(b"POST /api HTTP/1.0\r\nAuthorization: " + self.auth.encode() + b"\r\nContent-Length: " + declared
+                             + b"\r\n\r\n")
+                reply = sock.recv(65536).split(b"\r\n", 1)[0]
+                self.assertIn(b" 400 ", reply)
+        self.assert_alive()
+
+    def test_unit_keeps_the_token_directory_and_does_not_loop_on_an_unreadable_vault(self):
+        """The container bind-mounts /run/boardctl-web: a stop must not remove it. Exit 2 is an unreadable vault."""
+        unit = os.path.join(os.path.dirname(__file__), "..", "..", "..", "packaging", "boardctl-web-bridge.service")
+        with open(unit) as handle:
+            lines = {line.strip() for line in handle if line.strip() and not line.startswith("#")}
+        self.assertIn("RuntimeDirectory=boardctl-web", lines)
+        self.assertIn("RuntimeDirectoryPreserve=yes", lines)
+        self.assertIn("RestartPreventExitStatus=2", lines)
+
     def test_mint_link_prints_once_expires_and_replaces_earlier(self):
         out = io.StringIO()
         self.assertEqual(b.mint_link(self.store, "https://board.test/", clock=self.clock, out=out), 0)

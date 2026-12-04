@@ -10,9 +10,13 @@ After=boardctl.service
 Type=simple
 WorkingDirectory=/opt/boardctl
 RuntimeDirectory=boardctl-web
+# Kept across stops: the web container bind-mounts this directory, and a removed one leaves its mount dead.
+RuntimeDirectoryPreserve=yes
 ExecStart=/usr/bin/python3 -m userspace.boardctl.web.bridge serve
 Restart=on-failure
 RestartSec=5
+# Exit 2 is an unreadable vault: a restart cannot fix it, so systemd does not loop on it.
+RestartPreventExitStatus=2
 
 [Install]
 WantedBy=multi-user.target

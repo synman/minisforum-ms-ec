@@ -1,12 +1,13 @@
 // Signed session cookie: HMAC-SHA256 over {user, exp}. The key lives in process memory,
 // so a restart signs everyone out.
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { processState } from "./process-state";
 
 export const SESSION_COOKIE = "boardctl_session";
 export const SESSION_USER = "shell";
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-const KEY = randomBytes(32);
+const KEY = processState("session-key", () => randomBytes(32));
 
 function mac(payload: string): Buffer {
   return createHmac("sha256", KEY).update(payload).digest();

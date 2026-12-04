@@ -7,7 +7,9 @@ import { POST as loginVerify } from "@/app/api/auth/login/verify/route";
 import { POST as logout } from "@/app/api/auth/logout/route";
 import { SESSION_COOKIE, SESSION_TTL_MS, signSession, verifySession } from "@/lib/session";
 import { resetLockout } from "@/lib/lockout";
-import { clearChallenges, consumeChallenge, liveChallenges, MAX_CHALLENGES } from "@/lib/webauthn";
+import { clearChallenges, consumeChallenge, dropCredentialCache, listCredentials, liveChallenges, MAX_CHALLENGES } from "@/lib/webauthn";
+import { resetAuthPace } from "@/lib/pace";
+import { processState } from "@/lib/process-state";
 
 // Spelled out, not imported from lib/, so a change to the production constants fails these tests.
 const LOCK_MS = 15 * 60 * 1000;
@@ -52,6 +54,8 @@ afterAll(async () => {
 beforeEach(() => {
   resetLockout();
   clearChallenges();
+  resetAuthPace();
+  dropCredentialCache();
 });
 
 afterEach(() => {
@@ -151,7 +155,10 @@ describe("passkey sign-in and sessions (W5)", () => {
 
   it("keeps at most 64 live challenges, dropping the oldest", async () => {
     clearChallenges();
-    for (let i = 0; i < MAX_CHALLENGES + 30; i += 1) await loginOptions();
+    for (let i = 0; i < MAX_CHALLENGES + 30; i += 1) {
+      resetAuthPace(); // the cap is under test here, not the pace
+      await loginOptions();
+    }
     expect(liveChallenges()).toBe(MAX_CHALLENGES);
   });
 
@@ -187,5 +194,46 @@ describe("passkey sign-in and sessions (W5)", () => {
   it("clears the session cookie on logout", async () => {
     const res = await logout();
     expect(res.headers.get("set-cookie") ?? "").toMatch(/Max-Age=0/);
+  });
+});
+
+describe("auth route pacing and the credential cache", () => {
+  it("refuses the 21st auth call in a minute with 429 and no bridge call", async () => {
+    for (let i = 0; i < 20; i++) expect((await loginOptions()).status).not.toBe(429);
+    const before = bridge.calls.length;
+    expect((await loginOptions()).status).toBe(429);
+    expect((await loginVerify(jsonRequest({ response: {} }))).status).toBe(429);
+    expect((await registerOptions(jsonRequest({ t: "x" }))).status).toBe(429);
+    expect((await registerVerify(jsonRequest({ t: "x", response: {} }))).status).toBe(429);
+    expect(bridge.calls.length).toBe(before);
+  });
+
+  it("reads the credential list from the bridge at most once per 5 s", async () => {
+    const reads = () => bridge.calls.filter((c) => c.path === "/auth/credentials" && c.method === "GET").length;
+    const before = reads();
+    await listCredentials(1_000_000);
+    await listCredentials(1_000_000 + 4_999);
+    expect(reads()).toBe(before + 1);
+    await listCredentials(1_000_000 + 5_000);
+    expect(reads()).toBe(before + 2);
+  });
+
+  it("drops the cached list when a counter is stored, so verify never checks a stale counter", async () => {
+    const reads = () => bridge.calls.filter((c) => c.path === "/auth/credentials" && c.method === "GET").length;
+    const auth = new FakeAuthenticator();
+    const token = bridge.mint();
+    const { challenge } = (await (await registerOptions(jsonRequest({ t: token }))).json()) as { challenge: string };
+    expect((await registerVerify(jsonRequest({ t: token, response: auth.register(challenge) }))).status).toBe(200);
+    expect((await attemptSignIn(auth)).status).toBe(200);
+    const before = reads();
+    expect((await attemptSignIn(auth)).status).toBe(200);
+    expect(reads()).toBe(before + 1);
+  });
+
+  it("keeps one copy of process state per process, whichever module bundle asks", () => {
+    const a = processState("test-shared", () => ({ n: 1 }));
+    const b = processState("test-shared", () => ({ n: 2 }));
+    expect(b).toBe(a);
+    expect((globalThis as unknown as Record<symbol, unknown>)[Symbol.for("boardctl-web.test-shared")]).toBe(a);
   });
 });

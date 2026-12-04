@@ -231,6 +231,14 @@ class RenderTests(unittest.TestCase):
             if floor is None:
                 self.assertIn("—", rows["ec/pwm2"][0])
 
+    def test_every_actuator_column_fits_an_80_column_terminal(self):
+        """At 80x24 the header shows SOURCE and each actuator row ends with its source, so nothing is cut off."""
+        lines = tui.render(dict(fixture(), ui=tui.new_state()), 80, 24)
+        self.assertTrue(any("SOURCE" in line for line in lines))
+        row = next(line for line in lines if "ec/pwm2" in line and "..255" in line)
+        self.assertTrue(row.rstrip().endswith("operator"), row)
+        self.assertTrue(all(len(line) <= 80 for line in lines))
+
     def test_t4_set_dialog_shows_stock_or_dash(self):
         for floor, expected in ((3.5, "stock 3.5"), (None, "stock —")):
             state, _ = press(tui.new_state(), fixture(floor=floor), DOWN, DOWN, ord("s"))
