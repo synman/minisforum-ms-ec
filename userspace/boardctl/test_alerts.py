@@ -254,6 +254,19 @@ class RuleTests(unittest.TestCase):
         a.queue = []
         self.assertEqual(a.pump(), "idle")
 
+    def test_pump_held_when_sends_stop_during_the_bearer_read(self):
+        c = Clock()
+        tr = Transport(c)
+        a = make(tr, c)
+        a.step(status(gap=300))
+        a.step(status(tripped=True, gap=300))
+
+        def read_and_stop():
+            a.auth_stopped = True  # a stop that lands while the vault is read: the second due check sees it
+            return "tok"
+        a.read_bearer = read_and_stop
+        self.assertEqual((a.pump(), tr.calls, len(a.queue)), ("held", [], 1))
+
     def test_JSON_and_SSE_replies_both_send(self):
         for sse in (False, True):
             tr = Transport()
