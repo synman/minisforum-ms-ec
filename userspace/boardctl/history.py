@@ -6,7 +6,8 @@ Run: python3 -m userspace.boardctl.history [--socket PATH] [--dir PATH] [--perio
 It is an API client of the boardctl daemon. It imports nothing from core, policy, drift, mcp or plugins;
 its client is adapted from policy.py Client.call, adding the reply cap below. Each loop it sends op "list" and appends one line
 {"t": unix seconds, "r": readings} to the current segment. A socket failure, a reply longer than
-REPLY_CAP (1 MiB), or ok false skips that loop.
+REPLY_CAP (1 MiB), a reply that is not strict JSON (NaN, Infinity, or a number that overflows to inf),
+or ok false skips that loop. A reading that cannot be written as strict JSON is logged and skipped the same way.
 
 State model, in memory, rebuilt from the directory at the first write:
 - seg: the number of the current segment. The next write opens seg + 1 once the current segment has
@@ -38,6 +39,18 @@ DEFAULT_DIR = "/var/lib/boardctl/history"
 TIMEOUT_S = 5.0
 REPLY_CAP = 1 << 20
 SEG_RE = re.compile(r"seg-(\d{12})\.jsonl$")
+_INF = float("inf")
+
+
+def _reject_constant(name):
+    raise ValueError(f"non-strict JSON constant {name}")
+
+
+def _finite_float(text):
+    number = float(text)
+    if number != number or number in (_INF, -_INF):
+        raise ValueError("non-finite float")
+    return number
 
 
 class ClientError(Exception):
@@ -58,13 +71,13 @@ class Client:
                 sock.connect(self.path)
                 sock.sendall((json.dumps(req) + "\n").encode())
                 with sock.makefile("rb") as stream:
-                    line = stream.readline(REPLY_CAP + 1)
+                    line = stream.readline(REPLY_CAP + 2)
         except OSError as exc:
             raise ClientError(f"socket {self.path} unreachable: {exc}") from exc
-        if len(line) > REPLY_CAP:
+        if len(line.rstrip(b"\n")) > REPLY_CAP:
             raise ClientError("reply too long")
         try:
-            reply = json.loads(line)
+            reply = json.loads(line, parse_constant=_reject_constant, parse_float=_finite_float)
         except (ValueError, RecursionError) as exc:
             raise ClientError("malformed reply") from exc
         if not isinstance(reply, dict):
@@ -129,7 +142,12 @@ class Feature:
         except ClientError as exc:
             log.warning("list skipped: %s", exc)
             return False
-        line = json.dumps({"t": self.clock(), "r": reply.get("readings", {})}, separators=(",", ":")) + "\n"
+        record = {"t": self.clock(), "r": reply.get("readings", {})}
+        try:
+            line = json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
+        except ValueError as exc:
+            log.warning("list skipped, reading is not strict JSON: %s", exc)
+            return False
         try:
             self.append(line.encode())
         except OSError as exc:

@@ -394,7 +394,42 @@ class HistoryTests(unittest.TestCase):
         with mock.patch.object(hist.socket, "socket") as make:
             make.return_value.__enter__.return_value = conn
             Client("/unused").call({"op": "list"})
-        stream.readline.assert_called_once_with(hist.REPLY_CAP + 1)
+        stream.readline.assert_called_once_with(hist.REPLY_CAP + 2)
+
+    def test_reply_cap_counts_content_and_not_the_newline(self):
+        head, tail = b'{"ok": true, "pad": "', b'"}'
+        at_cap = head + b"x" * (hist.REPLY_CAP - len(head) - len(tail)) + tail
+        over_cap = at_cap[:-len(tail)] + b"x" + tail
+        self.assertEqual(len(at_cap), hist.REPLY_CAP)
+        self.assertEqual(len(over_cap), hist.REPLY_CAP + 1)
+        for i, (content, accepted) in enumerate([(at_cap, True), (over_cap, False)]):
+            sock_path = os.path.join(self.tmp, f"cap{i}.sock")
+            thread, _ = serve_once(sock_path, content + b"\n")
+            client = Client(sock_path)
+            if accepted:
+                self.assertTrue(client.call({"op": "list"})["ok"])
+            else:
+                with self.assertRaisesRegex(ClientError, "reply too long"):
+                    client.call({"op": "list"})
+            thread.join(5)
+
+    def test_non_strict_reply_skips_the_loop_and_writes_nothing(self):
+        for i, token in enumerate([b"NaN", b"Infinity", b"-Infinity", b"1e999"]):
+            sock_path = os.path.join(self.tmp, f"ns{i}.sock")
+            thread, _ = serve_once(sock_path, b'{"ok": true, "readings": {"ec/temp_cpu": %s}}\n' % token)
+            with self.assertLogs("history", "WARNING") as logs:
+                self.assertFalse(self.feature(client=Client(sock_path)).poll_once())
+            thread.join(5)
+            self.assertIn("malformed reply", logs.output[0])
+        self.assertEqual(segments(self.dir), [])
+
+    def test_unserializable_reading_skips_the_loop_and_writes_nothing(self):
+        for value in [float("nan"), float("inf")]:
+            feature = self.feature(client=FakeClient({"ec/temp_cpu": value}))
+            with self.assertLogs("history", "WARNING") as logs:
+                self.assertFalse(feature.poll_once())
+            self.assertIn("not strict JSON", logs.output[0])
+        self.assertEqual(segments(self.dir), [])
 
     def test_runaway_reply_is_logged_writes_nothing_and_next_loop_works(self):
         long_line = b'{"ok": true, "pad": "' + b"x" * (hist.REPLY_CAP + 10 - 24) + b'"}\n'
