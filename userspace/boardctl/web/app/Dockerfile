@@ -16,13 +16,13 @@ WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     HOSTNAME=127.0.0.1 \
-    PORT=8790 \
+    PORT=8792 \
     BRIDGE_URL=http://127.0.0.1:8791 \
     BRIDGE_TOKEN_FILE=/run/boardctl-web/bridge-token
 COPY --from=build --chown=node:node /app/.next/standalone ./
 COPY --from=build --chown=node:node /app/.next/static ./.next/static
 USER node
-EXPOSE 8790
+EXPOSE 8792
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:8790/api/health || exit 1
+  CMD wget -qO- "http://127.0.0.1:${PORT}/api/health" || exit 1
 CMD ["node", "server.js"]
