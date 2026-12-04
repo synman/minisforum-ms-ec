@@ -156,7 +156,7 @@ def _json_reply(text):
     """The first data: line of an SSE reply, else the whole body, as one JSON object."""
     data = next((line[5:].strip() for line in text.splitlines() if line.startswith("data:")), text)
     try:
-        doc = json.loads(data)
+        doc = json.loads(data, parse_constant=_strict_constant, parse_float=_strict_float)
     except (ValueError, RecursionError):
         doc = None
     if not isinstance(doc, dict):

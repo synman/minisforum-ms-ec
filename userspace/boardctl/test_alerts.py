@@ -710,7 +710,7 @@ class SurvivorTests(unittest.TestCase):
 
     def test_json_reply_forms_and_refusals(self):
         self.assertEqual(al._json_reply('{"ok": true}'), {"ok": True})
-        for bad in ("nope", "[1]", "[" * 200000 + "]" * 200000):
+        for bad in ("nope", "[1]", "[" * 200000 + "]" * 200000, '{"ok": NaN}', '{"ok": Infinity}', '{"n": 1e999}'):
             with self.assertRaisesRegex(al.SendError, "^malformed signal reply$"): al._json_reply(bad)
         err = json.dumps({"jsonrpc": "2.0", "id": 2, "error": {"code": -1}})
         with self.assertRaisesRegex(al.SendError, "^signal refused the message$"):
