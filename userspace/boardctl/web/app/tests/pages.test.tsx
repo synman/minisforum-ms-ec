@@ -220,3 +220,24 @@ describe("Set opens the dialog from each view that lists actuators", () => {
     });
   }
 });
+
+describe("Power: each split bar is draw over limit, and the budget share is limits over budget_w", () => {
+  it("draws one bar at 25% for 50 W of 200 W, none for a 0 W limit, and reads 50% of budget", async () => {
+    serve(
+      {
+        ...ROUTES,
+        "/api/board/status": {
+          ...STATUS,
+          budget: { state: "ok", reason: "within budget", split: { "nvml-gpu/blackwell_power_limit_w": 200, "nvml-gpu/ada_power_limit_w": 0 } },
+        },
+        "/api/board/list": { readings: { "nvml-gpu/blackwell_power_draw_w": 50, "nvml-gpu/ada_power_draw_w": 10 }, actuators: {} },
+      },
+      [],
+    );
+    render(<Power />);
+    expect(await screen.findByText(/\(50% of budget\)/)).toBeTruthy();
+    const bars = await screen.findAllByRole("progressbar");
+    expect(bars).toHaveLength(1);
+    expect(bars[0].getAttribute("aria-valuenow")).toBe("25");
+  });
+});
