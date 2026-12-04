@@ -1,6 +1,6 @@
-// Sign-in lockout, one per process: 5 failed verifications lock sign-in for 15 minutes. The web dashboard contract
-// says "5 failed sign-in verifications refuse sign-in" with no per-client qualifier, so the count is global and anyone
-// on the LAN can lock sign-in for 15 minutes.
+// Sign-in lockout, one per process: 5 failed verifications lock sign-in for 15 minutes. The web dashboard contract's
+// rule reads "5 failed sign-in verifications refuse sign-in for 15 minutes, counted server-side in process" and names
+// no client; this build reads it as one global count, so anyone on the LAN can lock sign-in for 15 minutes.
 import { processState } from "./process-state";
 
 export const MAX_FAILURES = 5;

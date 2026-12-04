@@ -202,3 +202,21 @@ describe("P5: every page renders for 10 malformed shapes without throwing", () =
     });
   }
 });
+
+describe("Set opens the dialog from each view that lists actuators", () => {
+  const act = { unit: "W", min: 1, max: 200, safe: 1, value: 100, floor: 90 };
+  const cases: [string, () => ReactElement, string][] = [
+    ["CPU", () => <Cpu />, "cpu-power/pl1_w"],
+    ["EcoFlow", () => <Ecoflow />, "ecoflow/ac_charge_w"],
+    ["GPUs", () => <Gpus />, "nvml-gpu/blackwell_power_limit_w"],
+    ["GPUs offsets", () => <Gpus />, "nvml-gpu/blackwell_core_offset_mhz"],
+  ];
+  for (const [name, view, key] of cases) {
+    it(`${name}: Set opens the dialog for ${key}`, async () => {
+      serve({ ...ROUTES, "/api/board/list": { readings: {}, actuators: { [key]: act } } }, []);
+      render(view());
+      fireEvent.click((await screen.findAllByRole("button", { name: "Set" }))[0]);
+      expect(await screen.findByText(`Set ${key}`)).toBeTruthy();
+    });
+  }
+});

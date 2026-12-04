@@ -362,6 +362,12 @@ class LifecycleTests(BridgeCase):
         self.assertEqual(self.req("POST", "/auth/enroll-check", {"enroll_token": token})[1], {"valid": False})
         self.assertEqual(self.req("POST", "/auth/enroll-check", {"enroll_token": old})[1], {"valid": True})
 
+    def test_mint_link_command_defaults_its_base_to_the_shipped_host(self):
+        """mint-link with no --base links to https://board.shellware.com, the RP and origin the app ships with."""
+        with mock.patch.object(b, "mint_link", return_value=0) as mint, mock.patch.object(b, "VaultStore"):
+            self.assertEqual(b.main(["mint-link"]), 0)
+        self.assertEqual(mint.call_args.args[1], "https://board.shellware.com")
+
     def test_mint_link_refused_by_store_prints_nothing(self):
         self.store.fail = True
         out = io.StringIO()
