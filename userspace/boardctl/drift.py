@@ -1,7 +1,7 @@
 """Firmware drift guard: reads a firmware string from a file, compares it with the recorded value, and turns
 the plugins named by a mismatching check off.
 
-Class Feature. Its one switch is its own unit, installed disabled. The module is removable alone: nothing
+Class Feature. Its one switch would be its own unit; no unit ships yet, so it runs only when started by hand. The module is removable alone: nothing
 imports it, and it imports nothing from core, policy, api or plugins.
 Run: python3 -m userspace.boardctl.drift [--socket PATH] [--once]
 

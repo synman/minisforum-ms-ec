@@ -462,7 +462,7 @@ class DriftTest(unittest.TestCase):
         with self.assertRaises(drift.ConfigError):
             drift.parse_config({"period_s": 9.5, "checks": []})
         self.assertEqual(drift.parse_config({"period_s": 86400, "checks": []}), (86400, []))
-        with self.assertRaises(drift.ConfigError):
+        with self.assertRaisesRegex(drift.ConfigError, r"^period_s must be an integer from 10 to 86400$"):
             drift.parse_config({"period_s": 86401, "checks": []})
 
     def test_fuzz_300_seeds_by_50_loops_has_zero_failing_seeds_and_every_branch_is_hit(self):
