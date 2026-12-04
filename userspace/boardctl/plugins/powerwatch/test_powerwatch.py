@@ -281,16 +281,29 @@ class PowerwatchTests(unittest.TestCase):
         time.tzset()
         self.addCleanup(restore)
 
-    def test_fall_back_repeated_hour_row_reads_age_from_nearer_instant(self):
+    def _fall_back_read(self, written, now):
         self._tz("America/New_York")
-        self.put("power-20261101-0000.csv", HEADER + "\n" + row(0, time="01:30:10") + "\n")
-        est = datetime(2026, 11, 1, 6, 30, 15, tzinfo=timezone.utc).timestamp()  # second 01:30:15 EST
-        edt = datetime(2026, 11, 1, 5, 30, 15, tzinfo=timezone.utc).timestamp()  # first 01:30:15 EDT
-        for clock_now in (est, edt):
-            with self.subTest(clock_now=clock_now):
-                out = PowerwatchPlugin(root=self.root, clock=lambda: clock_now).read()
-                self.assertEqual(out["powerwatch.bw_w"], 12.5)
-                self.assertEqual(out["powerwatch.age_s"], 5)
+        self.put("power-20261101-0000.csv", HEADER + "\n" + row(0, time="01:30:10") + "\n", mtime=written)
+        return PowerwatchPlugin(root=self.root, clock=lambda: now).read()
+
+    def test_fall_back_row_written_first_pass_reads_none_when_stale_in_second_pass(self):
+        written = datetime(2026, 11, 1, 5, 30, 10, tzinfo=timezone.utc).timestamp()  # 01:30:10 EDT, first pass
+        out = self._fall_back_read(written, written + 3605)  # 01:30:15 EST, second pass
+        self.assertEqual(out["powerwatch.age_s"], 3605)
+        self.assertTrue(all(v is None for k, v in out.items() if k != "powerwatch.age_s"))
+        self.assertEqual(len(out), 25)
+
+    def test_fall_back_row_written_and_read_in_first_pass_reads_age_5(self):
+        written = datetime(2026, 11, 1, 5, 30, 10, tzinfo=timezone.utc).timestamp()  # 01:30:10 EDT
+        out = self._fall_back_read(written, written + 5)  # 01:30:15 EDT
+        self.assertEqual(out["powerwatch.bw_w"], 12.5)
+        self.assertEqual(out["powerwatch.age_s"], 5)
+
+    def test_fall_back_row_written_in_second_pass_reads_age_5(self):
+        written = datetime(2026, 11, 1, 6, 30, 10, tzinfo=timezone.utc).timestamp()  # 01:30:10 EST
+        out = self._fall_back_read(written, written + 5)  # 01:30:15 EST
+        self.assertEqual(out["powerwatch.bw_w"], 12.5)
+        self.assertEqual(out["powerwatch.age_s"], 5)
 
     def test_spring_forward_row_reads_age_5(self):
         self._tz("America/New_York")
