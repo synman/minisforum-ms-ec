@@ -1,0 +1,498 @@
+"""Tests for the web bridge. A real loopback server on an ephemeral port, a fake daemon on a real AF_UNIX socket, a fake
+store and a fake clock. Nothing touches a live path: no /run, /etc, /var, real vault or live socket."""
+import contextlib
+import copy
+import hashlib
+import http.client
+import io
+import json
+import os
+import random
+import secrets
+import socket
+import stat
+import tempfile
+import threading
+import unittest
+from collections import defaultdict
+from unittest import mock
+
+from . import bridge as b
+
+DEFAULT_AUTH = object()  # req() sends the suite's good bearer unless a test passes auth explicitly, even None
+FUZZ_SEEDS, FUZZ_REQUESTS, FUZZ_THREADS = 300, 60, 4
+FUZZ_KINDS = ("good", "bad-bearer", "bad-op", "oversize", "malformed", "enroll", "double-enroll", "expired",
+              "counter-up", "counter-down")
+ALLOWED_FUZZ_STATUS = {200, 400, 401, 403, 404, 409, 413}
+SEED_CRED = {"id": "c1", "publicKey": "pk-1", "counter": 5, "transports": ["usb"], "created": 1}
+
+
+class FakeClock:
+    def __init__(self, now):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+class FakeStore:
+    """An in-memory vault. Every saved document is kept in history, so counter monotonicity can be checked (B4)."""
+
+    def __init__(self, docs=None):
+        self.docs = copy.deepcopy(docs or {})
+        self.history = defaultdict(list)
+        self.loads, self.saves = [], []
+        self.fail = False
+        self._lock = threading.Lock()
+
+    def load(self, entry):
+        with self._lock:
+            self.loads.append(entry)
+            if self.fail:
+                raise b.StoreError("the fake vault is down")
+            return copy.deepcopy(self.docs.get(entry))
+
+    def save(self, entry, doc):
+        with self._lock:
+            self.saves.append(entry)
+            if self.fail:
+                raise b.StoreError("the fake vault is down")
+            snapshot = json.loads(json.dumps(doc))
+            self.docs[entry] = snapshot
+            self.history[entry].append(snapshot)
+
+
+class FakeDaemon:
+    """The daemon socket on a real AF_UNIX path. Records each line it receives; replies ok unless reply= is set."""
+
+    def __init__(self, path):
+        self.path, self.lines, self.reply = path, [], None
+        self._lock, self._stop = threading.Lock(), threading.Event()
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(path)
+        self.sock.listen(64)
+        self.sock.settimeout(0.1)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            threading.Thread(target=self._serve_one, args=(conn,), daemon=True).start()
+
+    def _serve_one(self, conn):
+        with conn:
+            conn.settimeout(5)
+            with conn.makefile("rb") as stream:
+                line = stream.readline(1 << 22)
+            with self._lock:
+                self.lines.append(line)
+            try:
+                if self.reply is not None:
+                    conn.sendall(self.reply)
+                else:
+                    conn.sendall((json.dumps({"ok": True, "echo": json.loads(line)}) + "\n").encode())
+            except OSError:
+                pass  # the bridge hung up first (an oversize reply); nothing to answer
+
+    def close(self):
+        self._stop.set()
+        self.sock.close()
+
+
+def _token_doc(token, expires):
+    return {"sha256": hashlib.sha256(token.encode()).hexdigest(), "expires": expires}
+
+
+def _exchange(port, method, path, auth, body=None, length=None):
+    """One request on a fresh connection. Returns (status, body text). length overrides Content-Length (no body sent)."""
+    conn = http.client.HTTPConnection(b.HOST, port, timeout=10)
+    headers = {}
+    if auth is not None:
+        headers["Authorization"] = auth
+    if length is not None:
+        headers["Content-Length"] = str(length)
+    try:
+        conn.request(method, path, body=body, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, resp.read().decode(errors="replace")
+    finally:
+        conn.close()
+
+
+class BridgeCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="bw", dir="/tmp")
+        self.addCleanup(tmp.cleanup)
+        self.clock = FakeClock(1_000_000)
+        self.store = FakeStore({b.PASSKEY_ENTRY: {"credentials": [copy.deepcopy(SEED_CRED)]}})
+        self.sock_path = os.path.join(tmp.name, "d.sock")
+        self.daemon = FakeDaemon(self.sock_path)
+        self.addCleanup(self.daemon.close)
+        self.bearer = secrets.token_hex(32)
+        self.server = b.Server(b.Bridge(self.bearer, self.sock_path, self.store, clock=self.clock), (b.HOST, 0))
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(self._stop_server)
+        self.port = self.server.server_address[1]
+        self.auth = f"Bearer {self.bearer}"
+
+    def _stop_server(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def req(self, method, path, body=None, auth=DEFAULT_AUTH, raw=None):
+        """Returns (status, parsed JSON body)."""
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        status, text = _exchange(self.port, method, path, self.auth if auth is DEFAULT_AUTH else auth, body=data)
+        return status, json.loads(text)
+
+    def mint(self):
+        out = io.StringIO()
+        self.assertEqual(b.mint_link(self.store, "https://board.test", clock=self.clock, out=out), 0)
+        self.store.saves.clear()  # the mint's own write is not a write by the request under test
+        return out.getvalue().strip().split("t=", 1)[1]
+
+    def assert_alive(self):
+        status, _ = self.req("GET", "/auth/credentials")
+        self.assertEqual(status, 200)
+
+
+class ApiForwardTests(BridgeCase):
+    def test_every_op_is_forwarded_as_the_exact_bytes(self):
+        for op in sorted(b.OPS):
+            body = {"op": op, "key": "value", "n": 3}
+            status, reply = self.req("POST", "/api", body)
+            self.assertEqual(status, 200)
+            self.assertTrue(reply["ok"])
+        self.assertEqual(len(self.daemon.lines), len(b.OPS))
+        for line, op in zip(self.daemon.lines, sorted(b.OPS)):
+            self.assertEqual(line, (json.dumps({"op": op, "key": "value", "n": 3}) + "\n").encode())
+
+    def test_daemon_refusal_is_200_with_ok_false(self):
+        self.daemon.reply = b'{"ok": false, "error": "no such key"}\n'
+        status, reply = self.req("POST", "/api", {"op": "get", "key": "x"})
+        self.assertEqual(status, 200)
+        self.assertEqual(reply, {"ok": False, "error": "no such key"})
+
+    def test_socket_down_is_502(self):
+        self.daemon.close()
+        os.unlink(self.sock_path)
+        status, reply = self.req("POST", "/api", {"op": "status"})
+        self.assertEqual(status, 502)
+        self.assertFalse(reply["ok"])
+
+    def test_oversize_daemon_reply_is_502(self):
+        self.daemon.reply = b"x" * (b.REPLY_CAP + 10) + b"\n"
+        status, reply = self.req("POST", "/api", {"op": "status"})
+        self.assertEqual(status, 502)
+        self.assertEqual(reply["error"], "reply too long")
+
+    def test_bad_op_is_400_and_not_forwarded(self):
+        status, _ = self.req("POST", "/api", {"op": "shell"})
+        self.assertEqual(status, 400)
+        self.assertEqual(self.daemon.lines, [])
+
+
+class AuthAndBodyTests(BridgeCase):
+    def test_missing_or_wrong_bearer_is_401_and_reaches_nothing(self):
+        for auth in (None, "Bearer wrong", f"Basic {self.bearer}", self.bearer):
+            status, _ = self.req("POST", "/api", {"op": "status"}, auth=auth)
+            self.assertEqual(status, 401, auth)
+            status, _ = self.req("GET", "/auth/credentials", auth=auth)
+            self.assertEqual(status, 401, auth)
+        self.assertEqual(self.daemon.lines, [])
+        self.assertEqual(self.store.loads, [])
+
+    def test_malformed_body_is_400(self):
+        for raw in (b"{not json", b"[1, 2]", b"\xff\xfe", b'{"op": NaN}'):
+            status, _ = self.req("POST", "/api", raw=raw)
+            self.assertEqual(status, 400, raw)
+        self.assertEqual(self.daemon.lines, [])
+
+    def test_oversize_body_is_413_and_unread(self):
+        status, _ = _exchange(self.port, "POST", "/api", self.auth, length=b.MAX_BODY + 1)
+        self.assertEqual(status, 413)
+        self.assertEqual(self.daemon.lines, [])
+
+    def test_unknown_path_is_404(self):
+        self.assertEqual(self.req("GET", "/nope")[0], 404)
+        self.assertEqual(self.req("POST", "/auth/nope", {})[0], 404)
+
+
+class CredentialEndpointTests(BridgeCase):
+    def test_list_credentials_is_200(self):
+        status, body = self.req("GET", "/auth/credentials")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["credentials"], [SEED_CRED])
+
+    def test_enroll_check_reports_validity_and_never_consumes(self):
+        token = self.mint()
+        for _ in range(2):
+            self.assertEqual(self.req("POST", "/auth/enroll-check", {"enroll_token": token}), (200, {"valid": True}))
+        self.assertEqual(self.req("POST", "/auth/enroll-check", {"enroll_token": "nope"}), (200, {"valid": False}))
+        self.assertEqual(self.req("POST", "/auth/enroll-check", {"enroll_token": ""})[0], 400)
+
+    def test_enroll_appends_with_created_then_token_is_spent(self):
+        token = self.mint()
+        new = {"id": "c2", "publicKey": "pk-2", "counter": 0, "transports": []}
+        self.assertEqual(self.req("POST", "/auth/credentials", {"enroll_token": token, "credential": new})[0], 200)
+        added = self.store.docs[b.PASSKEY_ENTRY]["credentials"][-1]
+        self.assertEqual(added, {**new, "created": 1_000_000})
+        self.assertEqual(self.req("POST", "/auth/credentials", {"enroll_token": token, "credential": new})[0], 403)
+        self.assertEqual(len(self.store.docs[b.PASSKEY_ENTRY]["credentials"]), 2)
+
+    def test_enroll_with_bad_token_is_403_and_stores_nothing(self):
+        self.mint()
+        new = {"id": "c2", "publicKey": "pk-2", "counter": 0, "transports": []}
+        status, _ = self.req("POST", "/auth/credentials", {"enroll_token": "wrong", "credential": new})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.store.saves, [])
+
+    def test_enroll_malformed_is_400(self):
+        token = self.mint()
+        bad = [{"id": "c2", "publicKey": "pk", "counter": True, "transports": []},
+               {"id": "c2", "publicKey": "pk", "counter": 1, "transports": "usb"},
+               {"id": "", "publicKey": "pk", "counter": 1, "transports": []}]
+        for cred in bad:
+            self.assertEqual(self.req("POST", "/auth/credentials", {"enroll_token": token, "credential": cred})[0],
+                             400)
+        self.assertEqual(self.store.saves, [])
+
+    def test_counter_up_is_200_down_or_equal_409_unknown_404(self):
+        self.assertEqual(self.req("POST", "/auth/counter", {"id": "c1", "counter": 9})[0], 200)
+        self.assertEqual(self.req("POST", "/auth/counter", {"id": "c1", "counter": 3})[0], 409)
+        self.assertEqual(self.req("POST", "/auth/counter", {"id": "c1", "counter": 9})[0], 409)
+        self.assertEqual(self.req("POST", "/auth/counter", {"id": "zz", "counter": 99})[0], 404)
+        self.assertEqual(self.req("POST", "/auth/counter", {"id": "c1", "counter": -1})[0], 400)
+        self.assertEqual(self.req("POST", "/auth/counter", {"id": "c1", "counter": True})[0], 400)
+        self.assertEqual(self.store.docs[b.PASSKEY_ENTRY]["credentials"][0]["counter"], 9)
+
+
+class LifecycleTests(BridgeCase):
+    def test_store_failure_is_503_and_server_keeps_serving(self):
+        self.store.fail = True
+        self.assertEqual(self.req("GET", "/auth/credentials")[0], 503)
+        self.store.fail = False
+        self.assert_alive()
+
+    def test_hung_up_client_does_not_kill_server(self):
+        with socket.create_connection((b.HOST, self.port), timeout=5) as sock:
+            sock.sendall(b"POST /api HTTP/1.0\r\nAuthorization: " + self.auth.encode() + b"\r\nContent-Length: 100\r\n\r\n{")
+        self.assert_alive()
+
+    def test_mint_link_prints_once_expires_and_replaces_earlier(self):
+        out = io.StringIO()
+        self.assertEqual(b.mint_link(self.store, "https://board.test/", clock=self.clock, out=out), 0)
+        line = out.getvalue()
+        self.assertTrue(line.startswith("https://board.test/enroll?t="))
+        token = line.strip().split("t=", 1)[1]
+        self.assertNotIn(token, json.dumps(self.store.docs))
+        self.assertEqual(self.store.docs[b.ENROLL_ENTRY]["expires"], 1_000_000 + 900)
+        self.clock.now = 1_000_000 + 900
+        self.assertEqual(self.req("POST", "/auth/enroll-check", {"enroll_token": token})[1], {"valid": True})
+        self.clock.now = 1_000_000 + 901
+        self.assertEqual(self.req("POST", "/auth/enroll-check", {"enroll_token": token})[1], {"valid": False})
+        self.clock.now = 1_000_000
+        old = self.mint()
+        self.assertEqual(self.req("POST", "/auth/enroll-check", {"enroll_token": token})[1], {"valid": False})
+        self.assertEqual(self.req("POST", "/auth/enroll-check", {"enroll_token": old})[1], {"valid": True})
+
+    def test_mint_link_refused_by_store_prints_nothing(self):
+        self.store.fail = True
+        out = io.StringIO()
+        self.assertEqual(b.mint_link(self.store, "https://board.test", clock=self.clock, out=out), 1)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_serve_exits_2_when_vault_is_unreadable(self):
+        self.store.fail = True
+        with tempfile.TemporaryDirectory(prefix="bw", dir="/tmp") as tmp:
+            token_file = os.path.join(tmp, "bridge-token")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(b.run_serve(self.sock_path, token_file, 0, self.store), 2)
+            self.assertFalse(os.path.exists(token_file))
+            self.assertIn("not serving", err.getvalue())
+
+    def test_token_file_is_mode_0640_with_the_bearer(self):
+        with tempfile.TemporaryDirectory(prefix="bw", dir="/tmp") as tmp:
+            path = os.path.join(tmp, "bridge-token")
+            b.write_token_file(path, "abc123")
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o640)
+            with open(path) as handle:
+                self.assertEqual(handle.read(), "abc123")
+
+    def test_vault_write_puts_the_document_on_stdin_not_argv(self):
+        calls = []
+
+        def runner(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess_result(0)
+
+        store = b.VaultStore(vault_config="/nonexistent/config.json", lib="/nonexistent/lib", runner=runner)
+        with mock.patch.dict(os.environ):  # save() sets NVAULT_CONFIG when absent; keep the test process environment clean
+            os.environ.pop("NVAULT_CONFIG", None)
+            store.save(b.ENROLL_ENTRY, {"sha256": "deadbeef", "expires": 5})
+        argv, kwargs = calls[0]
+        self.assertNotIn("deadbeef", " ".join(argv))
+        self.assertEqual(json.loads(kwargs["input"]), {"sha256": "deadbeef", "expires": 5})
+        self.assertEqual(kwargs["env"]["NVAULT_CONFIG"], "/nonexistent/config.json")
+
+
+def subprocess_result(code):
+    class Result:
+        returncode = code
+    return Result()
+
+
+def _plan_seed(seed, token, wrong_token, expired):
+    """The seeded request list. Each item says what it is and what it must not do."""
+    rng = random.Random(seed)
+    plan = []
+    for i in range(FUZZ_REQUESTS):
+        kind = rng.choice(FUZZ_KINDS)
+        item = {"kind": kind, "i": i, "auth": f"Bearer {{bearer}}", "method": "POST", "path": "/api",
+                "body": None, "length": None, "forward": False, "token_ok": False}
+        if kind == "good":
+            if rng.random() < 0.5:
+                item.update(method="GET", path="/auth/credentials", forward=False)
+            else:
+                op = rng.choice(sorted(b.OPS))
+                item.update(body={"op": op, "k": f"good-{seed}-{i}"}, forward=True)
+        elif kind == "bad-bearer":
+            item.update(auth="Bearer BADBEARER-%d-%d" % (seed, i), body={"op": "set", "k": "BADBEARER-%d-%d" % (seed, i)})
+        elif kind == "bad-op":
+            item.update(body={"op": "BADOP-%d-%d" % (seed, i)})
+        elif kind == "oversize":
+            item.update(length=b.MAX_BODY + 1)
+        elif kind == "malformed":
+            item.update(raw=b'{"op": "status", "BADJSON-%d-%d' % (seed, i))
+        elif kind in ("enroll", "double-enroll", "expired"):
+            ok = rng.random() < 0.8
+            cred = {"id": "e%d-%d" % (seed, i), "publicKey": "pk", "counter": 0, "transports": []}
+            item.update(method="POST", path="/auth/credentials",
+                        body={"enroll_token": token if ok else wrong_token, "credential": cred},
+                        token_ok=ok)
+        else:  # counter-up, counter-down
+            value = rng.randint(6, 30) if kind == "counter-up" else rng.randint(0, 5)
+            item.update(method="POST", path="/auth/counter", body={"id": "c1", "counter": value})
+        plan.append(item)
+    return plan
+
+
+def _run_seed(seed):
+    """One seed: a fresh server, store and daemon. Returns the list of violated invariants (empty when it passes)."""
+    rng = random.Random(seed * 7919 + 1)
+    bearer = secrets.token_hex(32)
+    token = secrets.token_urlsafe(16)
+    wrong_token = token + "x"
+    expired = rng.random() < 0.2
+    clock = FakeClock(1_000_000)
+    store = FakeStore({b.PASSKEY_ENTRY: {"credentials": [copy.deepcopy(SEED_CRED)]},
+                       b.ENROLL_ENTRY: _token_doc(token, clock.now + (-1 if expired else 900))})
+    plan = _plan_seed(seed, token, wrong_token, expired)
+    violations, results, out_lock = [], [], threading.Lock()
+    with tempfile.TemporaryDirectory(prefix="bw", dir="/tmp") as tmp:
+        sock_path = os.path.join(tmp, "d.sock")
+        daemon = FakeDaemon(sock_path)
+        server = b.Server(b.Bridge(bearer, sock_path, store, clock=clock), (b.HOST, 0))
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        port = server.server_address[1]
+        err = io.StringIO()
+
+        def send(item):
+            auth = item.get("auth", "Bearer {bearer}").replace("{bearer}", bearer)
+            body = json.dumps(item["body"]).encode() if item.get("body") is not None else item.get("raw")
+            try:
+                status, text = _exchange(port, item["method"], item["path"], auth, body=body, length=item.get("length"))
+            except OSError as exc:
+                status, text = None, repr(exc)
+            with out_lock:
+                results.append((item, status, text))
+
+        try:
+            with contextlib.redirect_stderr(err):
+                work = [plan[k::FUZZ_THREADS] for k in range(FUZZ_THREADS)]
+                threads = [threading.Thread(target=lambda chunk=chunk: [send(it) for it in chunk]) for chunk in work]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                send({"method": "GET", "path": "/auth/credentials", "kind": "final", "i": -1})
+        finally:
+            server.shutdown()
+            server.server_close()
+            daemon.close()
+
+    # B6: every answer is a designed status and the last request was answered
+    for item, status, text in results:
+        if status not in ALLOWED_FUZZ_STATUS and item["kind"] != "final":
+            violations.append(f"B6 unexpected status {status} for {item['kind']}")
+    if not results or results[-1][1] != 200:
+        violations.append("B6 server did not answer the final request")
+    for item, status, text in results:
+        if status is None:
+            violations.append(f"B6 client error on {item['kind']}")
+
+    # B1 and B2: only good-bearer, valid-op requests reach the socket, and the bytes are json.dumps of the body
+    expected_forwards = sum(1 for item, _, _ in results if item["kind"] == "good" and item["forward"])
+    if len(daemon.lines) != expected_forwards:
+        violations.append(f"B1/B2 daemon saw {len(daemon.lines)} lines, expected {expected_forwards}")
+    for line in daemon.lines:
+        if b"BADBEARER" in line or b"BADOP" in line or b"BADJSON" in line:
+            violations.append("B1/B2 a refused request reached the socket")
+        parsed = json.loads(line)
+        if parsed.get("op") not in b.OPS or line != (json.dumps(parsed) + "\n").encode():
+            violations.append("B2 a forwarded line is not json.dumps of its body")
+    for doc in store.history[b.PASSKEY_ENTRY] + store.history[b.ENROLL_ENTRY]:
+        if "BADBEARER" in json.dumps(doc):
+            violations.append("B1 a refused request reached the store")
+
+    # B3: the enroll token is accepted at most once, never when expired, never on a wrong sha
+    enroll_ok = [(item, s) for item, s, _ in results if item["kind"] in ("enroll", "double-enroll", "expired")]
+    accepted = [1 for item, s in enroll_ok if s == 200]
+    if len(accepted) > 1:
+        violations.append(f"B3 enroll accepted {len(accepted)} times")
+    if expired and accepted:
+        violations.append("B3 enroll accepted after expiry")
+    if any(s == 200 and not item["token_ok"] for item, s in enroll_ok):
+        violations.append("B3 enroll accepted a wrong token")
+    appended = [c for c in store.docs.get(b.PASSKEY_ENTRY, {}).get("credentials", []) if c["id"].startswith("e%d-" % seed)]
+    if len(appended) != len(accepted):
+        violations.append("B3 stored credentials do not match accepted enrolls")
+
+    # B4: a stored counter never decreases, and no counter-down request succeeds
+    seen = {}
+    for doc in store.history[b.PASSKEY_ENTRY]:
+        for c in doc["credentials"]:
+            if c["id"] in seen and c["counter"] < seen[c["id"]]:
+                violations.append("B4 a stored counter decreased")
+            seen[c["id"]] = c["counter"]
+    if any(s == 200 for item, s, _ in results if item["kind"] == "counter-down"):
+        violations.append("B4 a counter-down request succeeded")
+
+    # B5: no bearer, no enroll token, no token hash in any response body or log line
+    secrets_seen = [bearer, token, wrong_token, hashlib.sha256(token.encode()).hexdigest()]
+    surfaces = [text or "" for _, _, text in results] + [err.getvalue()]
+    if any(secret in surface for secret in secrets_seen for surface in surfaces):
+        violations.append("B5 a secret appeared in a response or log line")
+    return violations
+
+
+class FuzzTests(unittest.TestCase):
+    def test_fuzz_300_seeds_have_no_failing_seed(self):
+        failing = {}
+        for seed in range(FUZZ_SEEDS):
+            found = _run_seed(seed)
+            if found:
+                failing[seed] = found
+        print(f"\nfuzz: {FUZZ_SEEDS} seeds x {FUZZ_REQUESTS} requests x {FUZZ_THREADS} threads, "
+              f"failing seeds = {len(failing)}")
+        self.assertEqual(failing, {}, "failing seeds: %s" % sorted(failing)[:10])
+
+
+if __name__ == "__main__":
+    unittest.main()
