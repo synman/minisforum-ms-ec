@@ -46,6 +46,7 @@ BEARER_ENTRY = "signal-mcp-bearer"
 VAULT_PATH, VAULT_CONFIG = "/opt/node-vault-mcp/services", "/etc/boardctl/vault/config.json"  # as plugins/ecoflow/appapi.py
 VAULT_READ_BOUND_S = 0.5
 DEFAULT_PERIOD_S, MIN_PERIOD_S, DEFAULT_GAP_S = 15, 5, 300
+MAX_PERIOD_S = 86400  # one day: a wait on a far larger period overflows and kills the loop
 QUEUE_MAX, BACKOFF_START_S, BACKOFF_MAX_S, TEXT_CAP = 20, 60, 3600, 120
 
 
@@ -110,8 +111,8 @@ def check_config(status):
     if not isinstance(entry, dict):
         return None, "no alerts config object in status clients"
     period, gap = entry.get("period_s", DEFAULT_PERIOD_S), entry.get("min_gap_s", DEFAULT_GAP_S)
-    if type(period) is not int or period < MIN_PERIOD_S:
-        return None, f"period_s must be an integer of at least {MIN_PERIOD_S}"
+    if type(period) is not int or not MIN_PERIOD_S <= period <= MAX_PERIOD_S:
+        return None, f"period_s must be an integer from {MIN_PERIOD_S} to {MAX_PERIOD_S}"
     if type(gap) is not int or gap < 0:
         return None, "min_gap_s must be a non-negative integer"
     for key in ("account_id", "group_id"):

@@ -631,7 +631,9 @@ class SurvivorTests(unittest.TestCase):
         self.assertEqual(cfg(min_gap_s=7, group_id="G")[0], {"period_s": 5, "min_gap_s": 7, "account_id": "a", "group_id": "G"})
         self.assertIsNone(cfg(min_gap_s=True)[0])
         self.assertIsNone(al.check_config({"clients": "x"})[0])
-        self.assertEqual(cfg(period_s=4)[1], "period_s must be an integer of at least 5")
+        self.assertEqual(cfg(period_s=4)[1], "period_s must be an integer from 5 to 86400")
+        self.assertEqual(cfg(period_s=86401)[1], "period_s must be an integer from 5 to 86400")
+        self.assertEqual(cfg(period_s=86400)[0]["period_s"], 86400)
         self.assertEqual(cfg(min_gap_s=-1)[1], "min_gap_s must be a non-negative integer")
         self.assertEqual(al.check_config({})[1], "no alerts config object in status clients")
         with contextlib.redirect_stderr(io.StringIO()) as buf:
