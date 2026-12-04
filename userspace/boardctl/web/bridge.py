@@ -171,8 +171,12 @@ class VaultStore:
 
         def read():
             try:
-                from vault_secrets.core import get_secret_value
-                box["text"] = get_secret_value(entry)
+                from vault_secrets import core
+                # sys.path is searched in order and the library is appended, so an earlier vault_secrets would win
+                if os.path.dirname(os.path.dirname(os.path.realpath(core.__file__))) != os.path.realpath(self.lib):
+                    box["error"] = "vault_secrets loaded from outside the configured library"
+                    return
+                box["text"] = core.get_secret_value(entry)
             except BaseException as exc:  # a library hard stop is SystemExit: it must not end the server
                 box["error"] = type(exc).__name__
 

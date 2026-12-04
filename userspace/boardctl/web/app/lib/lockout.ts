@@ -1,6 +1,6 @@
-// Sign-in lockout, one per process: 5 failed verifications lock sign-in for 15 minutes (the approved wireframe's
-// rule). The wireframe does not say per client or global; this build counts globally, for its single user, so anyone
-// on the LAN can lock sign-in for 15 minutes.
+// Sign-in lockout, one per process: 5 failed verifications lock sign-in for 15 minutes. The approved wireframe sets
+// the numbers; the web dashboard contract sets the scope, counted server-side in process, so the count is global and
+// anyone on the LAN can lock sign-in for 15 minutes.
 import { processState } from "./process-state";
 
 export const MAX_FAILURES = 5;
