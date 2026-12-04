@@ -1,0 +1,476 @@
+"""boardctl web bridge: a loopback HTTP API over the daemon socket and the board-center passkey store.
+
+Class Feature. Its switch is its own unit, packaging/boardctl-web-bridge.service, installed DISABLED; removable alone.
+The module imports nothing from boardctl. It speaks the daemon's newline-delimited JSON socket protocol itself (client
+pattern from mcp/server.py) and reads and writes the vault the way config.py VaultStore and alerts.py do.
+
+Run: python3 -m userspace.boardctl.web.bridge [serve] [--socket P] [--token-file P] [--port 8791]
+     python3 -m userspace.boardctl.web.bridge mint-link [--base URL]
+
+HTTP API, 127.0.0.1 only, every request carries `Authorization: Bearer <token>`:
+  POST /api                 body {"op": one of status, list, get, set, clear, plugin, config_put, ...}; forwarded to the
+                            daemon socket as one line; the daemon's reply comes back with 200 (ok may be false);
+                            socket failure 502; op not in the set 400, not forwarded.
+  GET  /auth/credentials    200 {"credentials": [...]}
+  POST /auth/enroll-check   {"enroll_token"} -> 200 {"valid": bool}; never consumes the token.
+  POST /auth/credentials    {"enroll_token", "credential"} -> consumes the token and appends the credential with
+                            `created`; 403 when the token is bad, expired or used (nothing stored).
+  POST /auth/counter        {"id", "counter"} -> stores the counter only when greater: 200; 409 not greater; 404 unknown id.
+  Also: 400 malformed body, 401 bad bearer, 404 unknown path, 413 body over MAX_BODY (unread), 503 vault failure.
+
+State model:
+  - Bearer: secrets.token_hex(32), made at start, written to the token file, never changed.
+  - Passkey document (vault entry boardctl-web-passkeys): {"credentials": [...]}.
+  - Enroll document (vault entry boardctl-web-enroll): {"sha256", "expires"} after mint-link, {"consumed": true} after use.
+  - Both documents are read from the store under the lock at each use, because mint-link runs in another process.
+  - One threading.Lock covers every store call: every read, every read-modify-write and the config read. Store calls
+    never overlap, so the single in-flight read guard in VaultStore holds. Enroll burns the token before it appends the
+    credential, so a token is never reusable even if the second write fails.
+  - Each request runs in its own thread; no other state is shared.
+
+Invariants (each pinned by test_bridge.py):
+  B1 no request without the right bearer reaches the socket or the store.
+  B2 only the seven ops reach the socket, and the bytes sent equal json.dumps(body)+"\\n" of the parsed body.
+  B3 an enroll token is accepted at most once, never after expires, and never when its sha256 does not match.
+  B4 a stored counter never decreases.
+  B5 the token, the bearer and any vault value never appear in a log line or an HTTP response; the one exception is the
+     mint-link stdout line.
+  B6 a socket or store failure, a malformed body, an oversize body or a client that hangs up never kills the server.
+"""
+import argparse
+import grp
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+HOST = "127.0.0.1"
+PORT = 8791
+DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
+DEFAULT_TOKEN_FILE = "/run/boardctl-web/bridge-token"
+DEFAULT_BASE = "https://board.shellware.com"
+TOKEN_GROUP = "boardctl-web"
+OPS = frozenset({"status", "list", "get", "set", "clear", "plugin", "config_put"})
+MAX_BODY = 65536
+REPLY_CAP = 1 << 20
+SOCKET_TIMEOUT_S = 5.0
+CLIENT_TIMEOUT_S = 10.0  # a handler socket that stalls is dropped, so a hung client never holds a thread forever
+ENROLL_TTL_S = 900
+PASSKEY_ENTRY = "boardctl-web-passkeys"
+ENROLL_ENTRY = "boardctl-web-enroll"
+VAULT_CONFIG = "/etc/boardctl/vault/config.json"  # NVAULT_CONFIG as in config.py and alerts.py
+VAULT_LIB = "/opt/node-vault-mcp/services"  # vault_secrets.core is imported from here; secrets.py sits beside it
+VAULT_READ_BOUND_S = 0.5  # a read past this is refused; the vault lock can block a read
+VAULT_WRITE_TIMEOUT_S = 10.0
+CRED_KEYS = ("id", "publicKey", "counter", "transports")
+CONFIG_ENTRY = "boardctl-config"  # the board-center config entry, the same one config.py reads
+
+
+class ClientError(Exception):
+    """The daemon socket is unreachable, the reply is malformed or too long, or the daemon refused the request."""
+
+
+class StoreError(Exception):
+    """The vault could not be read or written. The message names the failure, never a value."""
+
+
+class _Reject(Exception):
+    """A request the bridge refuses before it reaches the daemon or the store."""
+
+    def __init__(self, status, error):
+        super().__init__(error)
+        self.status, self.error = status, error
+
+
+def _reject_constant(name):
+    """NaN, Infinity and -Infinity are not JSON, so a body or reply carrying one is refused."""
+    raise ValueError(f"non-JSON constant {name}")
+
+
+_UNPARSED = object()
+
+
+def _loads(text):
+    """json.loads for client, reply or vault text. A parse error returns _UNPARSED instead of raising: the JSON error's
+    .doc holds the whole text, and a raise inside an except block would chain it into __context__ (B5)."""
+    try:
+        return json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return _UNPARSED
+
+
+def _text(value):
+    return isinstance(value, str) and value != ""
+
+
+def _is_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _parse_credential(cred):
+    """The credential as the store keeps it, or None when a field is missing or mistyped. created is set by the bridge."""
+    if not isinstance(cred, dict) or not (_text(cred.get("id")) and _text(cred.get("publicKey"))):
+        return None
+    transports = cred.get("transports")
+    if not (_is_count(cred.get("counter")) and isinstance(transports, list) and all(isinstance(t, str) for t in transports)):
+        return None
+    return {key: cred[key] for key in CRED_KEYS}
+
+
+class VaultStore:
+    """The two board-center entries. Reads run in process through vault_secrets.core on a worker thread, bounded at
+    VAULT_READ_BOUND_S. Writes run secrets.py set with the JSON on stdin and --notes, never on argv."""
+
+    def __init__(self, vault_config=VAULT_CONFIG, lib=VAULT_LIB, runner=subprocess.run):
+        self.vault_config, self.lib, self.runner = vault_config, lib, runner
+        self._reader = None  # the one read in flight: while it is blocked on the vault lock, no second read starts
+
+    def _bind(self):
+        """NVAULT_CONFIG is set only when absent. One that names another vault config refuses the call."""
+        if os.environ.setdefault("NVAULT_CONFIG", self.vault_config) != self.vault_config:
+            raise StoreError("NVAULT_CONFIG names another vault config; refused")
+
+    def read_text(self, entry):
+        """The entry's exact text, or None when it is absent. One read; every failure raises StoreError."""
+        self._bind()
+        if self._reader is not None and self._reader.is_alive():
+            raise StoreError("the vault read is still blocked on its lock")
+        if self.lib not in sys.path:  # appended, never first: the vault's secrets.py CLI would shadow the stdlib module
+            sys.path.append(self.lib)
+        box = {}
+
+        def read():
+            try:
+                from vault_secrets.core import get_secret_value
+                box["text"] = get_secret_value(entry)
+            except BaseException as exc:  # a library hard stop is SystemExit: it must not end the server
+                box["error"] = type(exc).__name__
+
+        self._reader = threading.Thread(target=read, daemon=True)
+        self._reader.start()
+        self._reader.join(VAULT_READ_BOUND_S)
+        if self._reader.is_alive():
+            raise StoreError(f"the vault read of {entry} did not finish in {VAULT_READ_BOUND_S:g} s")
+        if "error" in box:
+            raise StoreError(f"cannot read the {entry} vault entry: {box['error']}")
+        return box.get("text")
+
+    def load(self, entry):
+        """The entry as parsed JSON, or None when it is absent. A text that is not JSON raises StoreError, with no
+        chained cause: the raise sits outside any except block (B5)."""
+        text = self.read_text(entry)
+        if text is None:
+            return None
+        doc = _loads(text)
+        if doc is _UNPARSED:
+            raise StoreError(f"the {entry} vault entry is not valid JSON")
+        return doc
+
+    def save(self, entry, doc):
+        self._bind()
+        try:
+            proc = self.runner(
+                [sys.executable, os.path.join(self.lib, "secrets.py"), "set", entry,
+                 "--notes", "boardctl web bridge (board-center vault)"],
+                input=json.dumps(doc, sort_keys=True), text=True, capture_output=True,
+                timeout=VAULT_WRITE_TIMEOUT_S, env={**os.environ, "NVAULT_CONFIG": self.vault_config})
+        except subprocess.TimeoutExpired:
+            raise StoreError(f"the vault write of {entry} timed out; nothing was stored") from None
+        if proc.returncode != 0:
+            raise StoreError(f"the vault write of {entry} exited {proc.returncode}; nothing was stored")
+
+
+class Bridge:
+    """The request logic. The store, the clock and the socket path are injected, so tests pass fakes."""
+
+    def __init__(self, bearer, socket_path, store, clock=time.time, socket_timeout=SOCKET_TIMEOUT_S):
+        self.bearer, self.socket_path, self.store = bearer, socket_path, store
+        self.clock, self.socket_timeout = clock, socket_timeout
+        self.lock = threading.Lock()
+
+    def bearer_ok(self, header):
+        prefix = "Bearer "
+        if not isinstance(header, str) or not header.startswith(prefix):
+            return False
+        return hmac.compare_digest(header[len(prefix):].encode(), self.bearer.encode())
+
+    def forward(self, body):
+        """One good /api request: the op check, the encoded line's cap, then the daemon socket. Returns (status, reply).
+        The cap is on the encoded line, not the raw body: ensure_ascii expands non-ASCII text, and the daemon's
+        readline(65536) cuts a longer line into a malformed request. Over the cap, nothing is forwarded (413)."""
+        if body.get("op") not in OPS:
+            return 400, {"ok": False, "error": "unknown op"}
+        line = (json.dumps(body) + "\n").encode()
+        if len(line) > MAX_BODY:
+            return 413, {"ok": False, "error": "forwarded line is over the daemon request cap"}
+        try:
+            return 200, self._daemon_call(line)
+        except ClientError as exc:
+            return 502, {"ok": False, "error": str(exc)}
+
+    def _daemon_call(self, line):
+        """Derived from mcp/server.py daemon_call: one line out, one line back, 5 s timeout, reply capped."""
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(self.socket_timeout)
+                sock.connect(self.socket_path)
+                sock.sendall(line)
+                with sock.makefile("rb") as stream:
+                    reply_line = stream.readline(REPLY_CAP + 1)
+        except OSError as exc:
+            raise ClientError(f"socket {self.socket_path} unreachable: {exc.strerror or type(exc).__name__}") from None
+        if len(reply_line) > REPLY_CAP:
+            raise ClientError("reply too long")
+        reply = _loads(reply_line)
+        if not isinstance(reply, dict):
+            raise ClientError("malformed reply")
+        return reply
+
+    def _passkeys(self):
+        """The passkey document. Absent is an empty list; a malformed one raises, so nothing is ever written over it."""
+        doc = self.store.load(PASSKEY_ENTRY)
+        if doc is None:
+            return {"credentials": []}
+        if not (isinstance(doc, dict) and isinstance(doc.get("credentials"), list)):
+            raise StoreError(f"the {PASSKEY_ENTRY} vault entry is malformed")
+        return doc
+
+    def _enroll_doc(self):
+        """The enroll document. Absent means no token; a malformed one raises rather than reading as no token."""
+        doc = self.store.load(ENROLL_ENTRY)
+        if doc is None:
+            return {}
+        if not isinstance(doc, dict):
+            raise StoreError(f"the {ENROLL_ENTRY} vault entry is malformed")
+        return doc
+
+    def _token_valid(self, doc, token):
+        sha, expires = doc.get("sha256"), doc.get("expires")
+        if doc.get("consumed") or not isinstance(sha, str) or not _is_time(expires):
+            return False
+        if self.clock() > expires:
+            return False
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        return hmac.compare_digest(digest.encode(), sha.encode())
+
+    def list_credentials(self):
+        with self.lock:
+            return 200, {"credentials": self._passkeys()["credentials"]}
+
+    def enroll_check(self, token):
+        with self.lock:
+            return 200, {"valid": self._token_valid(self._enroll_doc(), token)}
+
+    def config(self):
+        """The board-center config entry and its signature, from one read of its text. The signature is the one
+        config.py VaultStore.signature gives: sha256 of the exact text. Absent gives nulls; not JSON raises StoreError."""
+        with self.lock:  # every store call holds the lock: one serialized path to the vault, as the state model says
+            text = self.store.read_text(CONFIG_ENTRY)
+        if text is None:
+            return 200, {"doc": None, "expect": None}
+        doc = _loads(text)
+        if doc is _UNPARSED:
+            raise StoreError(f"the {CONFIG_ENTRY} vault entry is not valid JSON")
+        return 200, {"doc": doc, "expect": hashlib.sha256(text.encode()).hexdigest()}
+
+    def enroll(self, token, credential):
+        with self.lock:
+            if not self._token_valid(self._enroll_doc(), token):
+                return 403, {"ok": False, "error": "enroll token is not valid"}
+            passkeys = self._passkeys()  # read first: a malformed document refuses the enroll before anything is written
+            self.store.save(ENROLL_ENTRY, {"consumed": True})  # burn the token before the credential is written
+            passkeys["credentials"].append({**credential, "created": int(self.clock())})
+            self.store.save(PASSKEY_ENTRY, passkeys)
+            return 200, {"ok": True}
+
+    def bump_counter(self, cred_id, counter):
+        with self.lock:
+            passkeys = self._passkeys()
+            for cred in passkeys["credentials"]:
+                if isinstance(cred, dict) and cred.get("id") == cred_id:
+                    if not _is_count(cred.get("counter")):
+                        raise StoreError(f"a stored credential in {PASSKEY_ENTRY} has a malformed counter")
+                    if counter <= cred["counter"]:
+                        return 409, {"ok": False, "error": "counter is not greater than the stored one"}
+                    cred["counter"] = counter
+                    self.store.save(PASSKEY_ENTRY, passkeys)
+                    return 200, {"ok": True}
+            return 404, {"ok": False, "error": "unknown credential"}
+
+
+def _is_time(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    timeout = CLIENT_TIMEOUT_S
+
+    def log_message(self, fmt, *args):  # no request lines reach the log: B5
+        pass
+
+    def log_error(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+    def _route(self, method):
+        bridge = self.server.bridge
+        if not bridge.bearer_ok(self.headers.get("Authorization")):
+            return self._send(401, {"ok": False, "error": "unauthorized"})
+        try:
+            status, obj = self._dispatch(bridge, method, self.path)
+        except _Reject as exc:
+            status, obj = exc.status, {"ok": False, "error": exc.error}
+        except StoreError as exc:
+            status, obj = 503, {"ok": False, "error": str(exc)}
+        except Exception as exc:  # a bug answers 500 and the server keeps serving
+            status, obj = 500, {"ok": False, "error": "internal error"}
+            print(f"bridge: request failed with {type(exc).__name__}", file=sys.stderr)
+        self._send(status, obj)
+
+    def _dispatch(self, bridge, method, path):
+        if method == "GET" and path == "/auth/credentials":
+            return bridge.list_credentials()
+        if method == "GET" and path == "/config":
+            return bridge.config()
+        if method != "POST":
+            raise _Reject(404, "not found")
+        if path == "/api":
+            return bridge.forward(self._json_body())
+        if path == "/auth/enroll-check":
+            token = self._json_body().get("enroll_token")
+            if not _text(token):
+                raise _Reject(400, "enroll_token must be a non-empty string")
+            return bridge.enroll_check(token)
+        if path == "/auth/credentials":
+            body = self._json_body()
+            token, cred = body.get("enroll_token"), _parse_credential(body.get("credential"))
+            if not _text(token) or cred is None:
+                raise _Reject(400, "enroll_token and a complete credential are required")
+            return bridge.enroll(token, cred)
+        if path == "/auth/counter":
+            body = self._json_body()
+            cred_id, counter = body.get("id"), body.get("counter")
+            if not _text(cred_id) or not _is_count(counter):
+                raise _Reject(400, "id must be a string and counter a non-negative integer")
+            return bridge.bump_counter(cred_id, counter)
+        raise _Reject(404, "not found")
+
+    def _json_body(self):
+        """The parsed JSON object body. A body over MAX_BODY is refused unread."""
+        declared = self.headers.get("Content-Length", "")
+        if not declared.isdigit():
+            raise _Reject(400, "missing or bad Content-Length")
+        length = int(declared)
+        if length > MAX_BODY:
+            raise _Reject(413, "body is over the size limit")
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise _Reject(400, "body ended early")
+        obj = _loads(raw)
+        if not isinstance(obj, dict):
+            raise _Reject(400, "body is not a JSON object")
+        return obj
+
+    def _send(self, status, obj):
+        body = json.dumps(obj).encode()
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:  # the client hung up before the answer; the server keeps serving
+            self.close_connection = True
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, bridge, address=(HOST, PORT)):
+        self.bridge = bridge
+        super().__init__(address, Handler)
+
+    def handle_error(self, request, client_address):
+        """A client that hangs up or sends garbage ends its own connection. Only the exception type is written: B5, B6."""
+        exc_type = sys.exc_info()[0]
+        print(f"bridge: a connection ended with {exc_type.__name__ if exc_type else 'unknown'}", file=sys.stderr)
+
+
+def write_token_file(path, bearer):
+    """The bearer, mode 0640, group boardctl-web when that group exists."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(bearer)
+    os.chmod(path, 0o640)
+    try:
+        gid = grp.getgrnam(TOKEN_GROUP).gr_gid
+    except KeyError:
+        return
+    os.chown(path, -1, gid)
+
+
+def run_serve(socket_path, token_file, port, store, clock=time.time):
+    """Start the bridge. Returns the exit status: 2 when the vault cannot be read, since it never serves without it."""
+    try:
+        store.load(PASSKEY_ENTRY)
+        store.load(ENROLL_ENTRY)
+    except StoreError as exc:
+        print(f"bridge: {exc}; not serving", file=sys.stderr)
+        return 2
+    bearer = secrets.token_hex(32)
+    write_token_file(token_file, bearer)
+    server = Server(Bridge(bearer, socket_path, store, clock), (HOST, port))
+    print(f"bridge: serving on {HOST}:{server.server_address[1]}", file=sys.stderr)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0
+
+
+def mint_link(store, base, clock=time.time, out=None):
+    """One enroll token: only its sha256 and expiry are stored, replacing any earlier token. The link is the only
+    place the raw token appears. Returns 0, or 1 when the store refuses (no link is printed)."""
+    out = out or sys.stdout
+    token = secrets.token_urlsafe(32)
+    try:
+        store.save(ENROLL_ENTRY, {"sha256": hashlib.sha256(token.encode()).hexdigest(),
+                                  "expires": int(clock()) + ENROLL_TTL_S})
+    except StoreError as exc:
+        print(f"bridge: {exc}; no link was made", file=sys.stderr)
+        return 1
+    print(f"{base.rstrip('/')}/enroll?t={token}", file=out)
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["mint-link"]:
+        parser = argparse.ArgumentParser(prog="bridge mint-link")
+        parser.add_argument("--base", default=DEFAULT_BASE)
+        args = parser.parse_args(argv[1:])
+        return mint_link(VaultStore(), args.base)
+    if argv[:1] == ["serve"]:
+        argv = argv[1:]
+    parser = argparse.ArgumentParser(prog="bridge serve")
+    parser.add_argument("--socket", default=DEFAULT_SOCKET)
+    parser.add_argument("--token-file", default=DEFAULT_TOKEN_FILE)
+    parser.add_argument("--port", type=int, default=PORT)
+    args = parser.parse_args(argv)
+    return run_serve(args.socket, args.token_file, args.port, VaultStore())
+
+
+if __name__ == "__main__":
+    sys.exit(main())

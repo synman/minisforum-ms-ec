@@ -1,0 +1,18 @@
+# boardctl web bridge (Feature). Installed DISABLED; enabling it needs the operator's word.
+# Removable alone: the core does not know this unit exists. Loopback only (127.0.0.1:8791).
+[Unit]
+Description=boardctl web bridge (loopback API for the web dashboard)
+After=boardctl.service
+
+[Service]
+# Runs as root on purpose: it reads the board-center vault passkey and enroll entries and writes the bearer token file.
+# The daemon's SO_PEERCRED check is the socket boundary; the bearer is the HTTP boundary.
+Type=simple
+WorkingDirectory=/opt/boardctl
+RuntimeDirectory=boardctl-web
+ExecStart=/usr/bin/python3 -m userspace.boardctl.web.bridge serve
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
