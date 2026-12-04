@@ -1,11 +1,13 @@
 """boardctl lanes plugin: read-only health and load of the local LLM lanes (llama.cpp servers).
 
 Read-only, no actuator. config["plugins"]["lanes"]["lanes"] maps a lane name to a spec: an int port (127.0.0.1, no
-key) or {"host": IPv4 or "localhost", "port": 1..65535, "key_file": optional absolute path}. A key file's first line
-is sent as a bearer key on each GET, re-read every poll. A daemon thread polls each lane's /slots and /metrics;
-read() returns the last poll and never does network itself. A failed lane, or a missing or empty key file, reads up
-0 with every other value None, and so does a /slots that is not a JSON list or a metric that is not a number;
-a value older than 3 periods reads None; a malformed config gives no lanes.
+key) or {"host": "localhost" or an IPv4 address in 127.0.0.0/8 or 172.16.0.0/12, "port": 1..65535, "key_file": optional
+absolute path}. Any other host, such as a LAN or public address, gives no lanes, so the lane key never leaves this
+node or the Docker private range. A key file's first line is sent as a bearer key on each GET, re-read every poll.
+A daemon thread polls each lane's /slots and /metrics; read() returns the last poll and never does network itself.
+A failed lane, or a missing or empty key file, reads up 0 with every other value None, and so does a /slots that
+is not a JSON list or a metric that is not a number; a value older than 3 periods reads None; a malformed config
+gives no lanes.
 """
 import ipaddress
 import json
@@ -62,14 +64,17 @@ def _read_key(path):
     return raw.decode("utf-8", "replace").split("\n", 1)[0].strip() or None
 
 
+_LAN_NET = ipaddress.ip_network("172.16.0.0/12")  # the Docker private range the live lanes sit in
+
+
 def _is_host(host):
     if host == "localhost":
         return True
     try:
-        ipaddress.IPv4Address(host)
+        addr = ipaddress.IPv4Address(host)
     except ValueError:
         return False
-    return True
+    return addr.is_loopback or addr in _LAN_NET
 
 
 def _spec_from(value):

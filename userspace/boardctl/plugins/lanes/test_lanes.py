@@ -576,6 +576,24 @@ class LanesTests(unittest.TestCase):
         self.assertEqual(self.getter.calls, ["http://localhost:8080/slots", "http://localhost:8080/metrics"])
         self.assertEqual(plugin.read()["lanes.chat.up"], 1)
 
+    def test_loopback_and_docker_private_hosts_are_accepted(self):
+        for host in ("172.30.88.10", "127.0.0.1", "172.16.0.1", "172.31.255.254"):
+            with self.subTest(host=host):
+                plugin = self.make({f"http://{host}:8080/slots": SLOTS, f"http://{host}:8080/metrics": METRICS})
+                plugin.set_lanes({"chat": {"host": host, "port": 8080}})
+                plugin.poll_once(0.0)
+                self.assertEqual(self.getter.calls, [f"http://{host}:8080/slots", f"http://{host}:8080/metrics"])
+                self.assertEqual(plugin.read()["lanes.chat.up"], 1)
+
+    def test_lan_and_public_hosts_give_no_lanes_and_no_get(self):
+        for host in ("10.151.51.25", "192.168.1.5", "8.8.8.8", "172.15.255.255", "172.32.0.1", "128.0.0.1"):
+            with self.subTest(host=host):
+                plugin = self.make()
+                plugin.set_lanes({"chat": {"host": host, "port": 8080, "key_file": self.key_path("k\n")}})
+                plugin.poll_once(0.0)
+                self.assertEqual(plugin.read(), {})
+                self.assertEqual(self.getter.calls, [])
+
     def test_opener_ignores_proxy_environment(self):
         proxy = "http://127.0.0.1:9"
         env = dict(os.environ, http_proxy=proxy, https_proxy=proxy, all_proxy=proxy)
