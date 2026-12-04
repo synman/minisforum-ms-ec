@@ -3,8 +3,10 @@
 Read-only, no actuator. config["plugins"]["lanes"]["lanes"] maps a lane name to a spec: an int port (127.0.0.1, no
 key) or {"host": "localhost" or an IPv4 address in 127.0.0.0/8 or 172.16.0.0/12, "port": 1..65535, "key_file": optional
 absolute path}. Any other host, such as a LAN or public address, gives no lanes. A lane with a key file is polled only
-while its host is loopback or on a directly linked route in /proc/net/route (no gateway, such as a Docker bridge);
-else it reads up 0 and the key is not sent, so the key never goes through a router. A key file's first line is sent as a bearer key on each GET, re-read every poll.
+while its host is loopback, or the most specific /proc/net/route route containing the host has no gateway (a directly
+linked network, such as a Docker bridge); else it reads up 0 and the key is not sent. Only the main routing table is
+read, not policy rules (ip rule), so the key is never sent through a router by the main routing table. A key file's
+first line is sent as a bearer key on each GET, re-read every poll.
 A daemon thread polls each lane's /slots and /metrics; read() returns the last poll and never does network itself.
 A failed lane, or a missing or empty key file, reads up 0 with every other value None, and so does a /slots that
 is not a JSON list or a metric that is not a number; a value older than 3 periods reads None; a malformed config
@@ -72,8 +74,10 @@ _LAN_NET = ipaddress.ip_network("172.16.0.0/12")  # the Docker private range the
 
 
 def _on_link(host):
-    """True when host is loopback, or sits in a route of ROUTES with no gateway (a directly linked network, such as a
-    Docker bridge), so a request to it never goes through a router. An unreadable table is False: fail closed."""
+    """True when host is loopback, or when the most specific route in ROUTES that contains host has no gateway (a
+    directly linked network, such as a Docker bridge). Routes are compared by prefix length, then by lowest metric.
+    The default route is compared too. Only the main table is read, not policy rules (ip rule). An unreadable table
+    is False: fail closed."""
     if host == "localhost":
         return True
     addr = ipaddress.IPv4Address(host)
@@ -84,18 +88,24 @@ def _on_link(host):
             rows = f.read().splitlines()[1:]
     except OSError:
         return False
+    best = None  # ((prefix length, negated metric), gateway) of the most specific route containing host so far
     for row in rows:
         cols = row.split()
-        if len(cols) < 8 or cols[2] != "00000000" or cols[7] == "00000000":
-            continue  # a gatewayed route, or the default route
+        if len(cols) < 8:
+            continue
         try:
             dest = socket.inet_ntoa(struct.pack("<I", int(cols[1], 16)))
             mask = socket.inet_ntoa(struct.pack("<I", int(cols[7], 16)))
-            if addr in ipaddress.IPv4Network(f"{dest}/{mask}", strict=False):
-                return True
+            net = ipaddress.IPv4Network(f"{dest}/{mask}", strict=False)
+            metric = int(cols[6])
         except (ValueError, struct.error):
             continue
-    return False
+        if addr not in net:
+            continue
+        rank = (net.prefixlen, -metric)
+        if best is None or rank > best[0]:
+            best = (rank, cols[2])
+    return best is not None and best[1] == "00000000"
 
 
 def _is_host(host):

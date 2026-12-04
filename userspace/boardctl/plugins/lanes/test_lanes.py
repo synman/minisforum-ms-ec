@@ -118,6 +118,41 @@ class LanesTests(unittest.TestCase):
         plugin.poll_once(0.0)
         self.assertEqual(self.getter.calls, [])
 
+    def test_most_specific_route_decides_the_link(self):
+        path = os.path.join(os.path.dirname(self.route_file), "key")
+        with open(path, "w") as f:
+            f.write("k\n")
+        # 172.30.88.128/25 via the LAN gateway sits inside the linked 172.30.88.0/24: the /25 decides
+        with open(self.route_file, "w") as f:
+            f.write(ROUTE_TABLE + "eno3\t80581EAC\t0133970A\t0003\t0\t0\t0\t80FFFFFF\t0\t0\t0\n")
+        plugin = self.make({})
+        plugin.set_lanes({"chat": {"host": "172.30.88.200", "port": 8080, "key_file": path}})
+        plugin.poll_once(0.0)
+        self.assertEqual(self.getter.calls, [])
+        self.assertEqual(plugin.read()["lanes.chat.up"], 0)
+        routes = {"http://172.30.88.10:8080/slots": SLOTS, "http://172.30.88.10:8080/metrics": METRICS}
+        plugin = self.make(routes)
+        plugin.set_lanes({"chat": {"host": "172.30.88.10", "port": 8080, "key_file": path}})
+        plugin.poll_once(0.0)
+        self.assertEqual(self.getter.calls, ["http://172.30.88.10:8080/slots", "http://172.30.88.10:8080/metrics"])
+        self.assertEqual(plugin.read()["lanes.chat.up"], 1)
+
+    def test_equal_prefix_tie_goes_to_lowest_metric(self):
+        path = os.path.join(os.path.dirname(self.route_file), "key")
+        with open(path, "w") as f:
+            f.write("k\n")
+        # the gatewayed /24 is listed first with metric 100; the linked /24 with metric 0 wins the tie
+        header = ROUTE_TABLE.splitlines(True)[0]
+        with open(self.route_file, "w") as f:
+            f.write(header + "eno3\t00581EAC\t0133970A\t0003\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
+                    + "br-f9d6\t00581EAC\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n")
+        routes = {"http://172.30.88.10:8080/slots": SLOTS, "http://172.30.88.10:8080/metrics": METRICS}
+        plugin = self.make(routes)
+        plugin.set_lanes({"chat": {"host": "172.30.88.10", "port": 8080, "key_file": path}})
+        plugin.poll_once(0.0)
+        self.assertEqual(self.getter.calls, ["http://172.30.88.10:8080/slots", "http://172.30.88.10:8080/metrics"])
+        self.assertEqual(plugin.read()["lanes.chat.up"], 1)
+
     def make(self, routes=None, clock=None, threaded=False):
         self.getter = FakeGetter(routes if routes is not None else healthy_routes())
         self.clock = clock or FakeClock()
