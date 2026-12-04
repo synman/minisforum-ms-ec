@@ -347,13 +347,9 @@ class NvbiosPlugin(Plugin):
         return self.set(card, value)
 
     def release(self, actuator_id):
-        """Writes no file and no card. It is the operator's clear: it drops this card's fault mark, so a set to the
-        faulted image runs again."""
-        card = actuator_id[: -len("_vbios_image")]
-        state = self._load()
-        if card in state["faulted"]:
-            del state["faulted"][card]
-            self._save(state)
+        """Writes nothing: no file, no card, no state. It never clears a fault mark, since a shutdown, a plugin off and
+        an operator clear all arrive as a release. A fault clears only when a set to another image of the card is
+        accepted."""
         return None
 
     def set(self, card, index):
@@ -367,10 +363,14 @@ class NvbiosPlugin(Plugin):
         name = names[index]
         fault = state["faulted"].get(card)
         if fault is not None and fault["image"] == name:
-            raise Refused(f"{card}: {name} faulted ({fault['reason']}); a release clears the fault")
+            raise Refused(f"{card}: {name} faulted ({fault['reason']}); set the loaded image "
+                          f"{self._loaded(state, card)} first (accepted, it clears the fault), then set {name}")
         if state["swap"] is not None:
             raise Refused("a swap is already running")
         if name == self._target(card) == self._loaded(state, card):
+            if fault is not None:  # an accepted set to another image clears the mark, even as a no-op
+                del state["faulted"][card]
+                self._save(state)
             return "already loaded"
         path = os.path.join(self.lib_dir, name)
         try:
@@ -396,6 +396,7 @@ class NvbiosPlugin(Plugin):
         _atomic_write(backup, original)
         _atomic_write(self.override_path, updated)
         state["loaded"] = loaded
+        prior_fault = state["faulted"].pop(card, None)  # an accepted set to another image clears the mark
         state["swap"] = {"card": card, "image": name, "previous": loaded[card], "backup": backup,
                          "started": stamp.isoformat(), "reload": False}
         self._save(state)
@@ -404,6 +405,8 @@ class NvbiosPlugin(Plugin):
         except Exception as exc:
             _atomic_write(self.override_path, original)
             state["swap"] = None
+            if prior_fault is not None:
+                state["faulted"][card] = prior_fault
             self._save(state)
             raise Refused(f"the swap did not start: {exc}") from exc
         return "swap started"
