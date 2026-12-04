@@ -36,6 +36,7 @@ DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 5.0
 REPLY_CAP = 1 << 20  # the longest daemon reply line read; a longer one is refused, never buffered
 DEFAULT_PERIOD_S, MIN_PERIOD_S = 60, 10
+MAX_PERIOD_S = 86400  # one day: a wait on a far larger period overflows and kills the loop
 READ_CAP = 64 * 1024
 REASON_CAP = 200
 LOG_CAP = 256  # problem-log keys kept; the oldest is dropped beyond it
@@ -89,8 +90,8 @@ def parse_config(raw):
     if not isinstance(raw, dict):
         raise ConfigError("clients.drift is missing or not an object")
     period = raw.get("period_s", DEFAULT_PERIOD_S)
-    if type(period) is not int or period < MIN_PERIOD_S:
-        raise ConfigError(f"period_s must be an integer of at least {MIN_PERIOD_S}")
+    if type(period) is not int or not MIN_PERIOD_S <= period <= MAX_PERIOD_S:
+        raise ConfigError(f"period_s must be an integer from {MIN_PERIOD_S} to {MAX_PERIOD_S}")
     checks = raw.get("checks")
     if not isinstance(checks, list):
         raise ConfigError("checks must be a list")
