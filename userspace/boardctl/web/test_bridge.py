@@ -13,6 +13,7 @@ import socket
 import stat
 import tempfile
 import threading
+import traceback
 import unittest
 from collections import defaultdict
 from unittest import mock
@@ -20,6 +21,8 @@ from unittest import mock
 from . import bridge as b
 
 DEFAULT_AUTH = object()  # req() sends the suite's good bearer unless a test passes auth explicitly, even None
+CLIENT_TIMEOUT_S = 3.0  # every client socket is bounded: a bridge that stops answering fails the test within seconds
+JOIN_TIMEOUT_S = 5.0  # every thread the tests wait on is bounded the same way
 FUZZ_SEEDS, FUZZ_REQUESTS, FUZZ_THREADS = 300, 60, 4
 FUZZ_KINDS = ("good", "bad-bearer", "bad-op", "oversize", "malformed", "enroll", "double-enroll", "expired",
               "counter-up", "counter-down")
@@ -40,8 +43,9 @@ class FakeStore:
 
     def __init__(self, docs=None):
         self.docs = copy.deepcopy(docs or {})
+        self.raw = {}  # entries whose exact text is set directly (the config entry), for read_text
         self.history = defaultdict(list)
-        self.loads, self.saves = [], []
+        self.loads, self.saves, self.reads = [], [], []
         self.fail = False
         self._lock = threading.Lock()
 
@@ -51,6 +55,16 @@ class FakeStore:
             if self.fail:
                 raise b.StoreError("the fake vault is down")
             return copy.deepcopy(self.docs.get(entry))
+
+    def read_text(self, entry):
+        with self._lock:
+            self.reads.append(entry)
+            if self.fail:
+                raise b.StoreError("the fake vault is down")
+            if entry in self.raw:
+                return self.raw[entry]
+            doc = self.docs.get(entry)
+            return None if doc is None else json.dumps(doc, sort_keys=True)
 
     def save(self, entry, doc):
         with self._lock:
@@ -110,7 +124,7 @@ def _token_doc(token, expires):
 
 def _exchange(port, method, path, auth, body=None, length=None):
     """One request on a fresh connection. Returns (status, body text). length overrides Content-Length (no body sent)."""
-    conn = http.client.HTTPConnection(b.HOST, port, timeout=10)
+    conn = http.client.HTTPConnection(b.HOST, port, timeout=CLIENT_TIMEOUT_S)  # a regression goes red, never blocks
     headers = {}
     if auth is not None:
         headers["Authorization"] = auth
@@ -280,7 +294,7 @@ class LifecycleTests(BridgeCase):
         self.assert_alive()
 
     def test_hung_up_client_does_not_kill_server(self):
-        with socket.create_connection((b.HOST, self.port), timeout=5) as sock:
+        with socket.create_connection((b.HOST, self.port), timeout=CLIENT_TIMEOUT_S) as sock:
             sock.sendall(b"POST /api HTTP/1.0\r\nAuthorization: " + self.auth.encode() + b"\r\nContent-Length: 100\r\n\r\n{")
         self.assert_alive()
 
@@ -311,9 +325,15 @@ class LifecycleTests(BridgeCase):
         self.store.fail = True
         with tempfile.TemporaryDirectory(prefix="bw", dir="/tmp") as tmp:
             token_file = os.path.join(tmp, "bridge-token")
-            err = io.StringIO()
+            err, result = io.StringIO(), []
+            # run_serve would block in serve_forever if it served: it runs on a daemon thread with a bounded join
+            runner = threading.Thread(target=lambda: result.append(b.run_serve(self.sock_path, token_file, 0, self.store)),
+                                      daemon=True)
             with contextlib.redirect_stderr(err):
-                self.assertEqual(b.run_serve(self.sock_path, token_file, 0, self.store), 2)
+                runner.start()
+                runner.join(JOIN_TIMEOUT_S)
+            self.assertFalse(runner.is_alive(), "run_serve kept serving with an unreadable vault")
+            self.assertEqual(result, [2])
             self.assertFalse(os.path.exists(token_file))
             self.assertIn("not serving", err.getvalue())
 
@@ -340,6 +360,86 @@ class LifecycleTests(BridgeCase):
         self.assertNotIn("deadbeef", " ".join(argv))
         self.assertEqual(json.loads(kwargs["input"]), {"sha256": "deadbeef", "expires": 5})
         self.assertEqual(kwargs["env"]["NVAULT_CONFIG"], "/nonexistent/config.json")
+
+
+class ConfigAndMalformedTests(BridgeCase):
+    """GET /config, the exception-chain rule (B5) and the malformed-document pins."""
+
+    def setUp(self):
+        super().setUp()
+        self.text = '{"curves": [{"name": "cpu", "points": [[30, 20]]}]}'
+
+    def test_config_absent_is_nulls(self):
+        self.assertEqual(self.req("GET", "/config"), (200, {"doc": None, "expect": None}))
+
+    def test_config_returns_doc_and_expect_from_one_read(self):
+        self.store.raw[b.CONFIG_ENTRY] = self.text
+        status, body = self.req("GET", "/config")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["doc"], json.loads(self.text))
+        self.assertEqual(body["expect"], hashlib.sha256(self.text.encode()).hexdigest())
+        self.assertEqual(self.store.reads, [b.CONFIG_ENTRY])
+
+    def test_config_expect_is_the_signature_config_py_gives(self):
+        from userspace.boardctl import config as cfg
+        with mock.patch.dict(os.environ), mock.patch.object(cfg.VaultStore, "_entry_text", return_value=self.text):
+            os.environ.pop("NVAULT_CONFIG", None)
+            signature = cfg.VaultStore(vault_config="/nonexistent/config.json").signature()
+        self.store.raw[b.CONFIG_ENTRY] = self.text
+        self.assertEqual(self.req("GET", "/config")[1]["expect"], signature)
+        body = {"op": "config_put", "doc": json.loads(self.text), "expect": signature}
+        self.assertEqual(self.req("POST", "/api", body)[0], 200)
+        self.assertEqual(self.daemon.lines[-1], (json.dumps(body) + "\n").encode())
+
+    def test_config_not_json_is_503_without_expect(self):
+        self.store.raw[b.CONFIG_ENTRY] = "{not json"
+        status, body = self.req("GET", "/config")
+        self.assertEqual(status, 503)
+        self.assertNotIn("expect", body)
+
+    def test_config_store_failure_is_503(self):
+        self.store.fail = True
+        self.assertEqual(self.req("GET", "/config")[0], 503)
+
+    def test_vault_parse_error_chains_no_vault_text(self):
+        store = b.VaultStore(vault_config="/nonexistent/config.json", lib="/nonexistent/lib")
+        with mock.patch.object(store, "read_text", return_value='{"vault": "TOPSECRET-VALUE",'):
+            with self.assertRaises(b.StoreError) as caught:
+                store.load(b.PASSKEY_ENTRY)
+        self._assert_no_chain(caught.exception)
+
+    def test_config_parse_error_chains_no_vault_text(self):
+        self.store.raw[b.CONFIG_ENTRY] = '{"vault": "TOPSECRET-VALUE",'
+        with self.assertRaises(b.StoreError) as caught:
+            b.Bridge(self.bearer, self.sock_path, self.store).config()
+        self._assert_no_chain(caught.exception)
+
+    def _assert_no_chain(self, exc):
+        self.assertIsNone(exc.__cause__)
+        self.assertIsNone(exc.__context__)
+        self.assertNotIn("TOPSECRET", "".join(traceback.format_exception(exc)))
+
+    def test_malformed_passkey_document_is_503_and_nothing_is_written(self):
+        token = self.mint()
+        new = {"id": "c2", "publicKey": "pk-2", "counter": 0, "transports": []}
+        for doc in ("garbage", {"credentials": "x"}, ["c1"]):
+            self.store.docs[b.PASSKEY_ENTRY] = doc
+            self.assertEqual(self.req("GET", "/auth/credentials")[0], 503)
+            self.assertEqual(self.req("POST", "/auth/counter", {"id": "c1", "counter": 9})[0], 503)
+            self.assertEqual(self.req("POST", "/auth/credentials", {"enroll_token": token, "credential": new})[0], 503)
+            # the refused enroll must not burn the token: it is still valid once the document is readable again
+            self.assertEqual(self.req("POST", "/auth/enroll-check", {"enroll_token": token})[1], {"valid": True})
+        self.assertEqual(self.store.saves, [])
+        self.assertEqual(self.store.docs[b.PASSKEY_ENTRY], ["c1"])
+
+    def test_malformed_enroll_document_is_503_on_enroll_check(self):
+        self.store.docs[b.ENROLL_ENTRY] = "garbage"
+        self.assertEqual(self.req("POST", "/auth/enroll-check", {"enroll_token": "x"})[0], 503)
+
+    def test_malformed_stored_counter_is_503_and_nothing_is_written(self):
+        self.store.docs[b.PASSKEY_ENTRY] = {"credentials": [{"id": "c1", "counter": "x"}]}
+        self.assertEqual(self.req("POST", "/auth/counter", {"id": "c1", "counter": 9})[0], 503)
+        self.assertEqual(self.store.saves, [])
 
 
 def subprocess_result(code):
@@ -420,7 +520,9 @@ def _run_seed(seed):
                 for t in threads:
                     t.start()
                 for t in threads:
-                    t.join()
+                    t.join(JOIN_TIMEOUT_S * 4)
+                    if t.is_alive():
+                        violations.append("HANG a fuzz thread did not finish")
                 send({"method": "GET", "path": "/auth/credentials", "kind": "final", "i": -1})
         finally:
             server.shutdown()
@@ -484,12 +586,15 @@ def _run_seed(seed):
 
 class FuzzTests(unittest.TestCase):
     def test_fuzz_300_seeds_have_no_failing_seed(self):
-        failing = {}
+        failing, ran = {}, 0
         for seed in range(FUZZ_SEEDS):
             found = _run_seed(seed)
+            ran += 1
             if found:
                 failing[seed] = found
-        print(f"\nfuzz: {FUZZ_SEEDS} seeds x {FUZZ_REQUESTS} requests x {FUZZ_THREADS} threads, "
+                if any(v.startswith(("HANG", "B6 client error")) for v in found):
+                    break  # a hung or dead connection: stop the sweep so a regression fails within seconds
+        print(f"\nfuzz: {ran} of {FUZZ_SEEDS} seeds x {FUZZ_REQUESTS} requests x {FUZZ_THREADS} threads, "
               f"failing seeds = {len(failing)}")
         self.assertEqual(failing, {}, "failing seeds: %s" % sorted(failing)[:10])
 

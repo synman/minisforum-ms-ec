@@ -69,6 +69,7 @@ VAULT_LIB = "/opt/node-vault-mcp/services"  # vault_secrets.core is imported fro
 VAULT_READ_BOUND_S = 0.5  # a read past this is refused; the vault lock can block a read
 VAULT_WRITE_TIMEOUT_S = 10.0
 CRED_KEYS = ("id", "publicKey", "counter", "transports")
+CONFIG_ENTRY = "boardctl-config"  # the board-center config entry, the same one config.py reads
 
 
 class ClientError(Exception):
@@ -90,6 +91,18 @@ class _Reject(Exception):
 def _reject_constant(name):
     """NaN, Infinity and -Infinity are not JSON, so a body or reply carrying one is refused."""
     raise ValueError(f"non-JSON constant {name}")
+
+
+_UNPARSED = object()
+
+
+def _loads(text):
+    """json.loads for client, reply or vault text. A parse error returns _UNPARSED instead of raising: the JSON error's
+    .doc holds the whole text, and a raise inside an except block would chain it into __context__ (B5)."""
+    try:
+        return json.loads(text, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return _UNPARSED
 
 
 def _text(value):
@@ -123,8 +136,8 @@ class VaultStore:
         if os.environ.setdefault("NVAULT_CONFIG", self.vault_config) != self.vault_config:
             raise StoreError("NVAULT_CONFIG names another vault config; refused")
 
-    def load(self, entry):
-        """The entry as a dict, or None when it is absent. Any failure raises StoreError."""
+    def read_text(self, entry):
+        """The entry's exact text, or None when it is absent. One read; every failure raises StoreError."""
         self._bind()
         if self._reader is not None and self._reader.is_alive():
             raise StoreError("the vault read is still blocked on its lock")
@@ -146,13 +159,18 @@ class VaultStore:
             raise StoreError(f"the vault read of {entry} did not finish in {VAULT_READ_BOUND_S:g} s")
         if "error" in box:
             raise StoreError(f"cannot read the {entry} vault entry: {box['error']}")
-        text = box.get("text")
-        if not text:
+        return box.get("text")
+
+    def load(self, entry):
+        """The entry as parsed JSON, or None when it is absent. A text that is not JSON raises StoreError, with no
+        chained cause: the raise sits outside any except block (B5)."""
+        text = self.read_text(entry)
+        if text is None:
             return None
-        try:
-            return json.loads(text)
-        except ValueError as exc:
-            raise StoreError(f"the {entry} vault entry is not valid JSON") from exc
+        doc = _loads(text)
+        if doc is _UNPARSED:
+            raise StoreError(f"the {entry} vault entry is not valid JSON")
+        return doc
 
     def save(self, entry, doc):
         self._bind()
@@ -162,8 +180,8 @@ class VaultStore:
                  "--notes", "boardctl web bridge (board-center vault)"],
                 input=json.dumps(doc, sort_keys=True), text=True, capture_output=True,
                 timeout=VAULT_WRITE_TIMEOUT_S, env={**os.environ, "NVAULT_CONFIG": self.vault_config})
-        except subprocess.TimeoutExpired as exc:
-            raise StoreError(f"the vault write of {entry} timed out; nothing was stored") from exc
+        except subprocess.TimeoutExpired:
+            raise StoreError(f"the vault write of {entry} timed out; nothing was stored") from None
         if proc.returncode != 0:
             raise StoreError(f"the vault write of {entry} exited {proc.returncode}; nothing was stored")
 
@@ -202,28 +220,31 @@ class Bridge:
                 with sock.makefile("rb") as stream:
                     reply_line = stream.readline(REPLY_CAP + 1)
         except OSError as exc:
-            raise ClientError(f"socket {self.socket_path} unreachable: {exc.strerror or type(exc).__name__}") from exc
+            raise ClientError(f"socket {self.socket_path} unreachable: {exc.strerror or type(exc).__name__}") from None
         if len(reply_line) > REPLY_CAP:
             raise ClientError("reply too long")
-        try:
-            reply = json.loads(reply_line, parse_constant=_reject_constant)
-        except (ValueError, RecursionError) as exc:
-            raise ClientError("malformed reply") from exc
+        reply = _loads(reply_line)
         if not isinstance(reply, dict):
             raise ClientError("malformed reply")
         return reply
 
     def _passkeys(self):
+        """The passkey document. Absent is an empty list; a malformed one raises, so nothing is ever written over it."""
         doc = self.store.load(PASSKEY_ENTRY)
         if doc is None:
             return {"credentials": []}
         if not (isinstance(doc, dict) and isinstance(doc.get("credentials"), list)):
-            raise StoreError(f"the {PASSKEY_ENTRY} vault entry is malformed")  # never overwrite a document we cannot read
+            raise StoreError(f"the {PASSKEY_ENTRY} vault entry is malformed")
         return doc
 
     def _enroll_doc(self):
+        """The enroll document. Absent means no token; a malformed one raises rather than reading as no token."""
         doc = self.store.load(ENROLL_ENTRY)
-        return doc if isinstance(doc, dict) else {}  # absent or malformed means no valid token
+        if doc is None:
+            return {}
+        if not isinstance(doc, dict):
+            raise StoreError(f"the {ENROLL_ENTRY} vault entry is malformed")
+        return doc
 
     def _token_valid(self, doc, token):
         sha, expires = doc.get("sha256"), doc.get("expires")
@@ -242,12 +263,23 @@ class Bridge:
         with self.lock:
             return 200, {"valid": self._token_valid(self._enroll_doc(), token)}
 
+    def config(self):
+        """The board-center config entry and its signature, from one read of its text. The signature is the one
+        config.py VaultStore.signature gives: sha256 of the exact text. Absent gives nulls; not JSON raises StoreError."""
+        text = self.store.read_text(CONFIG_ENTRY)
+        if text is None:
+            return 200, {"doc": None, "expect": None}
+        doc = _loads(text)
+        if doc is _UNPARSED:
+            raise StoreError(f"the {CONFIG_ENTRY} vault entry is not valid JSON")
+        return 200, {"doc": doc, "expect": hashlib.sha256(text.encode()).hexdigest()}
+
     def enroll(self, token, credential):
         with self.lock:
             if not self._token_valid(self._enroll_doc(), token):
                 return 403, {"ok": False, "error": "enroll token is not valid"}
+            passkeys = self._passkeys()  # read first: a malformed document refuses the enroll before anything is written
             self.store.save(ENROLL_ENTRY, {"consumed": True})  # burn the token before the credential is written
-            passkeys = self._passkeys()
             passkeys["credentials"].append({**credential, "created": int(self.clock())})
             self.store.save(PASSKEY_ENTRY, passkeys)
             return 200, {"ok": True}
@@ -257,7 +289,9 @@ class Bridge:
             passkeys = self._passkeys()
             for cred in passkeys["credentials"]:
                 if isinstance(cred, dict) and cred.get("id") == cred_id:
-                    if counter <= cred.get("counter", 0):
+                    if not _is_count(cred.get("counter")):
+                        raise StoreError(f"a stored credential in {PASSKEY_ENTRY} has a malformed counter")
+                    if counter <= cred["counter"]:
                         return 409, {"ok": False, "error": "counter is not greater than the stored one"}
                     cred["counter"] = counter
                     self.store.save(PASSKEY_ENTRY, passkeys)
@@ -302,6 +336,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _dispatch(self, bridge, method, path):
         if method == "GET" and path == "/auth/credentials":
             return bridge.list_credentials()
+        if method == "GET" and path == "/config":
+            return bridge.config()
         if method != "POST":
             raise _Reject(404, "not found")
         if path == "/api":
@@ -327,21 +363,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _json_body(self):
         """The parsed JSON object body. A body over MAX_BODY is refused unread."""
-        try:
-            length = int(self.headers.get("Content-Length", ""))
-        except ValueError:
+        declared = self.headers.get("Content-Length", "")
+        if not declared.isdigit():
             raise _Reject(400, "missing or bad Content-Length")
-        if length < 0:
-            raise _Reject(400, "missing or bad Content-Length")
+        length = int(declared)
         if length > MAX_BODY:
             raise _Reject(413, "body is over the size limit")
         raw = self.rfile.read(length)
         if len(raw) != length:
             raise _Reject(400, "body ended early")
-        try:
-            obj = json.loads(raw, parse_constant=_reject_constant)
-        except (ValueError, RecursionError):
-            raise _Reject(400, "body is not JSON")
+        obj = _loads(raw)
         if not isinstance(obj, dict):
             raise _Reject(400, "body is not a JSON object")
         return obj
