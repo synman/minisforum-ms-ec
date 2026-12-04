@@ -173,7 +173,7 @@ class VaultStore:
             try:
                 from vault_secrets import core
                 # sys.path is searched in order and the library is appended, so an earlier vault_secrets would win
-                if os.path.dirname(os.path.dirname(os.path.realpath(core.__file__))) != os.path.realpath(self.lib):
+                if os.path.realpath(os.path.dirname(core.__file__)) != os.path.realpath(os.path.join(self.lib, "vault_secrets")):
                     box["error"] = "vault_secrets loaded from outside the configured library"
                     return
                 box["text"] = core.get_secret_value(entry)

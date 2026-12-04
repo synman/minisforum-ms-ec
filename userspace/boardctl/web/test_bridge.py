@@ -475,13 +475,13 @@ class LifecycleTests(BridgeCase):
                 with self.subTest(label), mock.patch.dict(os.environ):
                     for name in ("NVAULT_CONFIG",) + b.VAULT_ENV_OVERRIDES:
                         os.environ.pop(name, None)
-                    with self.assertRaises(b.StoreError):
+                    with self.assertRaisesRegex(b.StoreError, "vault config .* refused|vault data file .* refused"):
                         b.VaultStore(vault_config=path, lib="/nonexistent/lib", runner=runner).save(b.ENROLL_ENTRY, {})
             for name in b.VAULT_ENV_OVERRIDES:
                 with self.subTest(name), mock.patch.dict(os.environ):
                     os.environ.pop("NVAULT_CONFIG", None)
                     os.environ[name] = "/elsewhere"
-                    with self.assertRaises(b.StoreError):
+                    with self.assertRaisesRegex(b.StoreError, f"{name} is set and overrides"):
                         b.VaultStore(vault_config=good, lib="/nonexistent/lib", runner=runner).save(b.ENROLL_ENTRY, {})
         self.assertEqual(calls, [])
 
@@ -528,13 +528,13 @@ class ConfigAndMalformedTests(BridgeCase):
     def test_vault_parse_error_chains_no_vault_text(self):
         store = b.VaultStore(vault_config="/nonexistent/config.json", lib="/nonexistent/lib")
         with mock.patch.object(store, "read_text", return_value='{"vault": "TOPSECRET-VALUE",'):
-            with self.assertRaises(b.StoreError) as caught:
+            with self.assertRaisesRegex(b.StoreError, "is not valid JSON") as caught:
                 store.load(b.PASSKEY_ENTRY)
         self._assert_no_chain(caught.exception)
 
     def test_config_parse_error_chains_no_vault_text(self):
         self.store.raw[b.CONFIG_ENTRY] = '{"vault": "TOPSECRET-VALUE",'
-        with self.assertRaises(b.StoreError) as caught:
+        with self.assertRaisesRegex(b.StoreError, "is not valid JSON") as caught:
             b.Bridge(self.bearer, self.sock_path, self.store).config()
         self._assert_no_chain(caught.exception)
 
