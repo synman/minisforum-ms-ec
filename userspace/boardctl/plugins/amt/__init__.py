@@ -2,8 +2,9 @@
 
 Two setters send one amt-mcp action each: power_cmd (amt_power) and next_boot_cmd (amt_set_next_boot). A command value
 is seq * 100 + index, and an action fires at most once: the operator sends a sequence number not used before for that
-key. write() reads the bearer first: with no bearer, or any vault failure, it refuses and records nothing, so the same
-value sends once the vault works. Otherwise write() saves the value under root (var/lib/boardctl/amt-fired.json) BEFORE
+key. write() first checks the value (a re-write of the last fired value is a no-op, a bad value or a used sequence is
+refused), then reads the bearer before it records anything: with no bearer, or any vault failure, it refuses and
+records nothing, so the same value sends once the vault works. Otherwise write() saves the value under root (var/lib/boardctl/amt-fired.json) BEFORE
 it queues the send, so a refresh re-write, a restart or a reboot never fires again. A refused write is not a command:
 it changes no reading, and the core journals the refusal. The core journals a write as ok when the command is queued;
 the outcome readings report what happened after. A threaded plugin's daemon thread amt-send sends queued commands in
