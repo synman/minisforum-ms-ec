@@ -1,0 +1,8 @@
+services:
+  boardctl-web:
+    container_name: boardctl-web
+    image: docker-registry.shellware.com/boardctl-web:latest
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - /run/boardctl-web:/run/boardctl-web:ro

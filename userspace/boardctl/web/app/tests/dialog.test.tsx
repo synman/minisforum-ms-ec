@@ -1,0 +1,106 @@
+// @vitest-environment jsdom
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import SetDialog from "@/components/SetDialog";
+import { canonicalJson } from "@/lib/board-model";
+import { CLOSED_DIALOG, previewText, reduce, type DialogEvent, type DialogInfo, type DialogState } from "@/lib/set-dialog";
+
+afterEach(() => cleanup());
+
+const SEEDS = 200;
+const EVENTS_PER_SEED = 100;
+
+function rng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const KEYS = ["plugin/fan_cpu", "nvml-gpu/blackwell", "cpu/rapl", "fan/sys2"];
+const VALUES = ["", "-", "12", "1x", "999999", "-5", "3.5", "0", "255", "00", " 7", "9007199254740993"];
+
+function randomInfo(r: () => number): DialogInfo {
+  const pick = <T,>(xs: T[]): T => xs[Math.floor(r() * xs.length)];
+  return {
+    now: pick(["0", "40", "—", "123"]),
+    stock: pick(["0", "40", "—"]),
+    range: pick(["0–255 pwm", "—"]),
+    min: pick([null, 0, -10]),
+    max: pick([null, 255, 100]),
+  };
+}
+
+function randomEvent(r: () => number): DialogEvent {
+  const pick = <T,>(xs: T[]): T => xs[Math.floor(r() * xs.length)];
+  const roll = r();
+  if (roll < 0.12) return { type: "open", mode: r() < 0.5 ? "set" : "clear", key: pick(KEYS), info: randomInfo(r) };
+  if (roll < 0.35) return { type: "type", value: pick(VALUES) };
+  if (roll < 0.45) return { type: "reason", text: "x".repeat(Math.floor(r() * 250)) };
+  if (roll < 0.52) return { type: "toggle" };
+  if (roll < 0.6) return { type: "cancel" };
+  if (roll < 0.75) return { type: "refresh", info: randomInfo(r) };
+  return { type: "confirm" };
+}
+
+describe("set and clear dialog fuzz (W1, W2)", () => {
+  it(`${SEEDS} seeds x ${EVENTS_PER_SEED} events: a write only on Confirm, and the body is the shown JSON`, () => {
+    const failingSeeds: number[] = [];
+    let writes = 0;
+    for (let seed = 0; seed < SEEDS; seed += 1) {
+      const r = rng(seed + 1);
+      const posted: string[] = []; // the fake bridge's record of writes
+      let state: DialogState = CLOSED_DIALOG;
+      let bad = false;
+      for (let i = 0; i < EVENTS_PER_SEED; i += 1) {
+        const ev = randomEvent(r);
+        const shown = previewText(state);
+        const expectWrite = ev.type === "confirm" && state.open && shown !== null;
+        const result = reduce(state, ev);
+        state = result.state;
+        if (result.effect) posted.push(result.effect.body);
+        if (expectWrite) {
+          // W2: the write is exactly the preview shown when Confirm was pressed.
+          if (!result.effect || result.effect.body !== shown) bad = true;
+        } else if (result.effect) {
+          // W1: no write without a valid Confirm click.
+          bad = true;
+        }
+      }
+      // W1 and W2 over the whole record: every posted body is canonical JSON of its own payload.
+      for (const body of posted) {
+        if (canonicalJson(JSON.parse(body)) !== body) bad = true;
+      }
+      writes += posted.length;
+      if (bad) failingSeeds.push(seed);
+    }
+    console.info(`dialog fuzz: ${failingSeeds.length} failing seeds of ${SEEDS}; ${writes} writes recorded`);
+    expect(failingSeeds).toEqual([]);
+    expect(writes).toBeGreaterThan(0);
+  });
+});
+
+describe("set dialog rendering", () => {
+  it("shows the exact JSON it will send, keeps an out-of-range value, and Confirm emits one event", () => {
+    const opened = reduce(CLOSED_DIALOG, {
+      type: "open",
+      mode: "set",
+      key: "plugin/fan_cpu",
+      info: { now: "40", stock: "40", range: "0–255 pwm", min: 0, max: 255 },
+    }).state;
+    const typed = reduce(opened, { type: "type", value: "9999" }).state;
+    const onEvent = vi.fn();
+    render(<SetDialog state={typed} onEvent={onEvent} />);
+    expect(screen.getByLabelText("Will send").textContent).toBe(
+      '{"key":"plugin/fan_cpu","op":"set","persist":true,"value":9999}',
+    );
+    expect(screen.getByText(/Outside the actuator range/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(onEvent).toHaveBeenCalledTimes(1);
+    expect(onEvent).toHaveBeenCalledWith({ type: "confirm" });
+  });
+});
