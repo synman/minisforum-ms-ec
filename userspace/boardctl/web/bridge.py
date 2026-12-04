@@ -41,6 +41,8 @@ import argparse
 import grp
 import hashlib
 import hmac
+import importlib.machinery
+import importlib.util
 import http.server
 import json
 import os
@@ -171,11 +173,15 @@ class VaultStore:
 
         def read():
             try:
-                from vault_secrets import core
-                # sys.path is searched in order and the library is appended, so an earlier vault_secrets would win
-                if os.path.realpath(os.path.dirname(core.__file__)) != os.path.realpath(os.path.join(self.lib, "vault_secrets")):
-                    box["error"] = "vault_secrets loaded from outside the configured library"
+                # sys.path is searched in order and the library is appended, so an earlier vault_secrets would win.
+                # Both specs are found without running any package code, so a foreign package is refused unrun.
+                want = importlib.machinery.PathFinder.find_spec("vault_secrets", [self.lib])
+                got = importlib.util.find_spec("vault_secrets")
+                if want is None or got is None or got.origin is None or want.origin is None \
+                        or os.path.realpath(got.origin) != os.path.realpath(want.origin):
+                    box["error"] = "vault_secrets resolves outside the configured library"
                     return
+                from vault_secrets import core
                 box["text"] = core.get_secret_value(entry)
             except BaseException as exc:  # a library hard stop is SystemExit: it must not end the server
                 box["error"] = type(exc).__name__

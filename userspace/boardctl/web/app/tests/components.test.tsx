@@ -7,12 +7,26 @@ import PreviewConfirm from "@/components/PreviewConfirm";
 import { Enroll, SignIn } from "@/components/AuthForms";
 import Journal from "@/components/views/Journal";
 
-vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: () => undefined }) }));
+const nav = vi.hoisted(() => ({ replace: vi.fn() }));
+const webauthn = vi.hoisted(() => ({ startAuthentication: vi.fn(), startRegistration: vi.fn() }));
+vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: nav.replace }) }));
+vi.mock("@simplewebauthn/browser", () => webauthn);
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  nav.replace.mockReset();
+  webauthn.startAuthentication.mockReset();
+  webauthn.startRegistration.mockReset();
 });
+
+const sequence = (...replies: [number, unknown][]) => {
+  const queue = [...replies];
+  vi.stubGlobal("fetch", vi.fn(async () => {
+    const [status, body] = queue.shift() ?? [500, {}];
+    return new Response(JSON.stringify(body), { status });
+  }));
+};
 
 const answer = (status: number, body: unknown = {}) =>
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status })));
@@ -25,6 +39,17 @@ describe("PreviewConfirm", () => {
     fireEvent.click(confirm);
     fireEvent.click(confirm);
     expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("arms again each time it reopens, so the next preview can be confirmed", () => {
+    const onConfirm = vi.fn();
+    const props = { title: "t", body: "{}", onConfirm, onCancel: () => undefined };
+    const view = render(<PreviewConfirm open {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    view.rerender(<PreviewConfirm open={false} {...props} />);
+    view.rerender(<PreviewConfirm open {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(onConfirm).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -41,6 +66,45 @@ describe("AuthForms failure text", () => {
     render(<Enroll token="tok" />);
     fireEvent.click(screen.getByRole("button", { name: "Add passkey" }));
     expect(await screen.findByText("This enrollment link is invalid, expired or used.")).toBeTruthy();
+  });
+});
+
+describe("AuthForms other paths", () => {
+  it("shows the bridge's error text, or the status when there is none", async () => {
+    answer(500, { error: "bridge down" });
+    render(<SignIn />);
+    fireEvent.click(screen.getByRole("button", { name: "Use passkey" }));
+    expect(await screen.findByText("bridge down")).toBeTruthy();
+    cleanup();
+    answer(500, {});
+    render(<SignIn />);
+    fireEvent.click(screen.getByRole("button", { name: "Use passkey" }));
+    expect(await screen.findByText("Failed (500).")).toBeTruthy();
+  });
+
+  it("names a cancelled passkey and sends no verify", async () => {
+    sequence([200, { challenge: "c" }]);
+    webauthn.startAuthentication.mockRejectedValue(new Error("cancelled"));
+    render(<SignIn />);
+    fireEvent.click(screen.getByRole("button", { name: "Use passkey" }));
+    expect(await screen.findByText("Passkey was cancelled or is unavailable.")).toBeTruthy();
+    expect((fetch as unknown as { mock: { calls: unknown[] } }).mock.calls.length).toBe(1);
+  });
+
+  it("goes to / after a verified sign-in", async () => {
+    sequence([200, { challenge: "c" }], [200, { ok: true }]);
+    webauthn.startAuthentication.mockResolvedValue({ id: "x" });
+    render(<SignIn />);
+    fireEvent.click(screen.getByRole("button", { name: "Use passkey" }));
+    await vi.waitFor(() => expect(nav.replace).toHaveBeenCalledWith("/"));
+  });
+
+  it("says the passkey was added after a verified enroll", async () => {
+    sequence([200, { challenge: "c" }], [200, { ok: true }]);
+    webauthn.startRegistration.mockResolvedValue({ id: "x" });
+    render(<Enroll token="tok" />);
+    fireEvent.click(screen.getByRole("button", { name: "Add passkey" }));
+    expect(await screen.findByText(/Passkey added\./)).toBeTruthy();
   });
 });
 

@@ -414,10 +414,11 @@ class LifecycleTests(BridgeCase):
     def test_a_vault_library_found_outside_the_configured_one_is_refused(self):
         """sys.path order decides the import: a vault_secrets that is not under the configured lib refuses the read."""
         with tempfile.TemporaryDirectory() as tmp:
+            marker = os.path.join(tmp, "foreign-ran")
             for where in ("other", "lib"):
                 pkg = os.path.join(tmp, where, "vault_secrets")
                 os.makedirs(pkg)
-                _write(pkg, "__init__.py", "")
+                _write(pkg, "__init__.py", f"open({marker!r}, 'w').close()\n" if where == "other" else "")
                 _write(pkg, "core.py", "def get_secret_value(entry):\n    return '{}'\n")
             store = b.VaultStore(vault_config=_vault_config(tmp), lib=os.path.join(tmp, "lib"))
             with mock.patch.dict(os.environ), mock.patch.dict("sys.modules"), \
@@ -428,6 +429,7 @@ class LifecycleTests(BridgeCase):
                     del sys.modules[name]
                 with self.assertRaisesRegex(b.StoreError, "outside the configured library"):
                     store.read_text(b.PASSKEY_ENTRY)
+                self.assertFalse(os.path.exists(marker), "the foreign package ran before the refusal")
 
     def test_a_vault_read_blocked_past_its_bound_refuses_within_the_bound(self):
         """VAULT_READ_BOUND_S at its shipped 0.5 s: a library read that blocks is refused, and the call returns in time."""
