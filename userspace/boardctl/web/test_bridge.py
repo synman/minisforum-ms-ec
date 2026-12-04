@@ -13,6 +13,7 @@ import socket
 import stat
 import tempfile
 import threading
+import time
 import traceback
 import unittest
 from collections import defaultdict
@@ -39,7 +40,9 @@ class FakeClock:
 
 
 class FakeStore:
-    """An in-memory vault. Every saved document is kept in history, so counter monotonicity can be checked (B4)."""
+    """An in-memory vault. Every saved document is kept in history, so counter monotonicity can be checked (B4).
+    Each call counts as in flight for `delay` seconds. A call that starts while another is in flight is an overlap, and
+    the state model needs zero overlaps. The counter lock guards the bookkeeping only; it never serializes calls."""
 
     def __init__(self, docs=None):
         self.docs = copy.deepcopy(docs or {})
@@ -47,31 +50,41 @@ class FakeStore:
         self.history = defaultdict(list)
         self.loads, self.saves, self.reads = [], [], []
         self.fail = False
-        self._lock = threading.Lock()
+        self.delay = 0.0
+        self.active = self.overlaps = 0
+        self._meta = threading.Lock()
 
-    def load(self, entry):
-        with self._lock:
-            self.loads.append(entry)
+    @contextlib.contextmanager
+    def _call(self, log, entry):
+        with self._meta:
+            log.append(entry)
+            self.active += 1
+            if self.active > 1:
+                self.overlaps += 1
+        try:
+            if self.delay:
+                time.sleep(self.delay)  # widen the window in which an unlocked call would overlap another
             if self.fail:
                 raise b.StoreError("the fake vault is down")
+            yield
+        finally:
+            with self._meta:
+                self.active -= 1
+
+    def load(self, entry):
+        with self._call(self.loads, entry):
             return copy.deepcopy(self.docs.get(entry))
 
     def read_text(self, entry):
-        with self._lock:
-            self.reads.append(entry)
-            if self.fail:
-                raise b.StoreError("the fake vault is down")
+        with self._call(self.reads, entry):
             if entry in self.raw:
                 return self.raw[entry]
             doc = self.docs.get(entry)
             return None if doc is None else json.dumps(doc, sort_keys=True)
 
     def save(self, entry, doc):
-        with self._lock:
-            self.saves.append(entry)
-            if self.fail:
-                raise b.StoreError("the fake vault is down")
-            snapshot = json.loads(json.dumps(doc))
+        snapshot = json.loads(json.dumps(doc))
+        with self._call(self.saves, entry):
             self.docs[entry] = snapshot
             self.history[entry].append(snapshot)
 
@@ -440,6 +453,63 @@ class ConfigAndMalformedTests(BridgeCase):
         self.store.docs[b.PASSKEY_ENTRY] = {"credentials": [{"id": "c1", "counter": "x"}]}
         self.assertEqual(self.req("POST", "/auth/counter", {"id": "c1", "counter": 9})[0], 503)
         self.assertEqual(self.store.saves, [])
+
+
+class StoreSerializationTests(BridgeCase):
+    """Every store call holds the bridge lock, so no two store calls ever overlap (state model)."""
+
+    def test_concurrent_config_and_passkey_requests_never_overlap_a_store_call(self):
+        self.store.delay = 0.003
+        self.store.raw[b.CONFIG_ENTRY] = '{"curves": []}'
+        outcomes = []
+
+        def worker(k):
+            for i in range(15):
+                kind = (k + i) % 3
+                try:
+                    if kind == 0:
+                        status, _ = self.req("GET", "/config")
+                    elif kind == 1:
+                        status, _ = self.req("GET", "/auth/credentials")
+                    else:
+                        status, _ = self.req("POST", "/auth/counter", {"id": "c1", "counter": 100 + 100 * k + i})
+                    outcomes.append(status)
+                except OSError as exc:
+                    outcomes.append(repr(exc))
+
+        threads = [threading.Thread(target=worker, args=(k,), daemon=True) for k in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(JOIN_TIMEOUT_S * 4)
+            self.assertFalse(t.is_alive(), "a request thread hung")
+        self.assertTrue(all(o in (200, 409) for o in outcomes), outcomes)
+        self.assertEqual(len(outcomes), 60)
+        self.assertEqual(self.store.overlaps, 0)
+
+
+class ForwardCapTests(BridgeCase):
+    """The forwarded line, not the raw body, is capped at the daemon's readline(65536) (contract, amended 10:16 EST)."""
+
+    def test_non_ascii_line_over_the_cap_is_413_and_forwards_nothing(self):
+        body = {"op": "set", "v": "é" * 20000}  # 40000 raw UTF-8 bytes; 120000 once ensure_ascii escapes them
+        raw = json.dumps(body, ensure_ascii=False).encode()
+        self.assertLessEqual(len(raw), b.MAX_BODY)
+        self.assertGreater(len((json.dumps(body) + "\n").encode()), b.MAX_BODY)
+        status, reply = self.req("POST", "/api", raw=raw)
+        self.assertEqual(status, 413)
+        self.assertFalse(reply["ok"])
+        self.assertEqual(self.daemon.lines, [])
+
+    def test_line_of_exactly_the_cap_is_forwarded_and_one_byte_more_is_413(self):
+        overhead = len((json.dumps({"op": "set", "v": ""}) + "\n").encode())
+        at_cap = {"op": "set", "v": "a" * (b.MAX_BODY - overhead)}
+        self.assertEqual(self.req("POST", "/api", at_cap)[0], 200)
+        self.assertEqual(len(self.daemon.lines), 1)
+        self.assertEqual(len(self.daemon.lines[0]), b.MAX_BODY)
+        over = {"op": "set", "v": "a" * (b.MAX_BODY - overhead + 1)}
+        self.assertEqual(self.req("POST", "/api", over)[0], 413)
+        self.assertEqual(len(self.daemon.lines), 1)
 
 
 def subprocess_result(code):

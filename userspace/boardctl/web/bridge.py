@@ -23,7 +23,8 @@ State model:
   - Passkey document (vault entry boardctl-web-passkeys): {"credentials": [...]}.
   - Enroll document (vault entry boardctl-web-enroll): {"sha256", "expires"} after mint-link, {"consumed": true} after use.
   - Both documents are read from the store under the lock at each use, because mint-link runs in another process.
-  - One threading.Lock covers every read-modify-write of either document. Enroll burns the token before it appends the
+  - One threading.Lock covers every store call: every read, every read-modify-write and the config read. Store calls
+    never overlap, so the single in-flight read guard in VaultStore holds. Enroll burns the token before it appends the
     credential, so a token is never reusable even if the second write fails.
   - Each request runs in its own thread; no other state is shared.
 
@@ -201,17 +202,21 @@ class Bridge:
         return hmac.compare_digest(header[len(prefix):].encode(), self.bearer.encode())
 
     def forward(self, body):
-        """One good /api request: the op check, then the daemon socket. Returns (status, reply object)."""
+        """One good /api request: the op check, the encoded line's cap, then the daemon socket. Returns (status, reply).
+        The cap is on the encoded line, not the raw body: ensure_ascii expands non-ASCII text, and the daemon's
+        readline(65536) cuts a longer line into a malformed request. Over the cap, nothing is forwarded (413)."""
         if body.get("op") not in OPS:
             return 400, {"ok": False, "error": "unknown op"}
+        line = (json.dumps(body) + "\n").encode()
+        if len(line) > MAX_BODY:
+            return 413, {"ok": False, "error": "forwarded line is over the daemon request cap"}
         try:
-            return 200, self._daemon_call(body)
+            return 200, self._daemon_call(line)
         except ClientError as exc:
             return 502, {"ok": False, "error": str(exc)}
 
-    def _daemon_call(self, body):
+    def _daemon_call(self, line):
         """Derived from mcp/server.py daemon_call: one line out, one line back, 5 s timeout, reply capped."""
-        line = (json.dumps(body) + "\n").encode()
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(self.socket_timeout)
@@ -266,7 +271,8 @@ class Bridge:
     def config(self):
         """The board-center config entry and its signature, from one read of its text. The signature is the one
         config.py VaultStore.signature gives: sha256 of the exact text. Absent gives nulls; not JSON raises StoreError."""
-        text = self.store.read_text(CONFIG_ENTRY)
+        with self.lock:  # every store call holds the lock: one serialized path to the vault, as the state model says
+            text = self.store.read_text(CONFIG_ENTRY)
         if text is None:
             return 200, {"doc": None, "expect": None}
         doc = _loads(text)
