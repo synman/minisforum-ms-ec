@@ -294,7 +294,7 @@ class NvbiosTest(unittest.TestCase):
                 reading = rig.make().read()
                 self.assertEqual(rig.read(rig.override), before)
                 self.assertEqual(reading["blackwell.faulted"], 1)
-                faulted = rig.state_doc()["faulted"]["blackwell"]
+                faulted = rig.state_doc()["faulted"]["blackwell"]["reason"]
                 if line is None:
                     self.assertIn("no result line", faulted)
                 else:
@@ -325,7 +325,7 @@ class NvbiosTest(unittest.TestCase):
         rig.result("SWAP-ABORTED")
         reading = rig.make().read()
         self.assertEqual((reading["blackwell.pending"], reading["blackwell.faulted"]), (0, 1))
-        self.assertTrue(rig.state_doc()["faulted"]["blackwell"].endswith("SWAP-ABORTED"))
+        self.assertTrue(rig.state_doc()["faulted"]["blackwell"]["reason"].endswith("SWAP-ABORTED"))
         self.assertEqual(len(rig.runs), 2)
 
     def test_status_names_the_images_and_reads_the_vbios_version(self):
@@ -342,54 +342,160 @@ class NvbiosTest(unittest.TestCase):
             self.plugin.set("blackwell", 0)
         self.assert_untouched(before)
 
+    def test_repeated_write_of_the_held_image_writes_nothing(self):
+        index = self.names("blackwell").index("gpu0-bw-100cap.bin")
+        self.plugin.set("blackwell", index)
+        self.rig.result("SWAP-OK")
+        plugin = self.rig.make()
+        plugin.read()
+        before = self.rig.read(self.rig.override)
+        state_before = self.rig.state_doc()
+        self.assertEqual(plugin.write("blackwell_vbios_image", index), "already loaded")
+        self.assertEqual(self.rig.read(self.rig.override), before)
+        self.assertEqual(self.rig.state_doc(), state_before)
+        self.assertEqual(len(self.rig.runs), 1)
+
+    def test_repeated_writes_across_restarts_start_one_swap(self):
+        index = self.names("blackwell").index("gpu0-bw-100cap.bin")
+        self.plugin.set("blackwell", index)
+        self.rig.result("SWAP-OK")
+        for _ in range(3):
+            self.rig.make().write("blackwell_vbios_image", index)
+        self.assertEqual(len(self.rig.runs), 1)
+
+    def test_faulted_image_refuses_a_set_until_release(self):
+        index = self.names("blackwell").index("gpu0-bw-100cap.bin")
+        self.plugin.set("blackwell", index)
+        self.rig.result("SWAP-NOT-LIVE")
+        self.rig.make().read()  # rollback; the reload of the previous image starts
+        self.rig.result("SWAP-OK")  # the reload completes, the fault mark stays
+        plugin = self.rig.make()
+        before = self.rig.read(self.rig.override)
+        with self.assertRaisesRegex(Refused, "faulted .*SWAP-NOT-LIVE"):
+            plugin.write("blackwell_vbios_image", index)
+        self.assertEqual(self.rig.read(self.rig.override), before)
+        self.assertEqual(len(self.rig.runs), 2)
+
+    def test_release_clears_the_fault_and_a_later_set_runs(self):
+        index = self.names("blackwell").index("gpu0-bw-100cap.bin")
+        self.plugin.set("blackwell", index)
+        self.rig.result("SWAP-NOT-LIVE")
+        self.rig.make().read()
+        self.rig.result("SWAP-OK")
+        plugin = self.rig.make()
+        plugin.read()
+        plugin.release("blackwell_vbios_image")
+        self.assertNotIn("blackwell", self.rig.state_doc()["faulted"])
+        self.assertEqual(plugin.set("blackwell", index), "swap started")
+        self.assertEqual(len(self.rig.runs), 3)
+
+    def test_set_to_another_image_runs_while_faulted(self):
+        index = self.names("blackwell").index("gpu0-bw-100cap.bin")
+        self.plugin.set("blackwell", index)
+        self.rig.result("SWAP-ROLLED-BACK")
+        self.rig.make().read()
+        self.rig.result("SWAP-OK")
+        plugin = self.rig.make()
+        other = self.names("blackwell").index("gpu0-bw-80cap.bin")
+        self.assertEqual(plugin.set("blackwell", other), "swap started")
+        self.assertEqual(len(self.rig.runs), 3)
+
+    def test_actuator_key_reads_the_loaded_index(self):
+        reading = self.plugin.read()
+        self.assertEqual(reading["blackwell_vbios_image"], self.names("blackwell").index("gpu0-bw-110cap.bin"))
+        self.assertEqual(reading["ada_vbios_image"], self.names("ada").index("gpu1-ada-85cap-fan8000.bin"))
+        self.rig._write(self.rig.state, json.dumps({"loaded": {"blackwell": "gone.bin"}, "swap": None,
+                                                    "faulted": {}}))
+        self.assertIsNone(self.rig.make().read()["blackwell_vbios_image"])
+
     def test_fuzz_invariants_over_300_seeds(self):
+        totals = {"distinct": 0, "swaps": 0, "held": 0}
         for seed in range(300):
             with self.subTest(seed=seed):
-                self._fuzz(seed)
+                for key, value in self._fuzz(seed).items():
+                    totals[key] += value
+        # Non-vacuity: the run must have reached swaps and repeated writes of a held image.
+        self.assertGreater(totals["swaps"], 0)
+        self.assertGreater(totals["held"], 0)
 
     def _fuzz(self, seed):
         rnd = random.Random(seed)
         rig = Rig(self)
         plugin = rig.make()
+        cards = ("blackwell", "ada")
+        core = {c: rnd.randrange(len(plugin._names(c))) for c in cards}  # the core's target per card
+        last = {c: None for c in cards}  # the image each card was last asked for
+        counts = {"distinct": 0, "swaps": 0, "held": 0}
         pre_set = rig.read(rig.override)
-        for _ in range(10):
-            action = rnd.choice(["set", "set", "holder", "result", "restart"])
+
+        def request(card, index, via):
+            nonlocal pre_set
+            names = plugin._names(card)
+            if isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(names):
+                if names[index] != last[card]:
+                    counts["distinct"] += 1  # a distinct requested change, repeats of the same image excluded
+                    last[card] = names[index]
             before = rig.read(rig.override)
+            runs = len(rig.runs)
+            try:
+                result = via(card, index)
+            except Refused:
+                self.assertEqual(rig.read(rig.override), before)  # refused before any write
+                self.assertEqual(len(rig.runs), runs)
+                return None
+            if result == "swap started":
+                counts["swaps"] += 1
+                self.assertEqual(len(rig.runs), runs + 1)
+                self.assertEqual(rig.holders, [])  # V2: no swap while a card has a process
+                other = "ada" if card == "blackwell" else "blackwell"
+                self.assertEqual(_pairs(before, ADDRESSES)[other],  # V5: the other card is unchanged
+                                 _pairs(rig.read(rig.override), ADDRESSES)[other])
+                pre_set = before
+            else:
+                self.assertEqual(result, "already loaded")
+                counts["held"] += 1
+                self.assertEqual(rig.read(rig.override), before)
+                self.assertEqual(len(rig.runs), runs)
+            self.assertLessEqual(counts["swaps"], counts["distinct"])  # swaps never exceed distinct changes
+            return result
+
+        def via_set(card, index):
+            return plugin.set(card, index)
+
+        def via_core(card, index):
+            return plugin.write(f"{card}_vbios_image", index)
+
+        for _ in range(12):
+            action = rnd.choice(["set", "set", "holder", "result", "restart", "retarget"])
             if action == "set":
-                card = rnd.choice(["blackwell", "ada"])
-                index = rnd.randint(-1, len(plugin._names(card)))
-                runs = len(rig.runs)
-                try:
-                    plugin.set(card, index)
-                except Refused:
-                    self.assertEqual(rig.read(rig.override), before)  # refused before any write
-                    self.assertEqual(len(rig.runs), runs)
-                else:
-                    self.assertEqual(rig.holders, [])  # V2: no set while a card has a process
-                    other = "ada" if card == "blackwell" else "blackwell"
-                    self.assertEqual(_pairs(before, ADDRESSES)[other],  # V5: the other card is unchanged
-                                     _pairs(rig.read(rig.override), ADDRESSES)[other])
-                    pre_set = before
+                card = rnd.choice(cards)
+                request(card, rnd.randint(-1, len(plugin._names(card))), via_set)
             elif action == "holder":
                 rig.holders = rnd.choice([[], ["4242"]])
             elif action == "result":
                 if rig.state_doc()["swap"] is not None:
-                    rig.result(rnd.choice(RESULTS + [None]))
+                    rig.result(rnd.choice(["SWAP-OK"] * 3 + RESULTS + [None]))
+            elif action == "retarget":
+                card = rnd.choice(cards)
+                core[card] = rnd.randrange(len(plugin._names(card)))
             else:
                 pending = rig.state_doc()["swap"]
+                before = rig.read(rig.override)
                 plugin = rig.make()
                 plugin.read()
-                after = rig.read(rig.override)
                 if pending is not None and not pending["reload"]:
-                    card = pending["card"]
-                    if card in rig.state_doc()["faulted"]:
-                        self.assertEqual(after, pre_set)  # V4: a failed swap ends with the previous file
+                    if pending["card"] in rig.state_doc()["faulted"]:
+                        self.assertEqual(rig.read(rig.override), pre_set)  # V4: a failed swap ends with the previous file
                     else:
-                        self.assertEqual(after, before)  # a completed swap writes nothing at start
-            _pairs(rig.read(rig.override), ADDRESSES)  # V1: a valid Size and Image pair for both cards
-            for card in ("blackwell", "ada"):
-                size, image = _pairs(rig.read(rig.override), ADDRESSES)[card]
-                self.assertEqual(size, os.path.getsize(os.path.join(rig.lib, image)))
+                        self.assertEqual(rig.read(rig.override), before)  # a completed swap writes nothing at start
+                for card in cards:  # the core writes each claimed target again on every restart
+                    request(card, core[card], via_core)
+            self._assert_v1(rig)
+        return counts
+
+    def _assert_v1(self, rig):
+        for _, (size, image) in _pairs(rig.read(rig.override), ADDRESSES).items():
+            self.assertEqual(size, os.path.getsize(os.path.join(rig.lib, image)))
 
 
 if __name__ == "__main__":

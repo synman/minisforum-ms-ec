@@ -283,14 +283,17 @@ class NvbiosPlugin(Plugin):
             state["swap"] = None
             self._save(state)
             return
-        state["faulted"][card] = line or f"{card}: no result line after {swap['started']}"
+        reason = line or f"{card}: no result line after {swap['started']}"
         state["swap"] = None
         if swap["reload"]:
+            state["faulted"][card] = {"image": swap["failed"], "reason": reason}
             self._save(state)
             return
+        state["faulted"][card] = {"image": swap["image"], "reason": reason}
         _atomic_write(self.override_path, _read(swap["backup"]))
         state["swap"] = {"card": card, "image": swap["previous"], "previous": swap["previous"],
-                         "backup": swap["backup"], "started": self.clock().isoformat(), "reload": True}
+                         "backup": swap["backup"], "started": self.clock().isoformat(), "reload": True,
+                         "failed": swap["image"]}
         self._save(state)
         self._start_swap()
 
@@ -320,8 +323,10 @@ class NvbiosPlugin(Plugin):
             names = self._names(card)
             target = self._target(card)
             loaded = self._loaded(state, card)
+            loaded_index = names.index(loaded) if loaded in names else None
+            out[f"{card}_vbios_image"] = loaded_index
             out[f"{card}.target_index"] = names.index(target) if target in names else None
-            out[f"{card}.loaded_index"] = names.index(loaded) if loaded in names else None
+            out[f"{card}.loaded_index"] = loaded_index
             out[f"{card}.pending"] = int(self._pending(state, card))
             out[f"{card}.faulted"] = int(card in state["faulted"])
             out[f"{card}.power_max_limit_w"] = self.nvml.power_max_limit_w(addr)
@@ -342,10 +347,17 @@ class NvbiosPlugin(Plugin):
         return self.set(card, value)
 
     def release(self, actuator_id):
-        """Writes nothing: the file and the card stay as they are."""
+        """Writes no file and no card. It is the operator's clear: it drops this card's fault mark, so a set to the
+        faulted image runs again."""
+        card = actuator_id[: -len("_vbios_image")]
+        state = self._load()
+        if card in state["faulted"]:
+            del state["faulted"][card]
+            self._save(state)
         return None
 
     def set(self, card, index):
+        self._start_once()  # a swap from an earlier run is resolved before any new request
         if self.swap_script is None:
             raise Refused("no swap script is configured")
         state = self._load()
@@ -353,6 +365,13 @@ class NvbiosPlugin(Plugin):
         if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(names):
             raise Refused(f"{card}: index {index!r} is outside the {len(names)} images")
         name = names[index]
+        fault = state["faulted"].get(card)
+        if fault is not None and fault["image"] == name:
+            raise Refused(f"{card}: {name} faulted ({fault['reason']}); a release clears the fault")
+        if state["swap"] is not None:
+            raise Refused("a swap is already running")
+        if name == self._target(card) == self._loaded(state, card):
+            return "already loaded"
         path = os.path.join(self.lib_dir, name)
         try:
             with open(path, "rb"):
@@ -364,8 +383,6 @@ class NvbiosPlugin(Plugin):
         other = next(c for c in self.addresses if c != card)
         if self._pending(state, other):
             raise Refused(f"{other} is pending: no swap")
-        if state["swap"] is not None:
-            raise Refused("a swap is already running")
         original = _read(self.override_path)
         try:
             updated = _with_card(original, self.addresses[card], name, os.path.getsize(path))
