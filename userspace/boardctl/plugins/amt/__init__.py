@@ -13,13 +13,13 @@ the newest command queued for it. 1 only when amt-mcp's reply says the action wa
 exactly true; amt_set_next_boot: target echoes the requested target). 2 when the command was sent and its outcome is
 unknown: once the tools/call POST has been handed to the transport, every failure is 2 except a 401 or 403. That covers
 a transport error, a non-2xx status, an empty, malformed or non-object body, a JSON-RPC error, every isError but a
-named refusal (below), an amt_power reply whose applied is not true, and an amt_set_next_boot reply with no target.
+named refusal (below), an amt_power reply whose applied is not true, and an amt_set_next_boot reply naming no target or another target.
 An isError reads 2 even when AMT may have refused the action outright, such as a non-zero ReturnValue: the plugin
 cannot tell that from a lost reply, and 2 asks for a check before a resend. 0 for every other outcome: a failure
 before the tools/call POST (the handshake), a 401 or 403 (refused before dispatch), an isError naming one of amt-mcp's
-refusals raised before any request goes to AMT (confirmation_required, power_state_not_available, unknown_device,
+refusals raised before the action request goes to AMT, though a read may have gone first (confirmation_required, power_state_not_available, unknown_device,
 unknown_power_action, unknown_boot_option, boot_option_needs_, boot_target_not_allowed, or the bearer gate's
-"nothing ran"), an amt_set_next_boot target naming another action, and a dropped command. None reads "no outcome known in this run: queued, in flight, or nothing sent since the plugin started". A 2
+"nothing ran"), and a dropped command. None reads "no outcome known in this run: queued, in flight, or nothing sent since the plugin started". A 2
 is logged as "sent, outcome unknown: check the host before resending", since a retry can repeat the action. The
 setter's tools/call waits SEND_TIMEOUT_S, since amt_power reads the power state back about 8 s later; every other
 request waits TIMEOUT_S. release(setter) drops every queued command for that setter unsent, with a WARNING and its
@@ -149,7 +149,7 @@ PRE_SEND_REFUSAL = re.compile(r"\b(?:confirmation_required|power_state_not_avail
 
 
 def _refused_before_send(result):
-    """True only when an isError's text names an amt-mcp refusal raised before any request goes to AMT: the
+    """True only when an isError's text names an amt-mcp refusal raised before the action request goes to AMT: the
     confirmation guard, the offered-states check, the device, action and boot-option validators (amt_write.py,
     amt_tools.py, amt_registry.py), or the bearer gate's "nothing ran" (amt_gate.py). Any other error text, including
     a transport or parse failure while AMT was being called, may follow a delivered request."""
@@ -365,8 +365,7 @@ class AmtPlugin(Plugin):
     def _applied(self, command, result):
         """1 only when amt-mcp's reply says the command was applied: amt_power's applied is exactly true, and
         amt_set_next_boot's target echoes the requested one. Any other amt_power applied, or an amt_set_next_boot reply
-        with no target, is 2: the request was sent and the outcome is unknown. A reply naming another target reads 0,
-        logged with the reason."""
+        naming no target or another target, is 2: the request was sent and its outcome is not confirmed."""
         doc = _tool_doc(result)
         if command["tool"] == "amt_power":
             if doc is not None and doc.get("applied") is True:
@@ -378,13 +377,10 @@ class AmtPlugin(Plugin):
         target = doc.get("target") if doc is not None else None
         if target == command["action"]:
             return 1
-        if target is None:  # sent, but the reply names no target: the same unknown as amt_power's
-            log.warning("amt: amt_set_next_boot %s (cmd %d) sent, outcome unknown: check the host before resending",
-                        command["action"], command["value"])
-            return 2
-        log.warning("amt: amt_set_next_boot %s (cmd %d) reply names target %s", command["action"], command["value"],
-                    target)
-        return 0
+        # sent, but the reply does not confirm the requested target: the same unknown as amt_power's
+        log.warning("amt: amt_set_next_boot %s (cmd %d) sent, outcome unknown: check the host before resending "
+                    "(reply target %s)", command["action"], command["value"], target)
+        return 2
 
     def _outcome(self, command, ok):
         """Sets the setter's reading, but only while this command is still the newest queued for it."""
@@ -582,7 +578,7 @@ class AmtPlugin(Plugin):
             raise _OutcomeUnknown("reply has no result")
         if result.get("isError"):
             if _refused_before_send(result):
-                raise RuntimeError("tool refused before any request went to AMT")
+                raise RuntimeError("tool refused before the action request went to AMT")
             raise _OutcomeUnknown("tool error not shown to precede the send")
         return result
 
