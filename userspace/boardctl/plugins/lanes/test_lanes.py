@@ -81,7 +81,43 @@ class CountingLock:
         return self.inner.__exit__(*exc)
 
 
+# A /proc/net/route copy: the LAN 10.151.51.0/24 and a Docker bridge 172.30.88.0/24 linked, a default and
+# 172.20.0.0/16 via the gateway 10.151.51.1.
+ROUTE_TABLE = ("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+               "eno3\t00000000\t0133970A\t0003\t0\t0\t1002\t00000000\t0\t0\t0\n"
+               "eno3\t0033970A\t00000000\t0001\t0\t0\t1002\t00FFFFFF\t0\t0\t0\n"
+               "br-f9d6\t00581EAC\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+               "eno3\t000014AC\t0133970A\t0003\t0\t0\t0\t0000FFFF\t0\t0\t0\n")  # 172.20.0.0/16 via the LAN gateway
+
+
 class LanesTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.route_file = os.path.join(tmp.name, "route")
+        with open(self.route_file, "w") as f:
+            f.write(ROUTE_TABLE)
+        patcher = mock.patch("userspace.boardctl.plugins.lanes.ROUTES", self.route_file)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_keyed_lane_off_link_reads_down_and_sends_no_key(self):
+        path = os.path.join(os.path.dirname(self.route_file), "key")
+        with open(path, "w") as f:
+            f.write("k\n")
+        for host in ("172.20.0.5", "172.30.89.2"):  # inside 172.16.0.0/12: one routed via the gateway, one on no route
+            with self.subTest(host=host):
+                plugin = self.make({})
+                plugin.set_lanes({"chat": {"host": host, "port": 8080, "key_file": path}})
+                plugin.poll_once(0.0)
+                self.assertEqual(self.getter.calls, [])
+                self.assertEqual(plugin.read()["lanes.chat.up"], 0)
+        os.remove(self.route_file)  # an unreadable table fails closed
+        plugin = self.make()
+        plugin.set_lanes({"chat": {"host": "172.30.88.10", "port": 8080, "key_file": path}})
+        plugin.poll_once(0.0)
+        self.assertEqual(self.getter.calls, [])
+
     def make(self, routes=None, clock=None, threaded=False):
         self.getter = FakeGetter(routes if routes is not None else healthy_routes())
         self.clock = clock or FakeClock()

@@ -2,8 +2,9 @@
 
 Read-only, no actuator. config["plugins"]["lanes"]["lanes"] maps a lane name to a spec: an int port (127.0.0.1, no
 key) or {"host": "localhost" or an IPv4 address in 127.0.0.0/8 or 172.16.0.0/12, "port": 1..65535, "key_file": optional
-absolute path}. Any other host, such as a LAN or public address, gives no lanes, so the lane key never leaves this
-node or the Docker private range. A key file's first line is sent as a bearer key on each GET, re-read every poll.
+absolute path}. Any other host, such as a LAN or public address, gives no lanes. A lane with a key file is polled only
+while its host is loopback or on a directly linked route in /proc/net/route (no gateway, such as a Docker bridge);
+else it reads up 0 and the key is not sent, so the key never goes through a router. A key file's first line is sent as a bearer key on each GET, re-read every poll.
 A daemon thread polls each lane's /slots and /metrics; read() returns the last poll and never does network itself.
 A failed lane, or a missing or empty key file, reads up 0 with every other value None, and so does a /slots that
 is not a JSON list or a metric that is not a number; a value older than 3 periods reads None; a malformed config
@@ -14,6 +15,8 @@ import json
 import math
 import os
 import re
+import socket
+import struct
 import threading
 import time
 import urllib.request
@@ -25,6 +28,7 @@ STALE = 3 * PERIOD
 TIMEOUT = 1.0
 MAX_BODY = 1 << 20
 MAX_KEY = 4096
+ROUTES = "/proc/net/route"  # the kernel's IPv4 routing table: a keyed lane must sit on a directly linked route
 DOWN = {"up": 0, "slots_total": None, "slots_busy": None, "tokens_per_s": None, "requests_processing": None}
 SPEC_KEYS = {"host", "port", "key_file"}
 
@@ -65,6 +69,33 @@ def _read_key(path):
 
 
 _LAN_NET = ipaddress.ip_network("172.16.0.0/12")  # the Docker private range the live lanes sit in
+
+
+def _on_link(host):
+    """True when host is loopback, or sits in a route of ROUTES with no gateway (a directly linked network, such as a
+    Docker bridge), so a request to it never goes through a router. An unreadable table is False: fail closed."""
+    if host == "localhost":
+        return True
+    addr = ipaddress.IPv4Address(host)
+    if addr.is_loopback:
+        return True
+    try:
+        with open(ROUTES) as f:
+            rows = f.read().splitlines()[1:]
+    except OSError:
+        return False
+    for row in rows:
+        cols = row.split()
+        if len(cols) < 8 or cols[2] != "00000000" or cols[7] == "00000000":
+            continue  # a gatewayed route, or the default route
+        try:
+            dest = socket.inet_ntoa(struct.pack("<I", int(cols[1], 16)))
+            mask = socket.inet_ntoa(struct.pack("<I", int(cols[7], 16)))
+            if addr in ipaddress.IPv4Network(f"{dest}/{mask}", strict=False):
+                return True
+        except (ValueError, struct.error):
+            continue
+    return False
 
 
 def _is_host(host):
@@ -139,6 +170,8 @@ class LanesPlugin(Plugin):
         host, port, key_file = spec
         headers = {}
         if key_file is not None:
+            if not _on_link(host):
+                return dict(DOWN)  # the key is never sent through a router, even inside 172.16.0.0/12
             key = _read_key(key_file)
             if key is None:
                 return dict(DOWN)
