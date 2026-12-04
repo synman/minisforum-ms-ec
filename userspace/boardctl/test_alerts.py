@@ -815,15 +815,39 @@ class SurvivorTests(unittest.TestCase):
 
 
 class OnceTests(unittest.TestCase):
-    def run_once(self, first, second):
+    def run_once(self, first, second, bearer=BEARER, tr=None):
         client = mock.Mock()
         client.call.side_effect = [first, second]
-        tr = Transport()
+        tr = tr or Transport()
         with mock.patch.object(al, "Client", return_value=client), mock.patch.object(al, "post_mcp", tr), \
-                mock.patch.object(al, "read_bearer", lambda: BEARER), mock.patch.object(al.time, "sleep") as sleep, \
+                mock.patch.object(al, "read_bearer", lambda: bearer), mock.patch.object(al.time, "sleep") as sleep, \
                 contextlib.redirect_stderr(io.StringIO()) as buf:
             code = al.main(["--once"])
         return code, tr, sleep, client, buf.getvalue()
+
+    def test_once_exits_zero_with_nothing_queued_and_sends_nothing(self):
+        code, tr, _, _, err = self.run_once(status(), status())
+        self.assertEqual((code, tr.sends, tr.calls), (0, [], []))
+        self.assertIn("alerts: nothing queued", err)
+
+    def test_once_exits_one_when_the_send_fails(self):
+        tr = Transport()
+        tr.fail = 1
+        code, tr, _, _, err = self.run_once(status(), status(tripped=True), tr=tr)
+        self.assertEqual((code, tr.sends), (1, []))
+        self.assertIn("send failed: signal HTTP 503", err)
+
+    def test_once_exits_one_when_the_bearer_is_missing(self):
+        code, tr, _, _, err = self.run_once(status(), status(tripped=True), bearer=None)
+        self.assertEqual((code, tr.calls), (1, []))
+        self.assertIn("the signal bearer is not in the vault", err)
+
+    def test_once_exits_one_when_auth_stops_the_send(self):
+        tr = Transport()
+        tr.code = 401
+        code, tr, _, _, err = self.run_once(status(), status(tripped=True), tr=tr)
+        self.assertEqual((code, tr.sends), (1, []))
+        self.assertIn("sends stopped until restart", err)
 
     def test_once_sends_exactly_one_batch_when_the_second_status_trips(self):
         code, tr, sleep, client, _ = self.run_once(status(), status(tripped=True))
@@ -834,6 +858,11 @@ class OnceTests(unittest.TestCase):
         code, tr, sleep, client, err = self.run_once(status(cfg=False), status(tripped=True, cfg=False))
         self.assertEqual((code, tr.sends, sleep.called, len(client.call.call_args_list)), (0, [], False, 1))
         self.assertIn("nothing is sent", err)
+
+    def test_once_sent_batch_exits_zero_and_logs_it(self):
+        code, tr, _, _, err = self.run_once(status(), status(tripped=True))
+        self.assertEqual(code, 0)
+        self.assertIn("alerts: sent a batch", err)
 
 
 if __name__ == "__main__":

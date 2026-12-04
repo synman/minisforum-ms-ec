@@ -2,6 +2,8 @@
 
 Class Alerts. Its switch is its own unit, which is not in this packet. Removable alone: nothing imports it.
 Run: python3 -m userspace.boardctl.alerts [--socket PATH] [--once]
+--once exits 0 after a sent batch or with nothing queued, and 1 when a send fails, the bearer is missing or auth
+stops sends. A missing config exits 0 with nothing sent.
 
 State model (memory only, never persisted):
 - prev: the previous status. The first loop records it and raises nothing.
@@ -262,18 +264,19 @@ class Alerts:
         return now >= self.backoff_until
 
     def pump(self):
-        """The send thread's step: at most one send, carrying everything queued. The vault is read only when due."""
+        """The send thread's step: at most one send, carrying everything queued. The vault is read only when due.
+        Returns "idle" (nothing to send), "nobearer", "sent" or "failed"."""
         with self._lock:
             if not self._due(self.clock()):
-                return
+                return "idle"
         token = self.read_bearer()
         if not token:
             self.log_once("the signal bearer is not in the vault; nothing is sent")
-            return
+            return "nobearer"
         with self._lock:
             now = self.clock()
             if not self._due(now):
-                return
+                return "idle"
             cfg, batch, lost = self.cfg, self.queue, self.dropped
             self.queue, self.dropped, self.last_sent_at = [], 0, now
         body = "\n".join(batch + ([f"({lost} older alerts dropped)"] if lost else []))
@@ -289,9 +292,10 @@ class Alerts:
                     self.fails += 1
                     self.backoff_until = now + min(BACKOFF_START_S * 2 ** (self.fails - 1), BACKOFF_MAX_S)
             self.log_once(f"{exc}; sends stopped until restart" if isinstance(exc, AuthError) else f"send failed: {exc}")
-        else:
-            with self._lock:
-                self.fails, self.backoff_until = 0, 0.0
+            return "failed"
+        with self._lock:
+            self.fails, self.backoff_until = 0, 0.0
+        return "sent"
 
     def _post(self, payload, headers):
         try:
@@ -364,8 +368,12 @@ def main(argv=None):
         except ClientError as exc:
             print(f"alerts: {exc}", file=sys.stderr)
             return 1
-        alerts.pump()
-        return 0
+        outcome = alerts.pump()
+        if outcome == "idle":
+            print("alerts: nothing queued", file=sys.stderr)
+        elif outcome == "sent":
+            print("alerts: sent a batch", file=sys.stderr)
+        return 0 if outcome in ("sent", "idle") else 1
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
