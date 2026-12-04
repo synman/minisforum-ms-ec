@@ -1072,40 +1072,54 @@ class ThreadedSendTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: p.read()["power_cmd_ok"] == 1))
         self.assertIsNone(p.read()["next_boot_cmd_ok"])
 
-    def test_each_failure_kind_settles_the_outcome_to_zero(self):
+    def test_each_failure_kind_settles_the_outcome(self):
         def boom():
             raise RuntimeError("socket reset")
-        kinds = {
-            "transport error": boom,
-            "json-rpc error": lambda: (200, json.dumps({"jsonrpc": "2.0", "id": 2,
-                                                        "error": {"code": -1, "message": "no"}}), None),
-            "isError": lambda: (200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"isError": True}}), None),
-            "HTTP 500": lambda: (500, "", None),
-            "HTTP 401": lambda: (401, "", None),
+        kinds = {  # kind -> (the tools/call's reply, the outcome it settles to)
+            "transport error on the call": (boom, 2),
+            "json-rpc error": (lambda: (200, json.dumps({"jsonrpc": "2.0", "id": 2,
+                                                         "error": {"code": -1, "message": "no"}}), None), 0),
+            "isError": (lambda: (200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"isError": True}}), None), 0),
+            "HTTP 500": (lambda: (500, "", None), 0),
+            "HTTP 401": (lambda: (401, "", None), 0),
         }
-        for kind, setter in kinds.items():
+        for kind, (setter, settle) in kinds.items():
             with self.subTest(kind):
                 remote = Remote(setter=setter)
                 p = self._plugin(remote)
                 p.write("power_cmd", 113)
-                self.assertTrue(wait_until(lambda: p.read()["power_cmd_ok"] == 0))
+                self.assertTrue(wait_until(lambda: p.read()["power_cmd_ok"] == settle))
                 self.assertEqual(len(remote.sent), 1)
                 self.assertEqual(p._auth_stopped, kind == "HTTP 401")
 
-    def test_stop_drops_a_queued_command_unsent_and_settles_zero(self):
+    def test_stop_drops_a_queued_command_unsent_and_reports_it_with_the_one_in_flight(self):
         gate = threading.Event()
         remote = Remote(gate=gate)
         p = self._plugin(remote)
         self.addCleanup(gate.set)
         p.write("power_cmd", 113)  # in flight, held at the gate
+        self.assertTrue(wait_until(lambda: p._in_flight is not None))
         p.write("power_cmd", 213)  # queued behind it
         with self.assertLogs("boardctl.amt", level="WARNING") as cm:
-            p.stop()
+            reported = p.stop()
         gate.set()
         p._sender.join(3)
         self.assertEqual([s["arguments"]["action"] for s in remote.sent], ["hard_reset"])
         self.assertEqual(p.read()["power_cmd_ok"], 0)
         self.assertIn("power_cmd 213", "\n".join(cm.output))
+        self.assertEqual(reported, ["power_cmd 213 dropped", "power_cmd 113 in flight"])
+
+    def test_stop_reports_released_and_in_flight_sends(self):
+        gate = threading.Event()
+        p = self._plugin(Remote(gate=gate))
+        self.addCleanup(gate.set)
+        p.write("power_cmd", 113)  # in flight, held at the gate
+        self.assertTrue(wait_until(lambda: p._in_flight is not None))
+        p.write("power_cmd", 213)  # queued
+        p.write("power_cmd", 313)  # queued
+        self.assertTrue(wait_until(lambda: p._outbox.qsize() == 2))
+        p.release("power_cmd")  # the core releases every key before stop()
+        self.assertEqual(p.stop(), ["power_cmd 213 dropped", "power_cmd 313 dropped", "power_cmd 113 in flight"])
 
     def test_queued_commands_are_sent_in_order(self):
         remote = Remote()
@@ -1119,7 +1133,7 @@ class ThreadedSendTests(unittest.TestCase):
     def test_bearer_never_in_sender_logs(self):
         def leaky():
             raise RuntimeError("connect failed carrying " + TOKEN)
-        for setter, settle in ((None, 1), (leaky, 0)):
+        for setter, settle in ((None, 1), (leaky, 2)):
             with self.subTest(settle=settle):
                 p = self._plugin(Remote(setter=setter))
                 with self.assertLogs("boardctl.amt", level="DEBUG") as cm:
@@ -1127,7 +1141,7 @@ class ThreadedSendTests(unittest.TestCase):
                     self.assertTrue(wait_until(lambda: p.read()["power_cmd_ok"] == settle))
                 text = "\n".join(cm.output) + repr(p.read())
                 self.assertNotIn(TOKEN, text)
-                if settle == 0:
+                if settle == 2:
                     self.assertIn("RuntimeError", "\n".join(cm.output))
 
     def test_a_newer_command_reads_none_while_in_flight_after_an_older_success(self):
@@ -1171,34 +1185,58 @@ class ThreadedSendTests(unittest.TestCase):
 
 
 class OutcomeTests(unittest.TestCase):
-    def test_success_reads_one_and_each_refusal_reads_zero(self):
+    def test_refusals_leave_the_reading_unchanged(self):
         p = make()
         p.write("power_cmd", 113)
         self.assertEqual(p.read()["power_cmd_ok"], 1)
         self.assertIsNone(p.read()["next_boot_cmd_ok"])
         with self.assertRaises(Refused):
             p.write("power_cmd", 115)  # bad index
-        self.assertEqual(p.read()["power_cmd_ok"], 0)
+        self.assertEqual(p.read()["power_cmd_ok"], 1)
         p.write("power_cmd", 213)
         self.assertEqual(p.read()["power_cmd_ok"], 1)
         with self.assertRaises(Refused):
             p.write("power_cmd", 113)  # used sequence
-        self.assertEqual(p.read()["power_cmd_ok"], 0)
+        self.assertEqual(p.read()["power_cmd_ok"], 1)
+        self.assertEqual(p._last["power_cmd"]["value"], 213)
 
-    def test_no_bearer_save_failure_and_tool_error_read_zero(self):
+    def test_refusals_before_a_send_leave_the_reading_none_and_an_http_error_reads_zero(self):
         p = make(vault=lambda: None)
         with self.assertRaises(Refused):
             p.write("next_boot_cmd", 101)
-        self.assertEqual(p.read()["next_boot_cmd_ok"], 0)
+        self.assertIsNone(p.read()["next_boot_cmd_ok"])
         p = make()
         with mock.patch.object(amt_mod.os, "replace", side_effect=OSError("disk full")):
             with self.assertRaises(Refused):
                 p.write("power_cmd", 113)
-        self.assertEqual(p.read()["power_cmd_ok"], 0)
+        self.assertIsNone(p.read()["power_cmd_ok"])
         p = make(tool_reply(500, ""))
         with self.assertRaises(Refused):
             p.write("power_cmd", 113)
         self.assertEqual(p.read()["power_cmd_ok"], 0)
+
+    def test_transport_failure_before_the_send_reads_zero_and_on_the_call_reads_two(self):
+        def dead_handshake(url, headers, body, timeout):
+            raise TimeoutError("handshake")
+        p = make(dead_handshake)
+        with self.assertRaises(Refused):
+            p.write("power_cmd", 113)
+        self.assertEqual(p.read()["power_cmd_ok"], 0)
+        fake = FakeAmt()
+
+        def dead_call(url, headers, body, timeout):
+            if json.loads(body)["method"] == "tools/call":
+                raise TimeoutError("sent")
+            return fake(url, headers, body, timeout)
+        p = make(dead_call)
+        with self.assertLogs("boardctl.amt", level="WARNING") as cm:
+            p.write("power_cmd", 213)  # the request was sent: no Refused
+        self.assertEqual(p.read()["power_cmd_ok"], 2)
+        self.assertIn("sent, outcome unknown: check the host before resending", "\n".join(cm.output))
+        self.assertEqual(record(p.root), {"power_cmd": 213})
+
+    def test_docstring_says_a_journaled_ok_means_queued(self):
+        self.assertIn("journals a write as ok when the command is queued", amt_mod.__doc__)
 
     def test_setter_call_waits_send_timeout_and_handshake_waits_timeout(self):
         self.assertEqual(SEND_TIMEOUT_S, 60)
@@ -1218,13 +1256,14 @@ class OutcomeParseTests(unittest.TestCase):
         p.write(aid, value)  # unthreaded: the outcome is settled before write returns
         return p.read()[aid + "_ok"]
 
-    def test_amt_power_applied_must_be_exactly_true(self):
+    def test_amt_power_applied_true_is_one_false_is_zero_anything_else_is_unknown(self):
         self.assertEqual(self._settle({"applied": True, "return_value": 0}), 1)
         self.assertEqual(self._settle({"applied": True, "return_value": 0}, structured=True), 1)
+        self.assertEqual(self._settle({"applied": False, "return_value": 4096}), 0)
         for doc in ({"applied": "true"}, {"applied": 1}, {"applied": "unknown", "return_value": 4096},
                     {"return_value": 0}, None):
             with self.subTest(doc=doc):
-                self.assertEqual(self._settle(doc), 0)
+                self.assertEqual(self._settle(doc), 2)
 
     def test_unknown_applied_logs_the_return_value_and_sends_no_refusal(self):
         p = make(tool_reply(200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"content": [
@@ -1232,7 +1271,8 @@ class OutcomeParseTests(unittest.TestCase):
         with self.assertLogs("boardctl.amt", level="WARNING") as cm:
             p.write("power_cmd", 113)  # the request was sent, so this is not a Refused
         self.assertIn("return_value 4096", "\n".join(cm.output))
-        self.assertEqual(p.read()["power_cmd_ok"], 0)
+        self.assertIn("sent, outcome unknown: check the host before resending", "\n".join(cm.output))
+        self.assertEqual(p.read()["power_cmd_ok"], 2)
 
     def test_set_next_boot_outcome_is_the_target_echo(self):
         self.assertEqual(self._settle({"target": "pxe"}, aid="next_boot_cmd", value=101), 1)
