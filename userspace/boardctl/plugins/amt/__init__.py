@@ -2,14 +2,18 @@
 
 Two setters send one amt-mcp action each: power_cmd (amt_power) and next_boot_cmd (amt_set_next_boot). A command value
 is seq * 100 + index, and an action fires at most once: the operator sends a sequence number not used before for that
-key. write() saves the value under root (var/lib/boardctl/amt-fired.json) BEFORE it queues the send, so a refresh
-re-write, a restart or a reboot never fires again. A threaded plugin's daemon thread amt-send sends queued commands in
-order, so write() never waits on the network. Each setter's outcome is read as power_cmd_ok and next_boot_cmd_ok: None
-while its newest command is queued or in flight, 1 once the tool replied without error, 0 after any failure or a
-refusal. The setter's tools/call waits SEND_TIMEOUT_S, since amt_power reads the power state back about 8 s after the
-send; every other request waits TIMEOUT_S. stop() waits at most JOIN_S for the sender, then drops every command still
-queued, with a WARNING and its outcome 0: a dropped command is never sent. An unreadable record refuses every write.
-Release, claim, stop and read send nothing. A daemon thread polls amt-mcp every 60 s: initialize,
+key. write() reads the bearer first: with no bearer, or any vault failure, it refuses and records nothing, so the same
+value sends once the vault works. Otherwise write() saves the value under root (var/lib/boardctl/amt-fired.json) BEFORE
+it queues the send, so a refresh re-write, a restart or a reboot never fires again. A threaded plugin's daemon thread
+amt-send sends queued commands in order, so write() never waits on the network. Each setter's outcome is read as
+power_cmd_ok and next_boot_cmd_ok from the newest command queued for it: 1 only when amt-mcp's reply says the action
+was applied (amt_power: applied is exactly true; amt_set_next_boot: target echoes the requested target), 0 for any
+other reply, any failure or a refusal. None reads "no outcome known in this run: queued, in flight, or nothing sent
+since the plugin started". The setter's tools/call waits SEND_TIMEOUT_S, since amt_power reads the power state back
+about 8 s after the send; every other request waits TIMEOUT_S. release(setter) drops every queued command for that
+setter unsent, with a WARNING and its outcome 0. stop() waits at most JOIN_S for the sender, then drops every command
+still queued, with a WARNING and its outcome 0: a dropped command is never sent. An unreadable record refuses every
+write. Claim and read send nothing. A daemon thread polls amt-mcp every 60 s: initialize,
 notifications/initialized, then tools/call amt_status. The bearer is the board-center vault entry amt-mcp-bearer, read
 in-process and never logged or put in an exception. Helpers are copied from the ecoflow plugin, not shared: each plugin
 must turn off alone.
@@ -65,6 +69,21 @@ STATUS = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
     "name": "amt_status", "arguments": {"device": DEVICE}}}
 
 
+def _tool_doc(result):
+    """The tool's JSON object from a tools/call result: structuredContent when given, else the JSON in content[0].text.
+    None when the text is not a JSON object."""
+    if isinstance(result.get("structuredContent"), dict):
+        return result["structuredContent"]
+    content = result.get("content")
+    if not isinstance(content, list) or not content or not isinstance(content[0], dict):
+        return None
+    try:
+        doc = json.loads(content[0].get("text") or "")
+    except (TypeError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None  # a 3xx is returned as the failure it is, never followed
@@ -116,10 +135,9 @@ class BoundedCall:
     def __init__(self, fn):
         self.fn = fn
         self._thread = None
+        self._lock = threading.Lock()  # the poll thread and the core tick both call in: one handle at a time
 
     def __call__(self, bound):
-        if self._thread is not None and self._thread.is_alive():
-            raise TimeoutError("a vault read is still blocked")
         box = {}
 
         def run():
@@ -128,10 +146,14 @@ class BoundedCall:
             except BaseException as exc:  # carried back to the caller and re-raised there
                 box["error"] = exc
 
-        self._thread = threading.Thread(target=run, name="amt-vault-read", daemon=True)
-        self._thread.start()
-        self._thread.join(bound)
-        if self._thread.is_alive():
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise TimeoutError("a vault read is still blocked")
+            self._thread = threading.Thread(target=run, name="amt-vault-read", daemon=True)
+            self._thread.start()
+            thread = self._thread
+        thread.join(bound)
+        if thread.is_alive():
             raise TimeoutError("the vault read did not finish within its bound")
         if "error" in box:
             raise box["error"]
@@ -248,18 +270,18 @@ class AmtPlugin(Plugin):
         used = fired.get(actuator_id, 0)
         if value // 100 <= used // 100:
             raise Refused(f"amt {actuator_id} {value}: sequence {used // 100} already used")
-        updated = {**fired, actuator_id: value}
-        try:
-            self._store(updated)  # the record first: a command is spent before it can be sent
-        except Exception as exc:
-            raise Refused(f"amt fired-record not saved: {type(exc).__name__}") from None
-        self._fired = updated
         try:
             bearer = self.vault()
-        except Exception:  # OwnerActive or any vault failure: no bearer, the command stays spent
+        except Exception:  # OwnerActive or any vault failure: no bearer, so nothing is recorded or queued
             bearer = None
         if bearer is None:
             raise Refused("no amt bearer")
+        updated = {**fired, actuator_id: value}
+        try:
+            self._store(updated)  # the record before the send: a command is spent before it can be sent
+        except Exception as exc:
+            raise Refused(f"amt fired-record not saved: {type(exc).__name__}") from None
+        self._fired = updated
         action = table[value % 100]
         return {"aid": actuator_id, "value": value, "action": action, "tool": tool, "bearer": bearer,
                 "arguments": {"device": DEVICE, arg: action, "confirmed": True}}
@@ -268,7 +290,7 @@ class AmtPlugin(Plugin):
         """Sends one command and settles its outcome. Returns the Refused for a failure, or None."""
         tool, value = command["tool"], command["value"]
         try:
-            self._send(command["bearer"], tool, command["arguments"])
+            result = self._send(command["bearer"], tool, command["arguments"])
         except Exception as exc:  # the type name only: the text may hold the request or the reply
             if isinstance(exc, _AuthRefused):
                 with self._lock:
@@ -280,8 +302,25 @@ class AmtPlugin(Plugin):
             self._outcome(command, 0)
             return failure
         log.info("amt: sent %s %s (cmd %d)", tool, command["action"], value)
-        self._outcome(command, 1)
+        self._outcome(command, self._applied(command, result))
         return None
+
+    def _applied(self, command, result):
+        """1 only when amt-mcp's reply says the command was applied: amt_power's applied is exactly true, and
+        amt_set_next_boot's target echoes the requested one. Any other reply reads 0, logged with the reason."""
+        doc = _tool_doc(result)
+        if command["tool"] == "amt_power":
+            applied = doc is not None and doc.get("applied") is True
+            if not applied:
+                ret = doc.get("return_value", "unknown") if doc is not None else "unparseable"
+                log.warning("amt: amt_power %s (cmd %d) not applied (return_value %s)", command["action"],
+                            command["value"], ret)
+        else:
+            applied = doc is not None and doc.get("target") == command["action"]
+            if not applied:
+                log.warning("amt: amt_set_next_boot %s (cmd %d) not confirmed by the reply", command["action"],
+                            command["value"])
+        return 1 if applied else 0
 
     def _outcome(self, command, ok):
         """Sets the setter's reading, but only while this command is still the newest queued for it."""
@@ -307,7 +346,7 @@ class AmtPlugin(Plugin):
             except queue.Empty:
                 continue
             if self._stop.is_set():
-                self._drop(command)
+                self._drop(command, "plugin stopped")
                 return
             self._deliver(command)
 
@@ -317,11 +356,28 @@ class AmtPlugin(Plugin):
                 command = self._outbox.get_nowait()
             except queue.Empty:
                 return
-            self._drop(command)
+            self._drop(command, "plugin stopped")
 
-    def _drop(self, command):
+    def _drop(self, command, reason):
         self._outcome(command, 0)
-        log.warning("amt: plugin stopped before %s %d was sent; not sent", command["aid"], command["value"])
+        log.warning("amt: %s %d not sent (%s)", command["aid"], command["value"], reason)
+
+    def release(self, actuator_id):
+        """Drops every queued, not-yet-taken command for this setter: each is unsent, with outcome 0 and a WARNING.
+        The record is not touched, so a released value stays spent and is never sent again. A command the sender
+        has already taken cannot be recalled: it is still sent, and its outcome is set as usual."""
+        kept = []
+        while True:
+            try:
+                command = self._outbox.get_nowait()
+            except queue.Empty:
+                break
+            if command["aid"] == actuator_id:
+                self._drop(command, "released")
+            else:
+                kept.append(command)
+        for command in kept:  # back in their original order; only the sender takes from the queue
+            self._outbox.put(command)
 
     def stop(self):
         self._stop.set()
@@ -423,7 +479,8 @@ class AmtPlugin(Plugin):
         return code
 
     def _send(self, bearer, name, arguments):
-        """One setter command: the handshake, then tools/call with confirmed=True. Any refusal raises."""
+        """One setter command: the handshake, then tools/call with confirmed=True. Any refusal raises. Returns the
+        tools/call result, which _applied reads."""
         session = self._open(bearer)
         reply, _ = self._call(bearer, session, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                                                 "params": {"name": name, "arguments": arguments}}, SEND_TIMEOUT_S)
@@ -432,6 +489,7 @@ class AmtPlugin(Plugin):
         result = reply.get("result")
         if not isinstance(result, dict) or result.get("isError"):
             raise RuntimeError("tool returned an error")
+        return result
 
     def _fired_path(self):
         return os.path.join(self.root, FIRED)

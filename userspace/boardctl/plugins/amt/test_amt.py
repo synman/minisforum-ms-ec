@@ -53,7 +53,13 @@ class FakeAmt:
             return 200, json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": PROTOCOL}}), self.session
         if msg["method"] == "notifications/initialized":
             return 202, "", None
-        inner = {"device": DEVICE, "power": {"state": "on", "code": self.power}}
+        name = msg["params"].get("name")
+        if name == "amt_power":
+            inner = {"device": DEVICE, "applied": True, "return_value": 0}
+        elif name == "amt_set_next_boot":
+            inner = {"target": msg["params"]["arguments"]["target"]}
+        else:
+            inner = {"device": DEVICE, "power": {"state": "on", "code": self.power}}
         text = json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": json.dumps(inner)}]}})
         if self.sse:
             text = "event: message\ndata: " + text + "\n\n"
@@ -790,15 +796,37 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(record(p.root), {})
         self.assertIsNone(p.read()["power_cmd"])
 
-    def test_no_bearer_refuses_and_the_same_value_sends_nothing(self):
+    def test_no_bearer_refuses_and_records_nothing(self):
         fake = FakeAmt()
         p = make(fake, vault=lambda: None)
         with self.assertRaises(Refused) as cm:
             p.write("power_cmd", 113)
         self.assertIn("no amt bearer", str(cm.exception))
-        self.assertEqual(record(p.root), {"power_cmd": 113})
-        p.write("power_cmd", 113)
+        self.assertEqual(record(p.root), {})
+        self.assertIsNone(p.read()["power_cmd"])
+        with self.assertRaises(Refused):
+            p.write("power_cmd", 113)
         self.assertEqual(sends(fake), [])
+
+    def test_vault_none_or_failure_leaves_the_record_empty_and_the_same_value_sends_once_it_works(self):
+        fake = FakeAmt()
+        state = [OwnerActive("busy")]
+
+        def vault():
+            if isinstance(state[0], Exception):
+                raise state[0]
+            return state[0]
+        p = make(fake, vault=vault)
+        with self.assertRaises(Refused):
+            p.write("power_cmd", 113)  # a vault failure
+        state[0] = None
+        with self.assertRaises(Refused):
+            p.write("power_cmd", 113)  # no bearer
+        self.assertEqual((record(p.root), sends(fake)), ({}, []))
+        state[0] = TOKEN
+        p.write("power_cmd", 113)
+        self.assertEqual(len(sends(fake)), 1)
+        self.assertEqual(record(p.root), {"power_cmd": 113})
 
     def test_failed_reply_refuses_without_reply_text(self):
         leak = "SECRET-REPLY-TEXT"
@@ -944,15 +972,20 @@ def fuzz(seeds, steps):
     return stats
 
 
-def ok_reply():
-    return 200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"content": []}}), None
+def reply_for(params):
+    """The applied reply amt-mcp gives a setter command: amt_power applied, amt_set_next_boot with its target echoed."""
+    args = params["arguments"]
+    doc = {"applied": True, "return_value": 0} if params["name"] == "amt_power" else {"target": args["target"]}
+    return 200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"content": [
+        {"type": "text", "text": json.dumps(doc)}]}}), None
 
 
 class Remote:
     """A fake amt-mcp for the sender tests. It answers the handshake and amt_status. A setter's tools/call waits at
-    the gate, if one is given, and then gets setter()'s reply. It records each setter call once it is past the gate."""
+    the gate, if one is given, and then gets setter()'s reply, or reply_for() when no setter is given. It records each
+    setter call once it is past the gate."""
 
-    def __init__(self, setter=ok_reply, gate=None):
+    def __init__(self, setter=None, gate=None):
         self.setter, self.gate, self.sent = setter, gate, []
 
     def __call__(self, url, headers, body, timeout):
@@ -968,7 +1001,7 @@ class Remote:
         if self.gate is not None:
             self.gate.wait(5)
         self.sent.append(msg["params"])
-        return self.setter()
+        return self.setter() if self.setter is not None else reply_for(msg["params"])
 
 
 def wait_until(pred, bound=3.0):
@@ -1058,7 +1091,7 @@ class ThreadedSendTests(unittest.TestCase):
     def test_bearer_never_in_sender_logs(self):
         def leaky():
             raise RuntimeError("connect failed carrying " + TOKEN)
-        for setter, settle in ((ok_reply, 1), (leaky, 0)):
+        for setter, settle in ((None, 1), (leaky, 0)):
             with self.subTest(settle=settle):
                 p = self._plugin(Remote(setter=setter))
                 with self.assertLogs("boardctl.amt", level="DEBUG") as cm:
@@ -1145,6 +1178,89 @@ class OutcomeTests(unittest.TestCase):
         make(fake).write("power_cmd", 113)
         self.assertEqual([(c["method"], c["timeout"]) for c in fake.calls], [
             ("initialize", TIMEOUT_S), ("notifications/initialized", TIMEOUT_S), ("tools/call", SEND_TIMEOUT_S)])
+
+
+class OutcomeParseTests(unittest.TestCase):
+    """The outcome is read from amt-mcp's reply: 1 only for the tool's own applied or target echo."""
+
+    def _settle(self, reply_doc, aid="power_cmd", value=113, structured=False):
+        result = {"structuredContent": reply_doc, "content": []} if structured else {
+            "content": [{"type": "text", "text": json.dumps(reply_doc) if reply_doc is not None else "not json"}]}
+        p = make(tool_reply(200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": result})))
+        p.write(aid, value)  # unthreaded: the outcome is settled before write returns
+        return p.read()[aid + "_ok"]
+
+    def test_amt_power_applied_must_be_exactly_true(self):
+        self.assertEqual(self._settle({"applied": True, "return_value": 0}), 1)
+        self.assertEqual(self._settle({"applied": True, "return_value": 0}, structured=True), 1)
+        for doc in ({"applied": "true"}, {"applied": 1}, {"applied": "unknown", "return_value": 4096},
+                    {"return_value": 0}, None):
+            with self.subTest(doc=doc):
+                self.assertEqual(self._settle(doc), 0)
+
+    def test_unknown_applied_logs_the_return_value_and_sends_no_refusal(self):
+        p = make(tool_reply(200, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"content": [
+            {"type": "text", "text": json.dumps({"applied": "unknown", "return_value": 4096})}]}})))
+        with self.assertLogs("boardctl.amt", level="WARNING") as cm:
+            p.write("power_cmd", 113)  # the request was sent, so this is not a Refused
+        self.assertIn("return_value 4096", "\n".join(cm.output))
+        self.assertEqual(p.read()["power_cmd_ok"], 0)
+
+    def test_set_next_boot_outcome_is_the_target_echo(self):
+        self.assertEqual(self._settle({"target": "pxe"}, aid="next_boot_cmd", value=101), 1)
+        self.assertEqual(self._settle({"target": "clear"}, aid="next_boot_cmd", value=101), 0)
+        self.assertEqual(self._settle({"applied": True}, aid="next_boot_cmd", value=101), 0)
+        self.assertEqual(self._settle(None, aid="next_boot_cmd", value=101), 0)
+
+
+class CrossThreadTests(unittest.TestCase):
+    def test_blocked_poll_vault_read_refuses_the_write_then_the_same_value_sends(self):
+        gate, started = threading.Event(), threading.Event()
+
+        def blocked_read():
+            started.set()
+            gate.wait(5)
+            return TOKEN
+        bc = BoundedCall(blocked_read)
+        remote = Remote()
+        p = AmtPlugin(transport=remote, vault=lambda: bc(0.5), clock=Clock(), threaded=True,
+                      root=tempfile.mkdtemp(dir=TMP))
+        self.addCleanup(p.stop)
+        self.addCleanup(gate.set)
+        p.read()  # starts the poll thread, whose vault read blocks on the gate
+        self.assertTrue(started.wait(2))
+        with self.assertRaises(Refused):
+            p.write("power_cmd", 113)  # the vault read is still blocked: refused, nothing recorded
+        self.assertEqual(record(p.root), {})
+        self.assertEqual(remote.sent, [])
+        gate.set()
+        self.assertTrue(wait_until(lambda: not bc._thread.is_alive()))
+        p.write("power_cmd", 113)
+        self.assertTrue(wait_until(lambda: len(remote.sent) == 1))
+        self.assertEqual(remote.sent[0]["arguments"]["action"], "hard_reset")
+        self.assertEqual(record(p.root), {"power_cmd": 113})
+
+    def test_release_while_a_command_is_queued_behind_an_in_flight_one_never_sends_it(self):
+        gate = threading.Event()
+        remote = Remote(gate=gate)
+        p = AmtPlugin(transport=remote, vault=lambda: TOKEN, clock=Clock(), threaded=True,
+                      root=tempfile.mkdtemp(dir=TMP))
+        self.addCleanup(p.stop)
+        self.addCleanup(gate.set)
+        p.write("power_cmd", 113)  # taken by the sender, held at the gate
+        p.write("power_cmd", 213)  # queued behind it
+        p.write("next_boot_cmd", 101)  # another setter's command, also queued: release keeps it
+        self.assertTrue(wait_until(lambda: p._outbox.qsize() == 2))
+        with self.assertLogs("boardctl.amt", level="WARNING") as cm:
+            p.release("power_cmd")
+        self.assertIn("power_cmd 213 not sent (released)", "\n".join(cm.output))
+        self.assertEqual(record(p.root), {"power_cmd": 213, "next_boot_cmd": 101})
+        gate.set()
+        self.assertTrue(wait_until(lambda: len(remote.sent) == 2 and p._outbox.empty()))
+        time.sleep(0.3)  # long enough for a wrongly kept command to be taken and sent
+        self.assertEqual([s["arguments"].get("action", s["arguments"].get("target")) for s in remote.sent],
+                         ["hard_reset", "pxe"])
+        self.assertEqual(p.read()["power_cmd_ok"], 0)
 
 
 class FuzzTests(unittest.TestCase):
