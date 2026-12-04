@@ -243,6 +243,17 @@ class RuleTests(unittest.TestCase):
         a.pump()
         self.assertEqual(len(a.transport.sends), 1)
 
+    def test_pump_held_when_queued_and_not_due_idle_when_empty(self):
+        c = Clock()
+        tr = Transport(c)
+        a = make(tr, c)
+        a.step(status(gap=300))
+        a.step(status(tripped=True, gap=300))
+        a.last_sent_at = c.t
+        self.assertEqual((a.pump(), tr.calls, len(a.queue)), ("held", [], 1))
+        a.queue = []
+        self.assertEqual(a.pump(), "idle")
+
     def test_JSON_and_SSE_replies_both_send(self):
         for sse in (False, True):
             tr = Transport()
@@ -858,6 +869,17 @@ class OnceTests(unittest.TestCase):
         code, tr, sleep, client, err = self.run_once(status(cfg=False), status(tripped=True, cfg=False))
         self.assertEqual((code, tr.sends, sleep.called, len(client.call.call_args_list)), (1, [], False, 1))
         self.assertIn("nothing is sent", err)
+
+    def test_once_config_lost_on_second_read_exits_one_and_sends_nothing(self):
+        code, tr, sleep, client, err = self.run_once(status(), status(tripped=True, cfg=False))
+        self.assertEqual((code, tr.calls, tr.sends, sleep.called), (1, [], [], True))
+        self.assertIn("no alerts config; nothing is sent", err)
+
+    def test_once_queued_but_held_exits_one(self):
+        with mock.patch.object(al.Alerts, "pump", return_value="held"):
+            code, tr, _, _, err = self.run_once(status(), status(tripped=True))
+        self.assertEqual((code, tr.sends), (1, []))
+        self.assertIn("events queued but not sent", err)
 
     def test_once_sent_batch_exits_zero_and_logs_it(self):
         code, tr, _, _, err = self.run_once(status(), status(tripped=True))

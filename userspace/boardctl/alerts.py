@@ -2,8 +2,9 @@
 
 Class Alerts. Its switch is its own unit, which is not in this packet. Removable alone: nothing imports it.
 Run: python3 -m userspace.boardctl.alerts [--socket PATH] [--once]
---once exits 0 after a sent batch or with nothing queued, and 1 when a send fails, the bearer is missing or auth
-stops sends. A missing config exits 1 with nothing sent, since nothing can be sent.
+--once exits 0 after a sent batch or with nothing queued, and 1 when events are queued but not sent (not due, or
+sends stopped), a send fails or the bearer is missing. A missing config, at either status read, exits 1 with nothing
+sent, since nothing can be sent.
 
 State model (memory only, never persisted):
 - prev: the previous status. The first loop records it and raises nothing.
@@ -265,10 +266,11 @@ class Alerts:
 
     def pump(self):
         """The send thread's step: at most one send, carrying everything queued. The vault is read only when due.
-        Returns "idle" (nothing to send), "nobearer", "sent" or "failed"."""
+        Returns "idle" (nothing queued), "held" (queued, not sent: not due or sends stopped), "nobearer", "sent"
+        or "failed"."""
         with self._lock:
             if not self._due(self.clock()):
-                return "idle"
+                return "held" if self.queue else "idle"
         token = self.read_bearer()
         if not token:
             self.log_once("the signal bearer is not in the vault; nothing is sent")
@@ -276,7 +278,7 @@ class Alerts:
         with self._lock:
             now = self.clock()
             if not self._due(now):
-                return "idle"
+                return "held" if self.queue else "idle"
             cfg, batch, lost = self.cfg, self.queue, self.dropped
             self.queue, self.dropped, self.last_sent_at = [], 0, now
         body = "\n".join(batch + ([f"({lost} older alerts dropped)"] if lost else []))
@@ -365,6 +367,9 @@ def main(argv=None):
                 return 1
             time.sleep(alerts.period())
             alerts.step(client.call({"op": "status"}))
+            if alerts.cfg is None:
+                print("alerts: no alerts config; nothing is sent", file=sys.stderr)
+                return 1
         except ClientError as exc:
             print(f"alerts: {exc}", file=sys.stderr)
             return 1
@@ -373,6 +378,8 @@ def main(argv=None):
             print("alerts: nothing queued", file=sys.stderr)
         elif outcome == "sent":
             print("alerts: sent a batch", file=sys.stderr)
+        elif outcome == "held":
+            print("alerts: events queued but not sent", file=sys.stderr)
         return 0 if outcome in ("sent", "idle") else 1
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
