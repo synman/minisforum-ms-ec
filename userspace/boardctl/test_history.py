@@ -321,6 +321,14 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(feature.call_args.args[1:], (hist.DEFAULT_DIR, 64 * 1024 * 1024))
         sleep.assert_called_once_with(10)
 
+    def test_main_cap_mb_takes_whole_megabytes_only(self):
+        with mock.patch.object(hist, "Client"), mock.patch.object(hist, "Feature") as feature, \
+                mock.patch.object(hist.logging, "basicConfig"), mock.patch("sys.stderr"), \
+                mock.patch.object(hist.time, "sleep", side_effect=Stop):
+            with self.assertRaises(SystemExit):
+                hist.main(["--cap-mb", "1.5"])
+        feature.assert_not_called()
+
     def test_main_period_option_takes_fractional_seconds(self):
         with mock.patch.object(hist, "Feature"), mock.patch.object(hist.logging, "basicConfig"), \
                 mock.patch.object(hist.time, "sleep", side_effect=Stop) as sleep:
