@@ -6,7 +6,9 @@ Read-only and threadless. It reads only the newest power-*.csv under root/log_di
 than 30 s in the future (clock or name skew), reads as None for every key except age_s. When the age cannot be computed (no date in the name, or a bad time), every key reads
 as None, age_s included. No file, a read error, a file with no complete data row, or a row shorter than the
 header gives no readings at all (an empty dict), since the keys come from that file's header. The logger starts a new
-file at each service start and each local midnight (/opt/ultra-power/powerwatch.py), so one file never spans two days.
+file at each service start and on the first write of each local day (/opt/ultra-power/powerwatch.py), so a file holds
+one day's rows, but for a row stamped just after midnight before the date check saw the new day. A row whose instants on
+the file's date all fall before the file's start is dated the next day.
 """
 import glob
 import math
@@ -73,17 +75,20 @@ def _file_start(path):
 
 
 def _epoch(start, columns, fields, written):
-    """Epoch of the row's HH:MM:SS on the file's date. A time before the file's start means midnight passed: add a day.
-    In a repeated local hour (DST fall-back) the naive time has two instants; the one nearer the file's mtime, the
-    instant of the last write, is taken."""
+    """Epoch of the row's HH:MM:SS on the file's date. In a repeated local hour (DST fall-back) a time has two
+    instants, so the comparison is by instant: the row's instants on the file's date that are not before the file's
+    earliest start instant are kept, and when none is, midnight passed and the next day's instants are taken. Of those,
+    the one nearer the file's mtime, the instant of the last write, is taken."""
     if start is None:
         return None
     try:  # a header without a time column raises ValueError from list.index, caught here with a bad parse
         clock = datetime.strptime(fields[columns.index("time")], TIME_FMT).time()
-        dt = datetime.combine(start.date(), clock)
-        if dt < start:
-            dt += timedelta(days=1)
-        candidates = (dt.replace(fold=0).timestamp(), dt.replace(fold=1).timestamp())
+        begun = start.replace(fold=0).timestamp()
+
+        def instants(day):
+            dt = datetime.combine(start.date() + timedelta(days=day), clock)
+            return {dt.replace(fold=0).timestamp(), dt.replace(fold=1).timestamp()}
+        candidates = [ts for ts in instants(0) if ts >= begun] or list(instants(1))
         return min(candidates, key=lambda ts: abs(written - ts))
     except (ValueError, OverflowError, OSError):
         return None

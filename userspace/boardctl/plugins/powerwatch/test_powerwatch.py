@@ -293,6 +293,14 @@ class PowerwatchTests(unittest.TestCase):
         self.assertTrue(all(v is None for k, v in out.items() if k != "powerwatch.age_s"))
         self.assertEqual(len(out), 25)
 
+    def test_second_pass_row_before_a_first_pass_start_is_not_moved_a_day(self):
+        self._tz("America/New_York")
+        written = datetime(2026, 11, 1, 6, 10, 0, tzinfo=timezone.utc).timestamp()  # 01:10:00 EST, second pass
+        self.put("power-20261101-0130.csv", HEADER + "\n" + row(0, time="01:10:00") + "\n", mtime=written)
+        out = PowerwatchPlugin(root=self.root, clock=lambda: written + 5).read()  # started 01:30 EDT, first pass
+        self.assertEqual(out["powerwatch.age_s"], 5)
+        self.assertEqual(out["powerwatch.bw_w"], 12.5)
+
     def test_fall_back_row_written_and_read_in_first_pass_reads_age_5(self):
         written = datetime(2026, 11, 1, 5, 30, 10, tzinfo=timezone.utc).timestamp()  # 01:30:10 EDT
         out = self._fall_back_read(written, written + 5)  # 01:30:15 EDT
