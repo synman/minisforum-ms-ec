@@ -73,7 +73,8 @@ def rolled_back(write, undo, unmoved):
 
 
 class Plugin:
-    """Override what the plugin owns. Every method may raise; the core then faults the plugin."""
+    """Override what the plugin owns. Every method may raise; the core then faults the plugin, except absent(), whose
+    exception only reports nothing absent."""
 
     name = "unnamed"
     default_enabled = False
@@ -103,7 +104,10 @@ class Plugin:
 
     def stop(self):
         """Called once at daemon shutdown, after every key is released; a plugin with queued work may wait for it here,
-        within its own bound."""
+        within its own bound. It returns the keys whose sends are still unconfirmed, as a list, tuple or set (None or
+        empty when there are none). The core journals a non-empty return as "stopped with sends unconfirmed", journals
+        any other truthy value as "stop returned ..., not a list", and on an exception journals "stop failed" and
+        faults the plugin."""
         pass
 
     def prior(self, actuator_id):
@@ -112,7 +116,9 @@ class Plugin:
 
     def absent(self):
         """The actuator ids whose device is positively not present now. Only a positive proof of removal counts: a read
-        that fails is not absent. The base plugin reports none."""
+        that fails is not absent. The core calls it once a tick and only for the packet budget's keys: an absent key
+        counts as 0 W in every sum and its claim is dropped without a release. An exception here reports nothing absent
+        and is journaled; it does not fault the plugin. The base plugin reports none."""
         return []
 
     def enabled(self, config):
