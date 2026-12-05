@@ -3,8 +3,8 @@
 Two actuators, blackwell_vbios_image and ada_vbios_image, each an integer index into that card's image list: the sorted
 files in the library dir matching gpu0-*.bin (Blackwell) or gpu1-*.bin (Ada). A set refuses before any write when the
 index is out of range, the file is missing or unreadable, a process holds a card, the CPU is at or over SWAP_CPU_MAX_C
-or its reading fails, the other card is pending, a swap is already running, or the rewritten override file would hold a Size that is not its image's size. Otherwise it backs the
-override file up, rewrites only that card's Size and Image atomically, writes a swap conf, starts swap-live.sh as a
+or its reading fails, the other card is pending, a swap is already running, or the rewritten override file would hold a
+Size that is not its image's size. Otherwise it backs the override file up, rewrites only that card's Size and Image atomically, writes a swap conf, starts swap-live.sh as a
 transient unit and returns at once. A pending swap resolves on the next read or set: the last result line after the swap's
 recorded start decides as soon as it is logged, and a swap with no line counts as failed once
 SWAP_LIMIT plus 30 s has passed since its start. SWAP-OK completes the swap. Any other result, or none, restores the backup, runs one reload of
