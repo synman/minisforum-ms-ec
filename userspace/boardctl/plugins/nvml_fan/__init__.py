@@ -98,8 +98,14 @@ class _CtypesNvml:
         return self._library().nvmlDeviceSetDefaultFanSpeed_v2(self._handle(uuid), 0)
 
 
+SERVICE_TIMEOUT_S = 5  # a hung systemctl must not hold the daemon tick
+
+
 def _service_active(unit):
-    return subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+    try:
+        return subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=SERVICE_TIMEOUT_S).returncode == 0
+    except subprocess.TimeoutExpired:
+        return True  # fail closed: an owner that cannot be ruled out counts as active
 
 
 class NvmlFanPlugin(Plugin):

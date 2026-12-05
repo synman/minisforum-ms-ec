@@ -7,8 +7,10 @@ import random
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from userspace.boardctl.plugin import Refused
+from userspace.boardctl.plugins import nvbios
 from userspace.boardctl.plugins.nvbios import ADDRESSES, PLUGIN, NvbiosPlugin, _ms_ec_cpu_c, _pairs
 
 # Names from the live library listing (nvbios-facts.txt); the sizes are the live ones per family.
@@ -649,6 +651,31 @@ class NvbiosTest(unittest.TestCase):
     def _assert_v1(self, rig):
         for _, (size, image) in _pairs(rig.read(rig.override), ADDRESSES).items():
             self.assertEqual(size, os.path.getsize(os.path.join(rig.lib, image)))
+
+
+class NvbiosGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.rig = Rig(self)
+        self.plugin = self.rig.make()
+
+    def test_smi_passes_the_timeout(self):
+        with mock.patch.object(nvbios.subprocess, "run") as run:
+            run.return_value = mock.Mock(stdout="")
+            nvbios._smi(["--query"])
+        self.assertEqual(run.call_args.kwargs["timeout"], nvbios.SMI_TIMEOUT_S)
+
+    def test_set_refused_when_the_holder_check_raises(self):
+        before = self.rig.read(self.rig.override)
+
+        def holders_hang():
+            raise RuntimeError("nvidia-smi hung")
+
+        self.plugin._holders = holders_hang
+        with self.assertRaises(Refused):
+            self.plugin.set("blackwell", self.plugin._names("blackwell").index("gpu0-bw-100cap.bin"))
+        self.assertEqual(self.rig.read(self.rig.override), before)
+        self.assertFalse(os.path.isdir(self.rig.backups))
+        self.assertEqual(self.rig.runs, [])
 
 
 if __name__ == "__main__":

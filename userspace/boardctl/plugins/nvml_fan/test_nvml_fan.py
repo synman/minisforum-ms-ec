@@ -12,6 +12,7 @@ from unittest import mock
 from userspace.boardctl.core import Core
 from userspace.boardctl.plugin import OwnerActive
 from userspace.boardctl.plugins.nvml_fan import NvmlFanPlugin
+from userspace.boardctl.plugins import nvml_fan as fan_mod
 
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 BLACKWELL = "GPU-3e3d4d5f-96df-5440-d10d-92e8d160445c"
@@ -239,6 +240,18 @@ class NvmlFanTests(unittest.TestCase):
                     NvmlFanTests(name).run(unittest.TestResult())
         self.assertTrue(seen, "no Core was built, so the guard is vacuous")
         self.assertNotIn(os.path.realpath(PLUGINS_DIR), seen)
+
+
+class ServiceTimeoutTests(unittest.TestCase):
+    def test_service_active_passes_the_timeout(self):
+        with mock.patch.object(fan_mod.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            self.assertTrue(fan_mod._service_active("unit.service"))
+        self.assertEqual(run.call_args.kwargs["timeout"], fan_mod.SERVICE_TIMEOUT_S)
+
+    def test_service_active_reads_a_timeout_as_active(self):
+        with mock.patch.object(fan_mod.subprocess, "run", side_effect=fan_mod.subprocess.TimeoutExpired("systemctl", 5)):
+            self.assertTrue(fan_mod._service_active("unit.service"))
 
 
 if __name__ == "__main__":

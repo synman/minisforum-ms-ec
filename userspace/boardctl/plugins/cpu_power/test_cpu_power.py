@@ -423,5 +423,17 @@ class CpuPowerTests(unittest.TestCase):
         self.assertEqual(saved(self.root)["pl1_w"], 70)
 
 
+class ServiceTimeoutTests(unittest.TestCase):
+    def test_service_active_passes_the_timeout(self):
+        with mock.patch.object(cpu_power_mod.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            self.assertTrue(cpu_power_mod._service_active("unit.service"))
+        self.assertEqual(run.call_args.kwargs["timeout"], cpu_power_mod.SERVICE_TIMEOUT_S)
+
+    def test_service_active_reads_a_timeout_as_active(self):
+        with mock.patch.object(cpu_power_mod.subprocess, "run", side_effect=cpu_power_mod.subprocess.TimeoutExpired("systemctl", 5)):
+            self.assertTrue(cpu_power_mod._service_active("unit.service"))
+
+
 if __name__ == "__main__":
     unittest.main()

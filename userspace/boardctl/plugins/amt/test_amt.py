@@ -1412,5 +1412,31 @@ class FuzzTests(unittest.TestCase):
         self.assertEqual(stats["failing"], [])
 
 
+class VaultOverrideTests(unittest.TestCase):
+    def run_read(self, extra, config=None):
+        fake = types.ModuleType("vault_secrets.core")
+        fake.get_secret_value = mock.Mock(return_value="tok")
+        with mock.patch.dict(os.environ), mock.patch.dict(sys.modules, {"vault_secrets.core": fake}):
+            os.environ.pop("NVAULT_CONFIG", None)
+            if config is not None:
+                os.environ["NVAULT_CONFIG"] = config
+            os.environ.update(extra)
+            with self.assertRaises(OwnerActive):
+                amt_mod._read_vault_raw()
+        fake.get_secret_value.assert_not_called()
+
+    def test_vault_path_override_refused_with_config_unset(self):
+        self.run_read({"NVAULT_VAULT_PATH": "/elsewhere"})
+
+    def test_vault_path_override_refused_with_config_default(self):
+        self.run_read({"NVAULT_VAULT_PATH": "/elsewhere"}, config=amt_mod.VAULT_CONFIG)
+
+    def test_master_key_override_refused_with_config_unset(self):
+        self.run_read({"NVAULT_MASTER_KEY_FILE": "/elsewhere.key"})
+
+    def test_master_key_override_refused_with_config_default(self):
+        self.run_read({"NVAULT_MASTER_KEY_FILE": "/elsewhere.key"}, config=amt_mod.VAULT_CONFIG)
+
+
 if __name__ == "__main__":
     unittest.main()

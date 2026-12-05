@@ -1176,5 +1176,17 @@ def inject_fault(fake, rng, uuid, type_):
     fake.inject(name, uuid, type_, pstate, site=site, **kw)
 
 
+class ServiceTimeoutTests(unittest.TestCase):
+    def test_service_active_passes_the_timeout(self):
+        with mock.patch.object(nvml_gpu.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            self.assertTrue(nvml_gpu._service_active("unit.service"))
+        self.assertEqual(run.call_args.kwargs["timeout"], nvml_gpu.SERVICE_TIMEOUT_S)
+
+    def test_service_active_reads_a_timeout_as_active(self):
+        with mock.patch.object(nvml_gpu.subprocess, "run", side_effect=nvml_gpu.subprocess.TimeoutExpired("systemctl", 5)):
+            self.assertTrue(nvml_gpu._service_active("unit.service"))
+
+
 if __name__ == "__main__":
     unittest.main()

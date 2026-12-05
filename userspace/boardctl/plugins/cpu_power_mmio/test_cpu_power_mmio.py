@@ -416,5 +416,17 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual((limit(hw, "pl1_w"), limit(hw, "pl2_w")), (90, 110))  # the budget's split, untouched
 
 
+class ServiceTimeoutTests(unittest.TestCase):
+    def test_service_active_passes_the_timeout(self):
+        with mock.patch.object(mmio_mod.subprocess, "run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            self.assertTrue(mmio_mod._service_active("unit.service"))
+        self.assertEqual(run.call_args.kwargs["timeout"], mmio_mod.SERVICE_TIMEOUT_S)
+
+    def test_service_active_reads_a_timeout_as_active(self):
+        with mock.patch.object(mmio_mod.subprocess, "run", side_effect=mmio_mod.subprocess.TimeoutExpired("systemctl", 5)):
+            self.assertTrue(mmio_mod._service_active("unit.service"))
+
+
 if __name__ == "__main__":
     unittest.main()

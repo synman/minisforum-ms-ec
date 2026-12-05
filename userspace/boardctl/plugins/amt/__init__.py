@@ -66,6 +66,7 @@ VAULT_READ_BOUND_S = 0.5              # a tick never waits longer than this on t
 VAULT_PATH = "/opt/node-vault-mcp/services"
 VAULT_CONFIG = "/etc/boardctl/vault/config.json"
 VAULT_ENTRY = "amt-mcp-bearer"
+VAULT_ENV_OVERRIDES = ("NVAULT_VAULT_PATH", "NVAULT_MASTER_KEY_FILE")  # copied from config.py so this plugin stays standalone
 KEYS = ("amt.reachable", "amt.power_state", "amt.age_s")
 FIRED = "var/lib/boardctl/amt-fired.json"  # under root: the last command value acted on, per setter
 POWER_ACTIONS = ("restart", "shutdown", "power_cycle", "shutdown_hard_graceful", "power_cycle_hard_graceful",
@@ -168,6 +169,9 @@ def _read_vault_raw():
         os.environ["NVAULT_CONFIG"] = VAULT_CONFIG
     elif current != VAULT_CONFIG:
         raise OwnerActive(f"NVAULT_CONFIG names {current}, not {VAULT_CONFIG}: refusing to change the process's vault store")
+    for name in VAULT_ENV_OVERRIDES:
+        if name in os.environ:
+            raise OwnerActive(f"{name} is set and overrides the vault config {VAULT_CONFIG}: refusing to read another vault")
     try:
         if VAULT_PATH not in sys.path:  # appended, never first: its secrets.py CLI would shadow the stdlib secrets module
             sys.path.append(VAULT_PATH)

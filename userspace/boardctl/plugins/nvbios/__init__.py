@@ -39,6 +39,7 @@ IMAGE_KEY = "RmLinuxVbiosOverrideImage="
 SWAP_LIMIT = 180
 RESULT_GRACE = 30
 SWAP_DEADLINE = datetime.timedelta(seconds=SWAP_LIMIT + RESULT_GRACE)
+SMI_TIMEOUT_S = 5  # a hung nvidia-smi must not hold the daemon tick
 # The policy Requires boardctl, so it must be stopped and recorded first or the swap never restarts it (2026-12-05).
 ADDED_STOP = ["boardctl-policy.service", "boardctl.service"]
 # A swap stops fan control for about 35 s; on 2026-12-05 the CPU rose from about 78 C past the 86 C trip in that gap.
@@ -130,7 +131,8 @@ def _with_card(text, addr, name, size):
 
 
 def _smi(args):
-    return subprocess.run(["nvidia-smi", *args], capture_output=True, text=True, check=True).stdout
+    return subprocess.run(["nvidia-smi", *args], capture_output=True, text=True, check=True,
+                          timeout=SMI_TIMEOUT_S).stdout
 
 
 def _smi_holders():
@@ -391,7 +393,11 @@ class NvbiosPlugin(Plugin):
                 pass
         except OSError as exc:
             raise Refused(f"{card}: {name} is missing or unreadable: {exc}") from exc
-        if self._holders():
+        try:
+            holders = self._holders()
+        except Exception as exc:
+            raise Refused(f"the holder check failed: {exc}: no swap") from exc
+        if holders:
             raise Refused("a process holds an NVIDIA card: no swap")
         try:
             cpu = self._cpu_temp()

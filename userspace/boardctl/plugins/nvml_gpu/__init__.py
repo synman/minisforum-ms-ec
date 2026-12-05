@@ -75,8 +75,14 @@ def _try(fn, *args):
         return None
 
 
+SERVICE_TIMEOUT_S = 5  # a hung systemctl must not hold the daemon tick
+
+
 def _service_active(unit):
-    return subprocess.run(["systemctl", "is-active", "--quiet", unit]).returncode == 0
+    try:
+        return subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=SERVICE_TIMEOUT_S).returncode == 0
+    except subprocess.TimeoutExpired:
+        return True  # fail closed: an owner that cannot be ruled out counts as active
 
 
 class NvmlError(RuntimeError):
