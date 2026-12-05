@@ -36,6 +36,7 @@ GT_STEP_MHZ = 50
 POWER_STEP_W = 1
 PROFILE_KEY = re.compile(r"gt(\d+)_power_profile")
 SAVED = os.path.join("var", "lib", "boardctl", "xe-b70-power-saved.json")
+FDINFO_KINDS = {"drm-cycles-": "cycles", "drm-total-cycles-": "total", "drm-engine-capacity-": "capacity"}
 
 
 def _read(path):
@@ -67,6 +68,114 @@ def _device(root):
     return None
 
 
+def _int(text):
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _b70_client(lines, pdev):
+    """(client id, {kind: {class: int}}) when a fdinfo file belongs to a xe client on pdev, else None."""
+    driver = seen_pdev = client = None
+    counts = {kind: {} for kind in FDINFO_KINDS.values()}
+    for line in lines:
+        key, _, value = line.partition(":")
+        key, value = key.strip(), value.strip()
+        if key == "drm-driver":
+            driver = value
+        elif key == "drm-pdev":
+            seen_pdev = value
+        elif key == "drm-client-id":
+            client = value
+        else:
+            for prefix, kind in FDINFO_KINDS.items():
+                number = _int(value) if key.startswith(prefix) else None
+                if number is not None:
+                    counts[kind][key[len(prefix):]] = number
+    if driver != "xe" or seen_pdev != pdev or not client:
+        return None
+    return client, counts
+
+
+def _scan_clients(root):
+    """{client id: {"cycles", "total", "capacity"}} for every xe fdinfo of the B70 under root/proc; a vanished entry is skipped."""
+    scan = {}
+    proc = os.path.join(root, "proc")
+    try:
+        pids = os.listdir(proc)
+    except OSError:
+        return scan
+    for pid in pids:
+        if not re.fullmatch(r"[0-9]+", pid):
+            continue
+        fdinfo_dir = os.path.join(proc, pid, "fdinfo")
+        try:
+            fds = os.listdir(fdinfo_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                with open(os.path.join(fdinfo_dir, fd)) as f:
+                    lines = f.read().splitlines()
+            except OSError:
+                continue
+            found = _b70_client(lines, PCI_NAME)
+            if found is not None:
+                scan[found[0]] = found[1]  # one client in several fds or processes counts once; last read wins
+    return scan
+
+
+def _delta(now, before, kind, cls):
+    if cls in now[kind] and cls in before[kind]:
+        return now[kind][cls] - before[kind][cls]
+    return None
+
+
+def _busy_pct(prev, cur, both):
+    """Busy share in percent over the clients in both scans; None when there are none, 0.0 when no class is measurable."""
+    if not both:
+        return None
+    values = []
+    classes = {cls for cid in both for cls in cur[cid]["cycles"]}
+    for cls in sorted(classes):
+        num = den = 0
+        for cid in both:
+            d = _delta(cur[cid], prev[cid], "cycles", cls)
+            if d is not None:
+                num += d
+            t = _delta(cur[cid], prev[cid], "total", cls)
+            if t is not None:
+                den = max(den, t * cur[cid]["capacity"].get(cls, 1))
+        if den > 0:
+            values.append(100 * num / den)
+    return round(max(values), 1) if values else 0.0
+
+
+def _busy_rows(prev, cur, present):
+    """(busy, busy_pct) of every row of the busy table that applies to this read."""
+    if prev is None:
+        return [(1, None)]  # first read after start
+    rows = []
+    if not present:
+        rows.append((0, None))  # the B70 device is absent
+    if not cur:
+        rows.append((0, None))  # no B70 client in this scan
+    both = [cid for cid in cur if cid in prev]
+    if set(cur) != set(prev):
+        rows.append((1, _busy_pct(prev, cur, both)))  # a client present in only one of the two scans
+    back = any(cur[cid][kind][cls] < prev[cid][kind][cls]
+               for cid in both for kind in ("cycles", "total") for cls in cur[cid][kind] if cls in prev[cid][kind])
+    if back:
+        rows.append((1, None))  # a counter went backwards
+    moved = any((_delta(cur[cid], prev[cid], "cycles", cls) or 0) > 0 for cid in both for cls in cur[cid]["cycles"])
+    if moved:
+        rows.append((1, _busy_pct(prev, cur, both)))
+    if cur and not back and not moved and set(cur) == set(prev):
+        rows.append((0, 0.0))  # every client in both scans and no cycles moved
+    return rows
+
+
 class XeB70PowerPlugin(Plugin):
     name = "xe-b70-power"
     default_enabled = False
@@ -75,6 +184,7 @@ class XeB70PowerPlugin(Plugin):
         self.root = root
         self._saved = {}
         self._claimed = set()  # the keys this plugin holds: only these partners may be moved
+        self._prev_scan = None  # the last read's client scan: the window for busy is the time between two reads
 
     def _gt(self):
         dev = _device(self.root)
@@ -178,7 +288,17 @@ class XeB70PowerPlugin(Plugin):
         out["gt_cur_mhz"] = None if gt is None else _num(os.path.join(gt, "cur_freq"))
         for aid in self._profile_keys():
             out[aid] = self._value(aid)
+        out["busy"], out["busy_pct"] = self._busy()
         return out
+
+    def _busy(self):
+        """busy and busy_pct: this read's client scan against the previous read's, combined over the applicable rows."""
+        cur = _scan_clients(self.root)
+        rows = _busy_rows(self._prev_scan, cur, _device(self.root) is not None)
+        self._prev_scan = cur
+        busy = 1 if any(b for b, _ in rows) else 0
+        pcts = [p for _, p in rows]
+        return busy, None if any(p is None for p in pcts) else round(max(pcts), 1)
 
     def floor(self, aid, readings):
         if readings.get(f"{self.name}/{aid}") is None:

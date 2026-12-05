@@ -573,5 +573,85 @@ class XeB70SetterTests(unittest.TestCase):
         self.assertGreater(writes, 0)
 
 
+def fdinfo(root, pid, fd, driver="xe", pdev=PCI_NAME, client="1", cycles=None, total=None, capacity=None):
+    """Write one fake /proc/<pid>/fdinfo/<fd> file for a DRM client."""
+    lines = [f"drm-driver:\t{driver}", f"drm-pdev:\t{pdev}", f"drm-client-id:\t{client}"]
+    for prefix, values in (("drm-cycles-", cycles), ("drm-total-cycles-", total), ("drm-engine-capacity-", capacity)):
+        for cls, value in (values or {}).items():
+            lines.append(f"{prefix}{cls}:\t{value}")
+    put(os.path.join(root, "proc", str(pid), "fdinfo", str(fd)), "\n".join(lines) + "\n")
+
+
+class XeB70BusyTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="xeb70busy")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        build_tree(self.root)
+        self.plugin = XeB70PowerPlugin(root=self.root)
+
+    def read_busy(self):
+        out = self.plugin.read()
+        return out["busy"], out["busy_pct"]
+
+    def test_busy_first_read_is_1(self):
+        self.assertEqual(self.read_busy(), (1, None))
+
+    def test_busy_no_clients_is_0(self):
+        self.read_busy()
+        self.assertEqual(self.read_busy(), (0, None))
+
+    def test_busy_idle_clients_is_0(self):
+        fdinfo(self.root, 100, 3, client="7", cycles={"rcs": 100}, total={"rcs": 1000}, capacity={"rcs": 1})
+        self.read_busy()
+        self.assertEqual(self.read_busy(), (0, 0.0))
+
+    def test_busy_cycles_moved_is_1_and_pct(self):
+        fdinfo(self.root, 100, 3, client="7", cycles={"rcs": 100}, total={"rcs": 1000}, capacity={"rcs": 1})
+        self.read_busy()
+        fdinfo(self.root, 100, 3, client="7", cycles={"rcs": 150}, total={"rcs": 2000}, capacity={"rcs": 1})
+        self.assertEqual(self.read_busy(), (1, 5.0))
+
+    def test_busy_client_in_one_scan_is_1(self):
+        fdinfo(self.root, 100, 3, client="7", cycles={"rcs": 100}, total={"rcs": 1000})
+        self.assertEqual(self.read_busy(), (1, None))  # first read
+        os.remove(os.path.join(self.root, "proc", "100", "fdinfo", "3"))
+        self.assertEqual(self.read_busy(), (1, None))  # client gone: none in both scans
+        fdinfo(self.root, 200, 5, client="8", cycles={"rcs": 10}, total={"rcs": 100})
+        self.assertEqual(self.read_busy(), (1, None))  # client new: none in both scans
+
+    def test_busy_counter_backwards_is_1(self):
+        fdinfo(self.root, 100, 3, client="7", cycles={"rcs": 500}, total={"rcs": 1000})
+        self.read_busy()
+        fdinfo(self.root, 100, 3, client="7", cycles={"rcs": 400}, total={"rcs": 1100})
+        self.assertEqual(self.read_busy(), (1, None))
+
+    def test_busy_without_device_is_0(self):
+        # No sys tree under absent: the B70 device is absent, yet its client is in both reads with no cycles moved,
+        # so only the device-absent row can say busy_pct None (the idle row alone would give 0.0).
+        absent = os.path.join(self.root, "absent")
+        bare = XeB70PowerPlugin(root=absent)
+        fdinfo(absent, 100, 3, client="7", cycles={"rcs": 100}, total={"rcs": 1000})
+        bare.read()  # first read: no previous scan
+        out = bare.read()
+        self.assertEqual((out["busy"], out["busy_pct"]), (0, None))
+
+    def test_busy_ignores_other_pdev_and_other_driver(self):
+        fdinfo(self.root, 100, 3, client="7", pdev="0000:00:02.0", cycles={"rcs": 100}, total={"rcs": 1000})
+        fdinfo(self.root, 101, 4, client="8", driver="i915", cycles={"rcs": 100}, total={"rcs": 1000})
+        self.assertEqual(self.read_busy(), (1, None))
+        fdinfo(self.root, 100, 3, client="7", pdev="0000:00:02.0", cycles={"rcs": 900}, total={"rcs": 9000})
+        fdinfo(self.root, 101, 4, client="8", driver="i915", cycles={"rcs": 900}, total={"rcs": 9000})
+        self.assertEqual(self.read_busy(), (0, None))
+
+    def test_busy_pct_formula(self):
+        fdinfo(self.root, 100, 3, client="7", cycles={"rcs": 100}, total={"rcs": 1000}, capacity={"rcs": 2})
+        fdinfo(self.root, 101, 4, client="8", cycles={"rcs": 0}, total={"rcs": 1000})
+        self.read_busy()
+        fdinfo(self.root, 100, 3, client="7", cycles={"rcs": 300}, total={"rcs": 2000}, capacity={"rcs": 2})
+        fdinfo(self.root, 101, 4, client="8", cycles={"rcs": 100}, total={"rcs": 1500})
+        # num = 200 + 100 = 300; den = max(1000 * 2, 500 * 1) = 2000; 100 * 300 / 2000 = 15.0
+        self.assertEqual(self.read_busy(), (1, 15.0))
+
+
 if __name__ == "__main__":
     unittest.main()
