@@ -2,8 +2,8 @@
 
 Two actuators, blackwell_vbios_image and ada_vbios_image, each an integer index into that card's image list: the sorted
 files in the library dir matching gpu0-*.bin (Blackwell) or gpu1-*.bin (Ada). A set refuses before any write when the
-index is out of range, the file is missing or unreadable, a process holds a card, the other card is pending, a swap is
-already running, or the rewritten override file would hold a Size that is not its image's size. Otherwise it backs the
+index is out of range, the file is missing or unreadable, a process holds a card, the CPU is at or over SWAP_CPU_MAX_C
+or its reading fails, the other card is pending, a swap is already running, or the rewritten override file would hold a Size that is not its image's size. Otherwise it backs the
 override file up, rewrites only that card's Size and Image atomically, writes a swap conf, starts swap-live.sh as a
 transient unit and returns at once. A pending swap resolves on the next read or set: the last result line after the swap's
 recorded start decides as soon as it is logged, and a swap with no line counts as failed once
@@ -38,7 +38,10 @@ IMAGE_KEY = "RmLinuxVbiosOverrideImage="
 SWAP_LIMIT = 180
 RESULT_GRACE = 30
 SWAP_DEADLINE = datetime.timedelta(seconds=SWAP_LIMIT + RESULT_GRACE)
-ADDED_STOP = ["boardctl.service", "boardctl-policy.service"]
+# The policy Requires boardctl, so it must be stopped and recorded first or the swap never restarts it (2026-12-05).
+ADDED_STOP = ["boardctl-policy.service", "boardctl.service"]
+# A swap stops fan control for about 35 s; on 2026-12-05 the CPU rose from about 78 C past the 86 C trip in that gap.
+SWAP_CPU_MAX_C = 75
 SWAP_LINE = re.compile(r"(\S+) swap: (SWAP-OK|SWAP-NOT-LIVE|SWAP-ROLLED-BACK|SWAP-ABORTED)")
 
 
@@ -154,15 +157,27 @@ def _run(argv):
     subprocess.run(argv, check=True, capture_output=True, text=True)
 
 
+def _ms_ec_cpu_c(root="/sys/class/hwmon"):
+    """The CPU temperature in C from temp1_input (millidegrees) of the hwmon device named ms_ec."""
+    for dev in sorted(glob.glob(os.path.join(root, "hwmon*"))):
+        try:
+            if _read(os.path.join(dev, "name")).strip() == "ms_ec":
+                return int(_read(os.path.join(dev, "temp1_input")).strip()) / 1000.0
+        except OSError:
+            continue
+    raise RuntimeError(f"no ms_ec hwmon device with temp1_input under {root}")
+
+
 class NvbiosPlugin(Plugin):
     name = "nvbios"
     default_enabled = False
 
-    def __init__(self, nvml=None, holders=None, runner=None, clock=None):
+    def __init__(self, nvml=None, holders=None, runner=None, clock=None, cpu_temp=None):
         self.nvml = nvml or _NvidiaSmi()
         self._holders = holders or _smi_holders
         self._runner = runner or _run
         self.clock = clock or _now
+        self._cpu_temp = cpu_temp or _ms_ec_cpu_c
         self.configure()
 
     def configure(self, lib_dir=LIB_DIR, override=OVERRIDE, backup_dir=BACKUP_DIR, log=LOG, state=STATE,
@@ -377,6 +392,12 @@ class NvbiosPlugin(Plugin):
             raise Refused(f"{card}: {name} is missing or unreadable: {exc}") from exc
         if self._holders():
             raise Refused("a process holds an NVIDIA card: no swap")
+        try:
+            cpu = self._cpu_temp()
+        except Exception as exc:
+            raise Refused(f"the CPU reading failed: {exc}") from exc
+        if cpu >= SWAP_CPU_MAX_C:
+            raise Refused(f"CPU {cpu:.1f} C is at or over {SWAP_CPU_MAX_C} C: no swap")
         other = next(c for c in self.addresses if c != card)
         if self._pending(state, other):
             raise Refused(f"{other} is pending: no swap")

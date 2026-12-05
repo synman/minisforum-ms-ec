@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 from userspace.boardctl.plugin import Refused
-from userspace.boardctl.plugins.nvbios import ADDRESSES, PLUGIN, NvbiosPlugin, _pairs
+from userspace.boardctl.plugins.nvbios import ADDRESSES, PLUGIN, NvbiosPlugin, _ms_ec_cpu_c, _pairs
 
 # Names from the live library listing (nvbios-facts.txt); the sizes are the live ones per family.
 LIB_NAMES = [
@@ -97,6 +97,7 @@ class Rig:
         self.runs = []
         self.holders = []
         self.fail_runner = False
+        self.cpu_c = 50.0  # an Exception instance here makes the CPU reading fail
         self.nvml = FakeNvml()
 
     @staticmethod
@@ -114,8 +115,14 @@ class Rig:
             raise RuntimeError("systemd-run refused")
         self.runs.append(argv)
 
+    def read_cpu(self):
+        if isinstance(self.cpu_c, Exception):
+            raise self.cpu_c
+        return self.cpu_c
+
     def make(self):
-        plugin = NvbiosPlugin(nvml=self.nvml, holders=lambda: self.holders, runner=self.runner, clock=self.clock)
+        plugin = NvbiosPlugin(nvml=self.nvml, holders=lambda: self.holders, runner=self.runner, clock=self.clock,
+                              cpu_temp=lambda: self.read_cpu())
         plugin.configure(lib_dir=self.lib, override=self.override, backup_dir=self.backups, log=self.log,
                          state=self.state, swap_conf=self.swap_conf, base_conf=self.base,
                          swap_script="/opt/swap-live.sh")
@@ -212,7 +219,7 @@ class NvbiosTest(unittest.TestCase):
         self.assertIn('STOP_CONTAINERS=""', lines)
         self.assertIn('HEALTH_CONTAINER=""', lines)
         self.assertIn('STOP_SERVICES="rtx-fan-curve.service ada-fan-curve.service nvidia-persistenced.service '
-                      'btop-console.service boardctl.service boardctl-policy.service"', lines)
+                      'btop-console.service boardctl-policy.service boardctl.service"', lines)
         for kept in ("GPU_INDEX=0", "POWER_LIMIT_W=110", "MEM_OFFSET=4199", 'KILL_COMMS="btop nvtop"'):
             self.assertIn(kept, lines)
 
@@ -253,6 +260,55 @@ class NvbiosTest(unittest.TestCase):
             self.plugin.set("blackwell", self.names("blackwell").index("gpu0-bw-80cap.bin"))
         self.assertEqual(self.rig.read(self.rig.override), after_first)
         self.assertEqual(len(self.rig.runs), 1)
+
+    def test_refused_when_the_cpu_is_at_or_over_the_limit_and_writes_nothing(self):
+        before = self.rig.read(self.rig.override)
+        for temp in (75.0, 80.0):
+            with self.subTest(temp=temp):
+                self.rig.cpu_c = temp
+                with self.assertRaisesRegex(Refused, "at or over 75 C"):
+                    self.plugin.set("blackwell", self.names("blackwell").index("gpu0-bw-100cap.bin"))
+                self.assert_untouched(before)
+
+    def test_set_accepted_just_under_the_cpu_limit(self):
+        self.rig.cpu_c = 74.9
+        self.assertEqual(self.plugin.set("blackwell", self.names("blackwell").index("gpu0-bw-100cap.bin")),
+                         "swap started")
+
+    def test_refused_when_the_cpu_reading_fails_and_writes_nothing(self):
+        before = self.rig.read(self.rig.override)
+        self.rig.cpu_c = RuntimeError("no ms_ec device")
+        with self.assertRaisesRegex(Refused, "no ms_ec device"):
+            self.plugin.set("blackwell", self.names("blackwell").index("gpu0-bw-100cap.bin"))
+        self.assert_untouched(before)
+
+    def test_loaded_image_noop_succeeds_even_when_the_cpu_is_hot(self):
+        self.rig.cpu_c = 90.0
+        self.assertEqual(self.plugin.set("blackwell", self.names("blackwell").index("gpu0-bw-110cap.bin")),
+                         "already loaded")
+        self.assertEqual(self.rig.runs, [])
+
+    def test_ms_ec_cpu_c_reads_millidegrees_of_the_ms_ec_device(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, "hwmon0"))
+        os.makedirs(os.path.join(root, "hwmon1"))
+        with open(os.path.join(root, "hwmon0", "name"), "w") as f:
+            f.write("acpitz\n")
+        with open(os.path.join(root, "hwmon1", "name"), "w") as f:
+            f.write("ms_ec\n")
+        with open(os.path.join(root, "hwmon1", "temp1_input"), "w") as f:
+            f.write("73500\n")
+        self.assertEqual(_ms_ec_cpu_c(root), 73.5)
+
+    def test_ms_ec_cpu_c_raises_when_no_ms_ec_device_exists(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        os.makedirs(os.path.join(root, "hwmon0"))
+        with open(os.path.join(root, "hwmon0", "name"), "w") as f:
+            f.write("acpitz\n")
+        with self.assertRaises(RuntimeError):
+            _ms_ec_cpu_c(root)
 
     def test_refused_when_the_rewritten_size_does_not_match_its_image(self):
         broken = OVERRIDE_TEXT.replace("RmLinuxVbiosOverrideSize=560640", "RmLinuxVbiosOverrideSize=999")
