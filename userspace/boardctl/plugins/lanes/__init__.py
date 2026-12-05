@@ -2,11 +2,11 @@
 
 Read-only, no actuator. config["plugins"]["lanes"]["lanes"] maps a lane name to a spec: an int port (127.0.0.1, no
 key) or {"host": "localhost" or an IPv4 address in 127.0.0.0/8 or 172.16.0.0/12, "port": 1..65535, "auth_file": optional
-absolute path}. Any other host, such as a LAN or public address, gives no lanes. A lane with a auth file is polled only
+absolute path}. Any other host, such as a LAN or public address, gives no lanes. A lane with an auth file is polled only
 while its host is loopback, or the most specific /proc/net/route route containing the host has no gateway and its
 interface is a Docker bridge (docker0 or br-<12 hex>); else it reads up 0 and the key is not sent, so a tunnel or NIC
 route in 172.16.0.0/12 never carries it. Policy rules (ip rule) are not
-read, so that claim covers the main routing table only. A auth file's first line is sent as a bearer key on each GET,
+read, so that claim covers the main routing table only. An auth file's first line is sent as a bearer key on each GET,
 re-read every poll.
 A daemon thread polls each lane's /slots and /metrics; read() returns the last poll and never does network itself.
 A failed lane, or a missing or empty auth file, reads up 0 with every other value None, and so does a /slots that
