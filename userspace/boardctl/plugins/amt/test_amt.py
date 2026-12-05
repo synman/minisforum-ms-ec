@@ -20,7 +20,7 @@ import userspace.boardctl.plugins.amt as amt_mod
 from userspace.boardctl.plugin import OwnerActive, Refused
 from userspace.boardctl.plugins.amt import (
     BODY_MAX, BOOT_TARGETS, CMD_MAX, DEVICE, ENDPOINT, FIRED, KEYS, POWER_ACTIONS, PROTOCOL, SEND_TIMEOUT_S, SHUTDOWN_WINDOW_S, STALE_S,
-    TIMEOUT_S, VAULT_CONFIG, VAULT_ENTRY, AmtPlugin, BoundedCall, _json_reply, _NoRedirect, _post, _read_vault_raw)
+    STATUS_TIMEOUT_S, TIMEOUT_S, VAULT_CONFIG, VAULT_ENTRY, AmtPlugin, BoundedCall, _json_reply, _NoRedirect, _post, _read_vault_raw)
 
 TOKEN = "SECRET-TOKEN-7f3a9c"
 SRC = pathlib.Path(__file__).with_name("__init__.py")
@@ -129,10 +129,11 @@ class PollFlowTests(unittest.TestCase):
         self.assertEqual(fake.calls[1]["headers"]["Mcp-Session-Id"], "sess-1")
         self.assertEqual(fake.calls[2]["headers"]["Mcp-Session-Id"], "sess-1")
 
-    def test_five_second_timeout_on_every_request(self):
+    def test_handshake_waits_timeout_and_status_poll_waits_status_timeout(self):
         fake, clk = FakeAmt(), Clock()
         make(fake, clk).poll_once(clk())
-        self.assertEqual({c["timeout"] for c in fake.calls}, {TIMEOUT_S})
+        self.assertEqual([(c["method"], c["timeout"]) for c in fake.calls], [
+            ("initialize", TIMEOUT_S), ("notifications/initialized", TIMEOUT_S), ("tools/call", STATUS_TIMEOUT_S)])
         self.assertEqual(TIMEOUT_S, 5)
 
     def test_power_code_must_be_an_integer(self):
@@ -438,6 +439,7 @@ class ShippedValueTests(unittest.TestCase):
         self.assertEqual(m.DEVICE, "ms-02-ultra")
         self.assertEqual(m.PROTOCOL, "2025-06-18")
         self.assertEqual(m.TIMEOUT_S, 5)
+        self.assertEqual(m.STATUS_TIMEOUT_S, 30)
         self.assertEqual(m.SEND_TIMEOUT_S, 60)
         self.assertEqual(m.SEND_POLL_S, 0.2)
         self.assertEqual(m.BODY_MAX, 1 << 20)
@@ -1313,6 +1315,7 @@ class OutcomeTests(unittest.TestCase):
 
     def test_setter_call_waits_send_timeout_and_handshake_waits_timeout(self):
         self.assertEqual(SEND_TIMEOUT_S, 60)
+        self.assertEqual(STATUS_TIMEOUT_S, 30)
         fake = FakeAmt()
         make(fake).write("power_cmd", 113)
         self.assertEqual([(c["method"], c["timeout"]) for c in fake.calls], [

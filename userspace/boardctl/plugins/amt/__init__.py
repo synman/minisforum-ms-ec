@@ -22,7 +22,7 @@ unknown_power_action, unknown_boot_option, boot_option_needs_, boot_target_not_a
 "nothing ran"), and a dropped command. None reads "no outcome known in this run: queued, in flight, or nothing sent since the plugin started". A 2
 is logged as "sent, outcome unknown: check the host before resending", since a retry can repeat the action. The
 setter's tools/call waits SEND_TIMEOUT_S, since amt_power reads the power state back about 8 s later; every other
-request waits TIMEOUT_S. release(setter) drops every queued command for that setter unsent, with a WARNING and its
+request waits TIMEOUT_S, and the status poll's amt_status call waits STATUS_TIMEOUT_S. release(setter) drops every queued command for that setter unsent, with a WARNING and its
 outcome 0. stop() waits at most JOIN_S for the sender, then drops every command still queued, with a WARNING and its
 outcome 0: a dropped command is never sent. stop() returns a list the core journals as unconfirmed, then clears it:
 "<setter> <value> dropped" for each command dropped unsent by a release within SHUTDOWN_WINDOW_S seconds before stop()
@@ -51,8 +51,9 @@ log = logging.getLogger("boardctl.amt")
 ENDPOINT = "https://amt.shellware.com/mcp"
 DEVICE = "ms-02-ultra"
 PROTOCOL = "2025-06-18"
-TIMEOUT_S = 5                         # every handshake request, and the status poll
+TIMEOUT_S = 5                         # every handshake request
 SEND_TIMEOUT_S = 60                   # the setter's tools/call only: amt_power reads the power state back about 8 s later
+STATUS_TIMEOUT_S = 30                 # the amt_status tools/call only, measured 9 s live 2026-12-04
 BODY_MAX = 1 << 20                    # the reply body is read at most this far
 PERIOD_S = 60                         # a successful poll's period, and the first backoff step
 BACKOFF_MAX_S = 3600
@@ -548,7 +549,7 @@ class AmtPlugin(Plugin):
 
     def _fetch(self, bearer):
         session = self._open(bearer)
-        reply, _ = self._call(bearer, session, STATUS)
+        reply, _ = self._call(bearer, session, STATUS, STATUS_TIMEOUT_S)
         if reply is None or "error" in reply:
             raise RuntimeError("tools/call refused")
         result = reply.get("result")
