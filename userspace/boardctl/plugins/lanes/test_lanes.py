@@ -108,13 +108,13 @@ class LanesTests(unittest.TestCase):
         for host in ("172.20.0.5", "172.30.89.2"):  # inside 172.16.0.0/12: one routed via the gateway, one on no route
             with self.subTest(host=host):
                 plugin = self.make({})
-                plugin.set_lanes({"chat": {"host": host, "port": 8080, "key_file": path}})
+                plugin.set_lanes({"chat": {"host": host, "port": 8080, "auth_file": path}})
                 plugin.poll_once(0.0)
                 self.assertEqual(self.getter.calls, [])
                 self.assertEqual(plugin.read()["lanes.chat.up"], 0)
         os.remove(self.route_file)  # an unreadable table fails closed
         plugin = self.make()
-        plugin.set_lanes({"chat": {"host": "172.30.88.10", "port": 8080, "key_file": path}})
+        plugin.set_lanes({"chat": {"host": "172.30.88.10", "port": 8080, "auth_file": path}})
         plugin.poll_once(0.0)
         self.assertEqual(self.getter.calls, [])
 
@@ -125,13 +125,13 @@ class LanesTests(unittest.TestCase):
         with open(self.route_file, "w") as f:
             f.write(ROUTE_TABLE + "eno3\t80581EAC\t0133970A\t0003\t0\t0\t0\t80FFFFFF\t0\t0\t0\n")
         plugin = self.make({})
-        plugin.set_lanes({"chat": {"host": "172.30.88.200", "port": 8080, "key_file": path}})
+        plugin.set_lanes({"chat": {"host": "172.30.88.200", "port": 8080, "auth_file": path}})
         plugin.poll_once(0.0)
         self.assertEqual(self.getter.calls, [])
         self.assertEqual(plugin.read()["lanes.chat.up"], 0)
         routes = {"http://172.30.88.10:8080/slots": SLOTS, "http://172.30.88.10:8080/metrics": METRICS}
         plugin = self.make(routes)
-        plugin.set_lanes({"chat": {"host": "172.30.88.10", "port": 8080, "key_file": path}})
+        plugin.set_lanes({"chat": {"host": "172.30.88.10", "port": 8080, "auth_file": path}})
         plugin.poll_once(0.0)
         self.assertEqual(self.getter.calls, ["http://172.30.88.10:8080/slots", "http://172.30.88.10:8080/metrics"])
         self.assertEqual(plugin.read()["lanes.chat.up"], 1)
@@ -145,7 +145,7 @@ class LanesTests(unittest.TestCase):
                 with open(self.route_file, "w") as f:  # 172.31.0.0/16, linked with no gateway
                     f.write(ROUTE_TABLE + f"{iface}\t00001FAC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n")
                 plugin = self.make({})
-                plugin.set_lanes({"chat": {"host": "172.31.0.5", "port": 8080, "key_file": path}})
+                plugin.set_lanes({"chat": {"host": "172.31.0.5", "port": 8080, "auth_file": path}})
                 plugin.poll_once(0.0)
                 self.assertEqual(self.getter.calls, [])
                 self.assertEqual(plugin.read()["lanes.chat.up"], 0)
@@ -153,7 +153,7 @@ class LanesTests(unittest.TestCase):
             f.write(ROUTE_TABLE + "docker0\t00001FAC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n")
         routes = {"http://172.31.0.5:8080/slots": SLOTS, "http://172.31.0.5:8080/metrics": METRICS}
         plugin = self.make(routes)
-        plugin.set_lanes({"chat": {"host": "172.31.0.5", "port": 8080, "key_file": path}})
+        plugin.set_lanes({"chat": {"host": "172.31.0.5", "port": 8080, "auth_file": path}})
         plugin.poll_once(0.0)
         self.assertEqual(plugin.read()["lanes.chat.up"], 1)
 
@@ -167,7 +167,7 @@ class LanesTests(unittest.TestCase):
                     + "br-f9d6d1509a54\t00581EAC\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n")
         routes = {"http://172.30.88.10:8080/slots": SLOTS, "http://172.30.88.10:8080/metrics": METRICS}
         plugin = self.make(routes)
-        plugin.set_lanes({"chat": {"host": "172.30.88.10", "port": 8080, "key_file": path}})
+        plugin.set_lanes({"chat": {"host": "172.30.88.10", "port": 8080, "auth_file": path}})
         plugin.poll_once(0.0)
         self.assertEqual(self.getter.calls, ["http://172.30.88.10:8080/slots", "http://172.30.88.10:8080/metrics"])
         self.assertEqual(plugin.read()["lanes.chat.up"], 1)
@@ -517,6 +517,19 @@ class LanesTests(unittest.TestCase):
     def test_stop_without_thread_is_safe(self):
         self.make().stop()
 
+    def test_old_key_file_name_is_refused_like_any_unknown_field(self):
+        plugin = self.make()
+        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "key_file": self.key_path("k\n")}})
+        plugin.poll_once(0.0)
+        self.assertEqual(plugin.read(), {})
+        self.assertEqual(self.getter.calls, [])
+
+    def test_auth_file_config_names_no_secret(self):
+        from userspace.boardctl import config
+        cfg = {"plugins": {"lanes": {"enabled": True, "lanes": {
+            "chat": {"host": "127.0.0.1", "port": 8080, "auth_file": self.key_path("k\n")}}}}}
+        self.assertEqual(config.secret_names(cfg), [])
+
     def key_path(self, text=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -530,7 +543,7 @@ class LanesTests(unittest.TestCase):
         path = self.key_path("sekrit-key-123\n")
         routes = {"http://172.30.88.10:8080/slots": SLOTS, "http://172.30.88.10:8080/metrics": METRICS}
         plugin = self.make(routes)
-        plugin.set_lanes({"chat": {"host": "172.30.88.10", "port": 8080, "key_file": path}})
+        plugin.set_lanes({"chat": {"host": "172.30.88.10", "port": 8080, "auth_file": path}})
         plugin.poll_once(0.0)
         self.assertEqual(self.getter.calls, ["http://172.30.88.10:8080/slots", "http://172.30.88.10:8080/metrics"])
         self.assertEqual(self.getter.headers, [{"Authorization": "Bearer sekrit-key-123"}] * 2)
@@ -544,29 +557,29 @@ class LanesTests(unittest.TestCase):
         self.assertEqual(self.getter.headers, [{}, {}])
         self.assertEqual(plugin.read()["lanes.chat.up"], 1)
 
-    def test_key_file_first_line_stripped_and_capped(self):
+    def test_auth_file_first_line_stripped_and_capped(self):
         plugin = self.make()
         path = self.key_path("  first-line  \nsecond\n")
-        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "key_file": path}})
+        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "auth_file": path}})
         plugin.poll_once(0.0)
         self.assertEqual(self.getter.headers[0], {"Authorization": "Bearer first-line"})
         plugin = self.make()
-        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "key_file": self.key_path("k" * 5000)}})
+        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "auth_file": self.key_path("k" * 5000)}})
         plugin.poll_once(0.0)
         self.assertEqual(self.getter.headers[0], {"Authorization": "Bearer " + "k" * MAX_KEY})
 
-    def test_missing_key_file_reads_down(self):
+    def test_missing_auth_file_reads_down(self):
         plugin = self.make()
         missing = os.path.join(os.path.dirname(self.key_path()), "absent")
-        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "key_file": missing}})
+        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "auth_file": missing}})
         plugin.poll_once(0.0)
         self.assertEqual(self.getter.calls, [])
         self.assertEqual(plugin.read()["lanes.chat.up"], 0)
         self.assertIsNone(plugin.read()["lanes.chat.slots_total"])
 
-    def test_empty_key_file_reads_down(self):
+    def test_empty_auth_file_reads_down(self):
         plugin = self.make()
-        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "key_file": self.key_path("\n")}})
+        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "auth_file": self.key_path("\n")}})
         plugin.poll_once(0.0)
         self.assertEqual(self.getter.calls, [])
         self.assertEqual(plugin.read()["lanes.chat.up"], 0)
@@ -577,10 +590,10 @@ class LanesTests(unittest.TestCase):
                      {"host": "::1", "port": 8080}, {"host": 127, "port": 8080},
                      {"host": "127.0.0.1", "port": 0}, {"host": "127.0.0.1", "port": True},
                      {"host": "127.0.0.1"}, {"port": 8080}, {"host": "127.0.0.1", "port": 8080, "token": "x"},
-                     {"host": "127.0.0.1", "port": 8080, "key_file": "keys/chat"},
-                     {"host": "127.0.0.1", "port": 8080, "key_file": ""},
-                     {"host": "127.0.0.1", "port": 8080, "key_file": 5},
-                     {"host": "127.0.0.1", "port": 8080, "key_file": good_key, "extra": 1}]
+                     {"host": "127.0.0.1", "port": 8080, "auth_file": "keys/chat"},
+                     {"host": "127.0.0.1", "port": 8080, "auth_file": ""},
+                     {"host": "127.0.0.1", "port": 8080, "auth_file": 5},
+                     {"host": "127.0.0.1", "port": 8080, "auth_file": good_key, "extra": 1}]
         for bad in bad_specs:
             with self.subTest(bad=bad):
                 plugin = self.make()
@@ -594,8 +607,8 @@ class LanesTests(unittest.TestCase):
         routes = healthy_routes()
         routes["http://127.0.0.1:8081/slots"] = TimeoutError("timed out")
         plugin = self.make(routes)
-        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "key_file": self.key_path(secret + "\n")},
-                          "embed": {"host": "127.0.0.1", "port": 8081, "key_file": self.key_path(secret + "\n")}})
+        plugin.set_lanes({"chat": {"host": "127.0.0.1", "port": 8080, "auth_file": self.key_path(secret + "\n")},
+                          "embed": {"host": "127.0.0.1", "port": 8081, "auth_file": self.key_path(secret + "\n")}})
         records = []
         root, handler = logging.getLogger(), logging.Handler()
         handler.emit = records.append
@@ -641,7 +654,7 @@ class LanesTests(unittest.TestCase):
     def test_real_transport_sends_bearer_to_configured_host(self):
         key = self.key_path("sekrit-key-123\n")
         httpd, hits = self.serve({"/slots": (200, {}, SLOTS), "/metrics": (200, {}, METRICS)})
-        plugin = LanesPlugin(lanes={"chat": {"host": "127.0.0.1", "port": httpd.server_port, "key_file": key}},
+        plugin = LanesPlugin(lanes={"chat": {"host": "127.0.0.1", "port": httpd.server_port, "auth_file": key}},
                              clock=FakeClock(), threaded=False)
         plugin.poll_once(0.0)
         self.assertEqual(plugin.read()["lanes.chat.up"], 1)
@@ -653,7 +666,7 @@ class LanesTests(unittest.TestCase):
         origin, _ = self.serve({"/slots": (302, {"Location": f"http://127.0.0.1:{target.server_port}/slots"}, "")})
         with self.assertRaises(urllib.error.HTTPError):
             http_get(f"http://127.0.0.1:{origin.server_port}/slots", {"Authorization": "Bearer sekrit-key-123"})
-        plugin = LanesPlugin(lanes={"chat": {"host": "127.0.0.1", "port": origin.server_port, "key_file": key}},
+        plugin = LanesPlugin(lanes={"chat": {"host": "127.0.0.1", "port": origin.server_port, "auth_file": key}},
                              clock=FakeClock(), threaded=False)
         plugin.poll_once(0.0)
         self.assertEqual(plugin.read()["lanes.chat.up"], 0)
@@ -679,7 +692,7 @@ class LanesTests(unittest.TestCase):
         for host in ("10.151.51.25", "192.168.1.5", "8.8.8.8", "172.15.255.255", "172.32.0.1", "128.0.0.1"):
             with self.subTest(host=host):
                 plugin = self.make()
-                plugin.set_lanes({"chat": {"host": host, "port": 8080, "key_file": self.key_path("k\n")}})
+                plugin.set_lanes({"chat": {"host": host, "port": 8080, "auth_file": self.key_path("k\n")}})
                 plugin.poll_once(0.0)
                 self.assertEqual(plugin.read(), {})
                 self.assertEqual(self.getter.calls, [])

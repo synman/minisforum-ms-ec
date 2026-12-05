@@ -1,15 +1,15 @@
 """boardctl lanes plugin: read-only health and load of the local LLM lanes (llama.cpp servers).
 
 Read-only, no actuator. config["plugins"]["lanes"]["lanes"] maps a lane name to a spec: an int port (127.0.0.1, no
-key) or {"host": "localhost" or an IPv4 address in 127.0.0.0/8 or 172.16.0.0/12, "port": 1..65535, "key_file": optional
-absolute path}. Any other host, such as a LAN or public address, gives no lanes. A lane with a key file is polled only
+key) or {"host": "localhost" or an IPv4 address in 127.0.0.0/8 or 172.16.0.0/12, "port": 1..65535, "auth_file": optional
+absolute path}. Any other host, such as a LAN or public address, gives no lanes. A lane with a auth file is polled only
 while its host is loopback, or the most specific /proc/net/route route containing the host has no gateway and its
 interface is a Docker bridge (docker0 or br-<12 hex>); else it reads up 0 and the key is not sent, so a tunnel or NIC
 route in 172.16.0.0/12 never carries it. Policy rules (ip rule) are not
-read, so that claim covers the main routing table only. A key file's first line is sent as a bearer key on each GET,
+read, so that claim covers the main routing table only. A auth file's first line is sent as a bearer key on each GET,
 re-read every poll.
 A daemon thread polls each lane's /slots and /metrics; read() returns the last poll and never does network itself.
-A failed lane, or a missing or empty key file, reads up 0 with every other value None, and so does a /slots that
+A failed lane, or a missing or empty auth file, reads up 0 with every other value None, and so does a /slots that
 is not a JSON list or a metric that is not a number; a value older than 3 periods reads None; a malformed config
 gives no lanes.
 """
@@ -33,7 +33,7 @@ MAX_BODY = 1 << 20
 MAX_KEY = 4096
 ROUTES = "/proc/net/route"  # the kernel's IPv4 routing table: a keyed lane must sit on a Docker bridge route
 DOWN = {"up": 0, "slots_total": None, "slots_busy": None, "tokens_per_s": None, "requests_processing": None}
-SPEC_KEYS = {"host", "port", "key_file"}
+SPEC_KEYS = {"host", "port", "auth_file"}
 
 
 # Helpers are copied from the other plugins, not shared: each plugin must turn off alone.
@@ -127,14 +127,14 @@ def _spec_from(value):
         return ("127.0.0.1", value, None) if 1 <= value <= 65535 else None
     if not isinstance(value, dict) or not set(value) <= SPEC_KEYS or not {"host", "port"} <= set(value):
         return None
-    host, port, key_file = value["host"], value["port"], value.get("key_file")
+    host, port, auth_file = value["host"], value["port"], value.get("auth_file")
     if not isinstance(host, str) or not _is_host(host):
         return None
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         return None
-    if key_file is not None and (not isinstance(key_file, str) or not os.path.isabs(key_file)):
+    if auth_file is not None and (not isinstance(auth_file, str) or not os.path.isabs(auth_file)):
         return None
-    return (host, port, key_file)
+    return (host, port, auth_file)
 
 
 def _lanes_from(value):
@@ -179,12 +179,12 @@ class LanesPlugin(Plugin):
         return super().enabled(config)
 
     def _lane_values(self, spec):
-        host, port, key_file = spec
+        host, port, auth_file = spec
         headers = {}
-        if key_file is not None:
+        if auth_file is not None:
             if not _on_link(host):
                 return dict(DOWN)  # the key is never sent through a router, even inside 172.16.0.0/12
-            key = _read_key(key_file)
+            key = _read_key(auth_file)
             if key is None:
                 return dict(DOWN)
             headers["Authorization"] = f"Bearer {key}"
