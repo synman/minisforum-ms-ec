@@ -7,7 +7,7 @@ Run: python3 -m userspace.boardctl.policy [--socket PATH] [--clear]
 It is an API client of the boardctl daemon. It reads its config from status["clients"]["policy"] every
 loop and sends transient sets only, never persisted ones. Per driven key it keeps in memory only:
 e (the effective input), sent (the last value sent), changed_at (monotonic time of the last sent
-change), and the set of owed clears (a clear that was refused or lost, retried every loop until it
+change), below_since (when the target first went below sent, unbroken, for the curve's hold_s), and the set of owed clears (a clear that was refused or lost, retried every loop until it
 lands). A key is driven only while its request kind is none or transient. Rules P1 to P7 are in
 README.md, section "Policy module".
 """
@@ -25,7 +25,7 @@ DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 5.0
 DEFAULT_PERIOD_S, DEFAULT_DWELL_S = 2, 10
 DRIVEN_KINDS = ("none", "transient")
-CURVE_FIELDS = {"input", "points", "hysteresis"}
+CURVE_FIELDS = {"input", "points", "hysteresis", "hold_s"}
 LOG_CAP = 256  # the most distinct log lines remembered; the oldest is forgotten first
 WATCHDOG_SLICE_S = 10  # a wait is cut into slices no longer than this, each one a WATCHDOG ping (the unit's WatchdogSec is 30)
 
@@ -67,6 +67,9 @@ def _check_curve(name, key, curve):
     hyst = curve.get("hysteresis", 0)
     if not _num(hyst) or not math.isfinite(hyst) or hyst < 0:
         raise ConfigError(f"{where}: hysteresis must be a number >= 0")
+    hold = curve.get("hold_s", 0)
+    if not _num(hold) or not 0 <= hold <= 3600:
+        raise ConfigError(f"{where}: hold_s must be a number from 0 to 3600")
 
 
 def check_config(cfg):
@@ -145,7 +148,7 @@ class Policy:
         self.client = client
         self.clock = clock
         self.good = None  # the last config that passed P1
-        self.state = {}  # key -> {"e", "sent", "changed_at"}, only for keys this run drives
+        self.state = {}  # key -> {"e", "sent", "changed_at", "below_since"}, only for keys this run drives
         self.owed = set()  # keys whose clear was refused or lost: retried every loop until it lands (F1)
         self.logged = {}  # the log lines printed, oldest first, at most LOG_CAP
         self.reason = "policy"
@@ -233,22 +236,29 @@ class Policy:
             self.log_once(f"policy: {key}: input {curve['input']} missing; handing the fan back")
             self._drop(key)
             return
-        st = self.state.setdefault(key, {"e": None, "sent": None, "changed_at": None})
+        st = self.state.setdefault(key, {"e": None, "sent": None, "changed_at": None, "below_since": None})
         if st["e"] is None or x >= st["e"] or x <= st["e"] - curve.get("hysteresis", 0):  # C2
             st["e"] = x
         target = min(max(curve_value(curve["points"], st["e"]), act["min"]), act["max"])  # C1, clamp
         now, sent = self.clock(), st["sent"]
+        if sent is None or target >= sent:  # the hold timer runs only while the target stays below the sent value
+            st["below_since"] = None
+        elif st["below_since"] is None:
+            st["below_since"] = now
         dwell = self.good.get("dwell_s", DEFAULT_DWELL_S)
+        hold = curve.get("hold_s", 0)
         reassert = sent is not None and (kind == "none" or req.get("value") != sent)  # R3
-        if sent is None or target > sent or (target < sent and now - st["changed_at"] >= dwell):  # C3
+        if sent is None or target > sent or (target < sent and now - st["changed_at"] >= dwell
+                                             and now - st["below_since"] >= hold):  # C3
             value = target
         else:
-            value = sent  # a lower target waits out the dwell
+            value = sent  # a lower target waits out the dwell and the hold
         if value == sent and not reassert:
             return
         if self._write(key, value):
             if value != sent:
                 st["changed_at"] = now
+                st["below_since"] = None
             st["sent"] = value
 
     def _drop(self, key):

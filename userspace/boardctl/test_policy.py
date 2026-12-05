@@ -186,6 +186,147 @@ class C3Dwell(Rig):
         self.assertEqual(self.sets()[-1], ("ec/pwm1", 243))
 
 
+class C3Hold(Rig):
+    def set_hold(self, secs):
+        self.d.clients["policy"]["profiles"]["balanced"]["ec/pwm1"]["hold_s"] = secs
+
+    def test_hold_lower_waits_for_unbroken_hold(self):
+        self.d.clients["policy"]["dwell_s"] = 0
+        self.set_hold(30)
+        self.loop()  # t=0: 128
+        self.d.readings["ec/temp_cpu"] = 50  # target 94, lower
+        self.t[0] = 1
+        self.loop()
+        self.t[0] = 20
+        self.loop()
+        self.assertEqual(self.sets(), [("ec/pwm1", 128)])
+        self.t[0] = 31
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 94))
+
+    def test_hold_timer_resets_when_target_returns(self):
+        self.d.clients["policy"]["dwell_s"] = 0
+        self.set_hold(30)
+        self.loop()  # t=0: 128
+        self.d.readings["ec/temp_cpu"] = 50
+        self.t[0] = 1
+        self.loop()  # lower since t=1
+        self.d.readings["ec/temp_cpu"] = 60  # back at the sent value at t=10: the timer clears
+        self.t[0] = 10
+        self.loop()
+        self.d.readings["ec/temp_cpu"] = 50  # lower again at t=12: the timer restarts
+        self.t[0] = 12
+        self.loop()
+        self.t[0] = 31
+        self.loop()
+        self.assertEqual(self.sets(), [("ec/pwm1", 128)])
+        self.t[0] = 42
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 94))
+
+    def test_hold_moving_between_lower_targets_does_not_reset(self):
+        self.d.clients["policy"]["dwell_s"] = 0
+        self.set_hold(30)
+        self.loop()  # t=0: 128
+        self.d.readings["ec/temp_cpu"] = 50  # target 94
+        self.t[0] = 1
+        self.loop()
+        self.d.readings["ec/temp_cpu"] = 46  # target 81, still lower: the timer runs on from t=1
+        self.t[0] = 20
+        self.loop()
+        self.assertEqual(self.sets(), [("ec/pwm1", 128)])
+        self.t[0] = 31
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 81))
+
+    def test_hold_and_dwell_both_needed(self):
+        self.d.clients["policy"]["dwell_s"] = 20
+        self.set_hold(5)
+        self.loop()  # t=0: 128, last change
+        self.d.readings["ec/temp_cpu"] = 50
+        self.t[0] = 1
+        self.loop()
+        self.t[0] = 10
+        self.loop()  # hold passed, dwell not
+        self.assertEqual(self.sets(), [("ec/pwm1", 128)])
+        self.t[0] = 20
+        self.loop()  # dwell passed too
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 94))
+
+    def test_hold_absent_is_todays_behaviour(self):
+        self.loop()  # t=0: 128
+        self.d.readings["ec/temp_cpu"] = 50
+        self.t[0] = 5
+        self.loop()
+        self.assertEqual(len(self.d.writes), 1)
+        self.t[0] = 10
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 94))
+
+    def test_hold_edit_applies_to_running_timer(self):
+        self.d.clients["policy"]["dwell_s"] = 0
+        self.set_hold(30)
+        self.loop()  # t=0: 128
+        self.d.readings["ec/temp_cpu"] = 50
+        self.t[0] = 1
+        self.loop()
+        self.t[0] = 5
+        self.loop()
+        self.assertEqual(self.sets(), [("ec/pwm1", 128)])
+        self.set_hold(5)  # the edit applies to the timer already running since t=1
+        self.t[0] = 8
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 94))
+
+    def test_hold_rise_goes_at_once(self):
+        self.d.clients["policy"]["dwell_s"] = 0
+        self.set_hold(30)
+        self.loop()  # t=0: 128
+        self.d.readings["ec/temp_cpu"] = 50
+        self.t[0] = 1
+        self.loop()
+        self.d.readings["ec/temp_cpu"] = 80  # target 243, a rise during the hold
+        self.t[0] = 5
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 243))
+
+    def test_hold_release_starts_a_fresh_hold(self):
+        self.d.clients["policy"]["dwell_s"] = 0
+        self.set_hold(30)
+        self.loop()  # t=0: 128
+        self.d.readings["ec/temp_cpu"] = 50  # target 94
+        self.t[0] = 1
+        self.loop()
+        self.t[0] = 31
+        self.loop()  # the hold is spent: 94 is sent and lands
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 94))
+        self.d.readings["ec/temp_cpu"] = 46  # target 81, below the value just sent
+        self.t[0] = 32
+        self.loop()
+        self.t[0] = 50
+        self.loop()  # 18 s into a fresh hold: not yet
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 94))
+        self.t[0] = 62
+        self.loop()  # 30 s into the fresh hold
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 81))
+
+
+class P1Hold(unittest.TestCase):
+    def config(self, hold):
+        cfg = copy.deepcopy(CFG)
+        cfg["profiles"]["balanced"]["ec/pwm1"]["hold_s"] = hold
+        return cfg
+
+    def test_P1_refuses_bad_hold_s(self):
+        for bad in (-1, 3601, "x", True, float("nan"), float("inf")):
+            with self.subTest(hold_s=bad):
+                with self.assertRaisesRegex(ConfigError, "hold_s must be a number from 0 to 3600"):
+                    check_config(self.config(bad))
+        for good in (0, 3600):
+            with self.subTest(hold_s=good):
+                check_config(self.config(good))
+
+
 class C4WhoseKey(Rig):
     def test_C4_foreign_kind_left_alone_and_never_cleared(self):
         self.loop()  # 128
@@ -378,13 +519,13 @@ PROFILE_CHOICES = ("balanced", "quiet", "max", "gone")
 
 
 def fuzz_config():
-    def curves(a, b):
-        return {"ec/pwm1": {"input": "ec/temp_cpu", "points": a, "hysteresis": 4},
-                "ec/pwm2": {"input": "ec/temp_gpu", "points": b, "hysteresis": 2}}
+    def curves(a, b, hold):
+        return {"ec/pwm1": {"input": "ec/temp_cpu", "points": a, "hysteresis": 4, "hold_s": hold},
+                "ec/pwm2": {"input": "ec/temp_gpu", "points": b, "hysteresis": 2, "hold_s": hold}}
     return {"profile": "balanced", "period_s": 2, "dwell_s": 10, "profiles": {
-        "quiet": curves([[50, 51], [70, 102], [85, 179], [95, 255]], [[50, 30], [90, 200]]),
-        "balanced": curves([[45, 77], [60, 128], [72, 191], [82, 255]], [[40, 25], [80, 180]]),
-        "max": curves([[0, 255], [1, 255]], [[0, 200], [1, 200]])}}
+        "quiet": curves([[50, 51], [70, 102], [85, 179], [95, 255]], [[50, 30], [90, 200]], 0),
+        "balanced": curves([[45, 77], [60, 128], [72, 191], [82, 255]], [[40, 25], [80, 180]], 4),
+        "max": curves([[0, 255], [1, 255]], [[0, 200], [1, 200]], 0)}}
 
 
 def fuzz_readings(rng, current):
@@ -410,6 +551,8 @@ def fuzz_seed(seed):
     t = [0.0]
     p = Policy(d, clock=lambda: t[0])
     dwell_in_force = 10
+    hold_in_force = {}  # key -> hold_s of its curve in the last good config
+    below_start = {}  # key -> when its lower run began, unbroken; the shadow of the policy's below_since
     inputs = {"ec/pwm1": "ec/temp_cpu", "ec/pwm2": "ec/temp_gpu"}
     for loop in range(FUZZ_LOOPS):
         n0 = len(d.writes)
@@ -433,6 +576,10 @@ def fuzz_seed(seed):
             d.clients.setdefault("policy", fuzz_config())["period_s"] = 0.1
         elif r < 0.35:
             d.clients.setdefault("policy", fuzz_config())["dwell_s"] = rng.randint(0, 20)
+        elif r < 0.4:
+            for curves_of_profile in d.clients.setdefault("policy", fuzz_config())["profiles"].values():
+                for curve in curves_of_profile.values():
+                    curve["hold_s"] = rng.choice([0, 4, 30])
         if (r := rng.random()) < 0.05:
             d.refuse.add(rng.choice(list(d.actuators)))
         elif r < 0.3:
@@ -445,13 +592,36 @@ def fuzz_seed(seed):
         try:
             raw = d.clients.get("policy")
             if raw is not None:
-                dwell_in_force = check_config(raw).get("dwell_s", 10)  # mirrors the policy's last good config
+                cfg_in = check_config(raw)  # mirrors the policy's last good config
+                dwell_in_force = cfg_in.get("dwell_s", 10)
+                hold_in_force = {k: c.get("hold_s", 0) for k, c in cfg_in["profiles"][cfg_in["profile"]].items()}
         except ConfigError:
             pass
         p.step(d.call({"op": "status"}), d.call({"op": "list"}))
         loop_writes = d.writes[n0:]
         g = p.good
         curves = g["profiles"][g["profile"]] if g else {}
+        for key in d.actuators:  # C3 hold, shadowed: below_start is the first loop of the unbroken lower run
+            if d.tripped or key in p.owed:
+                continue  # the policy's loop does not reach this key this time
+            st = p.state.get(key)
+            if st is None or key not in curves:
+                below_start.pop(key, None)
+                continue
+            held = before.get(key, {}).get("sent")
+            act = d.actuators[key]
+            target = min(max(pol.curve_value(curves[key]["points"], st["e"]), act["min"]), act["max"])
+            if held is None or target >= held:
+                below_start.pop(key, None)
+            else:
+                below_start.setdefault(key, t[0])
+            sent_here = [w[2] for w in loop_writes if w[0] == "set" and w[1] == key]
+            for value in sent_here:
+                if held is not None and value < held:
+                    assert key in below_start and t[0] - below_start[key] >= hold_in_force.get(key, 0), \
+                        f"seed {seed} loop {loop} set {key} {value}: lowered before the hold passed"
+            if any(value != held for value in sent_here):
+                below_start.pop(key, None)  # a value that lands restarts the timer; a reassert of the held value does not
         for op, key, value, kind, tripped, readings in loop_writes:
             where = f"seed {seed} loop {loop} {op} {key} {value}"
             if op == "clear":
