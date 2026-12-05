@@ -61,7 +61,8 @@ class Transport:
 def status(tripped=False, plugins=None, budget=None, gap=300, cfg=True):
     out = {"tripped": tripped, "plugins": plugins or {}, "budget": budget or {"state": "running", "reason": ""}}
     if cfg:
-        out["clients"] = {"alerts": {"period_s": 15, "account_id": "acct", "group_id": "grp", "min_gap_s": gap}}
+        out["clients"] = {"alerts": {"period_s": 15, "account_id": "acct", "group_id": "grp", "min_gap_s": gap,
+                                     "session": "boardctl@ms02"}}
     return out
 
 
@@ -215,13 +216,13 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(a.transport.sends[0]["body"].count("\n"), 2)
 
     def test_check_config_values_and_period(self):
-        good = {"period_s": 5, "min_gap_s": 0, "account_id": "a", "group_id": "g"}
+        good = {"period_s": 5, "min_gap_s": 0, "account_id": "a", "group_id": "g", "session": "s@h"}
         for patch in ({"period_s": True}, {"period_s": 4}, {"min_gap_s": -1}, {"min_gap_s": "300"},
-                      {"account_id": ""}, {"group_id": None}):
+                      {"account_id": ""}, {"group_id": None}, {"session": "no-at-sign"}):
             self.assertIsNone(al.check_config({"clients": {"alerts": dict(good, **patch)}})[0], patch)
         self.assertIsNone(al.check_config({"clients": {"alerts": "x"}})[0])
         self.assertEqual(al.check_config({"clients": {"alerts": good}})[0]["period_s"], 5)
-        defaults = al.check_config({"clients": {"alerts": {"account_id": "a", "group_id": "g"}}})[0]
+        defaults = al.check_config({"clients": {"alerts": {"account_id": "a", "group_id": "g", "session": "s@h"}}})[0]
         self.assertEqual((defaults["period_s"], defaults["min_gap_s"]), (15, 300))
         a = make()
         self.assertEqual(a.period(), 15)
@@ -291,6 +292,39 @@ class RuleTests(unittest.TestCase):
             a.pump()
         self.assertEqual((a.queue, tr.sends), (["boardctl: over-temperature trip"], []))
         self.assertIn("signal refused the message", buf.getvalue())
+
+    def test_session_must_be_name_at_host(self):
+        good = {"period_s": 5, "min_gap_s": 0, "account_id": "a", "group_id": "g"}
+        for session in ("no-at-sign", "a@b@c", 7):
+            entry = dict(good, session=session)
+            self.assertEqual(al.check_config({"clients": {"alerts": entry}})[1], "session must be name@host", session)
+        self.assertEqual(al.check_config({"clients": {"alerts": dict(good, session="boardctl@ms-02")}})[0]["session"],
+                         "boardctl@ms-02")
+        self.assertEqual(al.check_config({"clients": {"alerts": good}})[1], "session must be name@host")
+
+    def test_session_header_on_all_three_posts(self):
+        w = Wire()
+        make(w)._deliver(BEARER, al.check_config(status())[0], "hello")
+        self.assertEqual([h["X-Isaac-Session"] for _, h in w.payloads], ["boardctl@ms02"] * 3)
+
+    def test_refused_send_carries_server_text_unless_it_holds_the_bearer(self):
+        def refuse(result=None, error=None):
+            reply = {"jsonrpc": "2.0", "id": 2, "result": result} if error is None else \
+                {"jsonrpc": "2.0", "id": 2, "error": error}
+            return lambda p, h: (200, None, json.dumps(reply))
+        cfg = al.check_config(status())[0]
+        text = "session_binding refused THREAD:\nthe X-Isaac-Session header must be name@host"
+        with self.assertRaisesRegex(al.SendError, r"^signal refused the message: session_binding refused THREAD: the "
+                                    r"X-Isaac-Session header must be name@host$"):
+            make(refuse({"isError": True, "content": [{"type": "text", "text": text}]}))._deliver(BEARER, cfg, "x")
+        with self.assertRaises(al.SendError) as ctx:
+            make(refuse({"isError": True, "content": [{"type": "text", "text": "y" * 300}]}))._deliver(BEARER, cfg, "x")
+        self.assertEqual(str(ctx.exception), "signal refused the message: " + "y" * 200)
+        with self.assertRaises(al.SendError) as ctx:
+            make(refuse(error={"code": -1, "message": "boom"}))._deliver(BEARER, cfg, "x")
+        self.assertEqual(str(ctx.exception), "signal refused the message: boom")
+        with self.assertRaisesRegex(al.SendError, "^signal refused the message$"):
+            make(refuse({"isError": True, "content": [{"type": "text", "text": "bad " + BEARER}]}))._deliver(BEARER, cfg, "x")
 
     def test_session_id_carried_after_initialize(self):
         a = make()
@@ -525,7 +559,8 @@ def fuzz_status(rng, gap):
                for name in rng.sample(["a", "b", "c"], rng.randint(0, 3))}
     budget = {"state": rng.choice(["running", "frozen", "handed back", "idle"]), "reason": rng.choice(["", "why"])}
     return {"tripped": rng.random() < 0.4, "plugins": plugins, "budget": budget,
-            "clients": {"alerts": {"period_s": 15, "account_id": "a", "group_id": "g", "min_gap_s": gap}}}
+            "clients": {"alerts": {"period_s": 15, "account_id": "a", "group_id": "g", "min_gap_s": gap,
+                                   "session": "a@h"}}}
 
 
 def run_seed(seed):
@@ -626,9 +661,11 @@ class SurvivorTests(unittest.TestCase):
         d.close()
 
     def test_check_config_shape_and_messages(self):
-        good = {"period_s": 5, "min_gap_s": 0, "account_id": "a", "group_id": "g"}
+        good = {"period_s": 5, "min_gap_s": 0, "account_id": "a", "group_id": "g", "session": "s@h"}
         cfg = lambda **kw: al.check_config({"clients": {"alerts": dict(good, **kw)}})  # noqa: E731
-        self.assertEqual(cfg(min_gap_s=7, group_id="G")[0], {"period_s": 5, "min_gap_s": 7, "account_id": "a", "group_id": "G"})
+        self.assertEqual(cfg(min_gap_s=7, group_id="G")[0], {"period_s": 5, "min_gap_s": 7, "account_id": "a",
+                                                             "group_id": "G", "session": "s@h"})
+        self.assertEqual(cfg(session="no-at-sign")[1], "session must be name@host")
         self.assertIsNone(cfg(min_gap_s=True)[0])
         self.assertIsNone(al.check_config({"clients": "x"})[0])
         self.assertEqual(cfg(period_s=4)[1], "period_s must be an integer from 5 to 86400")
@@ -728,7 +765,7 @@ class SurvivorTests(unittest.TestCase):
         self.assertEqual(init, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "boardctl-alerts", "version": "1"}}})
         self.assertEqual(note, {"jsonrpc": "2.0", "method": "notifications/initialized"})
         self.assertEqual(call, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "signal_message_deliver", "arguments": {"account_id": "acct", "group_id": "grp", "body": "hello", "confirmed": True}}})
-        self.assertEqual(h0, {"Authorization": "Bearer " + BEARER, "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+        self.assertEqual(h0, {"Authorization": "Bearer " + BEARER, "Content-Type": "application/json", "Accept": "application/json, text/event-stream", "X-Isaac-Session": "boardctl@ms02"})
         self.assertEqual(h2["Mcp-Session-Id"], "sess-1")
         n = Wire(sid=None)
         make(n)._deliver(BEARER, cfg, "x")

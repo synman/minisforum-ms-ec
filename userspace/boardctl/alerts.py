@@ -31,6 +31,7 @@ import argparse
 import json
 import math
 import os
+import re
 import signal
 import socket
 import sys
@@ -118,8 +119,11 @@ def check_config(status):
     for key in ("account_id", "group_id"):
         if not isinstance(entry.get(key), str) or not entry[key]:
             return None, f"{key} must be a non-empty string"
+    session = entry.get("session")
+    if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9._-]+@[A-Za-z0-9._-]+", session):
+        return None, "session must be name@host"
     return {"period_s": period, "min_gap_s": gap, "account_id": entry["account_id"],
-            "group_id": entry["group_id"]}, None
+            "group_id": entry["group_id"], "session": session}, None
 
 
 def _edges(prev, now):
@@ -166,6 +170,17 @@ def _json_reply(text):
     if not isinstance(doc, dict):
         raise SendError("malformed signal reply")
     return doc
+
+
+def _refusal_detail(reply, token):
+    """": " and the server's text, cut to 200 characters, or "" when there is none or it holds the bearer."""
+    error, result = reply.get("error"), reply.get("result")
+    content = result.get("content") if isinstance(result, dict) and isinstance(result.get("content"), list) else []
+    found = [item["text"] for item in content if isinstance(item, dict) and isinstance(item.get("text"), str)]
+    text = error.get("message") if isinstance(error, dict) else (found[0] if found else None)
+    if not isinstance(text, str) or not text or token in text:
+        return ""
+    return ": " + text.replace("\n", " ")[:200]
 
 
 class BoundedCall:
@@ -314,7 +329,7 @@ class Alerts:
     def _deliver(self, token, cfg, body):
         """initialize, notifications/initialized, then tools/call; the session id is carried after initialize."""
         headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json",
-                   "Accept": "application/json, text/event-stream"}
+                   "Accept": "application/json, text/event-stream", "X-Isaac-Session": cfg["session"]}
         sid, _ = self._post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": PROTOCOL, "capabilities": {},
             "clientInfo": {"name": "boardctl-alerts", "version": "1"}}}, headers)
@@ -328,7 +343,7 @@ class Alerts:
         reply = _json_reply(text)
         result = reply.get("result")
         if "error" in reply or (isinstance(result, dict) and result.get("isError")):
-            raise SendError("signal refused the message")
+            raise SendError("signal refused the message" + _refusal_detail(reply, token))
 
 
 def serve(alerts, stop):
