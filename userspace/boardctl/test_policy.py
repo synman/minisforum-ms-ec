@@ -204,6 +204,21 @@ class C3Hold(Rig):
         self.loop()
         self.assertEqual(self.sets()[-1], ("ec/pwm1", 94))
 
+    def test_hold_refused_write_keeps_timer(self):
+        self.d.clients["policy"]["dwell_s"] = 0
+        self.set_hold(30)
+        self.loop()  # t=0: 128
+        self.d.readings["ec/temp_cpu"] = 50  # target 94, lower since t=1
+        self.t[0] = 1
+        self.loop()
+        self.d.refuse.add("ec/pwm1")  # the lower set at t=31 is refused
+        self.t[0] = 31
+        self.loop()
+        self.d.refuse.clear()
+        self.t[0] = 32
+        self.loop()  # the timer kept running through the refusal: the fall lands now, not 30 s later
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 94))
+
     def test_hold_timer_resets_when_target_returns(self):
         self.d.clients["policy"]["dwell_s"] = 0
         self.set_hold(30)

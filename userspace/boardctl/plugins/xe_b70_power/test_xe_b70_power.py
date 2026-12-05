@@ -619,6 +619,18 @@ class XeB70BusyTests(unittest.TestCase):
         fdinfo(self.root, 200, 5, client="8", cycles={"rcs": 10}, total={"rcs": 100})
         self.assertEqual(self.read_busy(), (1, None))  # client new: none in both scans
 
+    def test_busy_one_scan_row_keeps_pct_of_shared_clients(self):
+        fdinfo(self.root, 100, 3, client="7", cycles={"rcs": 100}, total={"rcs": 1000})
+        self.read_busy()
+        fdinfo(self.root, 100, 3, client="7", cycles={"rcs": 100}, total={"rcs": 2000})  # in both reads, idle
+        fdinfo(self.root, 200, 5, client="8", cycles={"rcs": 10}, total={"rcs": 100})  # new in this read
+        self.assertEqual(self.read_busy(), (1, 0.0))
+
+    def test_busy_client_without_cycles_lines_is_unclear(self):
+        fdinfo(self.root, 100, 3, client="7")  # a client that prints no drm-cycles lines
+        self.read_busy()
+        self.assertEqual(self.read_busy(), (1, None))
+
     def test_busy_counter_backwards_is_1(self):
         fdinfo(self.root, 100, 3, client="7", cycles={"rcs": 500}, total={"rcs": 1000})
         self.read_busy()

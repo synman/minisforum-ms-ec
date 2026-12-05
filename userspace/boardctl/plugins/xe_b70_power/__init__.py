@@ -168,6 +168,9 @@ def _busy_rows(prev, cur, present):
                for cid in both for kind in ("cycles", "total") for cls in cur[cid][kind] if cls in prev[cid][kind])
     if back:
         rows.append((1, None))  # a counter went backwards
+    blind = any(not cur[cid]["cycles"] or not prev[cid]["cycles"] for cid in both)
+    if blind:
+        rows.append((1, None))  # a client that prints no busy cycles cannot be judged idle
     moved = any((_delta(cur[cid], prev[cid], "cycles", cls) or 0) > 0 for cid in both for cls in cur[cid]["cycles"])
     if moved:
         rows.append((1, _busy_pct(prev, cur, both)))
