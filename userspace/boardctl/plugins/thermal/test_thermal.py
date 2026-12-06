@@ -312,7 +312,8 @@ class ThermalTests(unittest.TestCase):
             for aid, value in (("cdev_processor_1_state", 4), ("cdev_processor_1_state", -1),
                                ("cdev_fan_0_state", 2), ("x86_pkg_temp_trip0_mc", INT32[1] + 1),
                                ("x86_pkg_temp_trip0_mc", INT32[0] - 1)):
-                with self.subTest(aid=aid, value=value):
+                # A str label: pytest-xdist cannot ship a subtest param outside int32 between processes.
+                with self.subTest(aid=aid, value=str(value)):
                     with self.assertRaisesRegex(RuntimeError, "is outside"):
                         p.write(aid, value)
         self.assertEqual(writes, [])
