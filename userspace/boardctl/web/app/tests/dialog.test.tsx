@@ -134,7 +134,7 @@ describe("mounted Overview (W1)", () => {
     cleanup();
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (url: string) => (url === "/api/board/status" ? json(STATUS) : json({ ...LIST, readings: { "ec/temp_cpu": 51 } }))),
+      vi.fn(async (url: string) => (url === "/api/board/status" ? json(STATUS) : json({ ...LIST, readings: { "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4": 51 } }))),
     );
     render(<Overview />);
     expect(await screen.findByText("51 °C")).toBeTruthy();
@@ -157,6 +157,7 @@ describe("mounted Overview (W1)", () => {
       }),
     );
     render(<Overview />);
+    fireEvent.click(await screen.findByRole("button", { name: "all" }));
     const row = (await screen.findByText("nvml-gpu/blackwell_power_limit_w")).closest('[role="row"]') as HTMLElement;
     fireEvent.click(within(row).getByRole("button", { name: "Set" }));
     fireEvent.change(screen.getByLabelText("Value"), { target: { value: "75" } });

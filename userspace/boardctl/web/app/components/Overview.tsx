@@ -1,28 +1,36 @@
 "use client";
 
-import { useMemo } from "react";
-import { Alert, Box, Button, Card, CardContent, Chip, LinearProgress, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
+import { useMemo, useState } from "react";
+import { Alert, Box, Button, Card, CardContent, Chip, LinearProgress, Stack, Table, TableBody, TableCell, TableHead, TableRow, ToggleButton, ToggleButtonGroup, Typography } from "@mui/material";
+import { Gauge } from "@mui/x-charts/Gauge";
 import { DataGrid, type GridColDef } from "@mui/x-data-grid";
-import { DASH, overview, type ActuatorRow } from "@/lib/board-model";
+import { DASH, overview, splitName, type ActuatorRow } from "@/lib/board-model";
 import SetDialog from "./SetDialog";
 import { usePoll } from "./usePoll";
 import { useBoardWrite } from "./useBoardWrite";
 
 function celsius(v: number | null): string {
-  return v === null ? DASH : `${v} °C`;
+  return v === null ? DASH : `${Math.round(v)} °C`;
 }
 
 function watts(v: number | null): string {
-  return v === null ? DASH : `${v} W`;
+  return v === null ? DASH : `${Math.round(v)} W`;
 }
 
-function Stat({ label, value, sub }: { label: string; value: string; sub: string }) {
+function whole(v: number | null): string {
+  return v === null ? DASH : String(Math.round(v));
+}
+
+type GaugeValue = { value: number; max: number } | null;
+
+function Stat({ label, value, sub, gauge }: { label: string; value: string; sub: string; gauge: GaugeValue }) {
   return (
     <Card variant="outlined" sx={{ flex: 1, minWidth: 180 }}>
       <CardContent>
         <Typography variant="caption" color="text.secondary">{label}</Typography>
         <Typography variant="h5">{value}</Typography>
         <Typography variant="caption" color="text.secondary">{sub}</Typography>
+        {gauge && <Gauge value={gauge.value} valueMin={0} valueMax={gauge.max} width={160} height={110} />}
       </CardContent>
     </Card>
   );
@@ -34,6 +42,8 @@ export default function Overview() {
   const model = useMemo(() => overview(status.data, list.data), [status.data, list.data]);
   const stale = status.stale || list.stale;
   const { dialog, notice, open, onEvent } = useBoardWrite(model.actuators);
+  const [filter, setFilter] = useState<"claimed" | "all">("claimed");
+  const shownActuators = filter === "claimed" ? model.actuators.filter((a) => a.source !== DASH) : model.actuators;
 
   const columns: GridColDef<ActuatorRow>[] = [
     { field: "key", headerName: "Key", flex: 1.4 },
@@ -60,12 +70,20 @@ export default function Overview() {
 
   const now = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" });
 
+  const boardDraw = model.boardDraw === null ? null : Math.round(model.boardDraw);
+  const limitSum = model.splitLimitSumW === null ? null : Math.round(model.splitLimitSumW);
+  const cpu = model.cpuPackageC === null ? null : Math.round(model.cpuPackageC);
+  const hottest = model.hottestGpu;
+  const soc = model.ecoflowBatteryPct === null ? null : Math.round(model.ecoflowBatteryPct);
+
   return (
     <Box>
       <Stack direction="row" spacing={1} sx={{ mb: 2, flexWrap: "wrap", alignItems: "center" }}>
         <Chip size="small" color="success" label={`running ${model.pluginsRunning}/${model.pluginsTotal}`} />
         {model.pluginsFaulted > 0 && <Chip size="small" color="error" label={`faulted ${model.pluginsFaulted}`} />}
         <Chip size="small" label={`budget ${model.budgetState}`} />
+        <Chip size="small" label={`policy ${model.policy ? "on" : "off"}`} />
+        <Chip size="small" label={`drift ${DASH}`} />
         <Chip size="small" color={model.tripped ? "error" : "default"} label={model.tripped ?? "no trip"} />
         {stale && <Chip size="small" color="warning" label="stale" />}
         <Box sx={{ flex: 1 }} />
@@ -74,13 +92,29 @@ export default function Overview() {
       {notice && <Alert severity={notice === "Sent." ? "success" : "error"} sx={{ mb: 2 }}>{notice}</Alert>}
 
       <Stack direction="row" spacing={2} sx={{ mb: 2, flexWrap: "wrap" }}>
-        <Stat label="Board draw" value={watts(model.boardDraw)} sub="GPU and CPU package readings" />
-        <Stat label="CPU package" value={celsius(model.cpuPackageC)} sub="ec/temp_cpu" />
-        <Stat label="Hottest GPU" value={celsius(model.hottestGpuC)} sub="Blackwell, Ada and B70 temperatures" />
+        <Stat
+          label="Board draw"
+          value={watts(model.boardDraw)}
+          sub={`of ${limitSum === null ? DASH : `${limitSum} W`} limits`}
+          gauge={boardDraw !== null && limitSum !== null && limitSum > 0 ? { value: boardDraw, max: limitSum } : null}
+        />
+        <Stat
+          label="CPU package"
+          value={celsius(model.cpuPackageC)}
+          sub={`trip at ${DASH}`}
+          gauge={cpu === null ? null : { value: cpu, max: 100 }}
+        />
+        <Stat
+          label="Hottest GPU"
+          value={celsius(hottest?.c ?? null)}
+          sub={hottest === null ? DASH : hottest.name}
+          gauge={hottest === null ? null : { value: Math.round(hottest.c), max: 100 }}
+        />
         <Stat
           label="EcoFlow input"
           value={watts(model.ecoflowInputW)}
-          sub={model.ecoflowBatteryPct === null ? DASH : `battery ${model.ecoflowBatteryPct}%`}
+          sub={soc === null ? DASH : `battery ${soc}%`}
+          gauge={soc === null ? null : { value: soc, max: 100 }}
         />
       </Stack>
 
@@ -100,9 +134,9 @@ export default function Overview() {
               <TableBody>
                 {model.splits.map((s) => (
                   <TableRow key={s.key}>
-                    <TableCell>{s.key}</TableCell>
-                    <TableCell align="right">{s.limit === null ? DASH : `${s.limit} W`}</TableCell>
-                    <TableCell align="right">{s.draw === null ? DASH : `${s.draw} W`}</TableCell>
+                    <TableCell>{splitName(s.key)}</TableCell>
+                    <TableCell align="right">{watts(s.limit)}</TableCell>
+                    <TableCell align="right">{watts(s.draw)}</TableCell>
                     <TableCell>
                       {s.limit !== null && s.draw !== null && s.limit > 0 ? (
                         <LinearProgress variant="determinate" value={Math.min(100, (s.draw / s.limit) * 100)} />
@@ -112,6 +146,9 @@ export default function Overview() {
                 ))}
               </TableBody>
             </Table>
+            <Typography variant="caption" color="text.secondary">
+              {`Sum ${whole(model.boardDraw)} W of ${whole(model.splitLimitSumW)} W`}
+            </Typography>
           </CardContent>
         </Card>
         <Card variant="outlined" sx={{ flex: 1 }}>
@@ -143,9 +180,23 @@ export default function Overview() {
 
       <Card variant="outlined">
         <CardContent>
-          <Typography variant="subtitle2" sx={{ mb: 1 }}>Actuators</Typography>
+          <Stack direction="row" spacing={1} sx={{ mb: 1, alignItems: "center" }}>
+            <Typography variant="subtitle2">{`Actuators · filter ${filter}`}</Typography>
+            <Box sx={{ flex: 1 }} />
+            <ToggleButtonGroup
+              size="small"
+              exclusive
+              value={filter}
+              onChange={(_e, v: "claimed" | "all" | null) => {
+                if (v) setFilter(v);
+              }}
+            >
+              <ToggleButton value="claimed">claimed</ToggleButton>
+              <ToggleButton value="all">all</ToggleButton>
+            </ToggleButtonGroup>
+          </Stack>
           <DataGrid<ActuatorRow>
-            rows={model.actuators}
+            rows={shownActuators}
             columns={columns}
             hideFooter
             disableRowSelectionOnClick

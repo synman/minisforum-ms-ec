@@ -57,6 +57,27 @@ export function cpuPackageDraws(readings: Obj): number[] {
 
 export type SplitRow = { key: string; limit: number | null; draw: number | null };
 
+const SPLIT_NAMES = new Map<string, string>([
+  ["nvml-gpu/blackwell_power_limit_w", "Blackwell"],
+  ["nvml-gpu/ada_power_limit_w", "Ada"],
+  ["cpu-power/pl1_w", "CPU PL1"],
+  ["cpu-power/pl2_w", "CPU PL2"],
+]);
+
+/** Limits that make up the board limit: both GPUs and CPU PL1. PL2 is a short-term ceiling on the same package, so it is not summed. */
+const BOARD_LIMIT_KEYS = new Set(["nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl1_w"]);
+
+/** Display name for a budget split key. An unknown key shows itself. */
+export function splitName(key: string): string {
+  return SPLIT_NAMES.get(key) ?? key;
+}
+
+/** Sum of the numeric values, or null when none is numeric. */
+export function sumOrNull(values: (number | null)[]): number | null {
+  const nums = values.filter((n): n is number => n !== null);
+  return nums.length === 0 ? null : nums.reduce((a, b) => a + b, 0);
+}
+
 export function splitRows(status: unknown, list: unknown): SplitRow[] {
   const split = asObject(asObject(asObject(status).budget).split);
   const readings = asObject(asObject(list).readings);
@@ -149,7 +170,8 @@ export function fanRows(list: unknown, status: unknown): FanRow[] {
   }));
 }
 
-const HOTTEST_GPU_TEMPS = ["nvml-fan/blackwell_temp", "nvml-fan/ada_temp", "xe-b70/temp_pkg", "xe-b70/temp_vram"];
+const B70_TEMP = /^hwmon-ro\/xe\.0000:89:00\.0\.temp/;
+export const CPU_PACKAGE_TEMP = "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4";
 
 export function fmt(v: unknown): string {
   const n = finiteNumber(v);
@@ -161,10 +183,22 @@ function readingOrNull(readings: Obj, key: string): number | null {
   return finiteNumber(readings[key]);
 }
 
-export function hottestGpuC(list: unknown): number | null {
+export type HottestGpu = { c: number; name: "Blackwell" | "Ada" | "B70" };
+
+/** Hottest of Blackwell, Ada and B70. B70 is the max of its xe hwmon temperature readings. */
+export function hottestGpu(list: unknown): HottestGpu | null {
   const readings = asObject(asObject(list).readings);
-  const temps = HOTTEST_GPU_TEMPS.map((k) => readingOrNull(readings, k)).filter((n): n is number => n !== null);
-  return temps.length === 0 ? null : Math.max(...temps);
+  const b70 = Object.entries(readings)
+    .filter(([k]) => B70_TEMP.test(k))
+    .map(([, v]) => finiteNumber(v))
+    .filter((n): n is number => n !== null);
+  const candidates: HottestGpu[] = [];
+  const blackwell = readingOrNull(readings, "nvml-fan/blackwell_temp");
+  if (blackwell !== null) candidates.push({ c: blackwell, name: "Blackwell" });
+  const ada = readingOrNull(readings, "nvml-fan/ada_temp");
+  if (ada !== null) candidates.push({ c: ada, name: "Ada" });
+  if (b70.length > 0) candidates.push({ c: Math.max(...b70), name: "B70" });
+  return candidates.length === 0 ? null : candidates.reduce((a, b) => (b.c > a.c ? b : a));
 }
 
 export type Overview = {
@@ -175,7 +209,9 @@ export type Overview = {
   tripped: string | null;
   boardDraw: number | null;
   cpuPackageC: number | null;
-  hottestGpuC: number | null;
+  hottestGpu: HottestGpu | null;
+  policy: boolean;
+  splitLimitSumW: number | null;
   ecoflowInputW: number | null;
   ecoflowBatteryPct: number | null;
   actuators: ActuatorRow[];
@@ -185,6 +221,7 @@ export type Overview = {
 
 export function overview(status: unknown, list: unknown): Overview {
   const s = asObject(status);
+  const splits = splitRows(status, list);
   const readings = asObject(asObject(list).readings);
   const plugins = asObject(s.plugins);
   const names = Object.keys(plugins);
@@ -203,12 +240,14 @@ export function overview(status: unknown, list: unknown): Overview {
     budgetState: text(asObject(s.budget).state) ?? DASH,
     tripped: trippedEmpty ? null : "tripped",
     boardDraw: boardDrawW(list),
-    cpuPackageC: readingOrNull(readings, "ec/temp_cpu"),
-    hottestGpuC: hottestGpuC(list),
+    cpuPackageC: readingOrNull(readings, CPU_PACKAGE_TEMP),
+    hottestGpu: hottestGpu(list),
+    policy: Object.prototype.hasOwnProperty.call(asObject(s.clients), "policy"),
+    splitLimitSumW: sumOrNull(splits.filter((r) => BOARD_LIMIT_KEYS.has(r.key)).map((r) => r.limit)),
     ecoflowInputW: readingOrNull(readings, "ecoflow/input_watts"),
     ecoflowBatteryPct: readingOrNull(readings, "ecoflow/soc_percent"),
     actuators: actuatorRows(list, status),
-    splits: splitRows(status, list),
+    splits,
     fans: fanRows(list, status),
   };
 }

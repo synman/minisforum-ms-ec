@@ -208,17 +208,17 @@ describe("stock and rendering (W4, W7)", () => {
   it("reads thermals and EcoFlow input from the real reading ids", () => {
     const list = {
       readings: {
-        "ec/temp_cpu": 61,
+        "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4": 61,
         "nvml-fan/blackwell_temp": 52,
         "nvml-fan/ada_temp": 47,
-        "xe-b70/temp_pkg": 58,
+        "hwmon-ro/xe.0000:89:00.0.temp1": 58,
         "ecoflow/input_watts": 312,
         "ecoflow/soc_percent": 84,
       },
     };
     const model = overview({}, list);
     expect(model.cpuPackageC).toBe(61);
-    expect(model.hottestGpuC).toBe(58);
+    expect(model.hottestGpu).toEqual({ c: 58, name: "B70" });
     expect(model.ecoflowInputW).toBe(312);
     expect(model.ecoflowBatteryPct).toBe(84);
   });
