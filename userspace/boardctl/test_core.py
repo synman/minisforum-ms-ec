@@ -5296,3 +5296,88 @@ class ClientsConfigTests(unittest.TestCase):
         requests = rig.core.status()["requests"]
         for key in core_mod.GROUP:
             self.assertEqual(requests[key], {"kind": "budget", "value": rig.core.split[key]})
+
+
+class JournalTailTests(unittest.TestCase):
+    """The journal op: the newest entries, oldest first, from the current file and then path.1; a read that never writes."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.core = Rig(self.tmp).core
+        self.path = self.core.cfg["journal"]
+
+    def write(self, text, path=None):
+        with open(path or self.path, "w") as handle:
+            handle.write(text)
+
+    def ask(self, n=None):
+        req = {"op": "journal"} if n is None else {"op": "journal", "n": n}
+        return api_mod.Api(self.core).reply(json.dumps(req), 4242, 4242)  # a peer that may not write
+
+    def test_newest_entries_oldest_first(self):
+        self.write('{"i": 1}\n{"i": 2}\n{"i": 3}\n')
+        self.assertEqual(self.core.journal_tail(2), {"entries": [{"i": 2}, {"i": 3}], "skipped": 0})
+
+    def test_malformed_and_non_object_lines_are_skipped_and_counted(self):
+        self.write('{"i": 1}\nnot json\n[1, 2]\n{"i": 4}\n')
+        self.assertEqual(self.core.journal_tail(10), {"entries": [{"i": 1}, {"i": 4}], "skipped": 2})
+
+    def test_short_current_file_falls_back_to_rotated_file(self):
+        self.write('{"i": "A"}\n{"i": "B"}\n', path=self.path + ".1")
+        self.write('{"i": "C"}\n')
+        self.assertEqual(self.core.journal_tail(2)["entries"], [{"i": "B"}, {"i": "C"}])
+        self.assertEqual(self.core.journal_tail(10)["entries"], [{"i": "A"}, {"i": "B"}, {"i": "C"}])
+
+    def test_no_journal_file_is_empty(self):
+        os.remove(self.path)  # the boot already journaled its config line: remove it to read a journal that is absent
+        self.assertEqual(self.core.journal_tail(5), {"entries": [], "skipped": 0})
+
+    def test_peer_that_cannot_write_reads_one_entry(self):
+        self.write('{"i": 1}\n{"i": 2}\n')
+        reply = self.ask(1)
+        self.assertEqual(reply, {"ok": True, "entries": [{"i": 2}], "skipped": 0})
+
+    def test_n_outside_range_or_not_an_int_is_refused(self):
+        self.write('{"i": 1}\n')
+        for bad in (0, 501, "5", True):
+            self.assertEqual(self.ask(bad), {"ok": False, "error": "refused: n must be an integer from 1 to 500"}, bad)
+
+    def test_default_n_is_one_hundred(self):
+        self.write("".join(f'{{"i": {i}}}\n' for i in range(1, 106)))
+        reply = self.ask()
+        self.assertTrue(reply["ok"])
+        self.assertEqual(len(reply["entries"]), 100)
+        self.assertEqual(reply["entries"][0], {"i": 6})
+
+    def test_the_op_never_changes_the_journal(self):
+        self.write('{"i": 1}\nnot json\n')
+        with open(self.path, "rb") as handle:
+            before = handle.read()
+        self.ask()
+        self.ask(1)
+        with open(self.path, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_partial_first_line_of_a_cut_read_is_dropped_not_counted(self):
+        self.write('{"i": 1}\n{"i": 2}\n{"i": 3}\n')
+        with mock.patch.object(core_mod, "JOURNAL_TAIL_BYTES", 12):  # the cut starts inside the line {"i": 2}
+            self.assertEqual(self.core.journal_tail(10), {"entries": [{"i": 3}], "skipped": 0})
+
+    def test_read_is_capped_at_the_last_mebibyte(self):
+        padding = b" " * ((1 << 20) + 1000)  # longer than the cap, so the read starts inside this line
+        with open(self.path, "wb") as handle:
+            handle.write(b'{"i": "first"}\n' + padding + b"\n" + b'{"i": "last"}\n')
+        self.assertEqual(self.core.journal_tail(10), {"entries": [{"i": "last"}], "skipped": 0})
+
+    def test_a_full_current_file_never_reads_the_rotated_file(self):
+        self.write('{"i": 1}\n{"i": 2}\n')
+        os.makedirs(self.path + ".1")  # a directory: reading it would raise
+        self.assertEqual(self.core.journal_tail(2), {"entries": [{"i": 1}, {"i": 2}], "skipped": 0})
+
+    def test_an_unreadable_rotated_file_is_an_error_not_an_empty_journal(self):
+        self.write('{"i": 1}\n')
+        os.makedirs(self.path + ".1")
+        reply = self.ask(5)
+        self.assertFalse(reply["ok"])
+        self.assertIn("internal error", reply["error"])

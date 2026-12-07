@@ -80,6 +80,11 @@ class Api:
             return core.listing()
         if op == "get":
             return core.get(req["key"])
+        if op == "journal":
+            n = req.get("n", 100)
+            if type(n) is not int or not 1 <= n <= 500:  # type() keeps a bool out: True is an int to isinstance
+                raise Refused("refused: n must be an integer from 1 to 500")
+            return core.journal_tail(n)
         if op not in WRITE_OPS:
             raise Refused(f"unknown op {op!r}")
         if not self.allowed(uid, gid):

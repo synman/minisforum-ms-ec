@@ -214,6 +214,12 @@ class ApiForwardTests(BridgeCase):
         for line, op in zip(self.daemon.lines, sorted(b.OPS)):
             self.assertEqual(line, (json.dumps({"op": op, "key": "value", "n": 3}) + "\n").encode())
 
+    def test_journal_is_forwarded(self):
+        status, reply = self.req("POST", "/api", {"op": "journal", "n": 5})
+        self.assertEqual(status, 200)
+        self.assertTrue(reply["ok"])
+        self.assertEqual(self.daemon.lines, [(json.dumps({"op": "journal", "n": 5}) + "\n").encode()])
+
     def test_daemon_refusal_is_200_with_ok_false(self):
         self.daemon.reply = b'{"ok": false, "error": "no such key"}\n'
         status, reply = self.req("POST", "/api", {"op": "get", "key": "x"})

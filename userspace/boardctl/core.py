@@ -24,6 +24,7 @@ TABLE_RETRY_S = 30.0  # a running plugin whose table is short of a managed key i
 GROUP = budget_mod.KEYS  # the packet power budget: managed, claimed and released as one group
 CPU_KEYS = (budget_mod.P1_KEY, budget_mod.P2_KEY)  # the CPU limits: with both absent the guard does nothing
 LAST_GOOD = "var/lib/boardctl/last-good-config.json"  # under root: the last config applied, the boot fallback
+JOURNAL_TAIL_BYTES = 1 << 20  # the most of each journal file journal_tail reads, from its end
 
 
 def budget_defaults():
@@ -157,6 +158,45 @@ class Core:
             return None
         except OSError as exc:
             return f"rotation failed: {type(exc).__name__}: {exc}"
+
+    @staticmethod
+    def _journal_lines(path):
+        """The complete lines at the end of a journal file, oldest first: at most JOURNAL_TAIL_BYTES are read, and the first
+        line of a cut read, possibly partial, is dropped. A missing file has no lines; any other OSError raises."""
+        try:
+            with open(path, "rb") as handle:
+                start = max(0, handle.seek(0, os.SEEK_END) - JOURNAL_TAIL_BYTES)
+                handle.seek(start)
+                data = handle.read()
+        except FileNotFoundError:
+            return []
+        lines = data.split(b"\n")
+        if lines[-1] == b"":
+            lines.pop()  # the newline that ends the last line
+        return lines[1:] if start > 0 else lines
+
+    def journal_tail(self, n):
+        """The newest n journal entries, oldest first: the current file, then path.1 when the current file holds fewer than
+        n. A line that is not a JSON object is not returned and is counted in skipped. Read without the lock: the
+        journal is append-only and only this process writes it."""
+        path = self.cfg["journal"]
+        newest, skipped = [], 0
+        for part in (path, path + ".1"):
+            for raw in reversed(self._journal_lines(part)):
+                if len(newest) >= n:
+                    break
+                try:
+                    entry = json.loads(raw)
+                except ValueError:
+                    skipped += 1
+                    continue
+                if isinstance(entry, dict):
+                    newest.append(entry)
+                else:
+                    skipped += 1
+            if len(newest) >= n:
+                break
+        return {"entries": newest[::-1], "skipped": skipped}
 
     def _note(self, tag, reason):
         """Journal a standing condition once per change: the same reason again is silent, None clears it."""
