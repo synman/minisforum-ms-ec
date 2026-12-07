@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import Fans from "@/components/views/Fans";
 import CurveEditor from "@/components/CurveEditor";
 import { LIST, ROUTES, serve } from "./fixtures";
+import { SNAP_LIST, SNAP_STATUS } from "../fixtures/snap";
 
 afterEach(() => {
   cleanup();
@@ -90,9 +91,9 @@ describe("Fans page: GPU fan rows", () => {
     serve({ ...ROUTES, "/api/board/list": list }, []);
     render(<Fans />);
     expect(await screen.findByText("Blackwell")).toBeTruthy();
-    expect(screen.getByText("30%")).toBeTruthy();
+    expect(within(screen.getByRole("group", { name: "Blackwell" })).getAllByText("30%").length).toBeGreaterThan(0);
     expect(screen.getByText("Ada")).toBeTruthy();
-    expect(screen.getByText("35%")).toBeTruthy();
+    expect(within(screen.getByRole("group", { name: "Ada" })).getAllByText("35%").length).toBeGreaterThan(0);
   });
 });
 
@@ -112,5 +113,116 @@ describe("page table: one test per row", () => {
     cleanup();
     render(<CurveEditor label="cpu" points={[[30, 40], [90, 200]]} bounds={{ min: 0, max: 200 }} onChange={() => {}} />);
     expect(screen.queryByText(/^now /)).toBeNull();
+  });
+});
+
+describe("P3 Fans page on the live snapshot", () => {
+  const snapRoutes = {
+    "/api/board/status": SNAP_STATUS,
+    "/api/board/list": SNAP_LIST,
+    "/api/board/config": { doc: { clients: SNAP_STATUS.clients }, expect: "e" },
+  };
+
+  it("shows seven tiles with their speeds, in FAN_ROWS order, and no transient or none text", async () => {
+    serve(snapRoutes, []);
+    render(<Fans />);
+    await waitFor(() =>
+      expect(screen.getAllByTestId("fan-speed").map((n) => n.textContent)).toEqual([
+        "2,433 rpm", "8,837 rpm", "1,816 rpm", "100%", "1,035 rpm", "30%", "38%",
+      ]),
+    );
+    expect(screen.queryByText("transient")).toBeNull();
+    expect(screen.queryByText("none")).toBeNull();
+  });
+
+  it("shows the driver chips in FAN_ROWS order", async () => {
+    serve(snapRoutes, []);
+    render(<Fans />);
+    await waitFor(() =>
+      expect(screen.getAllByText(/^(policy: .* curve|BIOS|firmware)$/).map((n) => n.textContent)).toEqual([
+        "policy: CPU curve", "BIOS", "policy: Ada curve", "BIOS", "firmware", "firmware", "firmware",
+      ]),
+    );
+  });
+
+  it.each([
+    ["ec/pwm1", "operating point 49 °C, 91"],
+    ["ec/pwm3", "operating point 44 °C, 79"],
+    ["xe-b70-power/gt_min_mhz", "operating point 0, 400"],
+  ])("the %s curve card draws its operating point", async (_key, label) => {
+    serve(snapRoutes, []);
+    render(<Fans />);
+    expect(await screen.findByRole("img", { name: label })).toBeTruthy();
+  });
+
+  it("the CPU curve card shows its input, target, actual and floor chips", async () => {
+    serve(snapRoutes, []);
+    render(<Fans />);
+    const card = (await screen.findByText(/CPU Fan curve/)).closest(".MuiCard-root") as HTMLElement;
+    const chips = Array.from(card.querySelectorAll(".MuiChip-label")).map((n) => n.textContent);
+    expect(chips).toEqual(["input 49 °C", "target 91", "now 91 (36%)", "floor 77"]);
+  });
+
+  it("the page header shows the profile, period and dwell", async () => {
+    serve(snapRoutes, []);
+    render(<Fans />);
+    await screen.findByText(/CPU Fan curve/);
+    const chips = Array.from(document.querySelectorAll(".MuiChip-label")).map((n) => n.textContent);
+    expect(chips).toEqual(expect.arrayContaining(["profile balanced", "period 2 s", "dwell 10 s"]));
+  });
+
+  it("the B70 busy curve marker reads now 0 with no °C", async () => {
+    serve(snapRoutes, []);
+    render(<Fans />);
+    const card = within(await screen.findByRole("group", { name: "xe-b70-power/gt_min_mhz points" }));
+    expect(card.getByText("now 0")).toBeTruthy();
+    expect(card.queryByText(/°C/)).toBeNull();
+  });
+});
+
+describe("P3 CurveEditor", () => {
+  it("a non-temperature input has no °C", () => {
+    render(<CurveEditor label="b" points={[[0, 400], [1, 2800]]} bounds={{ min: 400, max: 2800 }} onChange={() => {}} now={0} unit="" />);
+    expect(screen.getByText("now 0")).toBeTruthy();
+    expect(screen.queryByText(/°C/)).toBeNull();
+  });
+
+  it("draws the floor as a labelled line", () => {
+    render(<CurveEditor label="f" points={[[30, 40], [90, 200]]} bounds={{ min: 20, max: 255 }} onChange={() => {}} floor={77} />);
+    expect(screen.getByText("floor 77")).toBeTruthy();
+  });
+
+  it("marks the actual value on the y axis and draws the curve in the accent colour", () => {
+    const { container } = render(
+      <CurveEditor label="a" points={[[30, 40], [90, 200]]} bounds={{ min: 0, max: 255 }} onChange={() => {}} actual={120} accent="#FFB454" />,
+    );
+    expect(screen.getByText("now 120")).toBeTruthy();
+    expect(container.querySelector("polyline")?.getAttribute("stroke")).toBe("#FFB454");
+  });
+
+  it("draws four horizontal grid lines across the plot", () => {
+    const { container } = render(<CurveEditor label="g" points={[[30, 40], [90, 200]]} bounds={{ min: 0, max: 255 }} onChange={() => {}} />);
+    expect(container.querySelectorAll('line[stroke-dasharray="3 5"]').length).toBe(4);
+    expect(container.querySelectorAll("polygon").length).toBe(1);
+  });
+
+  it("omits a floor or actual value outside the y range", () => {
+    render(<CurveEditor label="o" points={[[30, 40], [90, 200]]} bounds={{ min: 0, max: 255 }} onChange={() => {}} floor={300} actual={300} />);
+    expect(screen.queryByText("floor 300")).toBeNull();
+    expect(screen.queryByText("now 300")).toBeNull();
+  });
+
+  it("omits the actual tick when it sits on the operating point, and keeps it when apart", () => {
+    const pts: [number, number][] = [[30, 40], [90, 200]];
+    const { unmount } = render(<CurveEditor label="a1" points={pts} bounds={{ min: 0, max: 255 }} onChange={() => {}} now={60} actual={120} />);
+    expect(screen.queryByText("now 120")).toBeNull();
+    unmount();
+    render(<CurveEditor label="a2" points={pts} bounds={{ min: 0, max: 255 }} onChange={() => {}} now={60} actual={200} />);
+    expect(screen.getByText("now 200")).toBeTruthy();
+  });
+
+  it("styles the point focus ring through a focus-visible rule", () => {
+    const { container } = render(<CurveEditor label="r" points={[[30, 40], [90, 200]]} bounds={{ min: 0, max: 255 }} onChange={() => {}} />);
+    expect(container.querySelector("style")?.textContent).toContain(":focus-visible");
   });
 });

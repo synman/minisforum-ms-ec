@@ -1,12 +1,14 @@
 "use client";
 
-import { useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useId, useState, type KeyboardEvent, type PointerEvent } from "react";
 import { Box, Typography } from "@mui/material";
 import { nudgePoint, placePoint, type Bounds, type Point } from "@/lib/curve";
+import { curveValueAt } from "@/lib/fan-model";
+import { COLOR, DIVIDER, SURFACE, TEXT, tint } from "@/lib/tokens";
 
-const W = 360;
-const H = 200;
-const PAD = 28;
+const W = 560;
+const H = 260;
+const PAD = 36;
 
 /**
  * An SVG curve. Drag a point, or focus it and use the arrow keys (one step each). Every move goes
@@ -18,6 +20,10 @@ export default function CurveEditor({
   bounds,
   onChange,
   now,
+  unit = " °C",
+  floor,
+  actual,
+  accent = COLOR.cyan,
 }: {
   label: string;
   points: Point[];
@@ -25,8 +31,16 @@ export default function CurveEditor({
   onChange: (next: Point[]) => void;
   /** The input reading's current value; drawn as a vertical marker when numeric. */
   now?: number | null;
+  /** The x-axis unit, shown on the now marker and the end labels. */
+  unit?: string;
+  /** The actuator floor, on the y scale. */
+  floor?: number | null;
+  /** The actuator's current value, on the y scale. */
+  actual?: number | null;
+  accent?: string;
 }) {
   const [drag, setDrag] = useState<number | null>(null);
+  const gradId = `c${useId().replace(/:/g, "")}`;
   const xs = points.map((p) => p[0]);
   const xLo = Math.floor(Math.min(...xs)) - 5;
   const xHi = Math.ceil(Math.max(...xs)) + 5;
@@ -34,7 +48,10 @@ export default function CurveEditor({
   const yHi = bounds.max > bounds.min ? bounds.max : bounds.min + 1;
   const px = (x: number) => PAD + ((x - xLo) / (xHi - xLo)) * (W - 2 * PAD);
   const py = (y: number) => H - PAD - ((y - yLo) / (yHi - yLo)) * (H - 2 * PAD);
+  const inRange = (y: number | null | undefined): y is number => y != null && Number.isFinite(y) && y >= yLo && y <= yHi;
 
+  const finiteNow = now != null && Number.isFinite(now);
+  const opY = finiteNow ? curveValueAt(points, now) : null;
   const onMove = (e: PointerEvent<SVGSVGElement>) => {
     if (drag === null) return;
     const rect = e.currentTarget.getBoundingClientRect();
@@ -58,40 +75,88 @@ export default function CurveEditor({
     onChange(nudgePoint(points, i, d[0], d[1], bounds));
   };
 
+  const area = [
+    ...points.map((p) => `${px(p[0])},${py(p[1])}`),
+    `${px(points[points.length - 1][0])},${py(yLo)}`,
+    `${px(points[0][0])},${py(yLo)}`,
+  ].join(" ");
+  const gridYs = [0.25, 0.5, 0.75, 1].map((f) => yLo + f * (yHi - yLo));
+
   return (
     <Box>
       <Typography variant="caption" color="text.secondary">{label}</Typography>
       <svg
         viewBox={`0 0 ${W} ${H}`}
         width="100%"
-        style={{ maxWidth: W, display: "block", touchAction: "none" }}
+        style={{ maxWidth: "100%", display: "block", touchAction: "none" }}
         onPointerMove={onMove}
         onPointerUp={() => setDrag(null)}
         onPointerLeave={() => setDrag(null)}
         role="group"
         aria-label={label}
       >
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={accent} stopOpacity={0.35} />
+            <stop offset="100%" stopColor={accent} stopOpacity={0} />
+          </linearGradient>
+        </defs>
+        <style>{`.curve-point:focus-visible { outline: none; stroke: ${TEXT.primary}; }`}</style>
         <rect x={PAD} y={PAD} width={W - 2 * PAD} height={H - 2 * PAD} fill="none" stroke="currentColor" opacity={0.3} />
-        <polyline fill="none" stroke="currentColor" strokeWidth={2} points={points.map((p) => `${px(p[0])},${py(p[1])}`).join(" ")} />
-        {now != null && Number.isFinite(now) && (
+        {gridYs.map((y) => (
+          <line key={y} x1={PAD} x2={W - PAD} y1={py(y)} y2={py(y)} stroke={DIVIDER} strokeDasharray="3 5" />
+        ))}
+        <polygon points={area} fill={`url(#${gradId})`} />
+        <polyline
+          fill="none" stroke={accent} strokeWidth={2.5} strokeLinejoin="round"
+          points={points.map((p) => `${px(p[0])},${py(p[1])}`).join(" ")}
+        />
+        {inRange(floor) && (
           <g>
-            <line x1={px(now)} x2={px(now)} y1={PAD} y2={H - PAD} stroke="currentColor" strokeDasharray="4 3" opacity={0.6} />
-            <text x={px(now)} y={PAD - 6} textAnchor="middle" fontSize={11} fill="currentColor">{`now ${Math.round(now)} °C`}</text>
+            <line x1={PAD} x2={W - PAD} y1={py(floor)} y2={py(floor)} stroke={COLOR.amber} strokeDasharray="6 4" />
+            <text x={W - PAD} y={py(floor) - 4} textAnchor="end" fontSize={11} fill={COLOR.amber}>{`floor ${floor}`}</text>
           </g>
         )}
-        <text x={PAD} y={H - 6} fontSize={11} fill="currentColor">{`${xLo} °C`}</text>
-        <text x={W - PAD} y={H - 6} textAnchor="end" fontSize={11} fill="currentColor">{`${xHi} °C`}</text>
+        {finiteNow && (
+          <g>
+            <line x1={px(now)} x2={px(now)} y1={PAD} y2={H - PAD} stroke="currentColor" strokeDasharray="4 3" opacity={0.6} />
+            <text x={px(now)} y={PAD - 6} textAnchor="middle" fontSize={11} fill="currentColor">{`now ${Math.round(now)}${unit}`}</text>
+          </g>
+        )}
+        {finiteNow && opY !== null && (
+          <g>
+            <line x1={PAD} x2={px(clampX(now, xLo, xHi))} y1={py(opY)} y2={py(opY)} stroke={COLOR.amber} strokeDasharray="3 4" />
+            <circle cx={px(clampX(now, xLo, xHi))} cy={py(opY)} r={10} fill={tint(COLOR.amber, 0.25)} />
+            <circle
+              cx={px(clampX(now, xLo, xHi))} cy={py(opY)} r={5} fill={COLOR.amber} role="img"
+              aria-label={`operating point ${Math.round(now)}${unit}, ${Math.round(opY)}`}
+            />
+          </g>
+        )}
+        {inRange(actual) && (opY === null || !finiteNow || Math.abs(actual - opY) >= 2) && (
+          <g>
+            <line x1={PAD - 6} x2={PAD} y1={py(actual)} y2={py(actual)} stroke={TEXT.primary} strokeWidth={2} />
+            <text x={PAD + 4} y={py(actual) - 3} fontSize={11} fill={TEXT.primary}>{`now ${actual}`}</text>
+          </g>
+        )}
+        <text x={PAD - 6} y={PAD + 4} textAnchor="end" fontSize={11} fill={TEXT.secondary}>{String(yHi)}</text>
+        <text x={PAD - 6} y={H - PAD} textAnchor="end" fontSize={11} fill={TEXT.secondary}>{String(yLo)}</text>
+        <text x={PAD} y={H - 6} fontSize={11} fill="currentColor">{`${xLo}${unit}`}</text>
+        <text x={W - PAD} y={H - 6} textAnchor="end" fontSize={11} fill="currentColor">{`${xHi}${unit}`}</text>
         {points.map((p, i) => (
           <circle
             key={i}
+            className="curve-point"
             cx={px(p[0])}
             cy={py(p[1])}
-            r={6}
+            r={7}
             tabIndex={0}
             role="slider"
             aria-label={`point ${i}`}
             aria-valuetext={`${p[0]} degrees, ${p[1]}`}
-            fill="currentColor"
+            fill={SURFACE.paper}
+            stroke={accent}
+            strokeWidth={2.5}
             style={{ cursor: "grab" }}
             onPointerDown={(e) => {
               e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -103,4 +168,8 @@ export default function CurveEditor({
       </svg>
     </Box>
   );
+}
+
+function clampX(x: number, lo: number, hi: number): number {
+  return Math.min(Math.max(x, lo), hi);
 }

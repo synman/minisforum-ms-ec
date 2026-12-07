@@ -1,17 +1,29 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { Alert, Box, Button, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
-import { DASH, FAN_ROWS, fanRows, finiteNumber, asObject } from "@/lib/board-model";
+import { Alert, Box, Button, Chip, Grid, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
+import { DASH, FAN_ROWS, asObject, finiteNumber } from "@/lib/board-model";
 import { curveFault, diffRows, type DiffRow, type Point } from "@/lib/curve";
+import { curveValueAt, fanViews } from "@/lib/fan-model";
+import { fmtC, fmtInt } from "@/lib/format";
 import { boundsOf, configOf, configPutBody, isStaleRefusal, policyCurves, type CurveEntry } from "@/lib/pages-model";
+import { COLOR } from "@/lib/tokens";
 import { usePoll } from "@/components/usePoll";
 import { sendBoardWrite } from "@/components/useBoardWrite";
 import CurveEditor from "@/components/CurveEditor";
 import PreviewConfirm from "@/components/PreviewConfirm";
+import { FanTile } from "@/components/kit/FanTile";
+import { SectionHeader } from "@/components/kit/SectionHeader";
+import { seriesOf, useHistory } from "@/components/kit/useHistory";
 import { Panel } from "./Panel";
 
 type Preview = { body: string; rows: DiffRow[] };
+
+const HISTORY_KEYS = [
+  "ec/fan_cpu", "ec/fan_sys1", "ec/fan_sys2", "xe-b70/fan_rpm", "ec/pwm1", "ec/pwm2", "ec/pwm3", "ec/pwm4",
+  "xe-b70/fan", "nvml-fan/blackwell_fan", "nvml-fan/ada_fan",
+];
+const WINDOW_S = 900;
 
 /** `<fan> curve · input <input>`, plus the hysteresis when the curve has a numeric one. */
 function curveTitle(c: CurveEntry): string {
@@ -31,7 +43,12 @@ export default function Fans() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
   const config = usePoll("/api/board/config", null);
-  const fans = useMemo(() => fanRows(list.data, status.data), [list.data, status.data]);
+  const views = useMemo(() => fanViews(list.data, status.data), [list.data, status.data]);
+  const history = useHistory(HISTORY_KEYS, WINDOW_S);
+  const pol = asObject(asObject(asObject(status.data).clients).policy);
+  const profile = String(pol.profile ?? DASH);
+  const period = finiteNumber(pol.period_s);
+  const dwell = finiteNumber(pol.dwell_s);
   const { doc, expect } = configOf(config.data);
   const policy = policyCurves(doc);
   const baseline = JSON.stringify(policy?.curves.map((c) => [c.key, c.points]) ?? null);
@@ -84,95 +101,126 @@ export default function Fans() {
 
   const confirming = confirmKey !== null ? preview[confirmKey] : undefined;
 
+  const isFanCurve = (c: CurveEntry) => FAN_ROWS.some((f) => f.pwm === c.key);
+
+  const renderCurve = (c: CurveEntry) => {
+    const bounds = boundsOf(list.data, c.key);
+    const pv = preview[c.key];
+    const current = pointsFor(c);
+    const view = views.find((v) => v.dutyKey === c.key);
+    const act = asObject(asObject(asObject(list.data).actuators)[c.key]);
+    const now = finiteNumber(asObject(asObject(list.data).readings)[String(c.curve.input)]);
+    const floor = finiteNumber(act.floor);
+    const actual = finiteNumber(act.value);
+    const dutyMax = view?.dutyMax ?? 255;
+    const target = now === null ? null : curveValueAt(current, now);
+    const tempInput = /temp/.test(String(c.curve.input));
+    return (
+      <Panel key={c.key} title={curveTitle(c)} accent={view?.color}>
+        <Stack direction="row" spacing={1} sx={{ mb: 1, flexWrap: "wrap" }}>
+          {now !== null && <Chip size="small" label={`input ${tempInput ? fmtC(now) : fmtInt(now)}`} />}
+          {target !== null && <Chip size="small" label={`target ${Math.round(target)}`} />}
+          {actual !== null && (
+            <Chip size="small" label={`now ${actual}${dutyMax === 255 ? ` (${Math.round((actual * 100) / 255)}%)` : ""}`} />
+          )}
+          {floor !== null && <Chip size="small" label={`floor ${floor}`} />}
+        </Stack>
+        {bounds === null ? (
+          <Typography variant="body2" color="text.secondary">
+            {c.key} is not in the actuator list, so this curve is shown read-only.
+          </Typography>
+        ) : (
+          <CurveEditor
+            label={`${c.key} points`}
+            points={current}
+            bounds={bounds}
+            onChange={(next) => edit(c.key, next)}
+            now={now}
+            unit={tempInput ? " °C" : ""}
+            floor={floor}
+            actual={actual}
+            accent={view?.color}
+          />
+        )}
+        <Typography variant="caption" color="text.secondary" component="div">
+          Drag points to edit. Values snap to whole degrees and PWM steps.
+        </Typography>
+        <Typography variant="caption" color="text.secondary">
+          Points: {current.map((p) => `${p[0]}→${p[1]}`).join("  ")}
+        </Typography>
+        <Stack direction="row" spacing={1} sx={{ mt: 1 }}>
+          <Button size="small" disabled={bounds === null} onClick={() => previewCurve(c)}>Preview changes</Button>
+          <Button size="small" variant="contained" disabled={!pv} onClick={() => setConfirmKey(c.key)}>Save curve</Button>
+        </Stack>
+        {pv && (
+          <Box sx={{ mt: 1 }}>
+            <Table size="small">
+              <TableHead>
+                <TableRow>
+                  <TableCell>#</TableCell>
+                  <TableCell>Was</TableCell>
+                  <TableCell>Now</TableCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {pv.rows.map((r) => (
+                  <TableRow key={r.index} sx={r.changed ? { "& td": { color: COLOR.amber, fontWeight: 600 } } : undefined}>
+                    <TableCell>{r.index}</TableCell>
+                    <TableCell>{r.old ? `${r.old[0]}, ${r.old[1]}` : DASH}</TableCell>
+                    <TableCell>{r.next ? `${r.next[0]}, ${r.next[1]}` : DASH}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+            <Typography variant="caption" component="pre" sx={{ whiteSpace: "pre-wrap", wordBreak: "break-all" }}>{pv.body}</Typography>
+          </Box>
+        )}
+      </Panel>
+    );
+  };
+
   return (
     <Box>
       {notice && <Alert severity={notice.ok ? "success" : "warning"} sx={{ mb: 2 }}>{notice.text}</Alert>}
-      <Button size="small" onClick={config.reload} sx={{ mb: 2 }}>Reload config</Button>
-      <Panel title="Fans">
-        <Table size="small">
-          <TableHead>
-            <TableRow>
-              <TableCell>Fan</TableCell>
-              <TableCell align="right">RPM</TableCell>
-              <TableCell align="right">PWM</TableCell>
-              <TableCell>Driven by</TableCell>
-            </TableRow>
-          </TableHead>
-          <TableBody>
-            {fans.map((f) => (
-              <TableRow key={f.name}>
-                <TableCell>{f.name}</TableCell>
-                <TableCell align="right">{f.rpm}</TableCell>
-                <TableCell align="right">{f.pwm}</TableCell>
-                <TableCell>{f.drivenBy}</TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      </Panel>
+      <Stack direction="row" spacing={1} sx={{ mb: 2, alignItems: "center", flexWrap: "wrap" }}>
+        <Chip size="small" color="primary" label={`profile ${profile}`} />
+        {period !== null && <Chip size="small" label={`period ${Math.round(period)} s`} />}
+        {dwell !== null && <Chip size="small" label={`dwell ${Math.round(dwell)} s`} />}
+        <Button size="small" onClick={config.reload}>Reload config</Button>
+      </Stack>
 
+      <SectionHeader title="Fans" />
+      <Grid container spacing={2} sx={{ mb: 3 }}>
+        {views.map((v) => (
+          <Grid key={v.id} size={{ xs: 12, sm: 6, md: 4, lg: 3 }}>
+            <FanTile fan={v} spark={seriesOf(history.rows, v.rpmKey ?? v.dutyKey)} />
+          </Grid>
+        ))}
+      </Grid>
+
+      <SectionHeader title="Curves" subtitle={`profile ${profile}`} />
       {policy === null ? (
-        <Panel title="Curves">
-          <Typography variant="body2" color="text.secondary">
-            No policy curves in the config entry{doc === null ? " (the entry is absent)" : ""}.
-          </Typography>
-        </Panel>
+        <Typography variant="body2" color="text.secondary">
+          No policy curves in the config entry{doc === null ? " (the entry is absent)" : ""}.
+        </Typography>
       ) : (
-        policy.curves.map((c) => {
-          const bounds = boundsOf(list.data, c.key);
-          const pv = preview[c.key];
-          const current = pointsFor(c);
-          return (
-            <Panel key={c.key} title={curveTitle(c)}>
-              {bounds === null ? (
-                <Typography variant="body2" color="text.secondary">
-                  {c.key} is not in the actuator list, so this curve is shown read-only.
-                </Typography>
-              ) : (
-                <CurveEditor
-                  label={`${c.key} points`}
-                  points={current}
-                  bounds={bounds}
-                  onChange={(next) => edit(c.key, next)}
-                  now={finiteNumber(asObject(asObject(list.data).readings)[String(c.curve.input)])}
-                />
-              )}
-              <Typography variant="caption" color="text.secondary" component="div">
-                Drag points to edit. Values snap to whole degrees and PWM steps.
-              </Typography>
-              <Typography variant="caption" color="text.secondary">
-                Points: {current.map((p) => `${p[0]}→${p[1]}`).join("  ")}
-              </Typography>
-              <Stack direction="row" spacing={1} sx={{ mt: 1 }}>
-                <Button size="small" disabled={bounds === null} onClick={() => previewCurve(c)}>Preview changes</Button>
-                <Button size="small" variant="contained" disabled={!pv} onClick={() => setConfirmKey(c.key)}>Save curve</Button>
-              </Stack>
-              {pv && (
-                <Box sx={{ mt: 1 }}>
-                  <Table size="small">
-                    <TableHead>
-                      <TableRow>
-                        <TableCell>#</TableCell>
-                        <TableCell>Was</TableCell>
-                        <TableCell>Now</TableCell>
-                      </TableRow>
-                    </TableHead>
-                    <TableBody>
-                      {pv.rows.map((r) => (
-                        <TableRow key={r.index} sx={r.changed ? { fontWeight: 600 } : undefined}>
-                          <TableCell>{r.index}</TableCell>
-                          <TableCell>{r.old ? `${r.old[0]}, ${r.old[1]}` : DASH}</TableCell>
-                          <TableCell>{r.next ? `${r.next[0]}, ${r.next[1]}` : DASH}</TableCell>
-                        </TableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                  <Typography variant="caption" component="pre" sx={{ whiteSpace: "pre-wrap", wordBreak: "break-all" }}>{pv.body}</Typography>
-                </Box>
-              )}
-            </Panel>
-          );
-        })
+        <>
+          <Grid container spacing={2}>
+            {policy.curves.filter(isFanCurve).map((c) => (
+              <Grid key={c.key} size={{ xs: 12, lg: 6 }}>{renderCurve(c)}</Grid>
+            ))}
+          </Grid>
+          {policy.curves.some((c) => !isFanCurve(c)) && (
+            <>
+              <SectionHeader title="Other policy curves" />
+              <Grid container spacing={2}>
+                {policy.curves.filter((c) => !isFanCurve(c)).map((c) => (
+                  <Grid key={c.key} size={{ xs: 12, lg: 6 }}>{renderCurve(c)}</Grid>
+                ))}
+              </Grid>
+            </>
+          )}
+        </>
       )}
 
       <PreviewConfirm

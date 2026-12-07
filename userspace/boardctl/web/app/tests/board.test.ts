@@ -8,7 +8,11 @@ import { GET as list } from "@/app/api/board/list/route";
 import { POST as write } from "@/app/api/board/write/route";
 import { signSession, SESSION_COOKIE } from "@/lib/session";
 import { daemonCall, DAEMON_OPS as BRIDGE_DAEMON_OPS } from "@/lib/bridge";
-import { overview, splitRows, stockText, boardDrawW, actuatorRows, fanRows, statusChips } from "@/lib/board-model";
+import {
+  overview, splitRows, stockText, boardDrawW, actuatorRows, fanRows, statusChips,
+  fanDriver, policyCurveOf, requestLabel,
+} from "@/lib/board-model";
+import { SNAP_LIST, SNAP_STATUS } from "./fixtures/snap";
 
 const bridge = new FakeBridge();
 const cookie = { cookie: `${SESSION_COOKIE}=${signSession("shell")}` };
@@ -328,5 +332,51 @@ describe("stock and rendering (W4, W7)", () => {
     expect(absent.tickS).toBeNull();
     expect(absent.budgetW).toBeNull();
     expect(absent.drift).toBe("absent");
+  });
+});
+
+describe("fan driver rule (P3)", () => {
+  it("names the driver of each fan on the live snapshot", () => {
+    expect(fanDriver(SNAP_STATUS, "ec/pwm1")).toEqual({ kind: "policy", label: "policy: CPU curve", input: "ec/temp_cpu" });
+    expect(fanDriver(SNAP_STATUS, "ec/pwm2")).toEqual({ kind: "bios", label: "BIOS", input: null });
+    expect(fanDriver(SNAP_STATUS, "ec/pwm3")).toEqual({ kind: "policy", label: "policy: Ada curve", input: "nvml-fan/ada_temp" });
+    expect(fanDriver(SNAP_STATUS, "ec/pwm4").label).toBe("BIOS");
+    expect(fanDriver(SNAP_STATUS, "xe-b70/fan").label).toBe("firmware");
+    expect(fanDriver(SNAP_STATUS, "nvml-fan/blackwell_fan").label).toBe("firmware");
+    expect(fanDriver(SNAP_STATUS, "nvml-fan/ada_fan").label).toBe("firmware");
+  });
+
+  it("labels a transient with no curve in the active profile by its source, or transient when none is recorded", () => {
+    const status = { requests: { "ec/pwm2": { kind: "transient", value: 90 } }, transient: { "ec/pwm2": { value: 90, source: "uid 1000" } } };
+    expect(fanDriver(status, "ec/pwm2")).toEqual({ kind: "manual", label: "manual: uid 1000", input: null });
+    expect(fanDriver({ requests: { "ec/pwm2": { kind: "transient", value: 90 } } }, "ec/pwm2").label).toBe("manual: transient");
+  });
+
+  it("maps every policy input through INPUT_LABELS, including the two P3 additions", () => {
+    const policy = (input: string) => ({ clients: { policy: { profile: "b", profiles: { b: { "ec/pwm2": { input } } } } } });
+    const req = { requests: { "ec/pwm2": { kind: "policy", value: 1 } } };
+    expect(fanDriver({ ...req, ...policy("ec/temp_board2") }, "ec/pwm2").label).toBe("policy: EC sys2 curve");
+    expect(fanDriver({ ...req, ...policy("xe-b70-power/busy") }, "ec/pwm2").label).toBe("policy: B70 busy curve");
+  });
+
+  it("reads only a curve with a non-empty input, and keeps only numeric point pairs", () => {
+    const entry = (e: unknown) => ({ clients: { policy: { profile: "p", profiles: { p: { k: e } } } } });
+    expect(policyCurveOf(entry({ input: "ec/temp_cpu", points: [[1, 2], ["x", 3], [4]] }), "k")).toEqual({ input: "ec/temp_cpu", points: [[1, 2]] });
+    expect(policyCurveOf(entry({ input: "" }), "k")).toBeNull();
+    expect(policyCurveOf(entry([]), "k")).toBeNull();
+    expect(policyCurveOf({ clients: { policy: { profiles: { p: {} } } } }, "k")).toBeNull();
+  });
+
+  it("gives the actuator source text on the live snapshot, and a dash when nothing requests it", () => {
+    expect(requestLabel(SNAP_STATUS, "xe-b70-power/gt_min_mhz")).toBe("policy: B70 busy curve");
+    expect(requestLabel(SNAP_STATUS, "cpu-power/pl1_w")).toBe("budget");
+    expect(requestLabel(SNAP_STATUS, "cpu-power-mmio/mmio_pl4_w")).toBe("target");
+    expect(requestLabel(SNAP_STATUS, "ec/pwm2")).toBe("—");
+    expect(requestLabel(SNAP_STATUS, "amt/power_cmd")).toBe("—");
+  });
+
+  it("lists PCIE after SYS Fan 2, driven by ec/pwm4", () => {
+    expect(fanRows(SNAP_LIST, SNAP_STATUS).map((r) => r.name)).toEqual(["CPU Fan", "SYS Fan 1", "SYS Fan 2", "PCIE", "B70", "Blackwell", "Ada"]);
+    expect(fanRows(SNAP_LIST, SNAP_STATUS).find((r) => r.name === "PCIE")).toEqual({ name: "PCIE", rpm: "—", pwm: "255", drivenBy: "BIOS" });
   });
 });

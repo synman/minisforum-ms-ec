@@ -101,11 +101,6 @@ export function boardDrawW(list: unknown): number | null {
   return sumIfAll([...gpus, cpu.reduce((a, b) => a + b, 0)]);
 }
 
-/** Source is the request kind that drives the actuator, or — when nothing requests it. */
-function sourceOf(requests: Obj, key: string): string {
-  return text(asObject(requests[key]).kind) ?? DASH;
-}
-
 export type ActuatorRow = {
   id: string;
   key: string;
@@ -135,7 +130,7 @@ export function actuatorRows(list: unknown, status: unknown): ActuatorRow[] {
       target: finiteNumber(req.value) === null ? DASH : String(req.value),
       stock: stockText(a.floor),
       range: rangeText(a.min, a.max, a.unit),
-      source: sourceOf(requests, key),
+      source: requestLabel(status, key),
       min: finiteNumber(a.min),
       max: finiteNumber(a.max),
       floor: finiteNumber(a.floor),
@@ -151,6 +146,7 @@ export const FAN_ROWS = [
   { name: "CPU Fan", rpm: "ec/fan_cpu", pwm: "ec/pwm1", unit: "pwm" },
   { name: "SYS Fan 1", rpm: "ec/fan_sys1", pwm: "ec/pwm2", unit: "pwm" },
   { name: "SYS Fan 2", rpm: "ec/fan_sys2", pwm: "ec/pwm3", unit: "pwm" },
+  { name: "PCIE", rpm: null, pwm: "ec/pwm4", unit: "pwm" },
   { name: "B70", rpm: "xe-b70/fan_rpm", pwm: "xe-b70/fan", unit: "pwm255" },
   { name: "Blackwell", rpm: null, pwm: "nvml-fan/blackwell_fan", unit: "pct" },
   { name: "Ada", rpm: null, pwm: "nvml-fan/ada_fan", unit: "pct" },
@@ -162,32 +158,64 @@ export const INPUT_LABELS: Record<string, string> = {
   "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4": "CPU package",
   "nvml-fan/ada_temp": "Ada",
   "nvml-fan/blackwell_temp": "Blackwell",
+  "ec/temp_board2": "EC sys2",
+  "xe-b70-power/busy": "B70 busy",
 };
 
 export type FanRow = { name: string; rpm: string; pwm: string; drivenBy: string };
 
 export function fanRows(list: unknown, status: unknown): FanRow[] {
   const readings = asObject(asObject(list).readings);
-  const requests = asObject(asObject(status).requests);
   return FAN_ROWS.map((f) => ({
     name: f.name,
     rpm: f.rpm === null ? DASH : fmt(readings[f.rpm]),
     pwm: f.unit === "pct" ? pct(readings[f.pwm]) : f.unit === "pwm255" ? pwm255(readings[f.pwm]) : fmt(readings[f.pwm]),
-    drivenBy: drivenBy(requests, status, f.pwm),
+    drivenBy: fanDriver(status, f.pwm).label,
   }));
 }
 
-/** Who drives a duty: the policy curve's input, BIOS or firmware when nothing requests it, else the request kind. */
-function drivenBy(requests: Obj, status: unknown, key: string): string {
-  const kind = text(asObject(requests[key]).kind);
-  if (kind === null) return key.startsWith("ec/") ? "BIOS" : "firmware";
-  if (kind !== "policy") return kind;
+export type FanDriver = { kind: "policy" | "bios" | "firmware" | "manual" | "other"; label: string; input: string | null };
+
+/** The active policy profile's curve entry for a key, or null. Reads status.clients.policy. */
+export function policyCurveOf(status: unknown, key: string): { input: string; points: [number, number][] } | null {
   const policy = asObject(asObject(asObject(status).clients).policy);
-  const table = asObject(asObject(policy.profiles)[text(policy.profile) ?? ""]);
-  const input = text(asObject(table[key]).input);
-  if (input === null) return "policy";
-  const label = Object.prototype.hasOwnProperty.call(INPUT_LABELS, input) ? INPUT_LABELS[input] : input;
-  return `policy: ${label} curve`;
+  const profile = text(policy.profile);
+  if (profile === null) return null;
+  const raw = asObject(asObject(policy.profiles)[profile])[key];
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const entry = raw as Obj;
+  const input = text(entry.input);
+  if (input === null) return null;
+  const points: [number, number][] = [];
+  for (const p of Array.isArray(entry.points) ? entry.points : []) {
+    if (Array.isArray(p) && finiteNumber(p[0]) !== null && finiteNumber(p[1]) !== null) points.push([p[0], p[1]]);
+  }
+  return { input, points };
+}
+
+/** Who drives a duty: BIOS or firmware when nothing requests it, else the policy curve, else the request kind. */
+export function fanDriver(status: unknown, dutyKey: string): FanDriver {
+  const kind = text(asObject(asObject(asObject(status).requests)[dutyKey]).kind);
+  const curve = policyCurveOf(status, dutyKey);
+  if (kind === null || kind === "none") {
+    return dutyKey.startsWith("ec/") ? { kind: "bios", label: "BIOS", input: null } : { kind: "firmware", label: "firmware", input: null };
+  }
+  if ((kind === "transient" || kind === "policy") && curve !== null) {
+    const label = Object.prototype.hasOwnProperty.call(INPUT_LABELS, curve.input) ? INPUT_LABELS[curve.input] : curve.input;
+    return { kind: "policy", label: `policy: ${label} curve`, input: curve.input };
+  }
+  if (kind === "policy") return { kind: "policy", label: "policy", input: null };
+  if (kind === "transient") {
+    const source = text(asObject(asObject(asObject(status).transient)[dutyKey]).source) ?? "transient";
+    return { kind: "manual", label: `manual: ${source}`, input: null };
+  }
+  return { kind: "other", label: kind, input: null };
+}
+
+/** Source column text for any actuator: DASH when nothing requests it. */
+export function requestLabel(status: unknown, key: string): string {
+  const d = fanDriver(status, key);
+  return d.kind === "bios" || d.kind === "firmware" ? DASH : d.label;
 }
 
 function pct(v: unknown): string {
