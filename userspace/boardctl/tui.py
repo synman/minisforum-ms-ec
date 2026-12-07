@@ -2,7 +2,7 @@
 
 Class Feature. Its switch is run it or quit it. Nothing imports this module, and it imports nothing
 from boardctl: Client and ClientError are copied from history.py, not imported.
-Run: python3 -m userspace.boardctl.tui [--socket PATH] [--period 1.0]
+Run: python3 -m userspace.boardctl.tui [--socket PATH] [--period 1.0] [--no-color]
 
 It reads the daemon's Unix socket as the write-group user and never reads any vault. It sends only the
 ops status, list, set, clear and plugin, and a write is sent only after an Enter in CONFIRM.

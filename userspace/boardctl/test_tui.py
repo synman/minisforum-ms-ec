@@ -900,6 +900,61 @@ class ColorSpanTests(unittest.TestCase):
             tui.main([])
         self.assertIs(wrapper.call_args[0][4], False)
 
+    def test_color_is_on_with_no_flag_and_no_color_unset_or_empty(self):
+        env = {k: v for k, v in os.environ.items() if k != "NO_COLOR"}
+        for extra in ({}, {"NO_COLOR": ""}):
+            with mock.patch.dict(os.environ, dict(env, **extra), clear=True), \
+                    mock.patch.object(tui.curses, "wrapper") as wrapper:
+                tui.main([])
+            self.assertIs(wrapper.call_args[0][4], True, extra)
+
+
+class _Screen:
+    """A recording stand-in for the curses window _draw writes to."""
+
+    def __init__(self, height, width):
+        self.size, self.chgat_calls = (height, width), []
+
+    def getmaxyx(self):
+        return self.size
+
+    def erase(self):
+        pass
+
+    def refresh(self):
+        pass
+
+    def addnstr(self, row, col, text, count):
+        pass
+
+    def chgat(self, row, col, count, attr):
+        self.chgat_calls.append((row, col, count, attr))
+
+
+class DrawColorTests(unittest.TestCase):
+    ATTRS = {role: index for index, role in enumerate(tui.ROLES, start=1)}
+
+    def test_draw_applies_every_span_clipped_to_width_minus_one(self):
+        width = 60
+        screen = _Screen(12, width)
+        model = fixture()
+        tui._draw(screen, model, tui.new_state(), self.ATTRS)
+        want = []
+        for row, line in enumerate(tui.render(dict(model, ui=tui.new_state()), width, 12)):
+            for start, end, role in tui.spans(line):
+                end = min(end, width - 1)
+                if start < end:
+                    want.append((row, start, end - start, self.ATTRS[role]))
+        self.assertEqual(screen.chgat_calls, want)
+        self.assertTrue(want)
+        self.assertTrue(all(col + count <= width - 1 for _, col, count, _ in screen.chgat_calls))
+        self.assertTrue(any(col + count == width - 1 for _, col, count, _ in screen.chgat_calls))
+
+    def test_draw_without_attrs_applies_no_color(self):
+        screen = _Screen(12, 60)
+        tui._draw(screen, fixture(), tui.new_state(), None)
+        self.assertEqual(screen.chgat_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
