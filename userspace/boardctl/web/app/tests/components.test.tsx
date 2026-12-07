@@ -254,17 +254,32 @@ describe("Overview", () => {
     expect(screen.getByText("Actuators · filter all")).toBeTruthy();
   });
 
-  it("header chips: policy on with a policy client, off without; drift —", async () => {
-    overviewFetch(statusFixture, { readings: {}, actuators: {} });
+  it("header chips show budget_w and drift, and the caption the commit's first 7 characters", async () => {
+    overviewFetch(
+      {
+        ...statusFixture,
+        budget: { ...statusFixture.budget, state: "enforcing" },
+        budget_w: 400,
+        commit: "9f3c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6",
+        clients: { policy: {}, drift: {} },
+      },
+      { readings: {}, actuators: {} },
+    );
     const view = render(<Overview />);
-    expect(await screen.findByText("budget on")).toBeTruthy();
+    expect(await screen.findByText("budget 400 W enforcing")).toBeTruthy();
     expect(screen.getByText("policy on")).toBeTruthy();
-    expect(screen.getByText("drift —")).toBeTruthy();
+    expect(screen.getByText("drift configured")).toBeTruthy();
+    expect(screen.getByText(/^9f3c2ab · /)).toBeTruthy();
     view.unmount();
-    overviewFetch({ ...statusFixture, clients: {} }, { readings: {}, actuators: {} });
+    overviewFetch(
+      { ...statusFixture, budget: { ...statusFixture.budget, state: "enforcing" }, clients: {} },
+      { readings: {}, actuators: {} },
+    );
     render(<Overview />);
-    expect(await screen.findByText("budget on")).toBeTruthy();
+    expect(await screen.findByText("budget — W enforcing")).toBeTruthy();
     expect(screen.getByText("policy off")).toBeTruthy();
+    expect(screen.getByText("drift absent")).toBeTruthy();
+    expect(screen.getByText(/^— · /)).toBeTruthy();
   });
 
   it("Hottest GPU picks B70 when an xe temperature is highest, and names it", async () => {

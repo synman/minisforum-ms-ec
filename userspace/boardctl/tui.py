@@ -831,11 +831,16 @@ def _main_head(model, width):
     running = sum(1 for _, entry in plugins if entry.get("state") == "running")
     budget = _dict(status.get("budget"))
     policy = "on" if "policy" in _dict(status.get("clients")) else "off"
-    left = f"┌ boardctl ─ {_show(model.get('host'))} ─ {NOT_REPORTED} ─ tick {NOT_REPORTED} "
+    commit = status.get("commit")
+    commit = commit[:7] if isinstance(commit, str) else NOT_REPORTED
+    tick = status.get("tick_s")
+    tick = NOT_REPORTED if tick is None else f"{_show(tick)}s"
+    drift = "configured" if "drift" in _dict(status.get("clients")) else "absent"
+    left = f"┌ boardctl ─ {_show(model.get('host'))} ─ {commit} ─ tick {tick} "
     right = f" {_show(model.get('clock'))} {_show(model.get('zone'))} ┐"
     fill = max(width - len(left) - len(right), 0)
-    line = (f"{_live(model)}  plugins {running}/{len(plugins)}  budget {NOT_REPORTED} W "
-            f"{_show(budget.get('state'))}  policy {policy}  drift {NOT_REPORTED}  "
+    line = (f"{_live(model)}  plugins {running}/{len(plugins)}  budget {_show(status.get('budget_w'))} W "
+            f"{_show(budget.get('state'))}  policy {policy}  drift {drift}  "
             f"trip {_trip(status.get('tripped'))}")
     return [_pad(left + "─" * fill + right, width), _frame_row(line, width)]
 

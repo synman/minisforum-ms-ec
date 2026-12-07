@@ -1312,6 +1312,37 @@ FW = {"name": "fw", "acts": [["pwm1", "rpm", 0, 255, "full", "firmware"]], "sens
       "floor_sensor": "temp_a", "const": None}  # an EC-style fan: with no target the firmware keeps it
 
 
+class StatusFieldTests(unittest.TestCase):
+    """status() carries tick_s, budget_w, and the deployed commit read once at daemon start."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="bc")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def status_with_commit_file(self, text):
+        path = os.path.join(self.tmp, "COMMIT")
+        if os.path.exists(path):
+            os.remove(path)
+        if text is not None:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+        with mock.patch.object(core_mod, "COMMIT_PATH", path):
+            rig = BudgetRig(self.tmp)
+        return rig, rig.core.status()
+
+    def test_tick_and_budget_match_the_config_and_commit_is_the_file_hex(self):
+        rig, out = self.status_with_commit_file("9f3c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6\n")
+        self.assertEqual(out["tick_s"], rig.core.cfg["tick_s"])
+        self.assertEqual(out["budget_w"], rig.core.cfg["budget_w"])
+        self.assertEqual(out["commit"], "9f3c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6")
+
+    def test_commit_is_null_when_the_file_is_missing_empty_or_not_hex(self):
+        for text in (None, "", "zz-not-hex\n", "9F3C2AB\n"):
+            with self.subTest(text=text):
+                _, out = self.status_with_commit_file(text)
+                self.assertIsNone(out["commit"])
+
+
 class FirmwareKeyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="fwk")

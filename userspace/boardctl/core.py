@@ -6,6 +6,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -55,9 +56,25 @@ def _stat_sig(path):
     return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
+# The deployed commit: the first line of COMMIT in the package root (the directory that holds userspace/).
+PACKAGE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+COMMIT_PATH = os.path.join(PACKAGE_ROOT, "COMMIT")
+
+
+def _read_commit(path):
+    """The hex commit in the file at path, or None when it is missing, unreadable, empty or not lowercase hex."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            line = fh.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return line if re.fullmatch(r"[0-9a-f]{1,64}", line) else None
+
+
 class Core:
     def __init__(self, config_path=None, root="/", store=None):
         self.lock = threading.RLock()
+        self.commit = _read_commit(COMMIT_PATH)  # read once here, at daemon start
         self.config_path = config_path or config.DEFAULT_PATH  # the file the entry is imported from, or read in file mode
         if store is None and config_path is None:
             store = config.VaultStore()  # no path given: the vault entry is the default
@@ -1516,7 +1533,8 @@ class Core:
                             for n, s in self.state.items()})
             out = {"plugins": plugins, "tripped": self.tripped, "claims": dict(self.claims),
                    "config_error": self.config_error, "journal_error": self.journal_error,
-                   "budget": self._budget_status(), "untaken": dict(self._untaken), "waits": self._waits()}
+                   "budget": self._budget_status(), "untaken": dict(self._untaken), "waits": self._waits(),
+                   "tick_s": self.cfg["tick_s"], "budget_w": self.cfg["budget_w"], "commit": self.commit}
             if self.transient:  # T9: a client's in-memory value, told apart from a stored one
                 out["transient"] = {k: {"value": self.overrides[k][0], "source": self.overrides[k][1]}
                                     for k in sorted(self.transient)}

@@ -234,4 +234,20 @@ describe("stock and rendering (W4, W7)", () => {
     expect(model.ecoflowInputW).toBe(312);
     expect(model.ecoflowBatteryPct).toBe(84);
   });
+
+  it("carries commit, tick, budget watts and drift from status, and nulls them when absent", () => {
+    const present = overview(
+      { tick_s: 1, budget_w: 285, commit: "9f3c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6", clients: { drift: {} } },
+      {},
+    );
+    expect(present.commit).toBe("9f3c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6");
+    expect(present.tickS).toBe(1);
+    expect(present.budgetW).toBe(285);
+    expect(present.drift).toBe("configured");
+    const absent = overview({}, {});
+    expect(absent.commit).toBeNull();
+    expect(absent.tickS).toBeNull();
+    expect(absent.budgetW).toBeNull();
+    expect(absent.drift).toBe("absent");
+  });
 });

@@ -203,6 +203,10 @@ export type Overview = {
   pluginsTotal: number;
   pluginsFaulted: number;
   budgetState: string;
+  commit: string | null;
+  tickS: number | null;
+  budgetW: number | null;
+  drift: "configured" | "absent";
   tripped: string | null;
   boardDraw: number | null;
   cpuPackageC: number | null;
@@ -235,6 +239,10 @@ export function overview(status: unknown, list: unknown): Overview {
     pluginsTotal: names.length,
     pluginsFaulted: states.filter((st) => st === "faulted").length,
     budgetState: text(asObject(s.budget).state) ?? DASH,
+    commit: text(s.commit),
+    tickS: finiteNumber(s.tick_s),
+    budgetW: finiteNumber(s.budget_w),
+    drift: Object.prototype.hasOwnProperty.call(asObject(s.clients), "drift") ? "configured" : "absent",
     tripped: trippedEmpty ? null : "tripped",
     boardDraw: boardDrawW(list),
     cpuPackageC: readingOrNull(readings, CPU_PACKAGE_TEMP),

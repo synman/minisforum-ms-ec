@@ -632,11 +632,22 @@ class MainScreenTests(unittest.TestCase):
             return tui.render(dict(model, ui=tui.new_state()), 160, 50)[1]
 
         self.assertEqual(status_line(fixture()),
-                         ("│● live  plugins 1/3  budget — W enforcing  policy off  drift —  trip none").ljust(159) + "│")
+                         ("│● live  plugins 1/3  budget — W enforcing  policy off  drift absent  trip none").ljust(159) + "│")
         on_model = fixture()
         on_model["status"] = dict(on_model["status"], clients={"policy": {"period_s": 2}})
         self.assertEqual(status_line(on_model),
-                         ("│● live  plugins 1/3  budget — W enforcing  policy on  drift —  trip none").ljust(159) + "│")
+                         ("│● live  plugins 1/3  budget — W enforcing  policy on  drift absent  trip none").ljust(159) + "│")
+
+    def test_title_box_and_status_line_show_commit_tick_budget_and_drift_when_present(self):
+        model = fixture()
+        model["status"] = dict(model["status"], tick_s=1.0, budget_w=285,
+                               commit="9f3c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6", clients={"drift": {}})
+        top, line = tui.render(dict(model, zone="EST", ui=tui.new_state()), 160, 50)[:2]
+        left = "┌ boardctl ─ ms02 ─ 9f3c2ab ─ tick 1s "
+        right = " 12:00:00 EST ┐"
+        self.assertEqual(top, left + "─" * (160 - len(left) - len(right)) + right)
+        self.assertEqual(line, ("│● live  plugins 1/3  budget 285 W enforcing  policy off  drift configured  trip none")
+                         .ljust(159) + "│")
 
     def test_title_box_top_is_exact_with_dashes_for_unreported_fields(self):
         top = tui.render(dict(fixture(), zone="EST", ui=tui.new_state()), 160, 50)[0]

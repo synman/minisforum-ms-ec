@@ -84,13 +84,13 @@ export default function Overview() {
       <Stack direction="row" spacing={1} sx={{ mb: 2, flexWrap: "wrap", alignItems: "center" }}>
         <Chip size="small" color="success" label={`running ${model.pluginsRunning}/${model.pluginsTotal}`} />
         {model.pluginsFaulted > 0 && <Chip size="small" color="error" label={`faulted ${model.pluginsFaulted}`} />}
-        <Chip size="small" label={`budget ${model.budgetState}`} />
+        <Chip size="small" label={`budget ${model.budgetW ?? DASH} W ${model.budgetState}`} />
         <Chip size="small" label={`policy ${model.policy ? "on" : "off"}`} />
-        <Chip size="small" label={`drift ${DASH}`} />
+        <Chip size="small" label={`drift ${model.drift}`} />
         <Chip size="small" color={model.tripped ? "error" : "default"} label={model.tripped ?? "no trip"} />
         {stale && <Chip size="small" color="warning" label="stale" />}
         <Box sx={{ flex: 1 }} />
-        <Typography variant="caption" color="text.secondary">{now} ET</Typography>
+        <Typography variant="caption" color="text.secondary">{model.commit === null ? DASH : model.commit.slice(0, 7)} · {now} ET</Typography>
       </Stack>
       {notice && <Alert severity={notice === "Sent." ? "success" : "error"} sx={{ mb: 2 }}>{notice}</Alert>}
 
