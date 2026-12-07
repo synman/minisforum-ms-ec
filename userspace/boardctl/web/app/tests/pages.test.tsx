@@ -14,7 +14,10 @@ import Journal from "@/components/views/Journal";
 import History from "@/components/views/History";
 import Alerts from "@/components/views/Alerts";
 import Config from "@/components/views/Config";
+import CurveEditor from "@/components/CurveEditor";
+import SetDialog from "@/components/SetDialog";
 import { pluginBody } from "@/lib/pages-model";
+import { CLOSED_DIALOG, reduce } from "@/lib/set-dialog";
 
 afterEach(() => {
   cleanup();
@@ -67,7 +70,7 @@ describe("P1: a curve is never sent without Preview and Confirm", () => {
     const writes: string[] = [];
     serve(ROUTES, writes);
     render(<Fans />);
-    await screen.findByText(/ec\/pwm1 curve/);
+    await screen.findByText(/CPU Fan curve/);
     const save = screen.getByRole("button", { name: "Save curve" });
     expect((save as HTMLButtonElement).disabled).toBe(true);
 
@@ -92,7 +95,7 @@ describe("P1: a curve is never sent without Preview and Confirm", () => {
     const writes: string[] = [];
     serve(ROUTES, writes);
     render(<Fans />);
-    await screen.findByText(/ec\/pwm1 curve/);
+    await screen.findByText(/CPU Fan curve/);
     const point = screen.getByRole("slider", { name: "point 1" });
     fireEvent.keyDown(point, { key: "ArrowUp" });
     fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
@@ -109,7 +112,7 @@ describe("P3: a curve outside the actuator's range never previews", () => {
     const narrowed = { ...LIST, actuators: { "ec/pwm1": { ...LIST.actuators["ec/pwm1"], max: 100 } } };
     serve({ ...ROUTES, "/api/board/list": narrowed }, writes);
     render(<Fans />);
-    await screen.findByText(/ec\/pwm1 curve/);
+    await screen.findByText(/CPU Fan curve/);
     fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
     await screen.findByText(/y is outside the actuator's range/);
     expect((screen.getByRole("button", { name: "Save curve" }) as HTMLButtonElement).disabled).toBe(true);
@@ -135,7 +138,7 @@ describe("P4: a stale expect reloads and never resends", () => {
     const writes: string[] = [];
     const fn = serve(ROUTES, writes, { ok: false, error: "the config entry changed since it was read; nothing was written, read it again" });
     render(<Fans />);
-    await screen.findByText(/ec\/pwm1 curve/);
+    await screen.findByText(/CPU Fan curve/);
     fireEvent.keyDown(screen.getByRole("slider", { name: "point 0" }), { key: "ArrowUp" });
     fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
     fireEvent.click(await screen.findByRole("button", { name: "Save curve" }));
@@ -221,23 +224,191 @@ describe("Set opens the dialog from each view that lists actuators", () => {
   }
 });
 
-describe("Power: each split bar is draw over limit, and the budget share is limits over budget_w", () => {
-  it("draws one bar at 25% for 50 W of 200 W, none for a 0 W limit, and reads 50% of budget", async () => {
+describe("page table: one test per row", () => {
+  it("page 1 Fans: titles the CPU curve with its input and hysteresis, and shows the drag hint", async () => {
+    serve(ROUTES, []);
+    render(<Fans />);
+    expect(await screen.findByText("CPU Fan curve · input ec/temp_cpu · hysteresis 3 °C")).toBeTruthy();
+    expect(screen.getByText("Drag points to edit. Values snap to whole degrees and PWM steps.")).toBeTruthy();
+  });
+
+  it("page 2 CurveEditor: marks the input's current value and labels both ends of the x axis", () => {
+    render(<CurveEditor label="cpu" points={[[30, 40], [60, 120], [90, 200]]} bounds={{ min: 0, max: 200 }} onChange={() => {}} now={61.4} />);
+    expect(screen.getByText("now 61 °C")).toBeTruthy();
+    expect(screen.getByText("25 °C")).toBeTruthy();
+    expect(screen.getByText("95 °C")).toBeTruthy();
+    cleanup();
+    render(<CurveEditor label="cpu" points={[[30, 40], [90, 200]]} bounds={{ min: 0, max: 200 }} onChange={() => {}} />);
+    expect(screen.queryByText(/^now /)).toBeNull();
+  });
+
+  it("page 3 SetDialog: shows the now, stock and range line, the labelled fields and the exact JSON", () => {
+    const opened = reduce(CLOSED_DIALOG, {
+      type: "open",
+      mode: "set",
+      key: "nvml-gpu/blackwell_gfx_offset_mhz",
+      info: { now: "+180", stock: "0", range: "-300 to +200", min: -300, max: 200 },
+    }).state;
+    const typed = reduce(opened, { type: "type", value: "150" }).state;
+    const withReason = reduce(typed, { type: "reason", text: "quieter gaming profile" }).state;
+    render(<SetDialog state={withReason} onEvent={() => {}} />);
+    expect(screen.getByText("Now +180 · stock 0 · range -300 to 200")).toBeTruthy();
+    expect(screen.getAllByText("New value")).toHaveLength(2);
+    expect(screen.getAllByText("Reason, optional")).toHaveLength(2);
+    expect(screen.getByRole("textbox", { name: "Value" })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Reason" })).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: "Persist across restarts" })).toBeTruthy();
+    expect(screen.getByLabelText("Will send").textContent).toBe(
+      '{"key":"nvml-gpu/blackwell_gfx_offset_mhz","op":"set","persist":true,"reason":"quieter gaming profile","value":150}',
+    );
+    expect(screen.getByRole("button", { name: "Confirm" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
+  });
+
+  it("page 4 GPUs: one card per GPU with whole-MHz clocks, the differ flag and VBIOS rows", async () => {
+    serve(
+      {
+        ...ROUTES,
+        "/api/board/list": {
+          actuators: {},
+          readings: {
+            "nvml-gpu/blackwell_gfx_clock_mhz": 2100.4,
+            "nvml-gpu/blackwell_mem_clock_mhz": 14001,
+            "nvml-gpu/blackwell_offset_states_differ": 0,
+            "nvml-gpu/blackwell_vbios_rev": 7,
+            "nvml-gpu/ada_offset_states_differ": 3,
+            "xe-b70-power/gt_act_mhz": 1800.6,
+            "xe-b70-power/power_cap_w": 225,
+          },
+        },
+      },
+      [],
+    );
+    render(<Gpus />);
+    expect(await screen.findByText(/gfx clock\s+2100 MHz/)).toBeTruthy();
+    expect(screen.getByText(/mem clock\s+14001 MHz/)).toBeTruthy();
+    expect(screen.getByText(/mem clock\s+—/)).toBeTruthy();
+    expect(screen.getByText(/gt clock\s+1801 MHz/)).toBeTruthy();
+    expect(screen.getByText(/power cap\s+225 W/)).toBeTruthy();
+    expect(screen.getByText(/differ\s+P0=P2/)).toBeTruthy();
+    expect(screen.getByText(/differ\s+P0≠P2/)).toBeTruthy();
+    expect(screen.getByText(/nvml-gpu\/blackwell_vbios_rev\s+7/)).toBeTruthy();
+  });
+
+  it("page 5 Plugins: each row shows name, state, keys, error or —, and its switch", async () => {
+    serve({ ...ROUTES, "/api/board/status": { ...STATUS, plugins: { ec: { state: "off", error: "boom" }, xe: { state: "running", error: null } } } }, []);
+    render(<Plugins />);
+    expect(await screen.findByText("boom")).toBeTruthy();
+    expect(screen.getByText("ec/pwm1")).toBeTruthy();
+    expect(screen.getByText("off")).toBeTruthy();
+    expect(screen.getByRole("columnheader", { name: "Switch" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Turn on" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Turn off" })).toBeTruthy();
+    expect(screen.getAllByText("—").length).toBeGreaterThan(0);
+  });
+
+  it("page 6 Journal: the filter hides a row that does not match", async () => {
+    serve({ ...ROUTES, "/api/board/status": { ...STATUS, journal: [{ key: "ec/pwm1", value: 120 }, { key: "nvml/fan0", value: 40 }] } }, []);
+    render(<Journal />);
+    expect(await screen.findByText(/ec\/pwm1/)).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "fan0" } });
+    await waitFor(() => expect(screen.queryByText(/ec\/pwm1/)).toBeNull());
+    expect(screen.getByText(/nvml\/fan0/)).toBeTruthy();
+  });
+
+  it("page 7 Alerts: the rules table lists each rule and shows no sends table, since no fixture carries one", async () => {
+    serve(ROUTES, []);
+    render(<Alerts />);
+    expect(await screen.findByText("hot")).toBeTruthy();
+    expect(screen.getByText('{"above":90}')).toBeTruthy();
+    expect(screen.queryByText(/sends/i)).toBeNull();
+  });
+
+  it("page 8 Config: read-only JSON with a Reload button", async () => {
+    serve(ROUTES, []);
+    render(<Config />);
+    expect(await screen.findByText(/"budget_w": 400/)).toBeTruthy();
+    expect(screen.getByText("Read-only. Edited only through the CLI.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
+  });
+
+  it("page 10 CPU: package temperature and power in whole units, trip at —, and no ec/temp_cpu caption", async () => {
+    serve({ ...ROUTES, "/api/board/list": { actuators: {}, readings: { "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4": 61.6, "cpu/rapl.package-0.power_w": 38.4 } } }, []);
+    render(<Cpu />);
+    expect(await screen.findByText("62 °C")).toBeTruthy();
+    expect(screen.getByText("trip at —")).toBeTruthy();
+    expect(screen.getByText("38 W")).toBeTruthy();
+    expect(screen.queryByText("ec/temp_cpu")).toBeNull();
+  });
+
+  it("page 11 EcoFlow: input and battery as whole numbers, — when missing", async () => {
+    serve({ ...ROUTES, "/api/board/list": { actuators: {}, readings: { "ecoflow/input_watts": 123.6, "ecoflow/soc_percent": 55.2 } } }, []);
+    render(<Ecoflow />);
+    expect(await screen.findByText("input 124 W")).toBeTruthy();
+    expect(screen.getByText("battery 55%")).toBeTruthy();
+    cleanup();
+    serve({ ...ROUTES, "/api/board/list": { actuators: {}, readings: {} } }, []);
+    render(<Ecoflow />);
+    expect(await screen.findByText("input —")).toBeTruthy();
+    expect(screen.getByText("battery —")).toBeTruthy();
+  });
+});
+
+describe("page 9 Power: each split bar is draw over limit, and the sum and budget_w lines", () => {
+  it("names each split part, draws one bar at 25% for 50 W of 200 W, and reads the board sum against budget_w", async () => {
     serve(
       {
         ...ROUTES,
         "/api/board/status": {
           ...STATUS,
-          budget: { state: "ok", reason: "within budget", split: { "nvml-gpu/blackwell_power_limit_w": 200, "nvml-gpu/ada_power_limit_w": 0 } },
+          budget: { state: "ok", reason: "within budget", split: { "nvml-gpu/blackwell_power_limit_w": 200, "nvml-gpu/ada_power_limit_w": 0, "cpu-power/pl2_w": 170 } },
+        },
+        "/api/board/list": { readings: { "nvml-gpu/blackwell_power_draw_w": 50, "nvml-gpu/ada_power_draw_w": 10, "cpu/rapl.package-0.power_w": 0 }, actuators: {} },
+      },
+      [],
+    );
+    render(<Power />);
+    expect(await screen.findByText("Blackwell")).toBeTruthy();
+    expect(await screen.findByText("Sum 60 W of 370 W")).toBeTruthy();
+    expect(await screen.findByText("budget_w 400 W")).toBeTruthy();
+    const bars = await screen.findAllByRole("progressbar");
+    expect(bars).toHaveLength(2);
+    expect(bars[0].getAttribute("aria-valuenow")).toBe("25");
+  });
+
+  it("page 9 Power: a split with no cpu-power/pl2_w renders the limit sum as — W, and a missing GPU draw renders the draw as —", async () => {
+    const partialStatus = {
+      ...STATUS,
+      budget: { state: "ok", reason: "within budget", split: { "nvml-gpu/blackwell_power_limit_w": 200, "nvml-gpu/ada_power_limit_w": 0 } },
+    };
+    serve({ ...ROUTES, "/api/board/status": partialStatus, "/api/board/list": { readings: { "nvml-gpu/blackwell_power_draw_w": 50, "nvml-gpu/ada_power_draw_w": 10, "cpu/rapl.package-0.power_w": 0 }, actuators: {} } }, []);
+    render(<Power />);
+    expect(await screen.findByText("Sum 60 W of — W")).toBeTruthy();
+    cleanup();
+    serve({ ...ROUTES, "/api/board/status": partialStatus, "/api/board/list": { readings: { "nvml-gpu/blackwell_power_draw_w": 50, "cpu/rapl.package-0.power_w": 0 }, actuators: {} } }, []);
+    render(<Power />);
+    expect(await screen.findByText("Sum — W of — W")).toBeTruthy();
+  });
+
+  it("page 9 Power: with Blackwell and Ada draws but no CPU package reading, the draw renders — and the limit sum still shows", async () => {
+    serve(
+      {
+        ...ROUTES,
+        "/api/board/status": {
+          ...STATUS,
+          budget: { state: "ok", reason: "within budget", split: { "nvml-gpu/blackwell_power_limit_w": 200, "nvml-gpu/ada_power_limit_w": 0, "cpu-power/pl2_w": 170 } },
         },
         "/api/board/list": { readings: { "nvml-gpu/blackwell_power_draw_w": 50, "nvml-gpu/ada_power_draw_w": 10 }, actuators: {} },
       },
       [],
     );
     render(<Power />);
-    expect(await screen.findByText(/\(50% of budget\)/)).toBeTruthy();
-    const bars = await screen.findAllByRole("progressbar");
-    expect(bars).toHaveLength(1);
-    expect(bars[0].getAttribute("aria-valuenow")).toBe("25");
+    expect(await screen.findByText("Sum — W of 370 W")).toBeTruthy();
+  });
+
+  it("page 9 Power: budget_w 399.6 renders as whole watts, budget_w 400 W", async () => {
+    serve({ ...ROUTES, "/api/board/config": { doc: { budget_w: 399.6 }, expect: "sig" }, "/api/board/list": { readings: {}, actuators: {} } }, []);
+    render(<Power />);
+    expect(await screen.findByText("budget_w 400 W")).toBeTruthy();
   });
 });

@@ -1,9 +1,9 @@
 "use client";
 
 import { useMemo } from "react";
-import { Alert, Box } from "@mui/material";
+import { Alert, Box, Typography } from "@mui/material";
 import { actuatorRows } from "@/lib/board-model";
-import { ecoflowModel } from "@/lib/pages-model";
+import { ecoflowModel, withUnit } from "@/lib/pages-model";
 import { usePoll } from "@/components/usePoll";
 import { useBoardWrite } from "@/components/useBoardWrite";
 import SetDialog from "@/components/SetDialog";
@@ -20,9 +20,8 @@ export default function Ecoflow() {
     <Box>
       {notice && <Alert severity={notice === "Sent." ? "success" : "error"} sx={{ mb: 2 }}>{notice}</Alert>}
       <Panel title="Readings">
-        <Box component="pre" sx={{ fontSize: 12, m: 0 }}>
-          {m.readings.map((r) => `${r.key}  ${r.value}`).join("\n") || "no EcoFlow readings"}
-        </Box>
+        <Typography variant="h5">{`input ${withUnit(m.inputW, " W")}`}</Typography>
+        <Typography variant="h5">{`battery ${withUnit(m.batteryPct, "%")}`}</Typography>
       </Panel>
       <Panel title="Input, output, battery and charge limits">
         <ActuatorTable rows={m.actuators} onOpen={open} />

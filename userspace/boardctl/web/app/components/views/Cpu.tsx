@@ -3,7 +3,7 @@
 import { useMemo } from "react";
 import { Alert, Box, Stack, Typography } from "@mui/material";
 import { actuatorRows, DASH } from "@/lib/board-model";
-import { cpuModel } from "@/lib/pages-model";
+import { cpuModel, withUnit } from "@/lib/pages-model";
 import { usePoll } from "@/components/usePoll";
 import { useBoardWrite } from "@/components/useBoardWrite";
 import SetDialog from "@/components/SetDialog";
@@ -21,11 +21,11 @@ export default function Cpu() {
       {notice && <Alert severity={notice === "Sent." ? "success" : "error"} sx={{ mb: 2 }}>{notice}</Alert>}
       <Stack direction={{ xs: "column", md: "row" }} spacing={2} sx={{ mb: 2 }}>
         <Panel title="Package temperature">
-          <Typography variant="h5">{m.packageC === DASH ? DASH : `${m.packageC} °C`}</Typography>
-          <Typography variant="caption" color="text.secondary">ec/temp_cpu</Typography>
+          <Typography variant="h5">{withUnit(m.packageC, " °C")}</Typography>
+          <Typography variant="caption" color="text.secondary" component="div">{`trip at ${DASH}`}</Typography>
         </Panel>
         <Panel title="Package power">
-          <Typography variant="h5">{m.packageW === DASH ? DASH : `${m.packageW} W`}</Typography>
+          <Typography variant="h5">{withUnit(m.packageW, " W")}</Typography>
           <Typography variant="caption" color="text.secondary">Sum of the RAPL package draws</Typography>
         </Panel>
       </Stack>

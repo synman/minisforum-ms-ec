@@ -1,6 +1,6 @@
 // View-models for the pages beyond Overview. Same contract as board-model.ts: every accessor takes
 // unknown input and never throws. Write bodies are built here so the preview and the POST are one string.
-import { actuatorRows, asObject, canonicalJson, cpuPackageDraws, DASH, finiteNumber, fmt, splitRows, text, type ActuatorRow } from "./board-model";
+import { actuatorRows, asObject, canonicalJson, CPU_PACKAGE_TEMP, cpuPackageDraws, DASH, finiteNumber, fmt, splitRows, text, type ActuatorRow } from "./board-model";
 import type { Bounds, Point } from "./curve";
 
 type Obj = Record<string, unknown>;
@@ -38,9 +38,8 @@ export const BUDGET_SUM_KEYS = ["nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ad
 export function powerModel(status: unknown, list: unknown, doc: unknown) {
   const budget = asObject(asObject(status).budget);
   const rows = splitRows(status, list);
-  const summed = rows.filter((r) => BUDGET_SUM_KEYS.includes(r.key));
-  const limitSum = summed.reduce((acc, r) => acc + (r.limit ?? 0), 0);
-  const drawSum = summed.reduce((acc, r) => acc + (r.draw ?? 0), 0);
+  const limitSum = sumIfAll(BUDGET_SUM_KEYS.map((k) => rows.find((r) => r.key === k)?.limit ?? null));
+  const drawSum = sumIfAll(BUDGET_SUM_KEYS.map((k) => rows.find((r) => r.key === k)?.draw ?? null));
   const cap = finiteNumber(asObject(doc).budget_w);
   return {
     state: text(budget.state) ?? DASH,
@@ -48,25 +47,88 @@ export function powerModel(status: unknown, list: unknown, doc: unknown) {
     rows,
     limitSum,
     drawSum,
+    boardDraw: boardDrawComplete(list),
     cap,
-    capped: cap !== null && cap > 0 ? Math.min(100, (limitSum / cap) * 100) : null,
   };
+}
+
+/** The sum when every part is numeric, else null: a partial sum is never shown as a whole one. */
+function sumIfAll(values: (number | null)[]): number | null {
+  return values.every((n): n is number => n !== null) ? values.reduce((a, b) => a + b, 0) : null;
+}
+
+/** Board draw when the Blackwell and Ada draws and at least one CPU package draw are all present, else null. */
+export function boardDrawComplete(list: unknown): number | null {
+  const readings = asObject(asObject(list).readings);
+  const gpu = [finiteNumber(readings["nvml-gpu/blackwell_power_draw_w"]), finiteNumber(readings["nvml-gpu/ada_power_draw_w"])];
+  const cpu = cpuPackageDraws(readings);
+  return cpu.length === 0 ? null : sumIfAll([...gpu, cpu.reduce((a, b) => a + b, 0)]);
 }
 
 // ---- GPUs ----
 
-export const GPU_CARDS = [
-  { name: "Blackwell", prefixes: ["nvml-gpu/blackwell_", "nvml-fan/blackwell_"] },
-  { name: "Ada", prefixes: ["nvml-gpu/ada_", "nvml-fan/ada_"] },
-  { name: "B70", prefixes: ["xe-b70/", "xe-b70-power/", "xe-b70-oc/"] },
-] as const;
+/** Whole number as text, or DASH when the value is missing or not numeric. */
+export function wholeOrDash(v: unknown): string {
+  const n = finiteNumber(v);
+  return n === null ? DASH : String(Math.round(n));
+}
 
-export function gpuCard(list: unknown, status: unknown, card: (typeof GPU_CARDS)[number]) {
+/** The shown value with its unit appended, or DASH when the value is DASH. */
+export function withUnit(shown: string, unit: string): string {
+  return shown === DASH ? DASH : `${shown}${unit}`;
+}
+
+/** P0=P2 when the offset states match, P0≠P2 when they differ, DASH when the flag is missing. */
+export function differText(v: unknown): string {
+  const n = finiteNumber(v);
+  return n === null ? DASH : n === 0 ? "P0=P2" : "P0≠P2";
+}
+
+type GpuCard = {
+  name: string;
+  prefixes: readonly string[];
+  clocks: readonly { label: string; key: string; unit: string }[];
+  differ: string | null;
+};
+
+export const GPU_CARDS: readonly GpuCard[] = [
+  {
+    name: "Blackwell",
+    prefixes: ["nvml-gpu/blackwell_", "nvml-fan/blackwell_"],
+    clocks: [
+      { label: "gfx clock", key: "nvml-gpu/blackwell_gfx_clock_mhz", unit: " MHz" },
+      { label: "mem clock", key: "nvml-gpu/blackwell_mem_clock_mhz", unit: " MHz" },
+    ],
+    differ: "nvml-gpu/blackwell_offset_states_differ",
+  },
+  {
+    name: "Ada",
+    prefixes: ["nvml-gpu/ada_", "nvml-fan/ada_"],
+    clocks: [
+      { label: "gfx clock", key: "nvml-gpu/ada_gfx_clock_mhz", unit: " MHz" },
+      { label: "mem clock", key: "nvml-gpu/ada_mem_clock_mhz", unit: " MHz" },
+    ],
+    differ: "nvml-gpu/ada_offset_states_differ",
+  },
+  {
+    name: "B70",
+    prefixes: ["xe-b70/", "xe-b70-power/", "xe-b70-oc/"],
+    clocks: [
+      { label: "gt clock", key: "xe-b70-power/gt_act_mhz", unit: " MHz" },
+      { label: "power cap", key: "xe-b70-power/power_cap_w", unit: " W" },
+    ],
+    differ: null,
+  },
+];
+
+export function gpuCard(list: unknown, status: unknown, card: GpuCard) {
+  const readings = asObject(asObject(list).readings);
   const actuators = actuatorRows(list, status).filter((a) => card.prefixes.some((p) => a.key.startsWith(p)));
-  const readings = card.prefixes.flatMap((p) => readingRows(list, p));
   const offsets = actuators.filter((a) => a.key.includes("offset"));
-  const vbios = readings.filter((r) => /vbios|differ/i.test(r.key));
-  return { name: card.name, actuators, readings, offsets, vbios };
+  const vbios = card.prefixes.flatMap((p) => readingRows(list, p)).filter((r) => /vbios/i.test(r.key));
+  const clocks = card.clocks.map((c) => ({ label: c.label, value: withUnit(wholeOrDash(readings[c.key]), c.unit) }));
+  const differ = card.differ === null ? null : differText(readings[card.differ]);
+  return { name: card.name, actuators, offsets, vbios, clocks, differ };
 }
 
 // ---- CPU ----
@@ -76,8 +138,8 @@ export function cpuModel(status: unknown, list: unknown) {
   const pl = actuatorRows(list, status).filter((a) => /^cpu-power\/pl[12]_w$/.test(a.key));
   const pkgs = cpuPackageDraws(readings);
   return {
-    packageC: fmt(readings["ec/temp_cpu"]),
-    packageW: pkgs.length === 0 ? DASH : String(pkgs.reduce((a, b) => a + b, 0)),
+    packageC: wholeOrDash(readings[CPU_PACKAGE_TEMP]),
+    packageW: pkgs.length === 0 ? DASH : wholeOrDash(pkgs.reduce((a, b) => a + b, 0)),
     limits: pl,
     freq: Object.keys(readings).filter((k) => /freq/i.test(k)).sort().map((k) => ({ key: k, value: fmt(readings[k]) })),
   };
@@ -86,7 +148,12 @@ export function cpuModel(status: unknown, list: unknown) {
 // ---- EcoFlow ----
 
 export function ecoflowModel(status: unknown, list: unknown) {
-  return { readings: readingRows(list, "ecoflow/"), actuators: actuatorsWith(list, status, "ecoflow/") };
+  const readings = asObject(asObject(list).readings);
+  return {
+    inputW: wholeOrDash(readings["ecoflow/input_watts"]),
+    batteryPct: wholeOrDash(readings["ecoflow/soc_percent"]),
+    actuators: actuatorsWith(list, status, "ecoflow/"),
+  };
 }
 
 // ---- plugins ----

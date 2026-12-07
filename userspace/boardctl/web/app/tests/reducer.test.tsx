@@ -59,7 +59,7 @@ describe("set dialog reducer rules", () => {
 describe("stock value shown (W4)", () => {
   it("the dialog shows the stock value, not the current one", () => {
     render(<SetDialog state={open()} onEvent={() => {}} />);
-    expect(screen.getByText("Stock: 77")).toBeTruthy();
+    expect(screen.getByText("Now 40 · stock 77 · range 0 to 255")).toBeTruthy();
   });
 
   it("the actuator table shows each row's stock in the Stock column", () => {

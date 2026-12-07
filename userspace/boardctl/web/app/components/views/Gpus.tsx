@@ -2,7 +2,7 @@
 
 import { useMemo } from "react";
 import { Alert, Box, Typography } from "@mui/material";
-import { actuatorRows } from "@/lib/board-model";
+import { actuatorRows, DASH } from "@/lib/board-model";
 import { gpuCard, GPU_CARDS } from "@/lib/pages-model";
 import { usePoll } from "@/components/usePoll";
 import { useBoardWrite } from "@/components/useBoardWrite";
@@ -21,17 +21,20 @@ export default function Gpus() {
       {notice && <Alert severity={notice === "Sent." ? "success" : "error"} sx={{ mb: 2 }}>{notice}</Alert>}
       {cards.map((card) => (
         <Panel key={card.name} title={card.name}>
-          <Typography variant="caption" color="text.secondary">Readings</Typography>
+          <Typography variant="caption" color="text.secondary">Clocks</Typography>
           <Box component="pre" sx={{ fontSize: 12, m: 0, mb: 1 }}>
-            {card.readings.map((r) => `${r.key}  ${r.value}`).join("\n") || "no readings"}
+            {card.clocks.map((c) => `${c.label}  ${c.value}`).join("\n")}
           </Box>
           <Typography variant="caption" color="text.secondary">Offsets by P-state</Typography>
           <ActuatorTable rows={card.offsets} onOpen={open} />
+          {card.differ !== null && (
+            <Box component="pre" sx={{ fontSize: 12, m: 0, mt: 1 }}>{`differ  ${card.differ}`}</Box>
+          )}
           <Typography variant="caption" color="text.secondary">Other limits</Typography>
           <ActuatorTable rows={card.actuators.filter((a) => !card.offsets.includes(a))} onOpen={open} />
-          <Typography variant="caption" color="text.secondary">VBIOS and differ</Typography>
+          <Typography variant="caption" color="text.secondary">VBIOS</Typography>
           <Box component="pre" sx={{ fontSize: 12, m: 0 }}>
-            {card.vbios.map((r) => `${r.key}  ${r.value}`).join("\n") || "no VBIOS readings"}
+            {card.vbios.map((r) => `${r.key}  ${r.value}`).join("\n") || DASH}
           </Box>
         </Panel>
       ))}

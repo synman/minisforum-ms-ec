@@ -1,6 +1,7 @@
 "use client";
 
 import { Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, TextField, Typography } from "@mui/material";
+import { DASH } from "@/lib/board-model";
 import { REASON_MAX, outOfRange, previewText, type DialogEvent, type DialogState } from "@/lib/set-dialog";
 
 export default function SetDialog({ state, onEvent }: { state: DialogState; onEvent: (ev: DialogEvent) => void }) {
@@ -10,12 +11,12 @@ export default function SetDialog({ state, onEvent }: { state: DialogState; onEv
     <Dialog open={state.open} onClose={() => onEvent({ type: "cancel" })} fullWidth maxWidth="sm">
       <DialogTitle>{isSet ? `Set ${state.key}` : `Clear ${state.key}`}</DialogTitle>
       <DialogContent>
-        <Typography variant="body2">Now: {state.info.now}</Typography>
-        <Typography variant="body2">Stock: {state.info.stock}</Typography>
-        <Typography variant="body2">Range: {state.info.range}</Typography>
+        <Typography variant="body2">
+          {`Now ${state.info.now} · stock ${state.info.stock} · range ${state.info.min ?? DASH} to ${state.info.max ?? DASH}`}
+        </Typography>
         {isSet && (
           <TextField
-            label="Value"
+            label="New value"
             margin="normal"
             fullWidth
             value={state.value}
@@ -26,7 +27,7 @@ export default function SetDialog({ state, onEvent }: { state: DialogState; onEv
           />
         )}
         <TextField
-          label="Reason (optional)"
+          label="Reason, optional"
           margin="normal"
           fullWidth
           value={state.reason}
@@ -35,7 +36,7 @@ export default function SetDialog({ state, onEvent }: { state: DialogState; onEv
         />
         <FormControlLabel
           control={<Checkbox checked={state.persist} onChange={() => onEvent({ type: "toggle" })} />}
-          label="Persist"
+          label="Persist across restarts"
         />
         <Typography variant="body2" sx={{ mt: 2 }}>
           Will send

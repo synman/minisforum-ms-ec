@@ -2,8 +2,8 @@
 
 import { useMemo } from "react";
 import { Alert, Box, Chip, LinearProgress, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
-import { DASH } from "@/lib/board-model";
-import { configOf, powerModel } from "@/lib/pages-model";
+import { splitName } from "@/lib/board-model";
+import { configOf, powerModel, withUnit, wholeOrDash } from "@/lib/pages-model";
 import { usePoll } from "@/components/usePoll";
 import { Panel } from "./Panel";
 
@@ -27,7 +27,7 @@ export default function Power() {
         <Table size="small">
           <TableHead>
             <TableRow>
-              <TableCell>Key</TableCell>
+              <TableCell>Name</TableCell>
               <TableCell align="right">Limit</TableCell>
               <TableCell align="right">Draw</TableCell>
               <TableCell sx={{ width: "40%" }} />
@@ -36,9 +36,9 @@ export default function Power() {
           <TableBody>
             {m.rows.map((r) => (
               <TableRow key={r.key}>
-                <TableCell>{r.key}</TableCell>
-                <TableCell align="right">{r.limit === null ? DASH : `${r.limit} W`}</TableCell>
-                <TableCell align="right">{r.draw === null ? DASH : `${r.draw} W`}</TableCell>
+                <TableCell>{splitName(r.key)}</TableCell>
+                <TableCell align="right">{withUnit(wholeOrDash(r.limit), " W")}</TableCell>
+                <TableCell align="right">{withUnit(wholeOrDash(r.draw), " W")}</TableCell>
                 <TableCell>
                   {r.limit !== null && r.draw !== null && r.limit > 0 ? (
                     <LinearProgress variant="determinate" value={Math.min(100, (r.draw / r.limit) * 100)} />
@@ -49,10 +49,9 @@ export default function Power() {
           </TableBody>
         </Table>
       </Panel>
+      <Typography variant="body2">{`Sum ${wholeOrDash(m.boardDraw)} W of ${wholeOrDash(m.limitSum)} W`}</Typography>
       <Typography variant="body2">
-        Budget sum (Blackwell + Ada + PL2): limits {m.limitSum} W, draw {m.drawSum} W
-        {m.cap === null ? " (no budget_w in the config entry)" : ` against budget_w ${m.cap} W`}
-        {m.capped === null ? "" : ` (${m.capped.toFixed(0)}% of budget)`}
+        {m.cap === null ? "no budget_w in the config entry" : `budget_w ${Math.round(m.cap)} W`}
       </Typography>
     </Box>
   );

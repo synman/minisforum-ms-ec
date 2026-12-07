@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { Alert, Box, Button, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
-import { DASH, fanRows } from "@/lib/board-model";
+import { DASH, FAN_ROWS, fanRows, finiteNumber, asObject } from "@/lib/board-model";
 import { curveFault, diffRows, type DiffRow, type Point } from "@/lib/curve";
 import { boundsOf, configOf, configPutBody, isStaleRefusal, policyCurves, type CurveEntry } from "@/lib/pages-model";
 import { usePoll } from "@/components/usePoll";
@@ -12,6 +12,14 @@ import PreviewConfirm from "@/components/PreviewConfirm";
 import { Panel } from "./Panel";
 
 type Preview = { body: string; rows: DiffRow[] };
+
+/** `<fan> curve · input <input>`, plus the hysteresis when the curve has a numeric one. */
+function curveTitle(c: CurveEntry): string {
+  const name = FAN_ROWS.find((f) => f.pwm === c.key)?.name ?? c.key;
+  const hysteresis = finiteNumber(c.curve.hysteresis);
+  const hyst = hysteresis === null ? "" : ` · hysteresis ${Math.round(hysteresis)} °C`;
+  return `${name} curve · input ${String(c.curve.input ?? DASH)}${hyst}`;
+}
 
 function withoutKey<T>(map: Record<string, T>, key: string): Record<string, T> {
   const out = { ...map };
@@ -115,14 +123,23 @@ export default function Fans() {
           const pv = preview[c.key];
           const current = pointsFor(c);
           return (
-            <Panel key={c.key} title={`${c.key} curve · input ${String(c.curve.input ?? DASH)}`}>
+            <Panel key={c.key} title={curveTitle(c)}>
               {bounds === null ? (
                 <Typography variant="body2" color="text.secondary">
                   {c.key} is not in the actuator list, so this curve is shown read-only.
                 </Typography>
               ) : (
-                <CurveEditor label={`${c.key} points`} points={current} bounds={bounds} onChange={(next) => edit(c.key, next)} />
+                <CurveEditor
+                  label={`${c.key} points`}
+                  points={current}
+                  bounds={bounds}
+                  onChange={(next) => edit(c.key, next)}
+                  now={finiteNumber(asObject(asObject(list.data).readings)[String(c.curve.input)])}
+                />
               )}
+              <Typography variant="caption" color="text.secondary" component="div">
+                Drag points to edit. Values snap to whole degrees and PWM steps.
+              </Typography>
               <Typography variant="caption" color="text.secondary">
                 Points: {current.map((p) => `${p[0]}→${p[1]}`).join("  ")}
               </Typography>

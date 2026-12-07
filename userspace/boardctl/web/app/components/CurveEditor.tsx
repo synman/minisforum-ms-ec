@@ -17,11 +17,14 @@ export default function CurveEditor({
   points,
   bounds,
   onChange,
+  now,
 }: {
   label: string;
   points: Point[];
   bounds: Bounds;
   onChange: (next: Point[]) => void;
+  /** The input reading's current value; drawn as a vertical marker when numeric. */
+  now?: number | null;
 }) {
   const [drag, setDrag] = useState<number | null>(null);
   const xs = points.map((p) => p[0]);
@@ -70,6 +73,14 @@ export default function CurveEditor({
       >
         <rect x={PAD} y={PAD} width={W - 2 * PAD} height={H - 2 * PAD} fill="none" stroke="currentColor" opacity={0.3} />
         <polyline fill="none" stroke="currentColor" strokeWidth={2} points={points.map((p) => `${px(p[0])},${py(p[1])}`).join(" ")} />
+        {now != null && Number.isFinite(now) && (
+          <g>
+            <line x1={px(now)} x2={px(now)} y1={PAD} y2={H - PAD} stroke="currentColor" strokeDasharray="4 3" opacity={0.6} />
+            <text x={px(now)} y={PAD - 6} textAnchor="middle" fontSize={11} fill="currentColor">{`now ${Math.round(now)} °C`}</text>
+          </g>
+        )}
+        <text x={PAD} y={H - 6} fontSize={11} fill="currentColor">{`${xLo} °C`}</text>
+        <text x={W - PAD} y={H - 6} textAnchor="end" fontSize={11} fill="currentColor">{`${xHi} °C`}</text>
         {points.map((p, i) => (
           <circle
             key={i}
