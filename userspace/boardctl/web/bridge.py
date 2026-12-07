@@ -4,7 +4,7 @@ Class Feature. Its switch is its own unit, packaging/boardctl-web-bridge.service
 The module imports nothing from boardctl. It speaks the daemon's newline-delimited JSON socket protocol itself (client
 pattern from mcp/server.py) and reads and writes the vault the way config.py VaultStore and alerts.py do.
 
-Run: python3 -m userspace.boardctl.web.bridge [serve] [--socket P] [--token-file P] [--port 8791]
+Run: python3 -m userspace.boardctl.web.bridge [serve] [--socket P] [--token-file P] [--port 8791] [--history-dir P]
      python3 -m userspace.boardctl.web.bridge mint-link [--base URL]
 
 HTTP API, 127.0.0.1 only, every request carries `Authorization: Bearer <token>`:
@@ -16,6 +16,9 @@ HTTP API, 127.0.0.1 only, every request carries `Authorization: Bearer <token>`:
   POST /auth/credentials    {"enroll_token", "credential"} -> consumes the token and appends the credential with
                             `created`; 403 when the token is bad, expired or used (nothing stored).
   POST /auth/counter        {"id", "counter"} -> stores the counter only when greater: 200; 409 not greater; 404 unknown id.
+  POST /history             {"keys": 1 to 32 strings, "since": unix seconds (default 0), "limit": 1 to 5000 (default 720)}
+                            -> 200 {"ok": true, "rows": [{"t", "r"}, ...]}: the last limit rows with t >= since, in time
+                            order, r filtered to keys; 400 for a bad field.
   Also: 400 malformed body, 401 bad bearer, 404 unknown path, 413 body over MAX_BODY (unread), 503 vault failure.
 
 State model:
@@ -36,6 +39,7 @@ Invariants (each pinned by test_bridge.py):
   B5 the token, the bearer and any vault value never appear in a log line or an HTTP response; the one exception is the
      mint-link stdout line.
   B6 a socket or store failure, a malformed body, an oversize body or a client that hangs up never kills the server.
+  B7 /history reads only the history directory, never writes it, and replies with at most limit rows of the requested keys.
 """
 import argparse
 import grp
@@ -45,7 +49,9 @@ import importlib.machinery
 import importlib.util
 import http.server
 import json
+import math
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -74,6 +80,11 @@ VAULT_READ_BOUND_S = 0.5  # a read past this is refused; the vault lock can bloc
 VAULT_WRITE_TIMEOUT_S = 10.0
 CRED_KEYS = ("id", "publicKey", "counter", "transports")
 CONFIG_ENTRY = "boardctl-config"  # the board-center config entry, the same one config.py reads
+HISTORY_DIR = "/var/lib/boardctl/history"  # the directory history.py writes; read here, never written (B7)
+SEG_RE = re.compile(r"seg-(\d{12})\.jsonl$")  # copied from history.py: the bridge imports nothing from boardctl
+HISTORY_KEYS_MAX = 32
+HISTORY_LIMIT_DEFAULT = 720
+HISTORY_LIMIT_MAX = 5000
 
 
 class ClientError(Exception):
@@ -223,9 +234,9 @@ class VaultStore:
 class Bridge:
     """The request logic. The store, the clock and the socket path are injected, so tests pass fakes."""
 
-    def __init__(self, bearer, socket_path, store, clock=time.time, socket_timeout=SOCKET_TIMEOUT_S):
+    def __init__(self, bearer, socket_path, store, clock=time.time, socket_timeout=SOCKET_TIMEOUT_S, history_dir=HISTORY_DIR):
         self.bearer, self.socket_path, self.store = bearer, socket_path, store
-        self.clock, self.socket_timeout = clock, socket_timeout
+        self.clock, self.socket_timeout, self.history_dir = clock, socket_timeout, history_dir
         self.lock = threading.Lock()
 
     def bearer_ok(self, header):
@@ -323,6 +334,12 @@ class Bridge:
             self.store.save(PASSKEY_ENTRY, passkeys)
             return 200, {"ok": True}
 
+    def history_read(self, body):
+        """POST /history. A stateless read: no lock, no shared state, nothing written (B7)."""
+        keys, since, limit = _history_params(body)
+        rows = _history_rows(self.history_dir, since, keys)
+        return 200, {"ok": True, "rows": rows[-limit:]}
+
     def bump_counter(self, cred_id, counter):
         with self.lock:
             passkeys = self._passkeys()
@@ -340,6 +357,64 @@ class Bridge:
 
 def _is_time(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _history_params(body):
+    """The /history fields, checked. Returns (keys set, since, limit) or raises _Reject 400."""
+    keys = body.get("keys")
+    if not (isinstance(keys, list) and 1 <= len(keys) <= HISTORY_KEYS_MAX and all(_text(k) for k in keys)):
+        raise _Reject(400, f"keys must be a list of 1 to {HISTORY_KEYS_MAX} non-empty strings")
+    since = body.get("since", 0)
+    if not (_is_time(since) and math.isfinite(since)):
+        raise _Reject(400, "since must be a finite number")
+    limit = body.get("limit", HISTORY_LIMIT_DEFAULT)
+    if not (isinstance(limit, int) and not isinstance(limit, bool) and 1 <= limit <= HISTORY_LIMIT_MAX):
+        raise _Reject(400, f"limit must be an integer from 1 to {HISTORY_LIMIT_MAX}")
+    return set(keys), since, limit
+
+
+def _history_segments(directory):
+    """Sorted (number, path) pairs of the segment files; empty when the directory is absent or unreadable."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        match = SEG_RE.match(name)
+        if match:
+            found.append((int(match.group(1)), os.path.join(directory, name)))
+    return sorted(found)
+
+
+def _history_row(raw, since, keys):
+    """One ring line as {"t", "r"} with r filtered to keys, or None for a torn or out-of-range line (H3)."""
+    try:
+        row = json.loads(raw, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(row, dict):
+        return None
+    t, r = row.get("t"), row.get("r")
+    if not (_is_time(t) and math.isfinite(t)) or not isinstance(r, dict) or t < since:
+        return None
+    return {"t": t, "r": {k: v for k, v in r.items() if k in keys}}
+
+
+def _history_rows(directory, since, keys):
+    """Rows in time order from every segment. A segment that cannot be read is skipped whole."""
+    rows = []
+    for _, path in _history_segments(directory):
+        try:
+            with open(path, "rb") as handle:
+                lines = handle.readlines()
+        except OSError:
+            continue
+        for raw in lines:
+            row = _history_row(raw, since, keys)
+            if row is not None:
+                rows.append(row)
+    return rows
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -398,6 +473,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not _text(cred_id) or not _is_count(counter):
                 raise _Reject(400, "id must be a string and counter a non-negative integer")
             return bridge.bump_counter(cred_id, counter)
+        if path == "/history":
+            return bridge.history_read(self._json_body())
         raise _Reject(404, "not found")
 
     def _json_body(self):
@@ -454,7 +531,7 @@ def write_token_file(path, bearer):
     os.chown(path, -1, gid)
 
 
-def run_serve(socket_path, token_file, port, store, clock=time.time):
+def run_serve(socket_path, token_file, port, store, clock=time.time, history_dir=HISTORY_DIR):
     """Start the bridge. Returns the exit status: 2 when the vault cannot be read, since it never serves without it."""
     try:
         store.load(PASSKEY_ENTRY)
@@ -464,7 +541,7 @@ def run_serve(socket_path, token_file, port, store, clock=time.time):
         return 2
     bearer = secrets.token_hex(32)
     write_token_file(token_file, bearer)
-    server = Server(Bridge(bearer, socket_path, store, clock), (HOST, port))
+    server = Server(Bridge(bearer, socket_path, store, clock, history_dir=history_dir), (HOST, port))
     print(f"bridge: serving on {HOST}:{server.server_address[1]}", file=sys.stderr)
     try:
         server.serve_forever()
@@ -501,8 +578,9 @@ def main(argv=None):
     parser.add_argument("--socket", default=DEFAULT_SOCKET)
     parser.add_argument("--token-file", default=DEFAULT_TOKEN_FILE)
     parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--history-dir", default=HISTORY_DIR)
     args = parser.parse_args(argv)
-    return run_serve(args.socket, args.token_file, args.port, VaultStore())
+    return run_serve(args.socket, args.token_file, args.port, VaultStore(), history_dir=args.history_dir)
 
 
 if __name__ == "__main__":

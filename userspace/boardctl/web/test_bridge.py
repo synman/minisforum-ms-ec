@@ -607,6 +607,98 @@ class StoreSerializationTests(BridgeCase):
         self.assertEqual(self.store.overlaps, 0)
 
 
+class HistoryTests(BridgeCase):
+    """POST /history reads the ring in a temp directory. BridgeCase's default history_dir is the live path, so each
+    test here points the bridge at its own directory first."""
+
+    def setUp(self):
+        super().setUp()
+        hist = tempfile.TemporaryDirectory(prefix="bh", dir="/tmp")
+        self.addCleanup(hist.cleanup)
+        self.hdir = hist.name
+        self.server.bridge.history_dir = self.hdir
+
+    def write_segment(self, number, lines):
+        with open(os.path.join(self.hdir, f"seg-{number:012d}.jsonl"), "w") as handle:
+            handle.write("".join(lines))
+
+    @staticmethod
+    def row(t, **r):
+        return json.dumps({"t": t, "r": r}) + "\n"
+
+    def history(self, body, auth=DEFAULT_AUTH):
+        return self.req("POST", "/history", body, auth=auth)
+
+    def test_wrong_or_missing_bearer_is_401_and_reads_no_file(self):
+        self.write_segment(1, [self.row(10, a=1)])
+        with mock.patch.object(b, "_history_rows") as rows:
+            for auth in (None, "Bearer wrong", self.bearer):
+                status, _ = self.history({"keys": ["a"]}, auth=auth)
+                self.assertEqual(status, 401, auth)
+            rows.assert_not_called()
+
+    def test_since_drops_earlier_rows_and_keeps_time_order_across_segments(self):
+        self.write_segment(1, [self.row(10, a=1), self.row(20, a=2)])
+        self.write_segment(2, [self.row(30, a=3), self.row(40, a=4)])
+        status, reply = self.history({"keys": ["a"], "since": 20})
+        self.assertEqual(status, 200)
+        self.assertEqual(reply, {"ok": True, "rows": [
+            {"t": 20, "r": {"a": 2}}, {"t": 30, "r": {"a": 3}}, {"t": 40, "r": {"a": 4}}]})
+
+    def test_keys_filter_each_row_and_a_row_without_them_keeps_an_empty_r(self):
+        self.write_segment(1, [self.row(10, a=1, b=2, c=3), self.row(20, c=9)])
+        status, reply = self.history({"keys": ["a", "b"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(reply, {"ok": True, "rows": [{"t": 10, "r": {"a": 1, "b": 2}}, {"t": 20, "r": {}}]})
+
+    def test_limit_returns_only_the_last_n_rows(self):
+        self.write_segment(1, [self.row(t, a=t) for t in (1, 2, 3, 4, 5)])
+        status, reply = self.history({"keys": ["a"], "limit": 2})
+        self.assertEqual(status, 200)
+        self.assertEqual(reply, {"ok": True, "rows": [{"t": 4, "r": {"a": 4}}, {"t": 5, "r": {"a": 5}}]})
+
+    def test_empty_or_absent_directory_is_200_with_no_rows(self):
+        expected = (200, {"ok": True, "rows": []})
+        self.assertEqual(self.history({"keys": ["a"]}), expected)
+        self.server.bridge.history_dir = os.path.join(self.hdir, "absent")
+        self.assertEqual(self.history({"keys": ["a"]}), expected)
+
+    def test_torn_last_line_is_skipped_and_the_rest_returned(self):
+        self.write_segment(1, [self.row(10, a=1), self.row(20, a=2), '{"t": 30, "r": {"a": 3'])
+        status, reply = self.history({"keys": ["a"]})
+        self.assertEqual(status, 200)
+        self.assertEqual(reply, {"ok": True, "rows": [{"t": 10, "r": {"a": 1}}, {"t": 20, "r": {"a": 2}}]})
+
+    def test_each_bad_field_is_400(self):
+        bad = [
+            {},  # keys missing
+            {"keys": []},  # keys empty
+            {"keys": ["a"] * 33},  # keys over 32
+            {"keys": [1]},  # non-string key
+            {"keys": "a"},  # keys not a list
+            {"keys": ["a"], "since": float("nan")},  # NaN is not JSON: refused at the body
+            {"keys": ["a"], "since": float("inf")},  # infinity is not JSON: refused at the body
+            {"keys": ["a"], "since": "10"},  # since not a number
+            {"keys": ["a"], "limit": 0},
+            {"keys": ["a"], "limit": 5001},
+        ]
+        for body in bad:
+            status, reply = self.history(body)
+            self.assertEqual(status, 400, body)
+            self.assertFalse(reply["ok"], body)
+
+    def test_since_must_be_finite_checked_in_the_params_function(self):
+        """NaN and infinity never reach the body parser through HTTP, so the isfinite check is pinned by a direct call."""
+        for since in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(since=since), self.assertRaises(b._Reject) as caught:
+                b._history_params({"keys": ["a"], "since": since})
+            self.assertEqual(caught.exception.status, 400)
+        keys, since, limit = b._history_params({"keys": ["a"], "since": 5.5})
+        self.assertEqual(keys, {"a"})
+        self.assertEqual(since, 5.5)
+        self.assertEqual(limit, b.HISTORY_LIMIT_DEFAULT)
+
+
 class ForwardCapTests(BridgeCase):
     """The forwarded line, not the raw body, is capped at the daemon's readline(65536) (contract, amended 10:12 EST)."""
 
