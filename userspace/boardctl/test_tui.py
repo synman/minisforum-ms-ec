@@ -3,9 +3,11 @@ import json
 import os
 import random
 import socket
+import string
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from userspace.boardctl import tui
 
@@ -793,6 +795,110 @@ class SocketTests(unittest.TestCase):
         self.assertEqual(seen, ["status", "list", "set"])
         self.assertEqual(model["status"]["plugins"]["ec"]["state"], "running")
         self.assertEqual(state["journal"], ["12:00:00 set ec/pwm2 120 ok"])
+
+
+class ColorSpanTests(unittest.TestCase):
+    def test_row_1_box_chars_are_frame(self):
+        self.assertEqual(tui.spans("┌─┐"), [(0, 1, "frame"), (1, 2, "frame"), (2, 3, "frame")])
+
+    def test_row_2_em_dash_is_dim(self):
+        self.assertEqual(tui.spans("┌─┐ —"), [(0, 1, "frame"), (1, 2, "frame"), (2, 3, "frame"), (4, 5, "dim")])
+
+    def test_row_3_live_is_ok(self):
+        self.assertEqual(tui.spans("● live  plugins"), [(0, 6, "ok")])
+
+    def test_row_4_stale_phrase_is_bad_up_to_two_spaces(self):
+        self.assertEqual(tui.spans("● stale 7s: boom  x"), [(0, 16, "bad")])
+
+    def test_row_5_no_data_is_dim(self):
+        self.assertEqual(tui.spans("○ no data yet"), [(0, 13, "dim")])
+
+    def test_row_6_trip_word_ok_or_bad(self):
+        self.assertEqual(tui.spans("x trip none"), [(7, 11, "ok")])
+        self.assertEqual(tui.spans("trip yes"), [(5, 8, "bad")])
+
+    def test_row_7_policy_word_ok_or_dim(self):
+        self.assertEqual(tui.spans("policy on"), [(7, 9, "ok")])
+        self.assertEqual(tui.spans("policy off"), [(7, 10, "dim")])
+
+    def test_row_8_drift_word_ok_or_dim(self):
+        self.assertEqual(tui.spans("drift configured"), [(6, 16, "ok")])
+        self.assertEqual(tui.spans("drift absent"), [(6, 12, "dim")])
+
+    def test_row_9_budget_state_enforcing_ok_else_warn(self):
+        self.assertEqual(tui.spans("budget 285 W enforcing"), [(13, 22, "ok")])
+        self.assertEqual(tui.spans("budget — W drifting"), [(7, 8, "dim"), (11, 19, "warn")])
+
+    def test_row_10_p0_equals_p2_ok_and_p0_differs_p2_warn(self):
+        self.assertEqual(tui.spans("P0=P2 x P0≠P2"), [(0, 5, "ok"), (8, 13, "warn")])
+
+    def test_row_11_fan_word_frame_for_policy_dim_for_bios(self):
+        self.assertIn((18, 24, "frame"), tui.spans("│CPU Fan pwm 120  policy   │"))
+        self.assertIn((18, 22, "dim"), tui.spans("│CPU Fan pwm 120  bios   │"))
+        self.assertIn((9, 15, "frame"), tui.spans("x pwm 0  policy y"))  # wherever it sits in the line
+
+    def test_fan_word_colored_on_a_live_frame(self):
+        lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
+        fan = [line for line in lines if "pwm " in line and ("policy" in line or "bios" in line)]
+        self.assertEqual(len(fan), 4)
+        for line in fan:
+            word, role = ("policy", "frame") if "policy" in line else ("bios", "dim")
+            self.assertIn((line.index(word), line.index(word) + len(word), role), tui.spans(line))
+
+    def test_row_12_bar_bands_and_dim_empty_cells(self):
+        self.assertEqual(tui.spans("x" + "█" * 9 + "░" * 5 + "y"), [(1, 10, "ok"), (10, 15, "dim")])
+        self.assertEqual(tui.spans("x" + "█" * 11 + "░" * 3 + "y"), [(1, 12, "warn"), (12, 15, "dim")])
+        self.assertEqual(tui.spans("x" + "█" * 13 + "░" * 1 + "y"), [(1, 14, "bad"), (14, 15, "dim")])
+        self.assertEqual(tui.spans("x" + "░" * 14 + "y"), [(1, 15, "dim")])  # 0 of 14: one dim span
+        self.assertEqual(tui.spans("x" + "█" * 14 + "y"), [(1, 15, "bad")])  # 14 of 14: one bad span
+
+    def test_row_13_temperature_bands(self):
+        self.assertEqual(tui.spans("x79°C ▁▂"), [(1, 8, "ok")])
+        self.assertEqual(tui.spans("x80°C ▁▂"), [(1, 8, "warn")])
+        self.assertEqual(tui.spans("x89°C ▁▂"), [(1, 8, "warn")])
+        self.assertEqual(tui.spans("x90°C ▁▂"), [(1, 8, "bad")])
+
+    def test_row_14_sum_and_offset_text_is_dim(self):
+        self.assertIn((1, 8, "dim"), tui.spans("│sum 9 W  │"))
+        self.assertIn((1, 27, "dim"), tui.spans("│ offset states covered 1/2 │"))
+
+    def test_row_15_journal_timestamp_is_dim(self):
+        self.assertIn((1, 9, "dim"), tui.spans("│12:00:01 x"))
+
+    def test_row_16_selected_row_is_sel(self):
+        self.assertIn((1, 10, "sel"), tui.spans("│▶ ec/pwm2  │"))
+
+    def test_empty_line_has_no_spans(self):
+        self.assertEqual(tui.spans(""), [])
+
+    def test_render_lines_have_valid_spans(self):
+        model = dict(fixture(), ui=tui.new_state())
+        for line in tui.render(model, 160, 50):
+            for start, end, role in tui.spans(line):
+                self.assertTrue(0 <= start < end <= len(line), (line, start, end))
+                self.assertIn(role, tui.ROLES)
+
+    def test_fuzz_2000_seeded_strings_never_raise_and_stay_in_bounds(self):
+        rng = random.Random(20261207)
+        alphabet = tui.FRAME_CHARS + "—●○▶█░▁▂▃▄▅▆▇≠°" + string.digits + string.ascii_letters + " :/=%+-"
+        bad = []
+        for _ in range(2000):
+            line = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 90)))
+            for start, end, role in tui.spans(line):
+                if not (0 <= start < end <= len(line) and role in tui.ROLES):
+                    bad.append((line, start, end, role))
+                    break
+        self.assertEqual(bad, [])
+
+    def test_no_color_flag_turns_color_off(self):
+        with mock.patch.object(tui.curses, "wrapper") as wrapper:
+            tui.main(["--no-color"])
+        self.assertIs(wrapper.call_args[0][4], False)
+
+    def test_no_color_env_turns_color_off(self):
+        with mock.patch.dict(os.environ, {"NO_COLOR": "1"}), mock.patch.object(tui.curses, "wrapper") as wrapper:
+            tui.main([])
+        self.assertIs(wrapper.call_args[0][4], False)
 
 
 if __name__ == "__main__":

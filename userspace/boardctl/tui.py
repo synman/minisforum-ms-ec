@@ -41,6 +41,7 @@ import curses
 import fnmatch
 import json
 import math
+import os
 import re
 import socket
 import time
@@ -890,21 +891,133 @@ def render(model, width, height):
     return [_pad(line, width) for line in lines[:height]]
 
 
+# ---------------------------------------------------------------- color
+
+FRAME_CHARS = "┌┐└┘├┤│┬┴┼─"
+ROLES = ("frame", "ok", "warn", "bad", "dim", "sel")
+TEMP_WARN_C = 80
+TEMP_HOT_C = 90
+BAR_WARN = 0.7
+BAR_HOT = 0.9
+_TRIP = re.compile(r"trip (none|yes)")
+_POLICY = re.compile(r"policy (on|off)")
+_DRIFT = re.compile(r"drift (configured|absent)")
+_BUDGET = re.compile(r"budget (\S+) W (\S+)")
+_BAR_RUN = re.compile(r"(?<![█░])[█░]+(?![█░])")
+_BAR_SHAPE = re.compile(r"█*░*")
+_FAN = re.compile(r"pwm +\S+ +(policy|bios)")
+_TEMP = re.compile(r"(\d+)°C ([▁▂▃▄▅▆▇█]+)")
+_JOURNAL_TS = re.compile(r"│(\d\d:\d\d:\d\d)")
+_STALE = re.compile(r"● stale.*?(?=  |\Z)")
+
+
+def _each(line, text, role):
+    """A span for every place text occurs in line."""
+    found = []
+    at = line.find(text)
+    while at >= 0:
+        found.append((at, at + len(text), role))
+        at = line.find(text, at + 1)
+    return found
+
+
+def _text_span(line, at, out):
+    """The text between the frame chars around index at, trailing spaces excluded."""
+    start = line.rfind("│", 0, at) + 1
+    end = line.find("│", at)
+    end = len(line) if end < 0 else end
+    size = len(line[start:end].rstrip(" "))
+    if size:
+        out.append((start, start + size, "dim"))
+
+
+def _bars(line, out):
+    for match in _BAR_RUN.finditer(line):
+        run = match.group()
+        if len(run) != BAR_W or not _BAR_SHAPE.fullmatch(run):
+            continue
+        filled = run.count("█")
+        if filled:
+            frac = filled / BAR_W
+            out.append((match.start(), match.start() + filled,
+                        "ok" if frac < BAR_WARN else "warn" if frac < BAR_HOT else "bad"))
+        if filled < BAR_W:
+            out.append((match.start() + filled, match.end(), "dim"))
+
+
+def _temps(line, out):
+    for match in _TEMP.finditer(line):
+        temp = float(match.group(1))
+        out.append((match.start(), match.end(2),
+                    "ok" if temp < TEMP_WARN_C else "warn" if temp < TEMP_HOT_C else "bad"))
+
+
+def _selected_row(line, out):
+    first = next((i for i, ch in enumerate(line) if ch not in FRAME_CHARS), None)
+    if first is None or line[first] != "▶":
+        return
+    text = line.rstrip(" ")
+    end = len(text)
+    if text.endswith("│") and len(text) - 1 > first:
+        end = len(text[:-1].rstrip(" "))
+    if end > first:
+        out.append((first, end, "sel"))
+
+
+def spans(line):
+    """Color spans of one line of plain text as (start, end, role). Later spans win where they overlap."""
+    out = [(i, i + 1, "frame") for i, ch in enumerate(line) if ch in FRAME_CHARS]
+    out += _each(line, "—", "dim")
+    out += _each(line, "● live", "ok")
+    stale = _STALE.search(line)
+    if stale:
+        out.append((stale.start(), stale.end(), "bad"))
+    out += _each(line, "○ no data yet", "dim")
+    trip = _TRIP.search(line)
+    if trip:
+        out.append((trip.start(1), trip.end(1), "ok" if trip.group(1) == "none" else "bad"))
+    policy = _POLICY.search(line)
+    if policy:
+        out.append((policy.start(1), policy.end(1), "ok" if policy.group(1) == "on" else "dim"))
+    drift = _DRIFT.search(line)
+    if drift:
+        out.append((drift.start(1), drift.end(1), "ok" if drift.group(1) == "configured" else "dim"))
+    budget = _BUDGET.search(line)
+    if budget:
+        out.append((budget.start(2), budget.end(2), "ok" if budget.group(2) == "enforcing" else "warn"))
+    out += _each(line, "P0=P2", "ok") + _each(line, "P0≠P2", "warn")
+    out += [(m.start(1), m.end(1), "frame" if m.group(1) == "policy" else "dim") for m in _FAN.finditer(line)]
+    _bars(line, out)
+    _temps(line, out)
+    if line.startswith("│sum "):
+        _text_span(line, 1, out)
+    at = line.find("offset states covered")
+    if at >= 0:
+        _text_span(line, at, out)
+    out += [(m.start(1), m.end(1), "dim") for m in _JOURNAL_TS.finditer(line)]
+    _selected_row(line, out)
+    return out
+
+
 # ---------------------------------------------------------------- curses loop
 
-def _draw(stdscr, model, state):
+def _draw(stdscr, model, state, attrs=None):
     height, width = stdscr.getmaxyx()
     frame = render(dict(model, ui=state), width, height)
     stdscr.erase()
     for row, line in enumerate(frame):
         try:
             stdscr.addnstr(row, 0, line, max(width - 1, 0))
+            for start, end, role in (spans(line) if attrs else []):
+                end = min(end, width - 1)
+                if start < end:
+                    stdscr.chgat(row, start, end - start, attrs[role])
         except curses.error:
             pass
     stdscr.refresh()
 
 
-def _run(stdscr, client, host, period):
+def _run(stdscr, client, host, period, want_color=False):
     try:
         curses.curs_set(0)
     except curses.error:
@@ -912,6 +1025,21 @@ def _run(stdscr, client, host, period):
     if hasattr(curses, "set_escdelay"):
         curses.set_escdelay(25)
     stdscr.timeout(max(1, int(period * 1000)))
+    attrs = None
+    if want_color and curses.has_colors():
+        curses.start_color()
+        try:
+            curses.use_default_colors()
+        except curses.error:
+            pass
+        attrs = {}
+        colors = (("frame", curses.COLOR_CYAN), ("ok", curses.COLOR_GREEN), ("warn", curses.COLOR_YELLOW),
+                  ("bad", curses.COLOR_RED), ("dim", curses.COLOR_WHITE), ("sel", curses.COLOR_YELLOW))
+        for number, (role, fg) in enumerate(colors, start=1):
+            curses.init_pair(number, fg, -1)
+            attrs[role] = curses.color_pair(number)
+        attrs["dim"] |= curses.A_DIM
+        attrs["sel"] |= curses.A_BOLD
     state, model = new_state(), new_model(host)
     last_poll = None
     while not state["quit"]:
@@ -919,13 +1047,13 @@ def _run(stdscr, client, host, period):
         if due(last_poll, now, period):
             poll(client, model, now, time.time())
             last_poll = now
-        _draw(stdscr, model, state)
+        _draw(stdscr, model, state, attrs)
         code = stdscr.getch()
         if code == -1:
             continue
         state, request = handle_key(state, code, model)
         if request is not None:
-            _draw(stdscr, model, state)  # the SENDING frame is on screen before the send blocks
+            _draw(stdscr, model, state, attrs)  # the SENDING frame is on screen before the send blocks
             send(client, request, state, model["clock"])
 
 
@@ -933,11 +1061,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="boardctl terminal dashboard")
     parser.add_argument("--socket", default=DEFAULT_SOCKET)
     parser.add_argument("--period", type=float, default=1.0)
+    parser.add_argument("--no-color", action="store_true")
     args = parser.parse_args(argv)
     if args.period <= 0:
         parser.error("--period must be positive")
     host = socket.gethostname().split(".")[0]
-    curses.wrapper(_run, Client(args.socket), host, args.period)
+    want_color = not args.no_color and not os.environ.get("NO_COLOR")
+    curses.wrapper(_run, Client(args.socket), host, args.period, want_color)
     return 0
 
 
