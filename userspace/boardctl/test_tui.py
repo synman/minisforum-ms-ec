@@ -11,7 +11,7 @@ from userspace.boardctl import tui
 
 ENTER, ESC, TAB, SPACE, BACKSPACE, DOWN, UP = 10, 27, 9, 32, 127, 258, 259
 UI_KEYS = [TAB, ord("s"), ord("c"), ord("p"), ord("/"), ord("?"), ord("q"), ENTER, ESC, SPACE,
-           BACKSPACE, UP, DOWN, ord("1"), ord("2"), ord("3"), ord("+"), ord("-"), ord("."), ord("x")]
+           BACKSPACE, UP, DOWN, ord("1"), ord("2"), ord("3"), ord("+"), ord("-"), ord("."), ord("x"), ord("a")]
 OPS = {"status", "list", "set", "clear", "plugin"}
 FUZZ_SEEDS = 300
 FUZZ_STEPS = 400
@@ -128,7 +128,8 @@ class TransitionTests(unittest.TestCase):
 
     def test_persist_toggle_and_reason_reach_the_request(self):
         model = fixture()
-        state, _ = press(tui.new_state(), model, ord("s"), ord("5"), TAB, SPACE, TAB, *keys_of("ab"), ENTER)
+        state, _ = press(tui.new_state(), model, ord("a"), ord("s"), ord("5"), TAB, SPACE, TAB, *keys_of("ab"),
+                         ENTER)
         state, requests = press(state, model, ENTER)
         self.assertEqual(requests, [{"op": "set", "key": "cpu-power/pl1_w", "value": 5,
                                      "persist": False, "reason": "ab"}])
@@ -186,7 +187,7 @@ class TransitionTests(unittest.TestCase):
 
     def test_filter_narrows_selection_and_enter_keeps_it(self):
         model = fixture()
-        state, _ = press(tui.new_state(), model, ord("/"), *keys_of("pwm"), ENTER)
+        state, _ = press(tui.new_state(), model, ord("a"), ord("/"), *keys_of("pwm"), ENTER)
         self.assertEqual(state["mode"], tui.BROWSE)
         self.assertEqual(state["filter"], "pwm")
         state, _ = press(state, model, ord("s"))
@@ -222,7 +223,7 @@ class StateTableTests(unittest.TestCase):
     """One test per row of the state table in the packet brief."""
 
     def test_row_1_s_on_selected_actuator_opens_set_edit(self):
-        state, requests = press(tui.new_state(), fixture(), ord("s"))
+        state, requests = press(tui.new_state(), fixture(), ord("a"), ord("s"))
         self.assertEqual(requests, [])
         self.assertEqual(state["mode"], tui.SET_EDIT)
         self.assertEqual(state["form"]["key"], "cpu-power/pl1_w")
@@ -234,7 +235,7 @@ class StateTableTests(unittest.TestCase):
         self.assertEqual(state["mode"], tui.BROWSE)
 
     def test_row_3_c_on_selected_actuator_opens_clear_confirm(self):
-        state, requests = press(tui.new_state(), fixture(), ord("c"))
+        state, requests = press(tui.new_state(), fixture(), ord("a"), ord("c"))
         self.assertEqual(requests, [])
         self.assertEqual(state["mode"], tui.CONFIRM)
         self.assertEqual(state["confirm"]["request"], {"op": "clear", "key": "cpu-power/pl1_w", "persist": True})
@@ -293,7 +294,7 @@ class StateTableTests(unittest.TestCase):
                          ("5", False, "ab"))
 
     def test_row_14_set_edit_enter_on_whole_number_goes_to_confirm(self):
-        state, requests = press(tui.new_state(), fixture(), ord("s"), *keys_of("50"), ENTER)
+        state, requests = press(tui.new_state(), fixture(), ord("a"), ord("s"), *keys_of("50"), ENTER)
         self.assertEqual(requests, [])
         self.assertEqual(state["mode"], tui.CONFIRM)
         self.assertEqual(state["confirm"]["request"],
@@ -311,7 +312,7 @@ class StateTableTests(unittest.TestCase):
         self.assertEqual((state["mode"], state["form"], requests), (tui.BROWSE, None, []))
 
     def test_row_17_confirm_enter_returns_request_once_and_moves_to_sending(self):
-        state, _ = press(tui.new_state(), fixture(), ord("c"))
+        state, _ = press(tui.new_state(), fixture(), ord("a"), ord("c"))
         state, requests = press(state, fixture(), ENTER)
         self.assertEqual(requests, [{"op": "clear", "key": "cpu-power/pl1_w", "persist": True}])
         self.assertEqual(state["mode"], tui.SENDING)
@@ -345,7 +346,7 @@ class StateTableTests(unittest.TestCase):
 
     def test_row_21_client_error_journals_and_enters_error_with_overlay(self):
         model = fixture()
-        state, requests = press(tui.new_state(), model, ord("c"), ENTER)
+        state, requests = press(tui.new_state(), model, ord("a"), ord("c"), ENTER)
         tui.send(FakeClient(fail=("clear",)), requests[0], state, "12:00:00")
         self.assertEqual(state["mode"], tui.ERROR)
         self.assertEqual(state["journal"], ["12:00:00 clear cpu-power/pl1_w boom"])
@@ -376,9 +377,21 @@ class StateTableTests(unittest.TestCase):
         state, requests = press(state, fixture(), ord("x"))
         self.assertEqual((state["mode"], requests), (tui.BROWSE, []))
 
+    def test_row_26_a_toggles_all_keys(self):
+        state, requests = press(tui.new_state(), fixture(), ord("a"))
+        self.assertEqual((state["mode"], state["all_keys"], requests), (tui.BROWSE, True, []))
+        self.assertEqual(state["sel"], "cpu-power/pl1_w")
+        state, requests = press(state, fixture(), ord("a"))
+        self.assertEqual((state["mode"], state["all_keys"], requests), (tui.BROWSE, False, []))
+        self.assertEqual(state["sel"], "ec/pwm2")  # the old selection is hidden, so the first claimed key takes it
+
+    def test_s_on_default_view_opens_the_requested_key_never_a_hidden_one(self):
+        state, _ = press(tui.new_state(), fixture(), ord("s"))
+        self.assertEqual(state["form"]["key"], "ec/pwm2")
+
     def test_set_dialog_live_preview_shows_the_request_json(self):
         model = fixture()
-        state, _ = press(tui.new_state(), model, ord("s"), *keys_of("150"))
+        state, _ = press(tui.new_state(), model, ord("a"), ord("s"), *keys_of("150"))
         shown = json.dumps({"op": "set", "key": "cpu-power/pl1_w", "value": 150, "persist": True},
                            sort_keys=True)
         lines = tui.render(dict(model, ui=state), 160, 50)
@@ -399,7 +412,7 @@ class StateTableTests(unittest.TestCase):
     def test_key_bar_in_browse_is_the_wireframe_text(self):
         lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
         self.assertTrue(lines[-1].startswith(
-            "└ s set  c clear  p plugin  / filter  ↑↓ select  tab panes  ? help  q quit ─"), lines[-1])
+            "└ s set  c clear  p plugin  / filter  a all keys  ↑↓ select  tab panes  ? help  q quit ─"), lines[-1])
 
     def test_power_sum_counts_the_cpu_package_once_and_sums_limits(self):
         readings = {"nvml-gpu/blackwell_power_limit_w": 110, "nvml-gpu/blackwell_power_draw_w": 96,
@@ -422,7 +435,8 @@ class StateTableTests(unittest.TestCase):
 class RenderTests(unittest.TestCase):
     def test_t4_every_actuator_row_shows_stock_or_dash(self):
         for floor, expected in ((3.5, "3.5"), (None, "—")):
-            lines = tui.render(dict(fixture(floor=floor), ui=tui.new_state()), 200, 60)
+            state, _ = press(tui.new_state(), fixture(floor=floor), ord("a"))
+            lines = tui.render(dict(fixture(floor=floor), ui=state), 200, 60)
             rows = {key: [line for line in lines if key in line and ".." in line] for key in
                     ("cpu-power/pl1_w", "ec/pwm1", "ec/pwm2")}
             for key, matches in rows.items():
@@ -439,6 +453,19 @@ class RenderTests(unittest.TestCase):
         row = next(line for line in lines if "ec/pwm2" in line and "..255" in line)
         self.assertTrue(row.rstrip(" │").endswith("operator"), row)  # the row sits inside its frame
         self.assertTrue(all(len(line) <= 80 for line in lines))
+
+    def test_actuators_show_claimed_keys_by_default_and_every_key_after_a(self):
+        model = fixture()
+        lines = tui.render(dict(model, ui=tui.new_state()), 160, 60)
+        self.assertTrue(any("ec/pwm2" in line and ".." in line for line in lines))
+        self.assertFalse(any("cpu-power/pl1_w" in line for line in lines))
+        self.assertFalse(any("ec/pwm1" in line for line in lines))
+        self.assertTrue(any("actuators (filter: all · claimed)" in line for line in lines))
+        state, _ = press(tui.new_state(), model, ord("a"))
+        lines = tui.render(dict(model, ui=state), 160, 60)
+        for key in ("cpu-power/pl1_w", "ec/pwm1", "ec/pwm2"):
+            self.assertTrue(any(key in line and ".." in line for line in lines), key)
+        self.assertTrue(any("actuators (filter: all · all keys)" in line for line in lines))
 
     def test_t4_set_dialog_shows_stock_or_dash(self):
         for floor, expected in ((3.5, "stock 3.5"), (None, "stock —")):
@@ -563,7 +590,7 @@ class MainScreenTests(unittest.TestCase):
         self.assertTrue(lines[-1].startswith("└ s set") and lines[-1].endswith("─┘"))
         rules = [line for line in lines if line.startswith("├")]
         self.assertEqual([line[:line.index("─")] for line in rules],
-                         ["├ power budget ", "├ fans ", "├ actuators (filter: all) ", "├ journal "])
+                         ["├ power budget ", "├ fans ", "├ actuators (filter: all · claimed) ", "├ journal "])
         self.assertEqual(rules[0][80:], "┬" + " thermals ".ljust(78, "─") + "┤")
         self.assertEqual(rules[1][80], "┼")  # the fans rule continues the join above it
         self.assertEqual(rules[2][80], "┴")  # the actuators rule closes the join above it
@@ -623,7 +650,8 @@ class MainScreenTests(unittest.TestCase):
         self.assertEqual(tui._act_cols([]), (5, 6, 6, 6, 10, 8, 8))
 
     def test_actuator_columns_follow_the_key_column_directly(self):
-        lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
+        state, _ = press(tui.new_state(), fixture(), ord("a"))
+        lines = tui.render(dict(fixture(), ui=state), 160, 50)
         header = next(line for line in lines if "KEY" in line)
         self.assertEqual(header.index("NOW"), 1 + 2 + 17 + 1)  # frame bar, marker column, KEY width, one space
         self.assertEqual(header[21:24], "NOW")

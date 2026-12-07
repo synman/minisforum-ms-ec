@@ -10,7 +10,8 @@ ops status, list, set, clear and plugin, and a write is sent only after an Enter
 State model (one thread; the only timer is the curses input timeout of --period):
 - BROWSE: the default. s opens SET_EDIT on the selected actuator and c opens CONFIRM with a clear
   request. On the plugins tab (2), p opens CONFIRM with a toggle for the selected plugin. / opens FILTER,
-  ? opens HELP, q quits. Tab cycles the tabs, 1 2 3 pick one, up and down move the selection.
+  a toggles all keys (the actuators show only claimed keys by default), ? opens HELP, q quits. Tab cycles
+  the tabs, 1 2 3 pick one, up and down move the selection.
 - FILTER: edits the actuator key filter. Enter keeps it; Esc clears it. Both return to BROWSE.
 - SET_EDIT: a form with a value field, a persist checkbox and a reason field. The value field takes
   digits with one leading + or -, no dot, and parses to an int (the daemon's set takes ints only). Tab
@@ -106,7 +107,7 @@ def _act_cols(keys):
 PLUGIN_HEADER = ("NAME", "STATE", "KEYS", "ERROR", "SWITCH")
 PLUGIN_COLS = (16, 12, 6, 30, 8)
 FOOTERS = {
-    BROWSE: "s set  c clear  p plugin  / filter  ↑↓ select  tab panes  ? help  q quit",
+    BROWSE: "s set  c clear  p plugin  / filter  a all keys  ↑↓ select  tab panes  ? help  q quit",
     SET_EDIT: "Tab field  Space persist  Enter review  Esc cancel",
     CONFIRM: "Enter confirm  Esc cancel",
     FILTER: "type to filter  Enter keep  Esc clear",
@@ -115,7 +116,7 @@ FOOTERS = {
     ERROR: "Enter or Esc close",
 }
 HELP_LINES = (
-    "BROWSE    s set  c clear  p plugin (on tab 2)  / filter  ? help  q quit",
+    "BROWSE    s set  c clear  p plugin (on tab 2)  / filter  a all keys  ? help  q quit",
     "          Tab or 1 2 3 pick a pane; up and down move the selection",
     "SET_EDIT  Tab next field  Space toggles persist  Enter review  Esc cancel",
     "CONFIRM   Enter sends the request shown, once  Esc cancels",
@@ -228,8 +229,11 @@ def _requests(model):
     return _dict(_dict(model.get("status")).get("requests"))
 
 
-def _visible(model, text):
-    return [key for key, _ in _actuator_items(model) if text in key]
+def _visible(model, text, all_keys):
+    """The actuator keys shown: those containing text and, unless all_keys, only those with a request."""
+    requested = _requests(model)
+    return [key for key, _ in _actuator_items(model)
+            if text in key and (all_keys or key in requested)]
 
 
 def _current(keys, selected):
@@ -318,8 +322,8 @@ def due(last_poll, now, period):
 # ---------------------------------------------------------------- state machine
 
 def new_state():
-    return {"mode": BROWSE, "tab": 0, "sel": None, "psel": None, "filter": "", "form": None,
-            "confirm": None, "pending": None, "error": None, "journal": [], "quit": False}
+    return {"mode": BROWSE, "tab": 0, "sel": None, "psel": None, "filter": "", "all_keys": False,
+            "form": None, "confirm": None, "pending": None, "error": None, "journal": [], "quit": False}
 
 
 def _code(key):
@@ -346,7 +350,7 @@ def _open_confirm(state, request, warn=None):
 
 
 def _selected_key(state, model):
-    state["sel"] = _current(_visible(model, state["filter"]), state["sel"])
+    state["sel"] = _current(_visible(model, state["filter"], state["all_keys"]), state["sel"])
     return state["sel"]
 
 
@@ -360,7 +364,7 @@ def _move(state, model, step):
         names = [name for name, _ in _plugins(model)]
         slot = "psel"
     else:
-        names = _visible(model, state["filter"])
+        names = _visible(model, state["filter"], state["all_keys"])
         slot = "sel"
     current = _current(names, state[slot])
     if current is None:
@@ -423,6 +427,9 @@ def _browse(state, code, model):
         name = _selected_plugin(state, model)
         if name is not None:
             _open_plugin(state, model, name)
+    elif code == ord("a"):
+        state["all_keys"] = not state["all_keys"]
+        _selected_key(state, model)
     elif code == ord("/"):
         state["mode"] = FILTER
     elif code == ord("?"):
@@ -690,17 +697,18 @@ def _journal_block(ui, count, width):
 
 def _filter_title(ui):
     cursor = "_" if ui["mode"] == FILTER else ""
-    return f"actuators (filter: {ui['filter'] or 'all'}{cursor})"
+    scope = "all keys" if ui["all_keys"] else "claimed"
+    return f"actuators (filter: {ui['filter'] or 'all'}{cursor} · {scope})"
 
 
 def _actuator_rows(model, ui):
     requests = _requests(model)
-    keys = _visible(model, ui["filter"])
+    keys = _visible(model, ui["filter"], ui["all_keys"])
     cols = _act_cols(keys)
     selected = _current(keys, ui["sel"])
     rows, anchor = [], 0
     for key, row in _actuator_items(model):
-        if ui["filter"] not in key:
+        if key not in keys:
             continue
         req = _dict(requests.get(key))
         cells = (key, _show(row.get("value")), _show(req.get("value")), _show(row.get("floor")),
@@ -721,7 +729,8 @@ def _main_body(model, ui, width, avail):
                         _gpu_rows(readings), width, mid="┼"))
     rows, anchor = _actuator_rows(model, ui)
     table = [_split_rule(_filter_title(ui), "", width, "┴"),
-             _frame_row("  " + _columns(ACT_HEADER, _act_cols(_visible(model, ui["filter"]))), width)]
+             _frame_row("  " + _columns(ACT_HEADER, _act_cols(_visible(model, ui["filter"], ui["all_keys"]))),
+                        width)]
     journal = _journal_block(ui, 2, width)
     room = avail - len(panes) - len(table) - len(journal)
     return panes + table + [_frame_row(row, width) for row in _window(rows, anchor, room)] + journal
