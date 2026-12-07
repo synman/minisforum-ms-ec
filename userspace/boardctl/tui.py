@@ -83,11 +83,14 @@ POWER = (  # name, limit key, draw key
     ("CPU PL1", "cpu-power/pl1_w", "cpu/rapl.package-0.power_w"),
     ("CPU PL2", "cpu-power/pl2_w", "cpu/rapl.package-0.power_w"),
 )
-FANS = (  # name, rpm key (None when the fan reports none), pwm key
-    ("CPU Fan", "ec/fan_cpu", "ec/pwm1"),
-    ("SYS Fan 1", "ec/fan_sys1", "ec/pwm2"),
-    ("SYS Fan 2", "ec/fan_sys2", "ec/pwm3"),
-    ("PCIE", None, "ec/pwm4"),
+FANS = (  # name, rpm key (None when the fan reports none), duty key, duty unit, word when not claimed
+    ("CPU Fan", "ec/fan_cpu", "ec/pwm1", "pwm", "bios"),
+    ("SYS Fan 1", "ec/fan_sys1", "ec/pwm2", "pwm", "bios"),
+    ("SYS Fan 2", "ec/fan_sys2", "ec/pwm3", "pwm", "bios"),
+    ("PCIE", None, "ec/pwm4", "pwm", "bios"),
+    ("B70", "xe-b70/fan_rpm", "xe-b70/fan", "pwm", "driver"),
+    ("Blackwell", None, "nvml-fan/blackwell_fan", "pct", "driver"),
+    ("Ada", None, "nvml-fan/ada_fan", "pct", "driver"),
 )
 GPUS = (  # name, gfx clock, mem clock, gfx offset, mem offset, offset states differ
     ("Blackwell", "nvml-gpu/blackwell_gfx_clock_mhz", "nvml-gpu/blackwell_mem_clock_mhz",
@@ -668,12 +671,14 @@ def _power_rows(readings):
     return rows
 
 
-def _fan_rows(readings, claims):
+def _fan_rows(readings, claims, history):
     rows = []
-    for name, rpm_key, pwm_key in FANS:
-        driven = "policy" if pwm_key in claims else "bios"
-        rpm = _whole(readings.get(rpm_key), " rpm")
-        rows.append(f"{name:<10}{rpm:>9}  pwm {_whole(readings.get(pwm_key)):>3}  {driven}")
+    for name, rpm_key, duty_key, unit, idle in FANS:
+        driven = "policy" if duty_key in claims else idle
+        rpm = "—" if rpm_key is None else _whole(readings.get(rpm_key), " rpm")
+        duty = _whole(readings.get(duty_key), "%" if unit == "pct" else "")
+        spark = _spark(history.get(rpm_key or duty_key))
+        rows.append(f"{name:<10}{rpm:>9}  pwm {duty:>3}  {driven:<6} {spark:<{SPARK_W}}")
     return rows
 
 
@@ -726,7 +731,7 @@ def _main_body(model, ui, width, avail):
     readings = dict(_readings(model))
     panes = (_two_col("power budget", _power_rows(readings), "thermals",
                       _thermal_rows(readings, _dict(model.get("history"))), width)
-             + _two_col("fans", _fan_rows(readings, _dict(status.get("claims"))), "GPUs",
+             + _two_col("fans", _fan_rows(readings, _dict(status.get("claims")), _dict(model.get("history"))), "GPUs",
                         _gpu_rows(readings), width, mid="┼"))
     rows, anchor = _actuator_rows(model, ui)
     table = [_split_rule(_filter_title(ui), "", width, "┴"),
@@ -905,7 +910,7 @@ _DRIFT = re.compile(r"drift (configured|absent)")
 _BUDGET = re.compile(r"budget (\S+) W (\S+)")
 _BAR_RUN = re.compile(r"(?<![█░])[█░]+(?![█░])")
 _BAR_SHAPE = re.compile(r"█*░*")
-_FAN = re.compile(r"pwm +\S+ +(policy|bios)")
+_FAN = re.compile(r"pwm +\S+ +(policy|bios|driver)")
 _TEMP = re.compile(r"(\d+)°C ([▁▂▃▄▅▆▇█]+)")
 _JOURNAL_TS = re.compile(r"│(\d\d:\d\d:\d\d)")
 _STALE = re.compile(r"● stale.*?(?=  |\Z)")

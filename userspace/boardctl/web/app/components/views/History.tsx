@@ -20,7 +20,17 @@ const POWER: Series[] = [
   { label: "Ada", key: "nvml-gpu/ada_power_draw_w" },
   { label: "CPU package", key: "cpu/rapl.package-0.power_w" },
 ];
-const KEYS = [...TEMPERATURES, ...POWER].map((s) => s.key);
+const FAN_RPM: Series[] = [
+  { label: "CPU Fan", key: "ec/fan_cpu" },
+  { label: "SYS Fan 1", key: "ec/fan_sys1" },
+  { label: "SYS Fan 2", key: "ec/fan_sys2" },
+  { label: "B70", key: "xe-b70/fan_rpm" },
+];
+const GPU_FAN_DUTY: Series[] = [
+  { label: "Blackwell", key: "nvml-fan/blackwell_fan" },
+  { label: "Ada", key: "nvml-fan/ada_fan" },
+];
+const KEYS = [...TEMPERATURES, ...POWER, ...FAN_RPM, ...GPU_FAN_DUTY].map((s) => s.key);
 const WINDOWS = [
   { label: "1 h", seconds: 3600 },
   { label: "6 h", seconds: 21600 },
@@ -113,6 +123,10 @@ export default function History() {
       <LineChart height={260} xAxis={xAxis} series={seriesData(rows, TEMPERATURES)} />
       <Typography variant="body2" sx={{ mb: 0.5, mt: 2 }}>Power W</Typography>
       <LineChart height={260} xAxis={xAxis} series={seriesData(rows, POWER)} />
+      <Typography variant="body2" sx={{ mb: 0.5, mt: 2 }}>Fan speed rpm</Typography>
+      <LineChart height={260} xAxis={xAxis} series={seriesData(rows, FAN_RPM)} />
+      <Typography variant="body2" sx={{ mb: 0.5, mt: 2 }}>GPU fan duty %</Typography>
+      <LineChart height={260} xAxis={xAxis} series={seriesData(rows, GPU_FAN_DUTY)} />
       {reply !== null && (
         <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
           {newest === undefined ? "no rows in this window" : `${rows.length} rows · newest ${HHMMSS_ZONE.format(new Date(newest.t * 1000))}`}

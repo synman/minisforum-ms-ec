@@ -224,6 +224,18 @@ describe("Set opens the dialog from each view that lists actuators", () => {
   }
 });
 
+describe("Fans page: GPU fan rows", () => {
+  it("renders the Blackwell and Ada duty rows beside the board fans", async () => {
+    const list = { ...LIST, readings: { ...LIST.readings, "nvml-fan/blackwell_fan": 30, "nvml-fan/ada_fan": 35 } };
+    serve({ ...ROUTES, "/api/board/list": list }, []);
+    render(<Fans />);
+    expect(await screen.findByText("Blackwell")).toBeTruthy();
+    expect(screen.getByText("30%")).toBeTruthy();
+    expect(screen.getByText("Ada")).toBeTruthy();
+    expect(screen.getByText("35%")).toBeTruthy();
+  });
+});
+
 describe("page table: one test per row", () => {
   it("page 1 Fans: titles the CPU curve with its input and hysteresis, and shows the drag hint", async () => {
     serve(ROUTES, []);

@@ -148,10 +148,12 @@ export function actuatorRows(list: unknown, status: unknown): ActuatorRow[] {
 // Fan rows pair each RPM reading with the PWM it is driven by. ec pwm1..pwm3 are CPU, SYS 1 and
 // SYS 2 (ec/__init__.py docstring); xe-b70 exposes its own fan reading and PWM.
 export const FAN_ROWS = [
-  { name: "CPU Fan", rpm: "ec/fan_cpu", pwm: "ec/pwm1" },
-  { name: "SYS Fan 1", rpm: "ec/fan_sys1", pwm: "ec/pwm2" },
-  { name: "SYS Fan 2", rpm: "ec/fan_sys2", pwm: "ec/pwm3" },
-  { name: "B70", rpm: "xe-b70/fan_rpm", pwm: "xe-b70/fan" },
+  { name: "CPU Fan", rpm: "ec/fan_cpu", pwm: "ec/pwm1", unit: "pwm" },
+  { name: "SYS Fan 1", rpm: "ec/fan_sys1", pwm: "ec/pwm2", unit: "pwm" },
+  { name: "SYS Fan 2", rpm: "ec/fan_sys2", pwm: "ec/pwm3", unit: "pwm" },
+  { name: "B70", rpm: "xe-b70/fan_rpm", pwm: "xe-b70/fan", unit: "pwm" },
+  { name: "Blackwell", rpm: null, pwm: "nvml-fan/blackwell_fan", unit: "pct" },
+  { name: "Ada", rpm: null, pwm: "nvml-fan/ada_fan", unit: "pct" },
 ] as const;
 
 export type FanRow = { name: string; rpm: string; pwm: string; drivenBy: string };
@@ -161,10 +163,15 @@ export function fanRows(list: unknown, status: unknown): FanRow[] {
   const requests = asObject(asObject(status).requests);
   return FAN_ROWS.map((f) => ({
     name: f.name,
-    rpm: fmt(readings[f.rpm]),
-    pwm: fmt(readings[f.pwm]),
+    rpm: f.rpm === null ? DASH : fmt(readings[f.rpm]),
+    pwm: f.unit === "pct" ? pct(readings[f.pwm]) : fmt(readings[f.pwm]),
     drivenBy: sourceOf(requests, f.pwm),
   }));
+}
+
+function pct(v: unknown): string {
+  const n = finiteNumber(v);
+  return n === null ? DASH : `${n}%`;
 }
 
 const B70_TEMP = /^hwmon-ro\/xe\.0000:89:00\.0\.temp/;

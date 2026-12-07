@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // The History page and its route: the route checks the session and forwards POST /history unchanged; the page
-// posts the eight keys, charts gaps as null, and keeps the last good rows when a fetch fails.
+// posts the fourteen keys, charts gaps as null, and keeps the last good rows when a fetch fails.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { FakeBridge } from "./helpers";
@@ -24,6 +24,12 @@ const KEYS = [
   "nvml-gpu/blackwell_power_draw_w",
   "nvml-gpu/ada_power_draw_w",
   "cpu/rapl.package-0.power_w",
+  "ec/fan_cpu",
+  "ec/fan_sys1",
+  "ec/fan_sys2",
+  "xe-b70/fan_rpm",
+  "nvml-fan/blackwell_fan",
+  "nvml-fan/ada_fan",
 ];
 const NOW_MS = Date.UTC(2026, 11, 6, 15, 0, 0);
 const NOW_S = NOW_MS / 1000;
@@ -108,11 +114,12 @@ describe("POST /api/history route", () => {
 });
 
 describe("History page", () => {
-  it("posts the eight keys, limit 5000 and since = now - 1 h, then now - 6 h after the 6 h chip", async () => {
+  it("posts the fourteen keys, limit 5000 and since = now - 1 h, then now - 6 h after the 6 h chip", async () => {
     render(<History />);
     await waitFor(() => expect(posts.length).toBe(1));
     expect(posts[0].url).toBe("/api/history");
     expect(posts[0].body.keys).toEqual(KEYS);
+    expect(posts[0].body.keys).toHaveLength(14);
     expect(posts[0].body.limit).toBe(5000);
     expect(posts[0].body.since).toBe(NOW_S - 3600);
     fireEvent.click(screen.getByRole("button", { name: "6 h" }));
@@ -129,6 +136,26 @@ describe("History page", () => {
     const ada = series.find((s) => s.label === "Ada");
     expect(ada?.data).toEqual([12, null]);
     expect(JSON.parse(temps.getAttribute("data-x") ?? "[]")).toEqual([NOW_S - 20, NOW_S - 10]);
+  });
+
+  it("charts the fan rpm and GPU fan duty series with their exact labels and data, a missing key as null", async () => {
+    const missing = { t: NOW_S - 10, r: Object.fromEntries(KEYS.filter((k) => k !== "nvml-fan/ada_fan").map((k) => [k, 33])) };
+    reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 20), missing] }];
+    render(<History />);
+    const [, , rpm, duty] = await screen.findAllByTestId("line");
+    const series = (el: Element) => JSON.parse(el.getAttribute("data-series") ?? "[]") as { label: string; data: (number | null)[] }[];
+    expect(series(rpm)).toEqual([
+      { label: "CPU Fan", data: [18, 33] },
+      { label: "SYS Fan 1", data: [19, 33] },
+      { label: "SYS Fan 2", data: [20, 33] },
+      { label: "B70", data: [21, 33] },
+    ]);
+    expect(series(duty)).toEqual([
+      { label: "Blackwell", data: [22, 33] },
+      { label: "Ada", data: [23, null] },
+    ]);
+    expect(screen.getByText("Fan speed rpm")).toBeTruthy();
+    expect(screen.getByText("GPU fan duty %")).toBeTruthy();
   });
 
   it("captions a fresh reply with its row count and newest time in EST, and an empty reply as no rows", async () => {

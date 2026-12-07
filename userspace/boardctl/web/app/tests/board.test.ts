@@ -217,6 +217,18 @@ describe("stock and rendering (W4, W7)", () => {
     expect(rows.find((r) => r.name === "B70")?.pwm).toBe("97");
   });
 
+  it("shows the GPU fan duties as percent and a missing duty as a dash, with no rpm", () => {
+    const list = { readings: { "nvml-fan/blackwell_fan": 30 } };
+    const rows = fanRows(list, { requests: {} });
+    expect(rows.find((r) => r.name === "Blackwell")).toEqual({
+      name: "Blackwell",
+      rpm: "—",
+      pwm: "30%",
+      drivenBy: "—",
+    });
+    expect(rows.find((r) => r.name === "Ada")).toEqual({ name: "Ada", rpm: "—", pwm: "—", drivenBy: "—" });
+  });
+
   it("reads thermals and EcoFlow input from the real reading ids", () => {
     const list = {
       readings: {

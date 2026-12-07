@@ -623,11 +623,33 @@ class MainScreenTests(unittest.TestCase):
                 self.assertEqual(row[offset + 10:offset + 15], f"{round(value)}°C".rjust(5))
                 self.assertEqual(row[offset + 15], " ")
                 self.assertEqual(row[offset + 16:offset + 28], tui._spark(history[key]))
-        fan_rows = [line for line in lines if line[1:11].strip() in ("CPU Fan", "SYS Fan 1", "SYS Fan 2", "PCIE")]
-        self.assertEqual([line[1:11].strip() for line in fan_rows], ["CPU Fan", "SYS Fan 1", "SYS Fan 2", "PCIE"])
-        self.assertEqual([line[22:25] for line in fan_rows], ["pwm"] * 4)  # the pwm column is fixed
+        fan_rows = [line for line in lines if "pwm " in line[1:80]]  # the fans pane, left of the join
+        self.assertEqual([line[1:11].strip() for line in fan_rows],
+                         ["CPU Fan", "SYS Fan 1", "SYS Fan 2", "PCIE", "B70", "Blackwell", "Ada"])
+        self.assertEqual([line[22:25] for line in fan_rows], ["pwm"] * 7)  # the pwm column is fixed
         bar_rows = [line for line in lines if "░" in line[1:80] or "█" in line[1:80]]
         self.assertEqual([line[18:32] for line in bar_rows], ["░" * 14] * 4)  # no power readings: empty bars
+
+    def test_fan_rows_start_with_exact_text_for_rpm_pct_and_no_rpm_rows(self):
+        readings = {"ec/fan_cpu": 1840, "ec/pwm1": 120, "nvml-fan/blackwell_fan": 30,
+                    "nvml-fan/ada_fan": 35, "xe-b70/fan": 51, "xe-b70/fan_rpm": 0}
+        rows = tui._fan_rows(readings, {"ec/pwm1": "ec"}, {})
+        self.assertTrue(rows[0].startswith("CPU Fan    1840 rpm  pwm 120  policy"))
+        self.assertTrue(rows[4].startswith("B70" + " " * 11 + "0 rpm  pwm  51  driver"))
+        self.assertTrue(rows[5].startswith("Blackwell         —  pwm 30%  driver"))
+
+    def test_fan_rows_sparkline_follows_rpm_or_duty_history(self):
+        rising = {"ec/fan_cpu": [float(i) for i in range(1, 13)]}
+        rows = tui._fan_rows({}, {}, rising)
+        self.assertTrue(rows[0].rstrip().endswith("█"))
+        duty = {"nvml-fan/blackwell_fan": [10.0, 20.0, 30.0]}
+        rows = tui._fan_rows({}, {}, duty)
+        self.assertTrue(rows[5].rstrip().endswith("█"))
+
+    def test_fan_word_driver_is_dim_on_the_blackwell_row(self):
+        row = tui._fan_rows({"nvml-fan/blackwell_fan": 30}, {}, {})[5]
+        at = row.index("driver")
+        self.assertIn((at, at + 6, "dim"), tui.spans(row))
 
     def test_status_line_is_exact_with_policy_derived_from_clients(self):
         def status_line(model):
