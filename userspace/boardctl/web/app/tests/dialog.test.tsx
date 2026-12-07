@@ -137,7 +137,7 @@ describe("mounted Overview (W1)", () => {
       vi.fn(async (url: string) => (url === "/api/board/status" ? json(STATUS) : json({ ...LIST, readings: { "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4": 51 } }))),
     );
     render(<Overview />);
-    expect(await screen.findByText("51 °C")).toBeTruthy();
+    expect((await screen.findAllByText("51 °C")).length).toBeGreaterThan(0);
     expect(screen.queryByText("stale")).toBeNull();
   });
 

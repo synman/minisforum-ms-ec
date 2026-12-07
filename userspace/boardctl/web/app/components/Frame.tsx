@@ -3,24 +3,34 @@
 import { useMemo, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AppBar, Box, Button, Chip, Drawer, List, ListItemButton, ListItemText, Stack, Toolbar, Typography } from "@mui/material";
+import { AppBar, Box, Button, Chip, Drawer, List, ListItemButton, ListItemIcon, ListItemText, Stack, Toolbar, Typography } from "@mui/material";
+import { keyframes } from "@mui/material/styles";
 import { DASH, statusChips } from "@/lib/board-model";
+import { cssGradient, MONO } from "@/lib/tokens";
+import {
+  AlertIcon, BatteryIcon, ConfigIcon, CpuIcon, FanIcon, GpuIcon, HistoryIcon, JournalIcon, OverviewIcon, PluginIcon, PowerIcon,
+} from "@/components/kit/icons";
 import { usePoll } from "./usePoll";
 
 // slug "" is the Overview at "/"; every other entry is served by app/[view]/page.tsx.
 export const NAV = [
-  { slug: "", label: "Overview" },
-  { slug: "power", label: "Power budget" },
-  { slug: "fans", label: "Fans and curves" },
-  { slug: "gpus", label: "GPUs" },
-  { slug: "cpu", label: "CPU" },
-  { slug: "ecoflow", label: "EcoFlow" },
-  { slug: "plugins", label: "Plugins" },
-  { slug: "journal", label: "Journal" },
-  { slug: "history", label: "History" },
-  { slug: "alerts", label: "Alerts" },
-  { slug: "config", label: "Config" },
+  { slug: "", label: "Overview", icon: OverviewIcon },
+  { slug: "power", label: "Power budget", icon: PowerIcon },
+  { slug: "fans", label: "Fans and curves", icon: FanIcon },
+  { slug: "gpus", label: "GPUs", icon: GpuIcon },
+  { slug: "cpu", label: "CPU", icon: CpuIcon },
+  { slug: "ecoflow", label: "EcoFlow", icon: BatteryIcon },
+  { slug: "plugins", label: "Plugins", icon: PluginIcon },
+  { slug: "journal", label: "Journal", icon: JournalIcon },
+  { slug: "history", label: "History", icon: HistoryIcon },
+  { slug: "alerts", label: "Alerts", icon: AlertIcon },
+  { slug: "config", label: "Config", icon: ConfigIcon },
 ];
+
+const pulse = keyframes`
+  from { box-shadow: 0 0 0 0 rgba(255, 92, 122, 0.5); }
+  to { box-shadow: 0 0 0 6px rgba(255, 92, 122, 0); }
+`;
 
 export default function Frame({ user, active, children }: { user: string; active: string; children: ReactNode }) {
   const router = useRouter();
@@ -31,40 +41,61 @@ export default function Frame({ user, active, children }: { user: string; active
     await fetch("/api/auth/logout", { method: "POST" });
     router.replace("/signin");
   };
+  const budgetColor = chips.budgetState === "enforcing" ? "primary" : chips.budgetState === "ok" || chips.budgetState === "on" ? "success" : "warning";
   return (
     <Box sx={{ display: "flex", minHeight: "100vh" }}>
       <AppBar position="fixed" color="inherit" elevation={0} sx={{ zIndex: (t) => t.zIndex.drawer + 1 }}>
         <Toolbar variant="dense">
-          <Typography variant="subtitle1" sx={{ flex: 1 }}>Board Center</Typography>
+          <Stack direction="row" spacing={1} sx={{ flex: 1, alignItems: "center" }}>
+            <Box sx={{ width: 22, height: 22, borderRadius: "6px", backgroundImage: cssGradient("power", 135), color: "#04121A", display: "grid", placeItems: "center" }}>
+              <PowerIcon sx={{ fontSize: 14 }} />
+            </Box>
+            <Typography variant="subtitle1">Board Center</Typography>
+          </Stack>
           <Stack direction="row" spacing={1} sx={{ mr: 2, alignItems: "center" }}>
-            <Chip size="small" color="success" label={`running ${chips.pluginsRunning}/${chips.pluginsTotal}`} />
-            {chips.pluginsFaulted > 0 && <Chip size="small" color="error" label={`faulted ${chips.pluginsFaulted}`} />}
-            <Chip size="small" label={`budget ${chips.budgetW ?? DASH} W ${chips.budgetState}`} />
-            <Chip size="small" label={`policy ${chips.policy ? "on" : "off"}`} />
-            <Chip size="small" label={`drift ${chips.drift}`} />
-            <Chip size="small" color={chips.tripped ? "error" : "default"} label={chips.tripped ?? "no trip"} />
-            {status.stale && <Chip size="small" color="warning" label="stale" />}
-            <Typography variant="caption" color="text.secondary">{chips.commit === null ? DASH : chips.commit.slice(0, 7)} · {now} ET</Typography>
+            <Chip size="small" variant="filled" color={chips.pluginsFaulted === 0 ? "success" : "warning"} label={`running ${chips.pluginsRunning}/${chips.pluginsTotal}`} />
+            {chips.pluginsFaulted > 0 && <Chip size="small" variant="filled" color="error" label={`faulted ${chips.pluginsFaulted}`} />}
+            <Chip size="small" variant="filled" color={budgetColor} label={`budget ${chips.budgetW ?? DASH} W ${chips.budgetState}`} />
+            <Chip size="small" variant="filled" color={chips.policy ? "success" : "default"} label={`policy ${chips.policy ? "on" : "off"}`} />
+            <Chip size="small" variant="filled" color={chips.drift === "configured" ? "info" : "default"} label={`drift ${chips.drift}`} />
+            <Chip
+              size="small" variant="filled" color={chips.tripped ? "error" : "default"} label={chips.tripped ?? "no trip"}
+              sx={chips.tripped ? { animation: `${pulse} 1.2s ease-in-out infinite` } : undefined}
+            />
+            {status.stale && <Chip size="small" variant="filled" color="warning" label="stale" />}
+            <Typography variant="caption" color="text.secondary" sx={{ fontFamily: MONO }}>
+              {chips.commit === null ? DASH : chips.commit.slice(0, 7)} · {now} ET
+            </Typography>
           </Stack>
           <Typography variant="body2" sx={{ mr: 2 }}>{user}</Typography>
-          <Button size="small" onClick={signOut}>Sign out</Button>
+          <Button size="small" variant="outlined" color="inherit" onClick={signOut}>Sign out</Button>
         </Toolbar>
       </AppBar>
-      <Drawer variant="permanent" sx={{ width: 180, "& .MuiDrawer-paper": { width: 180, mt: "48px" } }}>
+      <Drawer
+        variant="permanent"
+        sx={{
+          width: { xs: 64, md: 220 }, flexShrink: 0,
+          "& .MuiDrawer-paper": { width: { xs: 64, md: 220 }, top: 48, height: "calc(100% - 48px)", overflowX: "hidden" },
+        }}
+      >
         <List dense>
           {NAV.map((item) => (
             <ListItemButton
               key={item.label}
+              aria-label={item.label}
               component={Link}
               href={item.slug === "" ? "/" : `/${item.slug}`}
               selected={item.slug === active}
             >
-              <ListItemText primary={item.label} />
+              <ListItemIcon sx={{ minWidth: 32, color: "inherit" }}>
+                <item.icon fontSize="small" />
+              </ListItemIcon>
+              <ListItemText primary={item.label} sx={{ display: { xs: "none", md: "block" } }} />
             </ListItemButton>
           ))}
         </List>
       </Drawer>
-      <Box component="main" sx={{ flex: 1, p: 2, mt: "48px", ml: "180px" }}>{children}</Box>
+      <Box component="main" sx={{ flex: 1, minWidth: 0, p: { xs: 1.5, md: 3 }, mt: "48px" }}>{children}</Box>
     </Box>
   );
 }

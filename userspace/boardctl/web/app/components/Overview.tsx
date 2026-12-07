@@ -1,59 +1,71 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { Alert, Box, Button, Card, CardContent, Chip, LinearProgress, Stack, Table, TableBody, TableCell, TableHead, TableRow, ToggleButton, ToggleButtonGroup, Typography } from "@mui/material";
-import { Gauge } from "@mui/x-charts/Gauge";
+import Link from "next/link";
+import { Alert, Box, Button, Chip, Divider, Grid, Stack, ToggleButton, ToggleButtonGroup, Typography } from "@mui/material";
 import { DataGrid, type GridColDef } from "@mui/x-data-grid";
-import { DASH, finiteNumber, overview, splitName, type ActuatorRow } from "@/lib/board-model";
-import { configOf } from "@/lib/pages-model";
+import { asObject, CPU_PACKAGE_TEMP, DASH, finiteNumber, overview, splitName, type ActuatorRow } from "@/lib/board-model";
+import { configOf, wholeOrDash } from "@/lib/pages-model";
+import { fanViews } from "@/lib/fan-model";
+import { fmtC, fmtMhz, fmtPct, fmtRatio, fmtW } from "@/lib/format";
+import { COLOR, ENTITY, MONO, loadBand, tempBand } from "@/lib/tokens";
+import { dataGridSx } from "@/components/theme";
+import { StatePill, TempChip } from "@/components/kit/chips";
+import { FanTile } from "@/components/kit/FanTile";
+import { GradientMeter } from "@/components/kit/GradientMeter";
+import { SparkCell } from "@/components/kit/SparkCell";
+import { StatCard } from "@/components/kit/StatCard";
+import { useHistory, seriesOf, sumSeries } from "@/components/kit/useHistory";
+import { FanIcon, GpuIcon, OverviewIcon, PowerIcon, ThermoIcon } from "@/components/kit/icons";
+import { SectionHeader } from "@/components/kit/SectionHeader";
+import { StaleChip } from "@/components/kit/states";
 import SetDialog from "./SetDialog";
+import { Panel } from "./views/Panel";
 import { usePoll } from "./usePoll";
 import { useBoardWrite } from "./useBoardWrite";
 
-function celsius(v: number | null): string {
-  return v === null ? DASH : `${Math.round(v)} °C`;
-}
+const HISTORY_KEYS = [
+  "nvml-gpu/blackwell_power_draw_w", "nvml-gpu/ada_power_draw_w", "cpu/rapl.package-0.power_w", CPU_PACKAGE_TEMP,
+  "nvml-fan/blackwell_temp", "nvml-fan/ada_temp", "xe-b70/temp_pkg", "hwmon-ro/nvme.nvme0.temp1", "ec/temp_board2", "ecoflow/input_watts",
+];
+const BOARD_DRAW_KEYS = ["nvml-gpu/blackwell_power_draw_w", "nvml-gpu/ada_power_draw_w", "cpu/rapl.package-0.power_w"];
 
-function watts(v: number | null): string {
-  return v === null ? DASH : `${Math.round(v)} W`;
-}
+const THERMALS = [
+  { label: "CPU pkg", key: CPU_PACKAGE_TEMP },
+  { label: "Blackwell", key: "nvml-fan/blackwell_temp" },
+  { label: "Ada", key: "nvml-fan/ada_temp" },
+  { label: "B70", key: "xe-b70/temp_pkg" },
+  { label: "NVMe0", key: "hwmon-ro/nvme.nvme0.temp1" },
+  { label: "EC sys2", key: "ec/temp_board2" },
+];
 
-function whole(v: number | null): string {
-  return v === null ? DASH : String(Math.round(v));
-}
-
-type GaugeValue = { value: number; max: number } | null;
-
-function Stat({ label, value, sub, gauge }: { label: string; value: string; sub: string; gauge: GaugeValue }) {
-  return (
-    <Card variant="outlined" sx={{ flex: 1, minWidth: 180 }}>
-      <CardContent>
-        <Typography variant="caption" color="text.secondary">{label}</Typography>
-        <Typography variant="h5">{value}</Typography>
-        <Typography variant="caption" color="text.secondary">{sub}</Typography>
-        {gauge && <Gauge value={gauge.value} valueMin={0} valueMax={gauge.max} width={160} height={110} />}
-      </CardContent>
-    </Card>
-  );
-}
+// The GPU blocks read the same keys as the GPUs page's model. Each card's fan comes from fanViews.
+const GPUS = [
+  { name: "Blackwell", color: ENTITY.blackwell, temp: "nvml-fan/blackwell_temp", draw: "nvml-gpu/blackwell_power_draw_w", limit: "nvml-gpu/blackwell_power_limit_w", clock: "nvml-gpu/blackwell_gfx_clock_mhz", clockMax: "nvml-gpu/blackwell_locked_gfx_max_mhz" },
+  { name: "Ada", color: ENTITY.ada, temp: "nvml-fan/ada_temp", draw: "nvml-gpu/ada_power_draw_w", limit: "nvml-gpu/ada_power_limit_w", clock: "nvml-gpu/ada_gfx_clock_mhz", clockMax: "nvml-gpu/ada_locked_gfx_max_mhz" },
+  { name: "B70", color: ENTITY.b70, temp: "xe-b70/temp_pkg", draw: "xe-b70-power/power_draw_w", limit: "xe-b70-power/power_cap_w", clock: "xe-b70-power/gt_act_mhz", clockMax: "xe-b70-power/gt_max_mhz" },
+];
 
 export default function Overview() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
   const config = usePoll("/api/board/config", null);
   const model = useMemo(() => overview(status.data, list.data), [status.data, list.data]);
-  const stale = list.stale; // a failed status poll shows its stale chip in the Frame
+  const fans = useMemo(() => fanViews(list.data, status.data), [list.data, status.data]);
+  const { rows } = useHistory(HISTORY_KEYS, 900);
   const { dialog, notice, open, onEvent } = useBoardWrite(model.actuators);
   const [filter, setFilter] = useState<"claimed" | "all">("claimed");
   const shownActuators = filter === "claimed" ? model.actuators.filter((a) => a.source !== DASH) : model.actuators;
+  const stale = list.stale; // a failed status poll shows its stale chip in the Frame
+  const readings = asObject(asObject(list.data).readings);
 
   const columns: GridColDef<ActuatorRow>[] = [
-    { field: "key", headerName: "Key", flex: 1.4 },
+    { field: "key", headerName: "Key", flex: 1.4, renderCell: (p) => <Box component="span" sx={{ fontFamily: MONO }}>{p.value}</Box> },
     { field: "now", headerName: "Now", flex: 0.6 },
     { field: "target", headerName: "Target", flex: 0.6 },
     { field: "stock", headerName: "Stock", flex: 0.6 },
     { field: "range", headerName: "Range", flex: 0.9 },
-    { field: "source", headerName: "Source", flex: 0.9 },
+    { field: "source", headerName: "Source", flex: 0.9, renderCell: (p) => (p.value === DASH ? DASH : <StatePill state={p.value} />) },
     {
       field: "set",
       headerName: "Set",
@@ -70,136 +82,160 @@ export default function Overview() {
     },
   ];
 
-  const boardDraw = model.boardDraw === null ? null : Math.round(model.boardDraw);
-  const budgetW = finiteNumber((configOf(config.data).doc as { budget_w?: unknown } | null)?.budget_w);
-  const budget = budgetW === null ? null : Math.round(budgetW);
-  const cpu = model.cpuPackageC === null ? null : Math.round(model.cpuPackageC);
+  const budget = finiteNumber(asObject(configOf(config.data).doc).budget_w) ?? model.budgetW;
+  const boardDraw = model.boardDraw;
+  const load = boardDraw !== null && budget !== null && budget > 0 ? { value: Math.round(boardDraw), max: budget, gradient: loadBand(boardDraw / budget).gradient } : null;
+  const cpuC = model.cpuPackageC;
+  const coreTemps = Object.keys(readings)
+    .filter((k) => k.startsWith("hwmon-ro/coretemp.coretemp.0.temp"))
+    .map((k) => finiteNumber(readings[k]))
+    .filter((n): n is number => n !== null);
+  const hottestCore = coreTemps.length === 0 ? null : Math.max(...coreTemps);
   const hottest = model.hottestGpu;
-  const soc = model.ecoflowBatteryPct === null ? null : Math.round(model.ecoflowBatteryPct);
+  const hottestCard = GPUS.find((g) => g.name === hottest?.name);
+  const soc = model.ecoflowBatteryPct;
+  const splitSum = model.splitLimitSumW;
 
   return (
     <Box>
-      {stale && (
-        <Stack direction="row" sx={{ mb: 2 }}>
-          <Chip size="small" color="warning" label="stale" />
-        </Stack>
-      )}
+      <SectionHeader variant="page" title="Overview" icon={<OverviewIcon />} action={<StaleChip show={stale} />} />
       {notice && <Alert severity={notice === "Sent." ? "success" : "error"} sx={{ mb: 2 }}>{notice}</Alert>}
 
-      <Stack direction="row" spacing={2} sx={{ mb: 2, flexWrap: "wrap" }}>
-        <Stat
-          label="Board draw"
-          value={watts(model.boardDraw)}
-          sub={`of ${budget === null ? DASH : `${budget} W`} budget`}
-          gauge={boardDraw !== null && budget !== null && budget > 0 ? { value: boardDraw, max: budget } : null}
-        />
-        <Stat
-          label="CPU package"
-          value={celsius(model.cpuPackageC)}
-          sub={`trip at ${DASH}`}
-          gauge={cpu === null ? null : { value: cpu, max: 100 }}
-        />
-        <Stat
-          label="Hottest GPU"
-          value={celsius(hottest?.c ?? null)}
-          sub={hottest === null ? DASH : hottest.name}
-          gauge={hottest === null ? null : { value: Math.round(hottest.c), max: 100 }}
-        />
-        <Stat
-          label="EcoFlow input"
-          value={watts(model.ecoflowInputW)}
-          sub={soc === null ? DASH : `battery ${soc}%`}
-          gauge={soc === null ? null : { value: soc, max: 100 }}
-        />
-      </Stack>
-
-      <Stack direction={{ xs: "column", md: "row" }} spacing={2} sx={{ mb: 2 }}>
-        <Card variant="outlined" sx={{ flex: 1 }}>
-          <CardContent>
-            <Typography variant="subtitle2">Power budget split</Typography>
-            <Table size="small">
-              <TableHead>
-                <TableRow>
-                  <TableCell>Key</TableCell>
-                  <TableCell align="right">Limit</TableCell>
-                  <TableCell align="right">Draw</TableCell>
-                  <TableCell sx={{ width: "40%" }} />
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {model.splits.map((s) => (
-                  <TableRow key={s.key}>
-                    <TableCell>{splitName(s.key)}</TableCell>
-                    <TableCell align="right">{watts(s.limit)}</TableCell>
-                    <TableCell align="right">{watts(s.draw)}</TableCell>
-                    <TableCell>
-                      {s.limit !== null && s.draw !== null && s.limit > 0 ? (
-                        <LinearProgress variant="determinate" value={Math.min(100, (s.draw / s.limit) * 100)} />
-                      ) : null}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-            <Typography variant="caption" color="text.secondary">
-              {`Sum ${whole(model.boardDraw)} W of ${whole(model.splitLimitSumW)} W`}
-            </Typography>
-          </CardContent>
-        </Card>
-        <Card variant="outlined" sx={{ flex: 1 }}>
-          <CardContent>
-            <Typography variant="subtitle2">Fans</Typography>
-            <Table size="small">
-              <TableHead>
-                <TableRow>
-                  <TableCell>Fan</TableCell>
-                  <TableCell align="right">RPM</TableCell>
-                  <TableCell align="right">PWM</TableCell>
-                  <TableCell>Driven by</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {model.fans.map((f) => (
-                  <TableRow key={f.name}>
-                    <TableCell>{f.name}</TableCell>
-                    <TableCell align="right">{f.rpm}</TableCell>
-                    <TableCell align="right">{f.pwm}</TableCell>
-                    <TableCell>{f.drivenBy}</TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </CardContent>
-        </Card>
-      </Stack>
-
-      <Card variant="outlined">
-        <CardContent>
-          <Stack direction="row" spacing={1} sx={{ mb: 1, alignItems: "center" }}>
-            <Typography variant="subtitle2">{`Actuators · filter ${filter}`}</Typography>
-            <Box sx={{ flex: 1 }} />
-            <ToggleButtonGroup
-              size="small"
-              exclusive
-              value={filter}
-              onChange={(_e, v: "claimed" | "all" | null) => {
-                if (v) setFilter(v);
-              }}
-            >
-              <ToggleButton value="claimed">claimed</ToggleButton>
-              <ToggleButton value="all">all</ToggleButton>
-            </ToggleButtonGroup>
-          </Stack>
-          <DataGrid<ActuatorRow>
-            rows={shownActuators}
-            columns={columns}
-            hideFooter
-            disableRowSelectionOnClick
-            autoHeight
-            density="compact"
+      <Grid container spacing={2} sx={{ mb: 2 }}>
+        <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+          <StatCard
+            label="Board draw" value={fmtW(boardDraw)} caption={`of ${budget === null ? DASH : fmtW(budget)} budget`}
+            accent={COLOR.cyan} gauge={load} spark={sumSeries(rows, BOARD_DRAW_KEYS)}
           />
-        </CardContent>
-      </Card>
+        </Grid>
+        <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+          <StatCard
+            label="CPU package" value={fmtC(cpuC)} caption={hottestCore === null ? "package sensor" : `hottest core ${fmtC(hottestCore)}`}
+            accent={cpuC === null ? COLOR.cyan : tempBand(cpuC).color}
+            gauge={cpuC === null ? null : { value: Math.round(cpuC), max: 100, gradient: "heat" }} spark={seriesOf(rows, CPU_PACKAGE_TEMP)}
+          />
+        </Grid>
+        <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+          <StatCard
+            label="Hottest GPU" value={fmtC(hottest?.c ?? null)} caption={hottest?.name ?? DASH}
+            accent={hottestCard?.color ?? COLOR.cyan}
+            gauge={hottest === null ? null : { value: Math.round(hottest.c), max: 100, gradient: "heat" }}
+            spark={hottestCard ? seriesOf(rows, hottestCard.temp) : undefined}
+          />
+        </Grid>
+        <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+          <StatCard
+            label="EcoFlow input" value={fmtW(model.ecoflowInputW)} caption={soc === null ? DASH : `battery ${fmtPct(soc)}`}
+            accent={ENTITY.ecoflow}
+            gauge={soc === null ? null : { value: Math.round(soc), max: 100, gradient: "battery" }} spark={seriesOf(rows, "ecoflow/input_watts")}
+          />
+        </Grid>
+      </Grid>
+
+      <Grid container spacing={2} sx={{ mb: 2 }}>
+        <Grid size={{ xs: 12, lg: 6 }}>
+          <Panel title="Power budget split" icon={<PowerIcon />}>
+            {model.splits.map((s) => (
+              <Box key={s.key} sx={{ mb: 1.5 }}>
+                <GradientMeter label={splitName(s.key)} value={s.draw} max={s.limit} valueText={fmtRatio(s.draw, s.limit, " W")} />
+              </Box>
+            ))}
+            <Divider sx={{ my: 1 }} />
+            <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+              <Typography variant="body2" sx={{ flex: 1 }}>{`Sum ${wholeOrDash(boardDraw)} W of ${wholeOrDash(splitSum)} W`}</Typography>
+              {budget !== null && splitSum !== null && (
+                budget - splitSum < 0
+                  ? <Chip size="small" color="error" label={`over by ${fmtW(splitSum - budget)}`} />
+                  : <Chip size="small" label={`budget ${fmtW(budget)} · ${fmtW(budget - splitSum)} unallocated`} />
+              )}
+            </Stack>
+          </Panel>
+        </Grid>
+        <Grid size={{ xs: 12, lg: 6 }}>
+          <Panel title="Thermals" icon={<ThermoIcon />}>
+            <Grid container spacing={1}>
+              {THERMALS.map((t) => {
+                const value = finiteNumber(readings[t.key]);
+                return (
+                  <Grid key={t.key} size={{ xs: 12, sm: 6 }}>
+                    <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+                      <Typography variant="body2" sx={{ width: 84 }}>{t.label}</Typography>
+                      <TempChip c={value} />
+                      <Box sx={{ flex: 1, minWidth: 0 }}>
+                        <SparkCell
+                          data={seriesOf(rows, t.key)} height={28} min={20} max={100} label={`${t.label} history`}
+                          color={value === null ? COLOR.slate : tempBand(value).color}
+                        />
+                      </Box>
+                    </Stack>
+                  </Grid>
+                );
+              })}
+            </Grid>
+          </Panel>
+        </Grid>
+      </Grid>
+
+      <Grid container spacing={2} sx={{ mb: 2 }}>
+        <Grid size={{ xs: 12, lg: 7 }}>
+          <Panel
+            title="Fans" icon={<FanIcon />}
+            action={<Button size="small" component={Link} href="/fans">Curves</Button>}
+          >
+            {fans.map((f) => <FanTile key={f.id} fan={f} dense />)}
+          </Panel>
+        </Grid>
+        <Grid size={{ xs: 12, lg: 5 }}>
+          <Panel title="GPUs" icon={<GpuIcon />}>
+            {GPUS.map((g) => {
+              const draw = finiteNumber(readings[g.draw]);
+              const limit = finiteNumber(readings[g.limit]);
+              const clock = finiteNumber(readings[g.clock]);
+              const clockMax = finiteNumber(readings[g.clockMax]);
+              const fanPct = fans.find((f) => f.name === g.name)?.speedPct ?? null;
+              return (
+                <Box key={g.name} sx={{ mb: 2 }}>
+                  <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: 0.5 }}>
+                    <Box sx={{ width: 10, height: 10, borderRadius: "50%", bgcolor: g.color }} />
+                    <Typography variant="subtitle2">{g.name}</Typography>
+                    <TempChip c={finiteNumber(readings[g.temp])} />
+                    <Chip size="small" label={`fan ${fmtPct(fanPct)}`} />
+                  </Stack>
+                  <GradientMeter dense label="power" value={draw} max={limit} valueText={fmtRatio(draw, limit, " W")} />
+                  <Box sx={{ mt: 0.5 }}>
+                    <GradientMeter dense label="clock" value={clock} max={clockMax} valueText={fmtMhz(clock)} />
+                  </Box>
+                </Box>
+              );
+            })}
+          </Panel>
+        </Grid>
+      </Grid>
+
+      <Panel
+        title={`Actuators · filter ${filter}`}
+        action={
+          <ToggleButtonGroup
+            size="small" exclusive value={filter}
+            onChange={(_e, v: "claimed" | "all" | null) => {
+              if (v) setFilter(v);
+            }}
+          >
+            <ToggleButton value="claimed">claimed</ToggleButton>
+            <ToggleButton value="all">all</ToggleButton>
+          </ToggleButtonGroup>
+        }
+      >
+        <DataGrid<ActuatorRow>
+          rows={shownActuators}
+          columns={columns}
+          hideFooter
+          disableRowSelectionOnClick
+          autoHeight
+          density="compact"
+          sx={dataGridSx}
+        />
+      </Panel>
 
       <SetDialog state={dialog} onEvent={onEvent} />
     </Box>

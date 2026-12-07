@@ -3,13 +3,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import Frame from "@/components/Frame";
 import Overview from "@/components/Overview";
+import { SNAP_LIST, SNAP_STATUS } from "./fixtures/snap";
 
 const nav = vi.hoisted(() => ({ replace: vi.fn() }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: nav.replace }) }));
-// The Gauge is replaced by a probe that exposes the value and max it was given, so the tests assert exact values.
-vi.mock("@mui/x-charts/Gauge", () => ({
-  Gauge: (p: { value: number; valueMax: number }) => <div data-testid="gauge" data-value={p.value} data-max={p.valueMax} />,
-}));
 
 afterEach(() => {
   cleanup();
@@ -62,10 +59,11 @@ const overviewFetch = (status: unknown, list: unknown, config: unknown = CONFIG)
     ),
   );
 
-const card = (label: string) => screen.getByText(label).parentElement as HTMLElement;
-const valueOf = (label: string) => card(label).querySelector("h5")?.textContent;
-const captionOf = (label: string) => card(label).querySelectorAll("span")[1]?.textContent;
-const gaugeOf = (label: string) => card(label).querySelector('[data-testid="gauge"]');
+const card = (label: string) => within(screen.getByRole("group", { name: label }));
+const valueOf = (label: string) => card(label).getByTestId("stat-value").textContent;
+const captionOf = (label: string) => card(label).getByTestId("stat-caption").textContent;
+const gaugeOf = (label: string) => card(label).queryByTestId("gauge");
+const panel = (title: string) => screen.getByRole("heading", { name: title }).closest(".MuiCard-root") as HTMLElement;
 
 describe("Overview", () => {
   it("renders each stat card with a Gauge at its rounded value and max", async () => {
@@ -77,7 +75,7 @@ describe("Overview", () => {
     expect(gaugeOf("Board draw")?.getAttribute("data-value")).toBe("80");
     expect(gaugeOf("Board draw")?.getAttribute("data-max")).toBe("400");
     expect(valueOf("CPU package")).toBe("61 °C");
-    expect(captionOf("CPU package")).toBe("trip at —");
+    expect(captionOf("CPU package")).toBe("package sensor");
     expect(gaugeOf("CPU package")?.getAttribute("data-value")).toBe("61");
     expect(gaugeOf("CPU package")?.getAttribute("data-max")).toBe("100");
     expect(valueOf("Hottest GPU")).toBe("52 °C");
@@ -90,21 +88,25 @@ describe("Overview", () => {
     expect(gaugeOf("EcoFlow input")?.getAttribute("data-max")).toBe("100");
   });
 
-  it("shows split names, whole watts and the exact sum line", async () => {
+  it("the CPU caption names the hottest core when a coretemp reading is present", async () => {
+    overviewFetch(statusFixture, { readings: { ...gpuOnlyReadings, "hwmon-ro/coretemp.coretemp.0.temp2": 50 }, actuators: {} });
+    render(<Overview />);
+    await screen.findByText("312 W");
+    expect(captionOf("CPU package")).toBe("hottest core 50 °C");
+  });
+
+  it("shows the split meters, whole watts and the exact sum line", async () => {
     overviewFetch(statusFixture, { readings: { ...gpuOnlyReadings, ...fullReadings }, actuators: {} });
     render(<Overview />);
-    const split = (await screen.findByText("Power budget split")).parentElement as HTMLElement;
-    const table = within(split);
-    expect(table.getByText("Blackwell")).toBeTruthy();
-    expect(table.getByText("Ada")).toBeTruthy();
-    expect(table.getAllByText("CPU PL1")).toHaveLength(1);
-    expect(table.getAllByText("CPU PL2")).toHaveLength(1);
-    expect(table.getByText("110 W")).toBeTruthy();
-    expect(table.getByText("96 W")).toBeTruthy();
-    expect(table.getByText("62 W")).toBeTruthy();
-    expect(table.getAllByText("71 W")).toHaveLength(2);
-    expect(table.getByText("170 W")).toBeTruthy();
-    expect(table.getByText("Sum 229 W of 360 W")).toBeTruthy();
+    const split = panel("Power budget split");
+    expect(await within(split).findByText("Sum 229 W of 360 W")).toBeTruthy();
+    const meters = within(split);
+    expect(Math.round(Number(meters.getByRole("progressbar", { name: "Blackwell" }).getAttribute("aria-valuenow")))).toBe(87);
+    expect(meters.getByText("96 W of 110 W")).toBeTruthy();
+    expect(meters.getByText("62 W of 80 W")).toBeTruthy();
+    expect(meters.getByText("71 W of 100 W")).toBeTruthy();
+    expect(meters.getByText("71 W of 170 W")).toBeTruthy();
+    for (const name of ["Blackwell", "Ada", "CPU PL1", "CPU PL2"]) expect(meters.getByText(name)).toBeTruthy();
   });
 
   it("filters actuators: claimed hides a row with no source, all shows both", async () => {
@@ -187,5 +189,87 @@ describe("Overview", () => {
       expect(valueOf(label)).toBe("—");
       expect(gaugeOf(label)).toBeNull();
     }
+  });
+
+  it("Overview on the live snapshot: stat cards, budget chip and the sum line", async () => {
+    overviewFetch(SNAP_STATUS, SNAP_LIST, { doc: { budget_w: 400 }, expect: "e" });
+    render(<Overview />);
+    await screen.findByText("35 W");
+    expect(valueOf("Board draw")).toBe("35 W");
+    expect(captionOf("Board draw")).toBe("of 400 W budget");
+    expect(gaugeOf("Board draw")?.getAttribute("data-value")).toBe("35");
+    expect(gaugeOf("Board draw")?.getAttribute("data-max")).toBe("400");
+    expect(valueOf("CPU package")).toBe("44 °C");
+    expect(captionOf("CPU package")).toBe("hottest core 50 °C");
+    expect(valueOf("Hottest GPU")).toBe("44 °C");
+    expect(captionOf("Hottest GPU")).toBe("Ada");
+    expect(valueOf("EcoFlow input")).toBe("59 W");
+    expect(captionOf("EcoFlow input")).toBe("battery 98%");
+    expect(gaugeOf("EcoFlow input")?.getAttribute("data-value")).toBe("98");
+    expect(await screen.findByText("Sum 35 W of 360 W")).toBeTruthy();
+    expect(screen.getByText("budget 400 W · 40 W unallocated")).toBeTruthy();
+    const gpus = within(panel("GPUs"));
+    expect(gpus.getByText("fan 30%")).toBeTruthy();
+    expect(gpus.getByText("360 MHz")).toBeTruthy();
+    expect(gpus.getByText("9 W of 110 W")).toBeTruthy();
+  });
+
+  it("the budget chip reads over by when the split limits exceed the budget", async () => {
+    overviewFetch(SNAP_STATUS, SNAP_LIST, { doc: { budget_w: 300 }, expect: "e" });
+    render(<Overview />);
+    expect(await screen.findByText("over by 60 W")).toBeTruthy();
+    expect(screen.getByText("over by 60 W").closest(".MuiChip-root")?.className).toContain("MuiChip-colorError");
+  });
+
+  it("the Source column is a StatePill for a requested actuator", async () => {
+    const sourceCell = () => screen.queryAllByRole("gridcell").find((c) => c.getAttribute("data-field") === "source");
+    overviewFetch(statusFixture, {
+      readings: gpuOnlyReadings,
+      actuators: { "ec/pwm1": { value: 120, min: 0, max: 255, unit: "pwm", floor: 0 } },
+    });
+    render(<Overview />);
+    // "config" is also the CPU Fan's driver chip, so read the actuator grid's Source cell.
+    await vi.waitFor(() => expect(sourceCell()?.textContent).toBe("config"));
+    expect(sourceCell()?.querySelector(".MuiChip-root")).not.toBeNull();
+  });
+
+  it("the Overview page header shows its nav label and the stale chip", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      new Response(JSON.stringify(url.includes("/list") ? { ok: false, error: "bridge down" } : {}), { status: url.includes("/list") ? 502 : 200 }),
+    ));
+    render(<Overview />);
+    expect(screen.getByRole("heading", { name: "Overview", level: 2 })).toBeTruthy();
+    expect(await screen.findByText("stale")).toBeTruthy();
+  });
+
+  it("Overview fans: seven dense rows, none reads n/a or —", async () => {
+    overviewFetch(SNAP_STATUS, SNAP_LIST, { doc: { budget_w: 400 }, expect: "e" });
+    render(<Overview />);
+    await vi.waitFor(() => expect(screen.getAllByTestId("fan-speed").map((e) => e.textContent)).toEqual([
+      "2,433 rpm", "8,837 rpm", "1,816 rpm", "100%", "1,035 rpm", "30%", "38%",
+    ]));
+    expect(screen.queryByText("n/a")).toBeNull();
+  });
+
+  it("Overview thermals: six sensors with band chips", async () => {
+    overviewFetch(SNAP_STATUS, SNAP_LIST, { doc: { budget_w: 400 }, expect: "e" });
+    render(<Overview />);
+    const thermals = panel("Thermals");
+    await vi.waitFor(() => expect(within(thermals).getAllByText("44 °C").length).toBeGreaterThan(0));
+    const rowOf = (label: string) => within(within(thermals).getByText(label).parentElement as HTMLElement);
+    expect(rowOf("CPU pkg").getByText("44 °C").closest("[data-band]")?.getAttribute("data-band")).toBe("cool");
+    expect(rowOf("EC sys2").getByText("41 °C")).toBeTruthy();
+    expect(rowOf("B70").getByText("28 °C")).toBeTruthy();
+    for (const label of ["CPU pkg", "Blackwell", "Ada", "B70", "NVMe0", "EC sys2"]) expect(within(thermals).getByText(label)).toBeTruthy();
+  });
+
+  it("claimed no longer lists a fan nobody requests", async () => {
+    overviewFetch(SNAP_STATUS, SNAP_LIST, { doc: { budget_w: 400 }, expect: "e" });
+    render(<Overview />);
+    await screen.findByText("Actuators · filter claimed");
+    await vi.waitFor(() => expect(screen.getByText("ec/pwm1")).toBeTruthy());
+    expect(screen.queryByText("ec/pwm2")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "all" }));
+    expect(await screen.findByText("ec/pwm2")).toBeTruthy();
   });
 });

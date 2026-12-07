@@ -1,11 +1,30 @@
 "use client";
 
 import { useMemo } from "react";
-import { Alert, Box, Chip, LinearProgress, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
+import { Alert, Box, Divider, Grid, Stack, Typography } from "@mui/material";
+import { BarChart } from "@mui/x-charts/BarChart";
+import { ChartsReferenceLine } from "@mui/x-charts/ChartsReferenceLine";
 import { splitName } from "@/lib/board-model";
-import { configOf, powerModel, withUnit, wholeOrDash } from "@/lib/pages-model";
+import { configOf, powerModel, wholeOrDash } from "@/lib/pages-model";
+import { fmtInt, fmtPct, fmtRatio, fmtW } from "@/lib/format";
+import { COLOR, DIVIDER, ENTITY, loadBand } from "@/lib/tokens";
+import { ArcGauge } from "@/components/kit/ArcGauge";
+import { PowerIcon } from "@/components/kit/icons";
+import { GradientMeter } from "@/components/kit/GradientMeter";
+import { StatePill } from "@/components/kit/chips";
+import { TimeSeriesChart } from "@/components/kit/TimeSeriesChart";
+import { SectionHeader } from "@/components/kit/SectionHeader";
+import { Dim, EmptyState, StaleChip } from "@/components/kit/states";
+import { useHistory } from "@/components/kit/useHistory";
 import { usePoll } from "@/components/usePoll";
 import { Panel } from "./Panel";
+
+const HISTORY_KEYS = ["nvml-gpu/blackwell_power_draw_w", "nvml-gpu/ada_power_draw_w", "cpu/rapl.package-0.power_w", "xe-b70-power/power_draw_w"];
+const LIMIT_SERIES = [
+  { key: "nvml-gpu/blackwell_power_limit_w", label: "Blackwell", color: ENTITY.blackwell },
+  { key: "nvml-gpu/ada_power_limit_w", label: "Ada", color: ENTITY.ada },
+  { key: "cpu-power/pl2_w", label: "CPU PL2", color: ENTITY.cpu },
+];
 
 export default function Power() {
   const status = usePoll("/api/board/status");
@@ -15,54 +34,113 @@ export default function Power() {
     () => powerModel(status.data, list.data, configOf(config.data).doc),
     [status.data, list.data, config.data],
   );
+  const { rows: history } = useHistory(HISTORY_KEYS, 3600);
   const stale = status.stale || list.stale;
+  const now = Math.floor(Date.now() / 1000);
+  const budget = m.cap;
+  const limitOf = (key: string) => m.rows.find((r) => r.key === key)?.limit ?? null;
+  const allLimits = LIMIT_SERIES.every((s) => limitOf(s.key) !== null);
+  const yMax = Math.max(budget ?? 0, m.limitSum ?? 0) * 1.05;
+  const refLines = [
+    ...(budget === null ? [] : [{ y: budget, label: `budget ${fmtW(budget)}`, color: COLOR.red }]),
+    ...(m.limitSum === null ? [] : [{ y: m.limitSum, label: `limits ${fmtW(m.limitSum)}`, color: COLOR.amber }]),
+  ];
+
   return (
     <Box>
-      <Stack direction="row" spacing={1} sx={{ mb: 2, alignItems: "center" }}>
-        <Chip size="small" label={`budget ${m.state}`} />
-        {stale && <Chip size="small" color="warning" label="stale" />}
-      </Stack>
-      <Alert severity="info" sx={{ mb: 2 }}>{m.reason}</Alert>
+      <SectionHeader variant="page" title="Power budget" icon={<PowerIcon />} action={<StaleChip show={stale} />} />
+      <Dim when={stale}>
+      <Grid container spacing={2} sx={{ mt: 0 }}>
+        <Grid size={{ xs: 12, md: 4 }}>
+          <Panel title="Board draw">
+            <Stack sx={{ alignItems: "center" }}>
+              <ArcGauge
+                size={200} value={m.boardDraw === null ? null : Math.round(m.boardDraw)} max={budget ?? 0}
+                gradient={budget && m.boardDraw !== null ? loadBand(m.boardDraw / budget).gradient : "power"}
+                text={fmtW(m.boardDraw)} label="Board draw"
+              />
+              <Typography variant="caption" color="text.secondary">{`of ${fmtW(budget)} budget`}</Typography>
+            </Stack>
+            <Stack direction="row" spacing={1} sx={{ mt: 1, alignItems: "center" }}>
+              <StatePill state={m.state} />
+            </Stack>
+            <Alert severity="info" icon={false} sx={{ mt: 1 }}>{m.reason}</Alert>
+          </Panel>
+        </Grid>
+        <Grid size={{ xs: 12, md: 8 }}>
+          <Panel title="Allocation" subtitle="limits that count against the budget">
+            {allLimits ? (
+              <>
+                <BarChart
+                  height={120} layout="horizontal" skipAnimation hideLegend
+                  yAxis={[{ scaleType: "band", data: ["limits"], width: 0 }]}
+                  xAxis={[{ min: 0, max: yMax, valueFormatter: (v: number) => fmtInt(v) }]}
+                  series={LIMIT_SERIES.map((s) => ({ id: s.key, label: s.label, color: s.color, stack: "alloc", data: [limitOf(s.key)] }))}
+                >
+                  {budget !== null && (
+                    <ChartsReferenceLine
+                      x={budget} label={`budget ${fmtW(budget)}`}
+                      lineStyle={{ stroke: COLOR.red, strokeDasharray: "6 4" }} labelStyle={{ fill: COLOR.red, fontSize: 11 }}
+                    />
+                  )}
+                </BarChart>
+                <Stack direction="row" spacing={2} sx={{ mt: 1, flexWrap: "wrap" }}>
+                  {LIMIT_SERIES.map((s) => (
+                    <Stack key={s.key} direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
+                      <Box sx={{ width: 10, height: 10, borderRadius: "50%", bgcolor: s.color }} />
+                      <Typography variant="body2">{`${s.label} ${fmtW(limitOf(s.key))}`}</Typography>
+                    </Stack>
+                  ))}
+                </Stack>
+              </>
+            ) : (
+              <EmptyState text="a budget limit is missing" height={120} />
+            )}
+            <Typography variant="body2" sx={{ mt: 1 }}>{`Sum ${wholeOrDash(m.boardDraw)} W of ${wholeOrDash(m.limitSum)} W`}</Typography>
+            <Typography variant="body2">
+              {m.cap === null ? "no budget_w in the config entry" : `budget_w ${Math.round(m.cap)} W`}
+            </Typography>
+          </Panel>
+        </Grid>
+      </Grid>
+
       <Panel title="Split">
-        <Table size="small">
-          <TableHead>
-            <TableRow>
-              <TableCell>Name</TableCell>
-              <TableCell align="right">Limit</TableCell>
-              <TableCell align="right">Draw</TableCell>
-              <TableCell sx={{ width: "40%" }} />
-            </TableRow>
-          </TableHead>
-          <TableBody>
-            {m.rows.map((r) => (
-              <TableRow key={r.key}>
-                <TableCell>{splitName(r.key)}</TableCell>
-                <TableCell align="right">{withUnit(wholeOrDash(r.limit), " W")}</TableCell>
-                <TableCell align="right">{withUnit(wholeOrDash(r.draw), " W")}</TableCell>
-                <TableCell>
-                  {r.limit !== null && r.draw !== null && r.limit > 0 ? (
-                    <LinearProgress variant="determinate" value={Math.min(100, (r.draw / r.limit) * 100)} />
-                  ) : null}
-                </TableCell>
-              </TableRow>
-            ))}
-            <TableRow>
-              <TableCell>B70 · not in budget</TableCell>
-              <TableCell align="right">{withUnit(wholeOrDash(m.b70.limit), " W")}</TableCell>
-              <TableCell align="right">{withUnit(wholeOrDash(m.b70.draw), " W")}</TableCell>
-              <TableCell>
-                {m.b70.limit !== null && m.b70.draw !== null && m.b70.limit > 0 ? (
-                  <LinearProgress variant="determinate" value={Math.min(100, (m.b70.draw / m.b70.limit) * 100)} />
-                ) : null}
-              </TableCell>
-            </TableRow>
-          </TableBody>
-        </Table>
+        <Grid container spacing={2}>
+          {m.rows.map((r) => {
+            const pct = r.draw !== null && r.limit !== null && r.limit > 0 ? fmtPct((r.draw / r.limit) * 100) : null;
+            const note = r.key === "cpu-power/pl1_w" ? " · not in the sum" : "";
+            return (
+              <Grid key={r.key} size={{ xs: 12, md: 6 }}>
+                <Box role="group" aria-label={splitName(r.key)}>
+                  <GradientMeter label={splitName(r.key)} value={r.draw} max={r.limit} valueText={fmtRatio(r.draw, r.limit, " W")} />
+                  {pct !== null && <Typography variant="caption" color="text.secondary">{`${pct} of limit${note}`}</Typography>}
+                </Box>
+              </Grid>
+            );
+          })}
+          <Grid size={{ xs: 12, md: 6 }}>
+            <Box role="group" aria-label="B70 · not in budget" sx={{ border: `1px dashed ${DIVIDER}`, borderRadius: "10px", p: 1.5 }}>
+              <GradientMeter label="B70 · not in budget" value={m.b70.draw} max={m.b70.limit} valueText={fmtRatio(m.b70.draw, m.b70.limit, " W")} />
+              <Divider sx={{ my: 1 }} />
+              <Typography variant="caption" color="text.secondary">outside the budget sum</Typography>
+            </Box>
+          </Grid>
+        </Grid>
       </Panel>
-      <Typography variant="body2">{`Sum ${wholeOrDash(m.boardDraw)} W of ${wholeOrDash(m.limitSum)} W`}</Typography>
-      <Typography variant="body2">
-        {m.cap === null ? "no budget_w in the config entry" : `budget_w ${Math.round(m.cap)} W`}
-      </Typography>
+
+      <Panel title="Last hour">
+        <TimeSeriesChart
+          title="Draw W" unit=" W" stacked
+          rows={history}
+          series={[
+            { key: "nvml-gpu/blackwell_power_draw_w", label: "Blackwell", color: ENTITY.blackwell },
+            { key: "nvml-gpu/ada_power_draw_w", label: "Ada", color: ENTITY.ada },
+            { key: "cpu/rapl.package-0.power_w", label: "CPU package", color: ENTITY.cpu },
+          ]}
+          startS={now - 3600} endS={now} yMin={0} yMax={yMax || undefined} refLines={refLines}
+        />
+      </Panel>
+      </Dim>
     </Box>
   );
 }

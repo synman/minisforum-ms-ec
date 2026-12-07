@@ -12,6 +12,9 @@ afterEach(() => {
   nav.replace.mockReset();
 });
 
+const statusFetch = (body: unknown) =>
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status: 200 })));
+
 const answer = (status: number, body: unknown = {}) =>
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body), { status })));
 
@@ -71,5 +74,57 @@ describe("Frame", () => {
     render(<Frame user="shell" active="overview">x</Frame>);
     expect(await screen.findByText("policy on")).toBeTruthy();
     expect(await screen.findByText(/^— · .+ ET$/)).toBeTruthy();
+  });
+
+  it("chip colours follow state", async () => {
+    statusFetch({
+      plugins: { a: { state: "running" } },
+      budget: { state: "enforcing" },
+      clients: { policy: {}, drift: {} },
+      tripped: false,
+    });
+    render(<Frame user="shell" active="overview">x</Frame>);
+    const chip = async (label: string) => (await screen.findByText(label)).closest(".MuiChip-root") as HTMLElement;
+    expect((await chip("running 1/1")).className).toContain("MuiChip-colorSuccess");
+    expect((await chip("budget — W enforcing")).className).toContain("MuiChip-colorPrimary");
+    expect((await chip("policy on")).className).toContain("MuiChip-colorSuccess");
+    expect((await chip("drift configured")).className).toContain("MuiChip-colorInfo");
+    expect((await chip("no trip")).className).toContain("MuiChip-colorDefault");
+  });
+
+  it("a tripped status shows a red tripped chip", async () => {
+    statusFetch({ plugins: {}, budget: { state: "ok" }, clients: {}, tripped: true });
+    render(<Frame user="shell" active="overview">x</Frame>);
+    const chip = (await screen.findByText("tripped")).closest(".MuiChip-root") as HTMLElement;
+    expect(chip.className).toContain("MuiChip-colorError");
+  });
+
+  it("a tripped chip pulses and a clear chip does not", async () => {
+    // jsdom does not resolve emotion animations, so read the rules: an animation declared on the chip's own class.
+    const animatedRules = (el: HTMLElement) => {
+      const classes = [...el.classList];
+      return Array.from(document.styleSheets)
+        .flatMap((s) => Array.from(s.cssRules))
+        .filter((r) => classes.some((c) => r.cssText.includes(`.${c}`)) && r.cssText.includes("animation:")).length;
+    };
+    statusFetch({ plugins: {}, budget: { state: "ok" }, clients: {}, tripped: true });
+    const { unmount } = render(<Frame user="shell" active="overview">x</Frame>);
+    const tripped = (await screen.findByText("tripped")).closest(".MuiChip-root") as HTMLElement;
+    expect(animatedRules(tripped)).toBeGreaterThan(0);
+    unmount();
+    statusFetch({ plugins: {}, budget: { state: "ok" }, clients: {}, tripped: false });
+    render(<Frame user="shell" active="overview">x</Frame>);
+    const clear = (await screen.findByText("no trip")).closest(".MuiChip-root") as HTMLElement;
+    expect(animatedRules(clear)).toBe(0);
+  });
+
+  it("every nav entry is a named link", () => {
+    render(<Frame user="shell" active="overview">x</Frame>);
+    const expected: [string, string][] = [
+      ["Overview", "/"], ["Power budget", "/power"], ["Fans and curves", "/fans"], ["GPUs", "/gpus"], ["CPU", "/cpu"],
+      ["EcoFlow", "/ecoflow"], ["Plugins", "/plugins"], ["Journal", "/journal"], ["History", "/history"], ["Alerts", "/alerts"], ["Config", "/config"],
+    ];
+    expect(screen.getAllByRole("link")).toHaveLength(expected.length);
+    for (const [name, href] of expected) expect(screen.getByRole("link", { name }).getAttribute("href")).toBe(href);
   });
 });

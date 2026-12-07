@@ -24,8 +24,9 @@ export function FanTile({ fan, spark, dense = false }: Props) {
       <Stack direction="row" spacing={1.5} sx={{ height: 44, alignItems: "center", borderBottom: `1px solid ${DIVIDER}` }}>
         <FanGlyph speedPct={fan.speedPct} stopped={fan.hasRpm && fan.rpm === 0} color={fan.color} size={18} />
         <Box sx={{ flex: 1, minWidth: 0 }}>
-          <GradientMeter dense label={fan.name} value={fan.speedPct} max={100} valueText={fan.speedText} gradient="fan" markers={floorMarkers(fan)} />
+          <GradientMeter dense label={fan.name} value={fan.speedPct} max={100} valueText="" gradient="fan" markers={floorMarkers(fan)} />
         </Box>
+        <Typography variant="body2" data-testid="fan-speed" sx={{ width: 96, textAlign: "right", fontWeight: 600 }}>{fan.speedText}</Typography>
         <DriverChip driver={fan.driver} />
       </Stack>
     );
