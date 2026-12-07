@@ -6,6 +6,7 @@ import socket
 import string
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -14,7 +15,7 @@ from userspace.boardctl import tui
 ENTER, ESC, TAB, SPACE, BACKSPACE, DOWN, UP = 10, 27, 9, 32, 127, 258, 259
 UI_KEYS = [TAB, ord("s"), ord("c"), ord("p"), ord("/"), ord("?"), ord("q"), ENTER, ESC, SPACE,
            BACKSPACE, UP, DOWN, ord("1"), ord("2"), ord("3"), ord("+"), ord("-"), ord("."), ord("x"), ord("a")]
-OPS = {"status", "list", "set", "clear", "plugin"}
+OPS = {"status", "list", "set", "clear", "plugin", "journal"}
 FUZZ_SEEDS = 300
 FUZZ_STEPS = 400
 
@@ -66,6 +67,7 @@ MALFORMED = [
     {"status": {"plugins": {"ecw": {"state": "running", "error": "é°"}}},
      "list": {"actuators": {"ecw/a": {"value": 1, "min": 0, "max": 2, "floor": 0}}},
      "history": {"ecw/a": [1, None, "x"]}},
+    {"journal": [{"ts": 1e308, "event": 5, "old": {"a": 1}}, "junk"], "journal_error": "y" * 300},
 ]
 SEQUENCES = [[], [TAB], [TAB, TAB], [ord("/")], [ord("s")], [ord("c")], [ord("?")], [TAB, ord("p")],
              [TAB, TAB, ord("s")], [ord("s"), ord("1"), ENTER], [ord("s"), ord("1"), ENTER, ENTER]]
@@ -610,13 +612,17 @@ class MainScreenTests(unittest.TestCase):
         rules = [line for line in lines if line.startswith("├")]
         self.assertEqual([line[:line.index("─")] for line in rules],
                          ["├ power budget ", "├ fans ", "├ actuators (filter: all · claimed) ", "├ journal "])
-        self.assertEqual(rules[0][80:], "┬" + " thermals ".ljust(78, "─") + "┤")
-        self.assertEqual(rules[1][80], "┼")  # the fans rule continues the join above it
-        self.assertEqual(rules[2][80], "┴")  # the actuators rule closes the join above it
+        readings = dict(tui._readings(fixture()))
+        left_rows = tui._power_rows(readings) + tui._fan_rows(readings, fixture()["status"]["claims"], {})
+        join = 1 + tui._pane_left(left_rows, 160)  # the left column is only as wide as its longest row
+        self.assertEqual(rules[0].index("┬"), join)
+        self.assertEqual(rules[0][join:], "┬" + " thermals ".ljust(160 - join - 2, "─") + "┤")
+        self.assertEqual(rules[1][join], "┼")  # the fans rule continues the join above it
+        self.assertEqual(rules[2][join], "┴")  # the actuators rule closes the join above it
         self.assertEqual(rules[3][1:], " journal ".ljust(158, "─") + "┤")
         for line in lines:
-            if "░" in line[1:80]:  # a power row: the pane join runs straight through
-                self.assertEqual((line[0], line[80], line[159]), ("│", "│", "│"))
+            if "░" in line[1:join]:  # a power row: the pane join runs straight through
+                self.assertEqual((line[0], line[join], line[159]), ("│", "│", "│"))
 
     def test_sensor_names_values_and_sparklines_start_at_fixed_columns(self):
         readings = {"hwmon-ro/thermal.x86_pkg_temp.thermal_zone4": 61.0, "nvml-fan/blackwell_temp": 52.0,
@@ -627,7 +633,8 @@ class MainScreenTests(unittest.TestCase):
         model["list"] = dict(model["list"], readings=readings)
         model["history"] = history
         lines = tui.render(model, 160, 50)
-        rows = [line[81:] for line in lines if "°C" in line[81:]]  # the thermals pane, right of the join
+        join = next(line for line in lines if line.startswith("├ power budget")).index("┬")
+        rows = [line[join + 1:] for line in lines if "°C" in line[join + 1:]]  # the thermals pane, right of the join
         self.assertEqual(len(rows), 3)
         # Column one, then column two: each cell is name at 0, value at 10 to 14, sparkline at 16 to 27.
         left = [("CPU pkg", "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4", 61.0),
@@ -640,11 +647,11 @@ class MainScreenTests(unittest.TestCase):
                 self.assertEqual(row[offset + 10:offset + 15], f"{round(value)}°C".rjust(5))
                 self.assertEqual(row[offset + 15], " ")
                 self.assertEqual(row[offset + 16:offset + 28], tui._spark(history[key]))
-        fan_rows = [line for line in lines if "pwm " in line[1:80]]  # the fans pane, left of the join
+        fan_rows = [line for line in lines if "pwm " in line[1:join]]  # the fans pane, left of the join
         self.assertEqual([line[1:11].strip() for line in fan_rows],
                          ["CPU Fan", "SYS Fan 1", "SYS Fan 2", "PCIE", "B70", "Blackwell", "Ada"])
         self.assertEqual([line[22:25] for line in fan_rows], ["pwm"] * 7)  # the pwm column is fixed
-        bar_rows = [line for line in lines if "░" in line[1:80] or "█" in line[1:80]]
+        bar_rows = [line for line in lines if "░" in line[1:join] or "█" in line[1:join]]
         self.assertEqual([line[18:32] for line in bar_rows], ["░" * 14] * 5)  # no power readings: empty bars, B70 row included
 
     def test_fan_rows_start_with_exact_text_for_rpm_pct_and_no_rpm_rows(self):
@@ -697,9 +704,43 @@ class MainScreenTests(unittest.TestCase):
         self.assertEqual(top, left + "─" * (160 - len(left) - len(right)) + right)
 
     def test_actuator_key_column_fits_the_longest_visible_key_capped_at_44(self):
-        self.assertEqual(tui._act_cols(["ec/pwm2", "cpu-power/pl1_w"]), (17, 6, 6, 6, 10, 8, 8))
-        self.assertEqual(tui._act_cols(["k" * 80]), (44, 6, 6, 6, 10, 8, 8))
-        self.assertEqual(tui._act_cols([]), (5, 6, 6, 6, 10, 8, 8))
+        def row(key):
+            return (key, "1", "1", "0", "0..1", "o", "s")
+        # Each non-KEY column is its header or longest cell, plus 1: NOW 4, TARGET 7, STOCK 6, RANGE 6, OWNER 6, SOURCE 7.
+        self.assertEqual(tui._act_cols([row("ec/pwm2"), row("cpu-power/pl1_w")]), (17, 4, 7, 6, 6, 6, 7))
+        self.assertEqual(tui._act_cols([row("k" * 80)]), (44, 4, 7, 6, 6, 6, 7))
+        self.assertEqual(tui._act_cols([]), (5, 4, 7, 6, 6, 6, 7))
+
+    def test_actuator_cells_never_cut_a_value_and_columns_line_up(self):
+        model = fixture()
+        model["list"]["actuators"]["cpu-power/pl1_w"].update(min=-1000, max=1000, owner="cpu-power")
+        model["status"]["requests"]["cpu-power/pl1_w"] = {"kind": "transient", "value": 5}
+        state = tui.new_state()
+        state["all_keys"] = True
+        lines = tui.render(dict(model, ui=state), 160, 50)
+        header = next(line for line in lines if "KEY" in line)
+        row = next(line for line in lines if "cpu-power/pl1_w" in line)
+        self.assertIn("-1000..1000", row)
+        self.assertEqual(header.index("RANGE"), row.index("-1000..1000"))
+        self.assertEqual(header.index("OWNER"), row.index("cpu-power", row.index("-1000..1000")))
+        self.assertEqual(header.index("SOURCE"), row.index("transient"))
+
+    def test_offset_keys_show_signed_cells_and_other_keys_plain(self):
+        model = fixture()
+        model["list"]["actuators"]["nvml-gpu/blackwell_gfx_offset_mhz"] = {
+            "min": -300, "max": 200, "value": 180, "floor": 0, "owner": None}
+        model["list"]["actuators"]["ec/other"] = {"min": 0, "max": 255, "value": 120, "floor": 0, "owner": None}
+        model["status"]["requests"]["nvml-gpu/blackwell_gfx_offset_mhz"] = {"kind": "operator", "value": 180}
+        state = tui.new_state()
+        state["all_keys"] = True
+        cells = {cell[0]: cell for cell in tui._actuator_cells(model, state)}
+        self.assertEqual(cells["nvml-gpu/blackwell_gfx_offset_mhz"][1:5],
+                         ("+180", "+180", "0", "-300..+200"))
+        self.assertEqual(cells["ec/other"][1], "120")
+
+    def test_b70_fan_percent_ends_its_gpu_row_or_shows_a_dash(self):
+        self.assertTrue(tui._gpu_rows({"xe-b70/fan": 51})[2].endswith("fan 20%"))
+        self.assertTrue(tui._gpu_rows({})[2].endswith("fan —"))
 
     def test_actuator_columns_follow_the_key_column_directly(self):
         state, _ = press(tui.new_state(), fixture(), ord("a"))
@@ -709,7 +750,7 @@ class MainScreenTests(unittest.TestCase):
         self.assertEqual(header[21:24], "NOW")
 
     def test_empty_right_title_draws_a_plain_rule_at_the_join(self):
-        rule = tui._split_rule("actuators", "", 160, "┴")
+        rule = tui._split_rule("actuators", "", 160, "┴", 79)
         self.assertEqual(rule, "├" + " actuators ".ljust(79, "─") + "┴" + "─" * 78 + "┤")
 
     def test_glob_sensor_history_is_the_max_across_keys_so_it_never_jumps(self):
@@ -722,8 +763,9 @@ class MainScreenTests(unittest.TestCase):
 
     def test_missing_key_prints_a_dash_and_does_not_raise(self):
         lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)  # the fixture has no thermal keys
+        join = next(line for line in lines if line.startswith("├ power budget")).index("┬")
         cpu = next(line for line in lines if "CPU pkg" in line)
-        self.assertEqual(cpu[81:109], "CPU pkg".ljust(10) + "    —" + " " + " " * 12)
+        self.assertEqual(cpu[join + 1:join + 29], "CPU pkg".ljust(10) + "    —" + " " + " " * 12)
 
 
 class SparklineTests(unittest.TestCase):
@@ -733,6 +775,97 @@ class SparklineTests(unittest.TestCase):
 
     def test_constant_series_is_a_flat_line_not_an_error(self):
         self.assertEqual(tui._spark([5.0] * 60), tui.SPARK[0] * tui.SPARK_W)
+
+
+class JournalAndLayoutTests(unittest.TestCase):
+    EXAMPLE = {"ts": 1765131598, "event": "set", "key": "ec/pwm2", "old": 118, "new": 120,
+               "reason": "cpu curve", "source": "policy"}
+
+    def test_journal_line_is_the_wireframe_text(self):
+        expected = time.strftime("%H:%M:%S", time.localtime(1765131598)) + " set ec/pwm2 118→120 (cpu curve) policy"
+        self.assertEqual(tui._journal_line(self.EXAMPLE), expected)
+        self.assertEqual(tui._journal_line({"ts": "x", "name": "ec"}), "--:--:-- ec")
+
+    def test_journal_failure_keeps_the_screen_and_sets_journal_error(self):
+        good = fixture()
+        client = FakeClient(status=good["status"], listing=good["list"], fail=("journal",))
+        model = tui.new_model("ms02")
+        tui.poll(client, model, 1000.0, 1000.0)
+        self.assertIsNone(model["error"])
+        self.assertEqual(model["journal_error"], "boom")
+        self.assertIsNone(model["stale_s"])
+
+    def test_main_pane_shows_the_two_newest_entries_newest_first(self):
+        older = dict(self.EXAMPLE, event="older")
+        newer = dict(self.EXAMPLE, event="newer")
+        model = dict(fixture(), journal=[dict(self.EXAMPLE, event="oldest"), older, newer], ui=tui.new_state())
+        lines = tui.render(model, 160, 50)
+        at_newer = next(i for i, line in enumerate(lines) if tui._journal_line(newer) in line)
+        at_older = next(i for i, line in enumerate(lines) if tui._journal_line(older) in line)
+        self.assertLess(at_newer, at_older)
+        self.assertFalse(any("oldest" in line for line in lines))
+
+    def test_main_pane_shows_the_journal_error_when_there_are_no_entries(self):
+        model = dict(fixture(), journal=[], journal_error="boom", ui=tui.new_state())
+        self.assertTrue(any(line.startswith("│journal: boom") for line in tui.render(model, 160, 50)))
+
+    def test_journal_tab_shows_daemon_entries_then_this_session_rule(self):
+        state, _ = press(tui.new_state(), fixture(), ord("3"))
+        model = dict(fixture(), journal=[self.EXAMPLE], ui=state)
+        lines = tui.render(model, 160, 50)
+        daemon = next(i for i, line in enumerate(lines) if tui._journal_line(self.EXAMPLE) in line)
+        session = next(i for i, line in enumerate(lines) if line.startswith("├ this session "))
+        self.assertLess(daemon, session)
+
+    def test_journal_tab_lists_the_newer_daemon_entry_on_the_line_above_the_older(self):
+        older = dict(self.EXAMPLE, event="older", ts=1765131598)
+        newer = dict(self.EXAMPLE, event="newer", ts=1765131600)
+        state, _ = press(tui.new_state(), fixture(), ord("3"))
+        model = dict(fixture(), journal=[older, newer], ui=state)
+        lines = tui.render(model, 160, 50)
+        at_newer = next(i for i, line in enumerate(lines) if tui._journal_line(newer) in line)
+        at_older = next(i for i, line in enumerate(lines) if tui._journal_line(older) in line)
+        self.assertEqual(at_older, at_newer + 1)
+
+    def test_journal_line_missing_side_and_non_string_values(self):
+        clock = time.strftime("%H:%M:%S", time.localtime(1765131598))
+        self.assertEqual(tui._journal_line({"ts": 1765131598, "event": "set", "key": "k", "new": 120}),
+                         clock + " set k →120")
+        self.assertEqual(tui._journal_line({"ts": 1765131598, "event": 5, "name": "x", "source": ["a"]}),
+                         clock + " 5 x [\"a\"]")
+        self.assertEqual(tui._clock(1e308), "--:--:--")
+
+    def test_poll_keeps_last_good_journal_entries_and_rejects_a_non_list(self):
+        good = fixture()
+        client = FakeClient(status=good["status"], listing=good["list"])
+        client.replies["journal"] = {"ok": True, "entries": [self.EXAMPLE]}
+        model = tui.new_model("ms02")
+        tui.poll(client, model, 1000.0, 1000.0)
+        client.fail.add("journal")
+        tui.poll(client, model, 1001.0, 1001.0)
+        self.assertEqual(model["journal"], [self.EXAMPLE])
+        self.assertEqual(model["journal_error"], "boom")
+        client.fail.discard("journal")
+        client.replies["journal"] = {"ok": True, "entries": "x"}
+        tui.poll(client, model, 1002.0, 1002.0)
+        self.assertEqual(model["journal"], [])
+        self.assertIsNone(model["journal_error"])
+
+    def test_offset_cell_dash_for_missing_and_pane_width_cap(self):
+        self.assertEqual(tui._offset_cell(None), "—")
+        self.assertEqual(tui._offset_cell(-300), "-300")
+        self.assertEqual(tui._pane_left(["x" * 100], 160), 79)
+        self.assertEqual(tui._pane_left([], 160), 1)
+
+    def test_160x50_join_sits_at_the_left_width_for_power_and_fans(self):
+        lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
+        self.assertEqual({len(line) for line in lines}, {160})
+        self.assertTrue(any("B70        275 W ███████░░░░░░░  140 W" in line for line in lines))
+        readings = dict(tui._readings(fixture()))
+        left = tui._power_rows(readings) + tui._fan_rows(readings, fixture()["status"]["claims"], {})
+        join = 1 + max(len(row) for row in left) + 1
+        self.assertEqual(next(l for l in lines if l.startswith("├ power budget")).index("┬"), join)
+        self.assertEqual(next(l for l in lines if l.startswith("├ fans")).index("┼"), join)
 
 
 MODES = {tui.BROWSE, tui.FILTER, tui.SET_EDIT, tui.CONFIRM, tui.SENDING, tui.ERROR, tui.HELP}
@@ -805,6 +938,7 @@ class SocketTests(unittest.TestCase):
     def test_copied_client_talks_to_a_real_unix_socket(self):
         replies = {"status": {"ok": True, "plugins": {"ec": {"state": "running"}}},
                    "list": {"ok": True, "readings": {"ec/temp_cpu": 60.5}, "actuators": {}},
+                   "journal": {"ok": True, "entries": [], "skipped": 0},
                    "set": {"ok": True, "saved": True}}
         seen = []
         state = tui.new_state()
@@ -816,7 +950,7 @@ class SocketTests(unittest.TestCase):
             server.listen(3)
 
             def serve():
-                for _ in range(3):
+                for _ in range(4):
                     conn, _ = server.accept()
                     with conn:
                         req = json.loads(conn.makefile("rb").readline())
@@ -831,7 +965,7 @@ class SocketTests(unittest.TestCase):
             tui.send(client, {"op": "set", "key": "ec/pwm2", "value": 120, "persist": True},
                      state, "12:00:00")
             worker.join(5)
-        self.assertEqual(seen, ["status", "list", "set"])
+        self.assertEqual(seen, ["status", "list", "journal", "set"])
         self.assertEqual(model["status"]["plugins"]["ec"]["state"], "running")
         self.assertEqual(state["journal"], ["12:00:00 set ec/pwm2 120 ok"])
 

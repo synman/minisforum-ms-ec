@@ -58,7 +58,8 @@ MAX_FILTER = 80
 TABS = ("main", "plugins", "journal")
 BROWSE, FILTER, SET_EDIT, CONFIRM, HELP = "BROWSE", "FILTER", "SET_EDIT", "CONFIRM", "HELP"
 SENDING, ERROR = "SENDING", "ERROR"
-OPS = frozenset({"status", "list", "set", "clear", "plugin"})
+OPS = frozenset({"status", "list", "set", "clear", "plugin", "journal"})
+JOURNAL_POLL = 50  # the daemon journal entries fetched on each poll
 TAB, ESC, SPACE, UP, DOWN = 9, 27, 32, 259, 258
 ENTER_KEYS = frozenset({10, 13, 343})
 BACKSPACE_KEYS = frozenset({8, 127, 263})
@@ -101,14 +102,19 @@ GPUS = (  # name, gfx clock, mem clock, gfx offset, mem offset, offset states di
      "nvml-gpu/ada_gfx_offset_mhz", "nvml-gpu/ada_mem_offset_mhz", "nvml-gpu/ada_offset_states_differ"),
 )
 ACT_HEADER = ("KEY", "NOW", "TARGET", "STOCK", "RANGE", "OWNER", "SOURCE")
-ACT_FIXED = (6, 6, 6, 10, 8, 8)  # NOW TARGET STOCK RANGE OWNER SOURCE
 ACT_KEY_CAP = 44  # KEY is as wide as the longest visible key plus 2, never wider than this
 
 
-def _act_cols(keys):
-    """Column widths for the actuators table: KEY fits the longest visible key, and the fixed columns follow it."""
-    longest = max([len(ACT_HEADER[0])] + [len(key) for key in keys])
-    return (min(ACT_KEY_CAP, longest + 2),) + ACT_FIXED
+def _act_cols(rows):
+    """Column widths for the actuators table, from the header and the visible rows' cells (see _actuator_cells).
+    KEY is the only column that may cut text; every other column fits its longest cell plus 1."""
+    key_longest = max([len(ACT_HEADER[0])] + [len(row[0]) for row in rows])
+    widths = [min(ACT_KEY_CAP, key_longest + 2)]
+    for index in range(1, len(ACT_HEADER)):
+        widths.append(max([len(ACT_HEADER[index])] + [len(row[index]) for row in rows]) + 1)
+    return tuple(widths)
+
+
 PLUGIN_HEADER = ("NAME", "STATE", "KEYS", "ERROR", "SWITCH")
 PLUGIN_COLS = (16, 12, 6, 30, 8)
 FOOTERS = {
@@ -218,6 +224,12 @@ def parse_int(text):
         return None
 
 
+def _journal_entries(model):
+    """The daemon journal entries, oldest first, as last polled; an empty list when none is usable."""
+    entries = model.get("journal")
+    return entries if isinstance(entries, list) else []
+
+
 def _readings(model):
     return _items(_dict(model.get("list")).get("readings"))
 
@@ -292,7 +304,7 @@ def record_history(history, readings):
 
 def new_model(host="?"):
     return {"status": None, "list": None, "history": {}, "error": None, "good_at": None,
-            "stale_s": None, "clock": "--:--:--", "host": host}
+            "stale_s": None, "clock": "--:--:--", "host": host, "journal": [], "journal_error": None}
 
 
 def poll(client, model, now, wall):
@@ -309,6 +321,14 @@ def poll(client, model, now, wall):
         model[op] = reply
         if op == "list":
             record_history(model["history"], _dict(reply).get("readings"))
+    try:
+        reply = client.call({"op": "journal", "n": JOURNAL_POLL})
+    except ClientError as exc:
+        model["journal_error"] = str(exc)  # never an error or stale mark: the last good entries stay
+    else:
+        entries = reply.get("entries")
+        model["journal"] = entries if isinstance(entries, list) else []
+        model["journal_error"] = None
     if not errors:
         model["good_at"] = now
     model["error"] = "; ".join(errors) or None
@@ -589,16 +609,20 @@ def _frame_row(text, width):
     return "│" + _pad(text, width - 2) + "│"
 
 
-def _split_rule(left_title, right_title, width, mid):
-    """A full-width rule split at the middle column; mid is the join drawn there."""
-    half = width // 2
-    return "├" + _seg(left_title, max(half - 1, 0)) + mid + _seg(right_title, max(width - half - 2, 0)) + "┤"
+def _split_rule(left_title, right_title, width, mid, left_w):
+    """A full-width rule with its join at the left column's edge; mid is the join drawn there."""
+    return "├" + _seg(left_title, left_w) + mid + _seg(right_title, max(width - left_w - 3, 0)) + "┤"
 
 
-def _two_col(left_title, left, right_title, right, width, mid="┬"):
-    half = width // 2
-    left_w, right_w = max(half - 1, 0), max(width - half - 2, 0)
-    out = [_split_rule(left_title, right_title, width, mid)]
+def _pane_left(rows, width):
+    """The left cell width both pane pairs share: the longest left row plus 1, never more than width // 2 - 1."""
+    longest = max([len(row) for row in rows] + [0])
+    return max(min(longest + 1, width // 2 - 1), 0)
+
+
+def _two_col(left_title, left, right_title, right, width, left_w, mid="┬"):
+    right_w = max(width - left_w - 3, 0)
+    out = [_split_rule(left_title, right_title, width, mid, left_w)]
     for index in range(max(len(left), len(right), 1)):
         cell_l = left[index] if index < len(left) else ""
         cell_r = right[index] if index < len(right) else ""
@@ -623,6 +647,15 @@ def _whole(value, unit=""):
 def _signed(value):
     number = _num(value)
     return "—" if number is None else f"{round(number):+d}"
+
+
+def _offset_cell(value):
+    """An offset in MHz with its sign: +180, 0, -300; a dash when missing."""
+    number = _num(value)
+    if number is None:
+        return "—"
+    whole = round(number)
+    return "0" if whole == 0 else f"{whole:+d}"
 
 
 def _sensor_cell(name, readings, history, pattern):
@@ -690,16 +723,57 @@ def _gpu_rows(readings):
         states = "—" if differs is None else ("P0≠P2" if differs else "P0=P2")
         rows.append(f"{name:<10} gfx {_whole(readings.get(gfx)):>5} MHz  mem {_whole(readings.get(mem)):>5}"
                     f"  off {_signed(readings.get(gfx_off))}/{_signed(readings.get(mem_off))}  {states}")
+    fan = _num(readings.get("xe-b70/fan"))
+    fan_pct = None if fan is None else _num(fan * 100 / 255)  # _num drops an overflow to inf
+    fan_cell = "—" if fan_pct is None else f"{round(fan_pct)}%"
     rows.append(f"{'B70':<10} gfx {_whole(readings.get('xe-b70-power/gt_act_mhz')):>5} MHz  cap "
-                f"{_whole(readings.get('xe-b70-power/power_cap_w'), ' W')}")
+                f"{_whole(readings.get('xe-b70-power/power_cap_w'), ' W')}  fan {fan_cell}")
     rows.append(f"offset states covered {_whole(readings.get('nvml-gpu/ada_offset_states_covered'))}/2")
     return rows
 
 
-def _journal_block(ui, count, width):
-    lines = [_rule("journal", width)]
-    lines += [_frame_row(line, width) for line in ui["journal"][-count:]] if count > 0 else []
-    return lines
+def _word(value):
+    return value if isinstance(value, str) else json.dumps(value, sort_keys=True)
+
+
+def _clock(ts):
+    number = _num(ts)
+    if number is None:
+        return "--:--:--"
+    try:
+        return time.strftime("%H:%M:%S", time.localtime(number))
+    except (OverflowError, OSError, ValueError):
+        return "--:--:--"
+
+
+def _journal_line(entry):
+    """One daemon journal entry: time, event, key or name, old→new, (reason), source; single spaces."""
+    entry = _dict(entry)
+    key = entry.get("key") if entry.get("key") is not None else entry.get("name")
+    old, new = entry.get("old"), entry.get("new")
+    change = ""
+    if old is not None or new is not None:
+        change = ("" if old is None else _word(old)) + "→" + ("" if new is None else _word(new))
+    reason, source, event = entry.get("reason"), entry.get("source"), entry.get("event")
+    parts = [_clock(entry.get("ts")),
+             "" if event is None else _word(event),
+             "" if key is None else _word(key),
+             change,
+             "" if reason is None else f"({_word(reason)})",
+             "" if source is None else _word(source)]
+    return " ".join(part for part in parts if part)
+
+
+def _journal_block(model, width):
+    """The main screen's journal pane: the two newest daemon entries, newest first; the error when there are none."""
+    entries = _journal_entries(model)
+    if entries:
+        lines = [_journal_line(entry) for entry in reversed(entries[-2:])]
+    elif model.get("journal_error"):
+        lines = [f"journal: {model['journal_error']}"]
+    else:
+        lines = []
+    return [_rule("journal", width)] + [_frame_row(line, width) for line in lines]
 
 
 def _filter_title(ui):
@@ -708,37 +782,47 @@ def _filter_title(ui):
     return f"actuators (filter: {ui['filter'] or 'all'}{cursor} · {scope})"
 
 
-def _actuator_rows(model, ui):
+def _actuator_cells(model, ui):
+    """The visible actuator rows as (key, NOW, TARGET, STOCK, RANGE, OWNER, SOURCE) cells, each already formatted.
+    An offset key (ending _offset_mhz) shows signed values; every other key shows values as _show does."""
     requests = _requests(model)
     keys = _visible(model, ui["filter"], ui["all_keys"])
-    cols = _act_cols(keys)
-    selected = _current(keys, ui["sel"])
-    rows, anchor = [], 0
+    cells = []
     for key, row in _actuator_items(model):
         if key not in keys:
             continue
         req = _dict(requests.get(key))
-        cells = (key, _show(row.get("value")), _show(req.get("value")), _show(row.get("floor")),
-                 f"{_show(row.get('min'))}..{_show(row.get('max'))}", _show(row.get("owner")),
-                 _show(req.get("kind")))
-        if key == selected:
+        show = _offset_cell if key.endswith("_offset_mhz") else _show
+        cells.append((key, show(row.get("value")), show(req.get("value")), show(row.get("floor")),
+                      f"{show(row.get('min'))}..{show(row.get('max'))}", _show(row.get("owner")),
+                      _show(req.get("kind"))))
+    return cells
+
+
+def _actuator_rows(cells, ui):
+    selected = _current([cell[0] for cell in cells], ui["sel"])
+    cols = _act_cols(cells)
+    rows, anchor = [], 0
+    for cell in cells:
+        if cell[0] == selected:
             anchor = len(rows)
-        rows.append(("▶ " if key == selected else "  ") + _columns(cells, cols))
+        rows.append(("▶ " if cell[0] == selected else "  ") + _columns(cell, cols))
     return rows, anchor
 
 
 def _main_body(model, ui, width, avail):
     status = _dict(model.get("status"))
     readings = dict(_readings(model))
-    panes = (_two_col("power budget", _power_rows(readings), "thermals",
-                      _thermal_rows(readings, _dict(model.get("history"))), width)
-             + _two_col("fans", _fan_rows(readings, _dict(status.get("claims")), _dict(model.get("history"))), "GPUs",
-                        _gpu_rows(readings), width, mid="┼"))
-    rows, anchor = _actuator_rows(model, ui)
-    table = [_split_rule(_filter_title(ui), "", width, "┴"),
-             _frame_row("  " + _columns(ACT_HEADER, _act_cols(_visible(model, ui["filter"], ui["all_keys"]))),
-                        width)]
-    journal = _journal_block(ui, 2, width)
+    history = _dict(model.get("history"))
+    power, fans = _power_rows(readings), _fan_rows(readings, _dict(status.get("claims")), history)
+    left_w = _pane_left(power + fans, width)
+    panes = (_two_col("power budget", power, "thermals", _thermal_rows(readings, history), width, left_w)
+             + _two_col("fans", fans, "GPUs", _gpu_rows(readings), width, left_w, mid="┼"))
+    cells = _actuator_cells(model, ui)
+    rows, anchor = _actuator_rows(cells, ui)
+    table = [_split_rule(_filter_title(ui), "", width, "┴", left_w),
+             _frame_row("  " + _columns(ACT_HEADER, _act_cols(cells)), width)]
+    journal = _journal_block(model, width)
     room = avail - len(panes) - len(table) - len(journal)
     return panes + table + [_frame_row(row, width) for row in _window(rows, anchor, room)] + journal
 
@@ -760,12 +844,13 @@ def _plugin_body(model, ui, width, avail):
     return head + _window(rows, anchor, avail - len(head))
 
 
-def _journal_tab(ui, width, avail):
-    count = avail - 1
-    lines = [_rule("journal", width)]
-    if count > 0:
-        lines += [_fit(line, width) for line in ui["journal"][-count:]]
-    return lines
+def _journal_tab(model, ui, width, avail):
+    """The daemon journal newest first, then the this-session rule and this TUI's own lines. When the
+    screen is short, the daemon lines give way first so the session section stays visible."""
+    session = [_rule("this session", width)] + [_fit(line, width) for line in ui["journal"]]
+    session = session[-avail:] if avail > 0 else []
+    daemon = [_fit(_journal_line(entry), width) for entry in reversed(_journal_entries(model))]
+    return daemon[:max(avail - len(session), 0)] + session
 
 
 def _set_lines(form, width):
@@ -889,7 +974,7 @@ def render(model, width, height):
     elif ui["tab"] == 1:
         body = _plugin_body(model, ui, width, avail)
     elif ui["tab"] == 2:
-        body = _journal_tab(ui, width, avail)
+        body = _journal_tab(model, ui, width, avail)
     else:
         body = _main_body(model, ui, width, avail)
     footer = _key_bar(width) if mode == BROWSE else FOOTERS[mode]
