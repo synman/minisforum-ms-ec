@@ -1,6 +1,6 @@
 """History module: records the daemon's readings in a bounded on-disk ring of JSON-lines segments.
 
-Class Feature. Its one switch is its own unit (not in this packet: the receipt says so).
+Class Feature. Its one switch is its own unit, packaging/boardctl-history.service.
 Run: python3 -m userspace.boardctl.history [--socket PATH] [--dir PATH] [--period 10] [--cap-mb 64]
 
 It is an API client of the boardctl daemon. It imports nothing from core, policy, drift, mcp or plugins;

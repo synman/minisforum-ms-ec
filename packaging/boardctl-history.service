@@ -1,0 +1,18 @@
+# boardctl history recorder (Feature). Its one switch is this unit; the core does not know it exists.
+# Removable alone: stop and disable it, and the ring in /var/lib/boardctl/history stays for the bridge to read.
+[Unit]
+Description=boardctl history recorder (readings ring for the History page)
+After=boardctl.service
+Wants=boardctl.service
+
+[Service]
+# Runs as root: it writes /var/lib/boardctl/history, which root owns. It only reads the daemon (op "list").
+# A daemon that is down skips a loop and is logged; the process goes on, so Restart covers only a crash.
+Type=simple
+WorkingDirectory=/opt/boardctl
+ExecStart=/usr/bin/python3 -m userspace.boardctl.history --period 10 --cap-mb 64
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
