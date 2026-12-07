@@ -8,5 +8,6 @@ export default defineConfig({
   test: {
     include: ["tests/**/*.test.{ts,tsx}"],
     environment: "node",
+    setupFiles: ["tests/setup-charts.tsx"],
   },
 });

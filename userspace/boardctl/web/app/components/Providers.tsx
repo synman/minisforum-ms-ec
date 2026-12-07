@@ -1,12 +1,8 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { CssBaseline, ThemeProvider, createTheme } from "@mui/material";
-
-const theme = createTheme({
-  palette: { mode: "dark", primary: { main: "#7fb0ff" }, background: { default: "#0f1216", paper: "#171c22" } },
-  typography: { fontSize: 13 },
-});
+import { CssBaseline, ThemeProvider } from "@mui/material";
+import { theme } from "./theme";
 
 export default function Providers({ children }: { children: ReactNode }) {
   return (
