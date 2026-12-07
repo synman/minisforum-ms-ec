@@ -408,6 +408,16 @@ class StateTableTests(unittest.TestCase):
                     "cpu/rapl.package-0.power_w": 40}
         self.assertEqual(tui._power_rows(readings)[-1], "sum 198 of 360 W · EcoFlow in — W")
 
+    def test_power_cpu_draw_sums_every_rapl_package_like_the_web(self):
+        readings = {"nvml-gpu/blackwell_power_limit_w": 110, "nvml-gpu/blackwell_power_draw_w": 96,
+                    "nvml-gpu/ada_power_limit_w": 80, "nvml-gpu/ada_power_draw_w": 62,
+                    "cpu-power/pl1_w": 100, "cpu-power/pl2_w": 170,
+                    "cpu/rapl.package-0.power_w": 30, "cpu/rapl.package-1.power_w": 20}
+        rows = tui._power_rows(readings)
+        self.assertTrue(rows[2].endswith("   50 W"), rows[2])
+        self.assertTrue(rows[3].endswith("   50 W"), rows[3])
+        self.assertEqual(rows[-1], "sum 208 of 360 W · EcoFlow in — W")
+
 
 class RenderTests(unittest.TestCase):
     def test_t4_every_actuator_row_shows_stock_or_dash(self):

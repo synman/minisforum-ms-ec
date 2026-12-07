@@ -629,10 +629,22 @@ def _total(parts):
     return None if None in parts else sum(parts)
 
 
+CPU_PACKAGE_POWER = re.compile(r"cpu/rapl\.package.*\.power_w\Z")  # the web's cpuPackageDraws pattern
+
+
+def _cpu_package_draw(readings):
+    """The CPU draw: every RAPL package summed, as the web does, or None when no package reads a number."""
+    draws = [_num(value) for key, value in readings.items() if CPU_PACKAGE_POWER.match(key)]
+    draws = [draw for draw in draws if draw is not None]
+    return sum(draws) if draws else None
+
+
 def _power_rows(readings):
     rows, values = [], {}
+    cpu_draw = _cpu_package_draw(readings)
     for name, limit_key, draw_key in POWER:
-        limit, draw = _num(readings.get(limit_key)), _num(readings.get(draw_key))
+        limit = _num(readings.get(limit_key))
+        draw = cpu_draw if CPU_PACKAGE_POWER.match(draw_key) else _num(readings.get(draw_key))
         filled = 0
         if limit is not None and limit > 0 and draw is not None:
             filled = min(BAR_W, max(0, round(BAR_W * draw / limit)))

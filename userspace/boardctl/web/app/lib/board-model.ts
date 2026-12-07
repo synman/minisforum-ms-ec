@@ -64,7 +64,12 @@ const SPLIT_NAMES = new Map<string, string>([
 ]);
 
 /** Limits that make up the board limit, by the budget rule in budget.py: Blackwell + Ada + PL2 <= budget_w. PL1 is never in the sum. */
-const BOARD_LIMIT_KEYS = ["nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl2_w"];
+export const BOARD_LIMIT_KEYS = ["nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl2_w"];
+
+/** The budget limit: Blackwell + Ada + PL2 limits, the rule in budget.py, or null when any is missing. */
+export function budgetLimitSum(splits: SplitRow[]): number | null {
+  return sumIfAll(BOARD_LIMIT_KEYS.map((k) => splits.find((r) => r.key === k)?.limit ?? null));
+}
 
 /** Display name for a budget split key. An unknown key shows itself. */
 export function splitName(key: string): string {
@@ -235,7 +240,7 @@ export function overview(status: unknown, list: unknown): Overview {
     cpuPackageC: readingOrNull(readings, CPU_PACKAGE_TEMP),
     hottestGpu: hottestGpu(list),
     policy: Object.prototype.hasOwnProperty.call(asObject(s.clients), "policy"),
-    splitLimitSumW: sumIfAll(BOARD_LIMIT_KEYS.map((k) => splits.find((r) => r.key === k)?.limit ?? null)),
+    splitLimitSumW: budgetLimitSum(splits),
     ecoflowInputW: readingOrNull(readings, "ecoflow/input_watts"),
     ecoflowBatteryPct: readingOrNull(readings, "ecoflow/soc_percent"),
     actuators: actuatorRows(list, status),

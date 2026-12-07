@@ -60,7 +60,7 @@ describe("P6: a plugin switch sends exactly the previewed object", () => {
 });
 
 describe("the budget sum is B + A + PL2 against budget_w, never PL1", () => {
-  it("sums the Blackwell, Ada and PL2 limits and draws", () => {
+  it("sums the Blackwell, Ada and PL2 limits, and the board draw counts the CPU package once", () => {
     const status = { budget: { state: "ok", reason: "r", split: {
       "nvml-gpu/blackwell_power_limit_w": 110, "nvml-gpu/ada_power_limit_w": 80, "cpu-power/pl1_w": 100, "cpu-power/pl2_w": 170,
     } } };
@@ -69,7 +69,7 @@ describe("the budget sum is B + A + PL2 against budget_w, never PL1", () => {
     } };
     const m = powerModel(status, list, { budget_w: 400 });
     expect(m.limitSum).toBe(360);
-    expect(m.drawSum).toBe(96 + 62 + 38);
+    expect(m.boardDraw).toBe(96 + 62 + 38);
     expect(m.cap).toBe(400);
   });
 });

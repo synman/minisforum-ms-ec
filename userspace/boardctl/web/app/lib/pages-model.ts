@@ -1,6 +1,6 @@
 // View-models for the pages beyond Overview. Same contract as board-model.ts: every accessor takes
 // unknown input and never throws. Write bodies are built here so the preview and the POST are one string.
-import { actuatorRows, asObject, boardDrawW, canonicalJson, CPU_PACKAGE_TEMP, cpuPackageDraws, DASH, finiteNumber, fmt, splitRows, sumIfAll, text, type ActuatorRow } from "./board-model";
+import { actuatorRows, asObject, boardDrawW, budgetLimitSum, canonicalJson, CPU_PACKAGE_TEMP, cpuPackageDraws, DASH, finiteNumber, fmt, splitRows, text, type ActuatorRow } from "./board-model";
 import type { Bounds, Point } from "./curve";
 
 type Obj = Record<string, unknown>;
@@ -32,21 +32,17 @@ export function boundsOf(list: unknown, key: string): Bounds | null {
 
 // ---- power budget ----
 
-// The budget rule in budget.py: B + A + P2 <= budget_w. PL1 is never in the sum.
-export const BUDGET_SUM_KEYS = ["nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl2_w"];
 
 export function powerModel(status: unknown, list: unknown, doc: unknown) {
   const budget = asObject(asObject(status).budget);
   const rows = splitRows(status, list);
-  const limitSum = sumIfAll(BUDGET_SUM_KEYS.map((k) => rows.find((r) => r.key === k)?.limit ?? null));
-  const drawSum = sumIfAll(BUDGET_SUM_KEYS.map((k) => rows.find((r) => r.key === k)?.draw ?? null));
+  const limitSum = budgetLimitSum(rows);
   const cap = finiteNumber(asObject(doc).budget_w);
   return {
     state: text(budget.state) ?? DASH,
     reason: text(budget.reason) ?? DASH,
     rows,
     limitSum,
-    drawSum,
     boardDraw: boardDrawW(list),
     cap,
   };
