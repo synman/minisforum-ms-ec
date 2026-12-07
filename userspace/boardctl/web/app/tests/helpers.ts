@@ -24,6 +24,8 @@ export class FakeBridge {
   calls: Call[] = [];
   daemonCalls: { op: string; body: unknown }[] = [];
   credentialPosts: unknown[] = [];
+  /** The status and body POST /history answers with. */
+  historyReply: [number, unknown] = [200, { ok: true, rows: [] }];
 
   async start(): Promise<void> {
     this.server = createServer((req, res) => void this.handle(req, res));
@@ -76,6 +78,7 @@ export class FakeBridge {
       return send(200, { ok: true, op });
     }
     if (req.method === "GET" && path === "/config") return send(200, { doc: { budget_w: 400 }, expect: "sig" });
+    if (req.method === "POST" && path === "/history") return send(this.historyReply[0], this.historyReply[1]);
     if (req.method === "GET" && path === "/auth/credentials") {
       return this.credentialsDown ? send(503, { ok: false, error: "store unavailable" }) : send(200, { credentials: this.creds });
     }
