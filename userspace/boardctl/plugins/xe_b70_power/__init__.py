@@ -10,6 +10,9 @@ The fan (pwm*) belongs to the xe_b70 plugin and is never opened here.
 A power_cap_w of 0 disables the cap: Documentation/ABI/testing/sysfs-driver-intel-xe-hwmon, power1_cap: "A read value of 0
 means that the PL2 power limit is disabled, writing 0 disables the limit." The bound is the device's own minimum (0 when
 power1_cap_min and power1_min are absent), so 0 is accepted. The B70 is outside the packet budget.
+Read key power_draw_w is the card's measured draw in W: the energy file whose energy<N>_label reads "card", delta energy over
+delta clock between two reads, unrounded. It is None on the first read, when the energy file is unreadable, on a non-positive
+time step, on a decreasing counter, and above MAX_DRAW_W. The B70 is outside the budget: it is never a budget sum.
 
 Further actuator, listed only when its file exists and its bounds are known:
   gt<N>_power_profile  ENUM, one per tile0/gt<N>/freq0/power_profile (N from the directory name). The file reads
@@ -24,11 +27,13 @@ import glob
 import json
 import os
 import re
+import time
 
 from userspace.boardctl.plugin import Actuator, Plugin, near, Refused, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
 
 PCI_NAME = "0000:89:00.0"
+MAX_DRAW_W = 1000  # above this, a delta is a bad sample, not a draw
 UNITS = {"gt_min_mhz": "MHz", "gt_max_mhz": "MHz", "power_cap_w": "W"}
 GT_FILE = {"gt_min_mhz": "min_freq", "gt_max_mhz": "max_freq"}
 PARTNER = {"gt_min_mhz": "gt_max_mhz", "gt_max_mhz": "gt_min_mhz"}
@@ -73,6 +78,14 @@ def _int(text):
         return int(text)
     except (TypeError, ValueError):
         return None
+
+
+def _card_energy(hw):
+    """The energy<N>_input path whose energy<N>_label reads exactly card, or None."""
+    for label in sorted(glob.glob(os.path.join(hw, "energy*_label"))):
+        if _read(label) == "card":
+            return label[: -len("_label")] + "_input"
+    return None
 
 
 def _b70_client(lines, pdev):
@@ -183,11 +196,13 @@ class XeB70PowerPlugin(Plugin):
     name = "xe-b70-power"
     default_enabled = False
 
-    def __init__(self, root="/"):
+    def __init__(self, root="/", clock=time.monotonic):
         self.root = root
+        self.clock = clock
         self._saved = {}
         self._claimed = set()  # the keys this plugin holds: only these partners may be moved
         self._prev_scan = None  # the last read's client scan: the window for busy is the time between two reads
+        self._prev_draw = None  # (card energy_uj, clock seconds) of the last read: the window for power_draw_w
 
     def _gt(self):
         dev = _device(self.root)
@@ -292,7 +307,26 @@ class XeB70PowerPlugin(Plugin):
         for aid in self._profile_keys():
             out[aid] = self._value(aid)
         out["busy"], out["busy_pct"] = self._busy()
+        out["power_draw_w"] = self._draw()
         return out
+
+    def _draw(self):
+        """Card draw in W between this read and the previous good one; the stored sample is replaced on every read that has energy."""
+        now = self.clock()
+        hw = self._hwmon()
+        path = None if hw is None else _card_energy(hw)
+        energy = None if path is None else _num(path)
+        if energy is None:
+            self._prev_draw = None  # no card energy: the next good read is a first read
+            return None
+        prev, self._prev_draw = self._prev_draw, (energy, now)
+        if prev is None:
+            return None
+        before, then = prev
+        if now <= then or energy < before:
+            return None
+        watts = (energy - before) / 1e6 / (now - then)
+        return watts if watts <= MAX_DRAW_W else None
 
     def _busy(self):
         """busy and busy_pct: this read's client scan against the previous read's, combined over the applicable rows."""

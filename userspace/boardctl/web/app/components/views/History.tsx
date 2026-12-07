@@ -19,6 +19,7 @@ const POWER: Series[] = [
   { label: "Blackwell", key: "nvml-gpu/blackwell_power_draw_w" },
   { label: "Ada", key: "nvml-gpu/ada_power_draw_w" },
   { label: "CPU package", key: "cpu/rapl.package-0.power_w" },
+  { label: "B70", key: "xe-b70-power/power_draw_w" },
 ];
 const FAN_RPM: Series[] = [
   { label: "CPU Fan", key: "ec/fan_cpu" },

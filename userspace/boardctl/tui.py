@@ -82,6 +82,7 @@ POWER = (  # name, limit key, draw key
     ("Ada", "nvml-gpu/ada_power_limit_w", "nvml-gpu/ada_power_draw_w"),
     ("CPU PL1", "cpu-power/pl1_w", "cpu/rapl.package-0.power_w"),
     ("CPU PL2", "cpu-power/pl2_w", "cpu/rapl.package-0.power_w"),
+    ("B70", "xe-b70-power/power_cap_w", "xe-b70-power/power_draw_w"),  # outside the budget: never in the sum
 )
 FANS = (  # name, rpm key (None when the fan reports none), duty key, duty unit, word when not claimed
     ("CPU Fan", "ec/fan_cpu", "ec/pwm1", "pwm", "bios"),

@@ -38,6 +38,7 @@ export function powerModel(status: unknown, list: unknown, doc: unknown) {
   const rows = splitRows(status, list);
   const limitSum = budgetLimitSum(rows);
   const cap = finiteNumber(asObject(doc).budget_w);
+  const readings = asObject(asObject(list).readings);
   return {
     state: text(budget.state) ?? DASH,
     reason: text(budget.reason) ?? DASH,
@@ -45,6 +46,7 @@ export function powerModel(status: unknown, list: unknown, doc: unknown) {
     limitSum,
     boardDraw: boardDrawW(list),
     cap,
+    b70: { limit: finiteNumber(readings["xe-b70-power/power_cap_w"]), draw: finiteNumber(readings["xe-b70-power/power_draw_w"]) },
   };
 }
 
@@ -99,6 +101,7 @@ export const GPU_CARDS: readonly GpuCard[] = [
     clocks: [
       { label: "gt clock", key: "xe-b70-power/gt_act_mhz", unit: " MHz" },
       { label: "power cap", key: "xe-b70-power/power_cap_w", unit: " W" },
+      { label: "power draw", key: "xe-b70-power/power_draw_w", unit: " W" },
     ],
     differ: null,
   },

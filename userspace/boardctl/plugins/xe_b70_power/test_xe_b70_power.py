@@ -665,5 +665,92 @@ class XeB70BusyTests(unittest.TestCase):
         self.assertEqual(self.read_busy(), (1, 15.0))
 
 
+class XeB70DrawTests(unittest.TestCase):
+    """power_draw_w: the card energy file by label, against an injected clock."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(prefix="xeb70draw")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        _, self.hw = build_tree(self.root)
+        self.now = [100.0]
+        self.plugin = XeB70PowerPlugin(root=self.root, clock=lambda: self.now[0])
+        # energy1 is pkg and energy2 is card: the label, not the index, picks the file
+        self.set_energy(1, "pkg", 5000000)
+        self.set_energy(2, "card", 1000000000)
+
+    def set_energy(self, n, label, uj):
+        put(os.path.join(self.hw, f"energy{n}_label"), label)
+        put(os.path.join(self.hw, f"energy{n}_input"), uj)
+
+    def draw(self):
+        return self.plugin.read()["power_draw_w"]
+
+    def test_first_read_is_none(self):
+        self.assertIsNone(self.draw())
+
+    def test_card_delta_over_clock_is_the_draw_and_pkg_is_ignored(self):
+        self.draw()
+        self.now[0] += 2.0
+        self.set_energy(1, "pkg", 5000000 + 700000000)  # pkg would read 350 W
+        self.set_energy(2, "card", 1000000000 + 100000000)
+        self.assertEqual(self.draw(), 50.0)
+
+    def test_no_b70_gives_none(self):
+        bare = XeB70PowerPlugin(root=os.path.join(self.root, "absent"), clock=lambda: self.now[0])
+        self.assertIsNone(bare.read()["power_draw_w"])
+
+    def test_no_card_label_gives_none_on_every_read(self):
+        os.remove(os.path.join(self.hw, "energy2_label"))
+        put(os.path.join(self.hw, "energy1_label"), "pkg")
+        for _ in range(3):
+            self.now[0] += 2.0
+            self.assertIsNone(self.draw())
+
+    def test_only_a_pkg_label_gives_none_on_every_read(self):
+        os.remove(os.path.join(self.hw, "energy2_label"))
+        os.remove(os.path.join(self.hw, "energy2_input"))
+        for _ in range(3):
+            self.now[0] += 2.0
+            self.assertIsNone(self.draw())
+
+    def test_unreadable_card_energy_is_none_and_clears_the_previous(self):
+        self.draw()
+        self.now[0] += 2.0
+        put(os.path.join(self.hw, "energy2_input"), "x")
+        self.assertIsNone(self.draw())
+        self.now[0] += 2.0
+        self.set_energy(2, "card", 1000000000 + 100000000)
+        self.assertIsNone(self.draw())  # the previous was cleared: this good read is a first read
+
+    def test_same_clock_is_none_and_stores_this_sample(self):
+        self.draw()
+        self.set_energy(2, "card", 1000000000 + 100000000)
+        self.assertIsNone(self.draw())
+        # stored previous is now (1.1e9 uJ, 100 s): 1e8 uJ over 2 s is 50 W; keeping the old 1e9 sample would give 100 W
+        self.now[0] += 2.0
+        self.set_energy(2, "card", 1000000000 + 100000000 + 100000000)
+        self.assertEqual(self.draw(), 50.0)
+
+    def test_decreasing_energy_is_none_and_stores_this_sample(self):
+        self.draw()
+        self.now[0] += 2.0
+        self.set_energy(2, "card", 999000000)
+        self.assertIsNone(self.draw())
+        # stored previous is now (9.99e8 uJ, 102 s): 1e8 uJ over 2 s is 50 W; keeping the old 1e9 sample would give 24.75 W
+        self.now[0] += 2.0
+        self.set_energy(2, "card", 999000000 + 100000000)
+        self.assertEqual(self.draw(), 50.0)
+
+    def test_draw_above_max_is_none_and_stores_this_sample(self):
+        self.draw()
+        self.now[0] += 2.0
+        self.set_energy(2, "card", 1000000000 + 10000000000)  # 5000 W over 2 s
+        self.assertIsNone(self.draw())
+        # stored previous is now (1.1e10 uJ, 102 s): 1e8 uJ over 2 s is 50 W; keeping the old 1e9 sample would give 2525 W, above MAX_DRAW_W
+        self.now[0] += 2.0
+        self.set_energy(2, "card", 1000000000 + 10000000000 + 100000000)
+        self.assertEqual(self.draw(), 50.0)
+
+
 if __name__ == "__main__":
     unittest.main()

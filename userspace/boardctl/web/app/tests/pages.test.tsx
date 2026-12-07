@@ -16,7 +16,7 @@ import Alerts from "@/components/views/Alerts";
 import Config from "@/components/views/Config";
 import CurveEditor from "@/components/CurveEditor";
 import SetDialog from "@/components/SetDialog";
-import { pluginBody } from "@/lib/pages-model";
+import { gpuCard, GPU_CARDS, pluginBody } from "@/lib/pages-model";
 import { CLOSED_DIALOG, reduce } from "@/lib/set-dialog";
 
 afterEach(() => {
@@ -422,5 +422,28 @@ describe("page 9 Power: each split bar is draw over limit, and the sum and budge
     serve({ ...ROUTES, "/api/board/config": { doc: { budget_w: 399.6 }, expect: "sig" }, "/api/board/list": { readings: {}, actuators: {} } }, []);
     render(<Power />);
     expect(await screen.findByText("budget_w 400 W")).toBeTruthy();
+  });
+});
+
+describe("B70 power draw: GPU card and the Power page row outside the budget", () => {
+  const B70 = GPU_CARDS.find((c) => c.name === "B70")!;
+
+  it("gpuCard B70 shows the power draw in W, — when the key is missing", () => {
+    const shown = gpuCard({ actuators: {}, readings: { "xe-b70-power/power_draw_w": 140 } }, {}, B70);
+    expect(shown.clocks).toContainEqual({ label: "power draw", value: "140 W" });
+    const missing = gpuCard({ actuators: {}, readings: {} }, {}, B70);
+    expect(missing.clocks).toContainEqual({ label: "power draw", value: "—" });
+  });
+
+  it("page 9 Power: the B70 row reads B70 · not in budget with its cap and draw, — when the draw is missing", async () => {
+    serve({ ...ROUTES, "/api/board/list": { readings: { "xe-b70-power/power_cap_w": 275, "xe-b70-power/power_draw_w": 140 }, actuators: {} } }, []);
+    render(<Power />);
+    const row = (await screen.findByText("B70 · not in budget")).closest("tr");
+    expect(row?.textContent).toBe("B70 · not in budget275 W140 W");
+    cleanup();
+    serve({ ...ROUTES, "/api/board/list": { readings: { "xe-b70-power/power_cap_w": 275 }, actuators: {} } }, []);
+    render(<Power />);
+    const bare = (await screen.findByText("B70 · not in budget")).closest("tr");
+    expect(bare?.textContent).toBe("B70 · not in budget275 W—");
   });
 });

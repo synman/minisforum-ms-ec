@@ -46,6 +46,16 @@ export default function Power() {
                 </TableCell>
               </TableRow>
             ))}
+            <TableRow>
+              <TableCell>B70 · not in budget</TableCell>
+              <TableCell align="right">{withUnit(wholeOrDash(m.b70.limit), " W")}</TableCell>
+              <TableCell align="right">{withUnit(wholeOrDash(m.b70.draw), " W")}</TableCell>
+              <TableCell>
+                {m.b70.limit !== null && m.b70.draw !== null && m.b70.limit > 0 ? (
+                  <LinearProgress variant="determinate" value={Math.min(100, (m.b70.draw / m.b70.limit) * 100)} />
+                ) : null}
+              </TableCell>
+            </TableRow>
           </TableBody>
         </Table>
       </Panel>

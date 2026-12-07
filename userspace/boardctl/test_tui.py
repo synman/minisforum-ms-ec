@@ -33,7 +33,8 @@ def fixture(floor=3.5):
     listing = {
         "ok": True,
         "readings": {"ec/temp_cpu": 61.0, "ec/fan_cpu": 1450, "ec/pwm2": 120,
-                     "nvml-gpu/ada_temp": 55, "cpu/rapl.package-0.power_w": 48.0},
+                     "nvml-gpu/ada_temp": 55, "cpu/rapl.package-0.power_w": 48.0,
+                     "xe-b70-power/power_cap_w": 275, "xe-b70-power/power_draw_w": 140.0},
         "actuators": {
             "cpu-power/pl1_w": {"unit": "W", "min": 20, "max": 95, "safe": "handback", "value": 65,
                                 "floor": None, "owner": None},
@@ -433,6 +434,22 @@ class StateTableTests(unittest.TestCase):
         self.assertTrue(rows[3].endswith("   50 W"), rows[3])
         self.assertEqual(rows[-1], "sum 208 of 360 W · EcoFlow in — W")
 
+    def test_b70_power_row_is_outside_the_sum(self):
+        base = {"nvml-gpu/blackwell_power_limit_w": 110, "nvml-gpu/blackwell_power_draw_w": 96,
+                "nvml-gpu/ada_power_limit_w": 80, "nvml-gpu/ada_power_draw_w": 62,
+                "cpu-power/pl1_w": 100, "cpu-power/pl2_w": 170, "cpu/rapl.package-0.power_w": 40}
+        with_b70 = dict(base, **{"xe-b70-power/power_cap_w": 275, "xe-b70-power/power_draw_w": 140.0})
+        rows = tui._power_rows(with_b70)
+        self.assertEqual(rows[4], "B70        275 W ███████░░░░░░░  140 W")
+        self.assertEqual(rows[-1], tui._power_rows(base)[-1])
+        self.assertEqual(rows[-1], "sum 198 of 360 W · EcoFlow in — W")
+
+    def test_160x50_render_has_the_b70_power_row_every_line_160_wide(self):
+        model = fixture()
+        lines = tui.render(dict(model, ui=tui.new_state()), 160, 50)
+        self.assertEqual({len(line) for line in lines}, {160})
+        self.assertTrue(any("B70        275 W ███████░░░░░░░  140 W" in line for line in lines))
+
 
 class RenderTests(unittest.TestCase):
     def test_t4_every_actuator_row_shows_stock_or_dash(self):
@@ -628,7 +645,7 @@ class MainScreenTests(unittest.TestCase):
                          ["CPU Fan", "SYS Fan 1", "SYS Fan 2", "PCIE", "B70", "Blackwell", "Ada"])
         self.assertEqual([line[22:25] for line in fan_rows], ["pwm"] * 7)  # the pwm column is fixed
         bar_rows = [line for line in lines if "░" in line[1:80] or "█" in line[1:80]]
-        self.assertEqual([line[18:32] for line in bar_rows], ["░" * 14] * 4)  # no power readings: empty bars
+        self.assertEqual([line[18:32] for line in bar_rows], ["░" * 14] * 5)  # no power readings: empty bars, B70 row included
 
     def test_fan_rows_start_with_exact_text_for_rpm_pct_and_no_rpm_rows(self):
         readings = {"ec/fan_cpu": 1840, "ec/pwm1": 120, "nvml-fan/blackwell_fan": 30,
