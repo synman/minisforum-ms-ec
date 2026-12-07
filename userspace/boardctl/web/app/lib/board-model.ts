@@ -151,10 +151,18 @@ export const FAN_ROWS = [
   { name: "CPU Fan", rpm: "ec/fan_cpu", pwm: "ec/pwm1", unit: "pwm" },
   { name: "SYS Fan 1", rpm: "ec/fan_sys1", pwm: "ec/pwm2", unit: "pwm" },
   { name: "SYS Fan 2", rpm: "ec/fan_sys2", pwm: "ec/pwm3", unit: "pwm" },
-  { name: "B70", rpm: "xe-b70/fan_rpm", pwm: "xe-b70/fan", unit: "pwm" },
+  { name: "B70", rpm: "xe-b70/fan_rpm", pwm: "xe-b70/fan", unit: "pwm255" },
   { name: "Blackwell", rpm: null, pwm: "nvml-fan/blackwell_fan", unit: "pct" },
   { name: "Ada", rpm: null, pwm: "nvml-fan/ada_fan", unit: "pct" },
 ] as const;
+
+/** Curve input keys as the wireframe names them. An input outside this map shows its own key. */
+export const INPUT_LABELS: Record<string, string> = {
+  "ec/temp_cpu": "CPU",
+  "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4": "CPU package",
+  "nvml-fan/ada_temp": "Ada",
+  "nvml-fan/blackwell_temp": "Blackwell",
+};
 
 export type FanRow = { name: string; rpm: string; pwm: string; drivenBy: string };
 
@@ -164,14 +172,33 @@ export function fanRows(list: unknown, status: unknown): FanRow[] {
   return FAN_ROWS.map((f) => ({
     name: f.name,
     rpm: f.rpm === null ? DASH : fmt(readings[f.rpm]),
-    pwm: f.unit === "pct" ? pct(readings[f.pwm]) : fmt(readings[f.pwm]),
-    drivenBy: sourceOf(requests, f.pwm),
+    pwm: f.unit === "pct" ? pct(readings[f.pwm]) : f.unit === "pwm255" ? pwm255(readings[f.pwm]) : fmt(readings[f.pwm]),
+    drivenBy: drivenBy(requests, status, f.pwm),
   }));
+}
+
+/** Who drives a duty: the policy curve's input, BIOS or firmware when nothing requests it, else the request kind. */
+function drivenBy(requests: Obj, status: unknown, key: string): string {
+  const kind = text(asObject(requests[key]).kind);
+  if (kind === null) return key.startsWith("ec/") ? "BIOS" : "firmware";
+  if (kind !== "policy") return kind;
+  const policy = asObject(asObject(asObject(status).clients).policy);
+  const table = asObject(asObject(policy.profiles)[text(policy.profile) ?? ""]);
+  const input = text(asObject(table[key]).input);
+  if (input === null) return "policy";
+  const label = Object.prototype.hasOwnProperty.call(INPUT_LABELS, input) ? INPUT_LABELS[input] : input;
+  return `policy: ${label} curve`;
 }
 
 function pct(v: unknown): string {
   const n = finiteNumber(v);
   return n === null ? DASH : `${n}%`;
+}
+
+/** A 0 to 255 PWM duty as a whole percent. */
+function pwm255(v: unknown): string {
+  const n = finiteNumber(v);
+  return n === null ? DASH : `${Math.round((n * 100) / 255)}%`;
 }
 
 const B70_TEMP = /^hwmon-ro\/xe\.0000:89:00\.0\.temp/;
@@ -227,10 +254,21 @@ export type Overview = {
   fans: FanRow[];
 };
 
-export function overview(status: unknown, list: unknown): Overview {
+export type StatusChips = {
+  pluginsRunning: number;
+  pluginsTotal: number;
+  pluginsFaulted: number;
+  budgetW: number | null;
+  budgetState: string;
+  policy: boolean;
+  drift: "configured" | "absent";
+  tripped: string | null;
+  commit: string | null;
+};
+
+/** The status-bar chips every page shows, from the daemon status reply. */
+export function statusChips(status: unknown): StatusChips {
   const s = asObject(status);
-  const splits = splitRows(status, list);
-  const readings = asObject(asObject(list).readings);
   const plugins = asObject(s.plugins);
   const names = Object.keys(plugins);
   const states = names.map((n) => asObject(plugins[n]).state);
@@ -245,16 +283,25 @@ export function overview(status: unknown, list: unknown): Overview {
     pluginsRunning: states.filter((st) => st === "running").length,
     pluginsTotal: names.length,
     pluginsFaulted: states.filter((st) => st === "faulted").length,
-    budgetState: text(asObject(s.budget).state) ?? DASH,
-    commit: text(s.commit),
-    tickS: finiteNumber(s.tick_s),
     budgetW: finiteNumber(s.budget_w),
+    budgetState: text(asObject(s.budget).state) ?? DASH,
+    policy: Object.prototype.hasOwnProperty.call(asObject(s.clients), "policy"),
     drift: Object.prototype.hasOwnProperty.call(asObject(s.clients), "drift") ? "configured" : "absent",
     tripped: trippedEmpty ? null : "tripped",
+    commit: text(s.commit),
+  };
+}
+
+export function overview(status: unknown, list: unknown): Overview {
+  const s = asObject(status);
+  const splits = splitRows(status, list);
+  const readings = asObject(asObject(list).readings);
+  return {
+    ...statusChips(status),
+    tickS: finiteNumber(s.tick_s),
     boardDraw: boardDrawW(list),
     cpuPackageC: readingOrNull(readings, CPU_PACKAGE_TEMP),
     hottestGpu: hottestGpu(list),
-    policy: Object.prototype.hasOwnProperty.call(asObject(s.clients), "policy"),
     splitLimitSumW: budgetLimitSum(splits),
     ecoflowInputW: readingOrNull(readings, "ecoflow/input_watts"),
     ecoflowBatteryPct: readingOrNull(readings, "ecoflow/soc_percent"),

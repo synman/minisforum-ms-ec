@@ -118,11 +118,11 @@ describe("AuthForms other paths", () => {
 
 describe("Journal", () => {
   it("shows only the rows the filter matches", async () => {
-    answer(200, { journal: [{ key: "ec/pwm1", value: 120 }, { key: "nvml/fan0", value: 40 }] });
+    answer(200, { ok: true, entries: [{ ts: 1, event: "set", key: "ec/pwm1", new: 120 }, { ts: 2, event: "set", key: "nvml/fan0", new: 40 }] });
     render(<Journal />);
     fireEvent.change(await screen.findByLabelText("Filter"), { target: { value: "nvml" } });
-    const pre = await screen.findByText(/nvml\/fan0/);
-    expect(pre.textContent).not.toContain("ec/pwm1");
+    expect(await screen.findByText(/nvml\/fan0/)).toBeTruthy();
+    expect(screen.queryByText(/ec\/pwm1/)).toBeNull();
   });
 });
 
@@ -133,7 +133,21 @@ describe("Frame", () => {
     fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
     await vi.waitFor(() => expect(nav.replace).toHaveBeenCalledWith("/signin"));
     const calls = (fetch as unknown as { mock: { calls: [string, RequestInit][] } }).mock.calls;
-    expect(calls.map(([u, i]) => `${i?.method} ${u}`)).toEqual(["POST /api/auth/logout"]);
+    expect(calls.filter(([, i]) => i?.method === "POST").map(([u, i]) => `${i?.method} ${u}`)).toEqual(["POST /api/auth/logout"]);
+  });
+
+  it("shows policy off on a page inside the Frame when the status has no policy client", async () => {
+    overviewFetch({ ...statusFixture, clients: {} }, { readings: {}, actuators: {} });
+    render(<Frame user="shell" active="overview">x</Frame>);
+    expect(await screen.findByText("policy off")).toBeTruthy();
+    expect(screen.queryByText("policy on")).toBeNull();
+  });
+
+  it("shows the policy chip and the ET clock caption on a page inside it", async () => {
+    overviewFetch(statusFixture, { readings: {}, actuators: {} });
+    render(<Frame user="shell" active="overview">x</Frame>);
+    expect(await screen.findByText("policy on")).toBeTruthy();
+    expect(await screen.findByText(/^— · .+ ET$/)).toBeTruthy();
   });
 });
 
@@ -265,7 +279,7 @@ describe("Overview", () => {
       },
       { readings: {}, actuators: {} },
     );
-    const view = render(<Overview />);
+    const view = render(<Frame user="shell" active="overview"><Overview /></Frame>);
     expect(await screen.findByText("budget 400 W enforcing")).toBeTruthy();
     expect(screen.getByText("policy on")).toBeTruthy();
     expect(screen.getByText("drift configured")).toBeTruthy();
@@ -275,11 +289,19 @@ describe("Overview", () => {
       { ...statusFixture, budget: { ...statusFixture.budget, state: "enforcing" }, clients: {} },
       { readings: {}, actuators: {} },
     );
-    render(<Overview />);
+    render(<Frame user="shell" active="overview"><Overview /></Frame>);
     expect(await screen.findByText("budget — W enforcing")).toBeTruthy();
     expect(screen.getByText("policy off")).toBeTruthy();
     expect(screen.getByText("drift absent")).toBeTruthy();
     expect(screen.getByText(/^— · /)).toBeTruthy();
+  });
+
+  it("renders no status chip row of its own; the chips live in the Frame", async () => {
+    overviewFetch(statusFixture, { readings: gpuOnlyReadings, actuators: {} });
+    render(<Overview />);
+    await screen.findByText("312 W");
+    expect(screen.queryByText("policy on")).toBeNull();
+    expect(screen.queryByText(/ ET$/)).toBeNull();
   });
 
   it("Hottest GPU picks B70 when an xe temperature is highest, and names it", async () => {

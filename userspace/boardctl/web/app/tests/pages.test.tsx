@@ -320,7 +320,7 @@ describe("page table: one test per row", () => {
   });
 
   it("page 6 Journal: the filter hides a row that does not match", async () => {
-    serve({ ...ROUTES, "/api/board/status": { ...STATUS, journal: [{ key: "ec/pwm1", value: 120 }, { key: "nvml/fan0", value: 40 }] } }, []);
+    serve({ ...ROUTES, "/api/board/journal": { ok: true, entries: [{ ts: 1, event: "set", key: "ec/pwm1", new: 120 }, { ts: 2, event: "set", key: "nvml/fan0", new: 40 }] } }, []);
     render(<Journal />);
     expect(await screen.findByText(/ec\/pwm1/)).toBeTruthy();
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "fan0" } });
@@ -328,12 +328,25 @@ describe("page table: one test per row", () => {
     expect(screen.getByText(/nvml\/fan0/)).toBeTruthy();
   });
 
-  it("page 7 Alerts: the rules table lists each rule and shows no sends table, since no fixture carries one", async () => {
+  it("page 7 Alerts: the rules table lists each rule, and no fixture journal means none in the journal", async () => {
     serve(ROUTES, []);
     render(<Alerts />);
     expect(await screen.findByText("hot")).toBeTruthy();
     expect(screen.getByText('{"above":90}')).toBeTruthy();
-    expect(screen.queryByText(/sends/i)).toBeNull();
+    expect(screen.getByText("none in the journal")).toBeTruthy();
+  });
+
+  it("page 7 Alerts: lists the trip and faulted-plugin entries under Recent alert events, and leaves out a set", async () => {
+    serve({ ...ROUTES, "/api/board/journal": { ok: true, entries: [
+      { ts: 1, event: "trip", reason: "hot", source: "alerts" },
+      { ts: 2, event: "set", key: "ec/pwm2", new: 120 },
+      { ts: 3, event: "plugin", name: "ecoflow", new: "faulted" },
+    ] } }, []);
+    render(<Alerts />);
+    expect(await screen.findByText("Recent alert events")).toBeTruthy();
+    expect(await screen.findByText(/trip \(hot\) alerts$/)).toBeTruthy();
+    expect(screen.getByText(/plugin ecoflow →faulted$/)).toBeTruthy();
+    expect(screen.queryByText(/ec\/pwm2/)).toBeNull();
   });
 
   it("page 8 Config: read-only JSON with a Reload button", async () => {

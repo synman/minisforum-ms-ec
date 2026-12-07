@@ -1,6 +1,28 @@
 // P2 and P6 at the model level: the one body a Confirm posts, and the plugin switch object.
 import { describe, expect, it } from "vitest";
-import { configPutBody, pluginBody, pluginRows, policyCurves, powerModel } from "@/lib/pages-model";
+import { configPutBody, journalLine, journalRows, pluginBody, pluginRows, policyCurves, powerModel } from "@/lib/pages-model";
+
+// 2026-12-07 16:29:58 in America/New_York (EST, UTC-5).
+const TS = Date.UTC(2026, 11, 7, 21, 29, 58) / 1000;
+
+describe("journal rows and lines", () => {
+  it("journalRows returns the entries newest first, and null without an entries array", () => {
+    const rows = journalRows({ ok: true, entries: [{ ts: 1, event: "a" }, { ts: 2, event: "b" }], skipped: 0 });
+    expect(rows?.map((r) => r.event)).toEqual(["b", "a"]);
+    expect(journalRows({ ok: true })).toBeNull();
+    expect(journalRows({ entries: "x" })).toBeNull();
+  });
+
+  it("journalLine prints a set as time, event, key, old→new, (reason) and source", () => {
+    expect(journalLine({ ts: TS, event: "set", key: "ec/pwm2", old: 118, new: 120, reason: "cpu curve", source: "policy" }))
+      .toBe("16:29:58 set ec/pwm2 118→120 (cpu curve) policy");
+  });
+
+  it("journalLine shows a missing old side as nothing, and a plugin by name", () => {
+    expect(journalLine({ ts: TS, event: "plugin", name: "ecoflow", new: "faulted" })).toBe("16:29:58 plugin ecoflow →faulted");
+    expect(journalLine({ event: "trip", new: 120 })).toBe("--:--:-- trip →120");
+  });
+});
 
 const DOC = {
   budget_w: 400,

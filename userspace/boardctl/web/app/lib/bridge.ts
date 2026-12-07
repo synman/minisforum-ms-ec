@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 
 export const BRIDGE_TIMEOUT_MS = 5000;
 
-export const DAEMON_OPS = ["status", "list", "get", "set", "clear", "plugin", "config_put"] as const;
+export const DAEMON_OPS = ["status", "list", "get", "set", "clear", "plugin", "config_put", "journal"] as const;
 export type DaemonOp = (typeof DAEMON_OPS)[number];
 
 export type BridgeReply = { status: number; body: unknown };

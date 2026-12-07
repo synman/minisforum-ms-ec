@@ -3,11 +3,12 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DAEMON_OPS, FakeBridge, WRITE_OPS } from "./helpers";
 import { GET as status } from "@/app/api/board/status/route";
+import { GET as journal } from "@/app/api/board/journal/route";
 import { GET as list } from "@/app/api/board/list/route";
 import { POST as write } from "@/app/api/board/write/route";
 import { signSession, SESSION_COOKIE } from "@/lib/session";
-import { daemonCall } from "@/lib/bridge";
-import { overview, splitRows, stockText, boardDrawW, actuatorRows, fanRows } from "@/lib/board-model";
+import { daemonCall, DAEMON_OPS as BRIDGE_DAEMON_OPS } from "@/lib/bridge";
+import { overview, splitRows, stockText, boardDrawW, actuatorRows, fanRows, statusChips } from "@/lib/board-model";
 
 const bridge = new FakeBridge();
 const cookie = { cookie: `${SESSION_COOKIE}=${signSession("shell")}` };
@@ -69,15 +70,34 @@ describe("bridge surface (W3)", () => {
     expect(bridge.daemonCalls.at(-1)?.body).toEqual(body);
   });
 
-  it("daemonCall refuses an op outside the seven without a bridge call", async () => {
+  it("daemonCall refuses an op outside the eight without a bridge call", async () => {
     const before = bridge.calls.length;
     const reply = await daemonCall({ op: "reboot" });
     expect(reply.status).toBe(400);
     expect(bridge.calls.length).toBe(before);
   });
 
-  it("only the seven daemon ops and only the four write ops ever reach the bridge", async () => {
-    expect(DAEMON_OPS).toHaveLength(7);
+  it("daemonCall forwards the journal op to the bridge, not a refusal", async () => {
+    const before = bridge.daemonCalls.length;
+    const reply = await daemonCall({ op: "journal", n: 1 });
+    expect(reply.status).toBe(200);
+    expect(bridge.daemonCalls.length).toBe(before + 1);
+    expect(bridge.daemonCalls.at(-1)?.op).toBe("journal");
+  });
+
+  it("the journal route sends op journal with n 200 to the daemon, and 401 without a session", async () => {
+    const before = bridge.daemonCalls.length;
+    expect((await journal(getWith({}))).status).toBe(401);
+    expect(bridge.daemonCalls.length).toBe(before);
+    const res = await journal(getWith());
+    expect(res.status).toBe(200);
+    expect(bridge.daemonCalls.at(-1)?.body).toEqual({ op: "journal", n: 200 });
+  });
+
+  it("only the eight daemon ops and only the four write ops ever reach the bridge", async () => {
+    expect(DAEMON_OPS).toHaveLength(8);
+    expect(BRIDGE_DAEMON_OPS).toHaveLength(8);
+    expect(BRIDGE_DAEMON_OPS).toContain("journal");
     expect(WRITE_OPS).toHaveLength(4);
     for (const call of bridge.daemonCalls) {
       expect(DAEMON_OPS).toContain(call.op);
@@ -214,7 +234,7 @@ describe("stock and rendering (W4, W7)", () => {
     });
     expect(rows.find((r) => r.name === "SYS Fan 1")?.rpm).toBe("1320");
     expect(rows.find((r) => r.name === "SYS Fan 2")?.rpm).toBe("—");
-    expect(rows.find((r) => r.name === "B70")?.pwm).toBe("97");
+    expect(rows.find((r) => r.name === "B70")?.pwm).toBe("38%");
   });
 
   it("shows the GPU fan duties as percent and a missing duty as a dash, with no rpm", () => {
@@ -224,9 +244,56 @@ describe("stock and rendering (W4, W7)", () => {
       name: "Blackwell",
       rpm: "—",
       pwm: "30%",
-      drivenBy: "—",
+      drivenBy: "firmware",
     });
-    expect(rows.find((r) => r.name === "Ada")).toEqual({ name: "Ada", rpm: "—", pwm: "—", drivenBy: "—" });
+    expect(rows.find((r) => r.name === "Ada")).toEqual({ name: "Ada", rpm: "—", pwm: "—", drivenBy: "firmware" });
+  });
+
+  it("names the policy curve by its input label, BIOS for unclaimed EC duties, firmware otherwise", () => {
+    const status = {
+      clients: { policy: { profile: "balanced", profiles: { balanced: { "ec/pwm1": { input: "ec/temp_cpu" } } } } },
+      requests: { "ec/pwm1": { kind: "policy" } },
+    };
+    const rows = fanRows({ readings: {} }, status);
+    expect(rows.find((r) => r.name === "CPU Fan")?.drivenBy).toBe("policy: CPU curve");
+    expect(rows.find((r) => r.name === "SYS Fan 1")?.drivenBy).toBe("BIOS");
+    expect(rows.find((r) => r.name === "B70")?.drivenBy).toBe("firmware");
+    const noEntry = fanRows({ readings: {} }, { ...status, clients: { policy: { profile: "balanced", profiles: {} } } });
+    expect(noEntry.find((r) => r.name === "CPU Fan")?.drivenBy).toBe("policy");
+    const config = fanRows({ readings: {} }, { requests: { "ec/pwm2": { kind: "config" } } });
+    expect(config.find((r) => r.name === "SYS Fan 1")?.drivenBy).toBe("config");
+  });
+
+  it("shows the B70 duty as a percent of 255, and a dash when missing", () => {
+    const pwmOf = (v: unknown) => fanRows({ readings: { "xe-b70/fan": v } }, {}).find((r) => r.name === "B70")?.pwm;
+    expect(pwmOf(51)).toBe("20%");
+    expect(pwmOf(255)).toBe("100%");
+    expect(pwmOf(undefined)).toBe("—");
+  });
+
+  it("statusChips returns the chip values overview() returns, and overview reuses them", () => {
+    const status = {
+      plugins: { ec: { state: "running" }, xe: { state: "faulted" } },
+      budget: { state: "enforcing" },
+      budget_w: 400,
+      tripped: [],
+      commit: "9f3c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6",
+      clients: { policy: {}, drift: {} },
+    };
+    expect(statusChips(status)).toEqual({
+      pluginsRunning: 1,
+      pluginsTotal: 2,
+      pluginsFaulted: 1,
+      budgetW: 400,
+      budgetState: "enforcing",
+      policy: true,
+      drift: "configured",
+      tripped: null,
+      commit: "9f3c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6",
+    });
+    const model = overview(status, {});
+    expect(model).toMatchObject(statusChips(status));
+    expect(statusChips({ tripped: { x: 1 } }).tripped).toBe("tripped");
   });
 
   it("reads thermals and EcoFlow input from the real reading ids", () => {

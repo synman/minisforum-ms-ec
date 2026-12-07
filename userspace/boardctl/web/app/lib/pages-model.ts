@@ -171,12 +171,38 @@ export function pluginBody(name: string, enable: boolean): string {
 
 // ---- journal ----
 
-/** The journal rows status carries, or null when it carries none. */
-export function journalRows(status: unknown): Obj[] | null {
-  const s = asObject(status);
-  if (Array.isArray(s.journal)) return s.journal.map(asObject);
-  if (Array.isArray(s.recent)) return s.recent.map(asObject);
-  return null;
+/** The journal entries of a daemon journal reply, newest first, or null when it carries no entries array. */
+export function journalRows(reply: unknown): Obj[] | null {
+  const entries = asObject(reply).entries;
+  return Array.isArray(entries) ? entries.map(asObject).reverse() : null;
+}
+
+const NO_TIME = "--:--:--";
+
+/** One journal entry as a line: time, event, key or name, old→new, (reason), source. */
+export function journalLine(entry: unknown): string {
+  const e = asObject(entry);
+  const show = (v: unknown): string => (typeof v === "string" ? v : JSON.stringify(v));
+  const present = (v: unknown): boolean => v !== undefined && v !== null;
+  const ts = finiteNumber(e.ts);
+  const time = ts === null ? NO_TIME : new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    hourCycle: "h23",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).format(new Date(ts * 1000));
+  const name = present(e.key) ? e.key : e.name;
+  const arrow = present(e.old) || present(e.new) ? `${present(e.old) ? show(e.old) : ""}→${present(e.new) ? show(e.new) : ""}` : null;
+  const parts = [
+    time,
+    present(e.event) ? show(e.event) : null,
+    present(name) ? show(name) : null,
+    arrow,
+    present(e.reason) ? `(${show(e.reason)})` : null,
+    present(e.source) ? show(e.source) : null,
+  ];
+  return parts.filter((p): p is string => p !== null).join(" ");
 }
 
 export function journalMatches(row: Obj, filter: string): boolean {
