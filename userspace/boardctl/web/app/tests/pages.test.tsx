@@ -328,6 +328,20 @@ describe("page table: one test per row", () => {
     expect(screen.getByText(/nvml\/fan0/)).toBeTruthy();
   });
 
+  it("page 6 Journal: a reply with no entries array reads journal unavailable", async () => {
+    serve({ ...ROUTES, "/api/board/journal": { ok: true } }, []);
+    render(<Journal />);
+    expect(await screen.findByText("journal unavailable")).toBeTruthy();
+  });
+
+  it("page 6 Journal: the newest entry renders above the older one", async () => {
+    serve({ ...ROUTES, "/api/board/journal": { ok: true, entries: [{ ts: 1, event: "set", key: "older/key" }, { ts: 2, event: "set", key: "newer/key" }] } }, []);
+    render(<Journal />);
+    const newer = await screen.findByText(/newer\/key/);
+    const older = screen.getByText(/older\/key/);
+    expect(newer.compareDocumentPosition(older) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it("page 7 Alerts: the rules table lists each rule, and no fixture journal means none in the journal", async () => {
     serve(ROUTES, []);
     render(<Alerts />);

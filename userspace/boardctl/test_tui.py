@@ -809,6 +809,14 @@ class JournalAndLayoutTests(unittest.TestCase):
         model = dict(fixture(), journal=[], journal_error="boom", ui=tui.new_state())
         self.assertTrue(any(line.startswith("│journal: boom") for line in tui.render(model, 160, 50)))
 
+    def test_journal_tab_shows_the_journal_error_when_there_are_no_entries(self):
+        model = tui.new_model()
+        model["journal_error"] = "unknown op 'journal'"
+        model["ui"] = tui.new_state()
+        model["ui"]["tab"] = 2
+        lines = [line.rstrip() for line in tui.render(model, 100, 20)]
+        self.assertTrue(any("journal: unknown op 'journal'" in line for line in lines), lines)
+
     def test_journal_tab_shows_daemon_entries_then_this_session_rule(self):
         state, _ = press(tui.new_state(), fixture(), ord("3"))
         model = dict(fixture(), journal=[self.EXAMPLE], ui=state)

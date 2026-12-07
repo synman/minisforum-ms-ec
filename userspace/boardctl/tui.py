@@ -850,6 +850,8 @@ def _journal_tab(model, ui, width, avail):
     session = [_rule("this session", width)] + [_fit(line, width) for line in ui["journal"]]
     session = session[-avail:] if avail > 0 else []
     daemon = [_fit(_journal_line(entry), width) for entry in reversed(_journal_entries(model))]
+    if not daemon and model.get("journal_error"):
+        daemon = [_fit(f"journal: {model['journal_error']}", width)]
     return daemon[:max(avail - len(session), 0)] + session
 
 

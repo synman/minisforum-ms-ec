@@ -43,6 +43,7 @@ export default function Frame({ user, active, children }: { user: string; active
             <Chip size="small" label={`policy ${chips.policy ? "on" : "off"}`} />
             <Chip size="small" label={`drift ${chips.drift}`} />
             <Chip size="small" color={chips.tripped ? "error" : "default"} label={chips.tripped ?? "no trip"} />
+            {status.stale && <Chip size="small" color="warning" label="stale" />}
             <Typography variant="caption" color="text.secondary">{chips.commit === null ? DASH : chips.commit.slice(0, 7)} · {now} ET</Typography>
           </Stack>
           <Typography variant="body2" sx={{ mr: 2 }}>{user}</Typography>

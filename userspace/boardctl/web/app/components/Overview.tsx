@@ -42,7 +42,7 @@ export default function Overview() {
   const list = usePoll("/api/board/list");
   const config = usePoll("/api/board/config", null);
   const model = useMemo(() => overview(status.data, list.data), [status.data, list.data]);
-  const stale = status.stale || list.stale;
+  const stale = list.stale; // a failed status poll shows its stale chip in the Frame
   const { dialog, notice, open, onEvent } = useBoardWrite(model.actuators);
   const [filter, setFilter] = useState<"claimed" | "all">("claimed");
   const shownActuators = filter === "claimed" ? model.actuators.filter((a) => a.source !== DASH) : model.actuators;

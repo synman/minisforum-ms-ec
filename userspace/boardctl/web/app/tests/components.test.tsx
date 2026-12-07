@@ -143,6 +143,15 @@ describe("Frame", () => {
     expect(screen.queryByText("policy on")).toBeNull();
   });
 
+  it("shows a stale chip in the Frame when the status poll fails", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ ok: false, error: "bridge down" }), { status: 502 })),
+    );
+    render(<Frame user="shell" active="fans">x</Frame>);
+    expect(await screen.findByText("stale")).toBeTruthy();
+  });
+
   it("shows the policy chip and the ET clock caption on a page inside it", async () => {
     overviewFetch(statusFixture, { readings: {}, actuators: {} });
     render(<Frame user="shell" active="overview">x</Frame>);
