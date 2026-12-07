@@ -22,8 +22,8 @@ vi.mock("@mui/x-charts/SparkLineChart", () => ({
   ),
 }));
 vi.mock("@mui/x-charts/BarChart", () => ({
-  BarChart: (p: { xAxis?: { data?: unknown[] }[]; yAxis?: { data?: unknown[] }[]; series?: S[]; children?: ReactNode }) => (
-    <div data-testid="bar" data-x={JSON.stringify(p.xAxis?.[0]?.data ?? [])} data-y={JSON.stringify(p.yAxis?.[0]?.data ?? [])} data-series={pick(p.series)}>{p.children}</div>
+  BarChart: (p: { xAxis?: { data?: unknown[] }[]; yAxis?: { data?: unknown[]; max?: number; colorMap?: unknown }[]; series?: S[]; children?: ReactNode }) => (
+    <div data-testid="bar" data-x={JSON.stringify(p.xAxis?.[0]?.data ?? [])} data-y={JSON.stringify(p.yAxis?.[0]?.data ?? [])} data-series={pick(p.series)} data-ymax={p.yAxis?.[0]?.max ?? ""} data-colormap={JSON.stringify(p.yAxis?.[0]?.colorMap ?? null)}>{p.children}</div>
   ),
 }));
 vi.mock("@mui/x-charts/PieChart", () => ({
