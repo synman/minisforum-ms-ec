@@ -195,9 +195,9 @@ describe("Overview", () => {
     render(<Overview />);
     await screen.findByText("312 W");
     expect(valueOf("Board draw")).toBe("80 W");
-    expect(captionOf("Board draw")).toBe("of 290 W limits");
+    expect(captionOf("Board draw")).toBe("of 360 W limits");
     expect(gaugeOf("Board draw")?.getAttribute("data-value")).toBe("80");
-    expect(gaugeOf("Board draw")?.getAttribute("data-max")).toBe("290");
+    expect(gaugeOf("Board draw")?.getAttribute("data-max")).toBe("360");
     expect(valueOf("CPU package")).toBe("61 °C");
     expect(captionOf("CPU package")).toBe("trip at —");
     expect(gaugeOf("CPU package")?.getAttribute("data-value")).toBe("61");
@@ -226,7 +226,7 @@ describe("Overview", () => {
     expect(table.getByText("62 W")).toBeTruthy();
     expect(table.getAllByText("71 W")).toHaveLength(2);
     expect(table.getByText("170 W")).toBeTruthy();
-    expect(table.getByText("Sum 229 W of 290 W")).toBeTruthy();
+    expect(table.getByText("Sum 229 W of 360 W")).toBeTruthy();
   });
 
   it("filters actuators: claimed hides a row with no source, all shows both", async () => {

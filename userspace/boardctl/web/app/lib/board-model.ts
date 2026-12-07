@@ -64,8 +64,8 @@ const SPLIT_NAMES = new Map<string, string>([
   ["cpu-power/pl2_w", "CPU PL2"],
 ]);
 
-/** Limits that make up the board limit: both GPUs and CPU PL1. PL2 is a short-term ceiling on the same package, so it is not summed. */
-const BOARD_LIMIT_KEYS = new Set(["nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl1_w"]);
+/** Limits that make up the board limit, by the budget rule in budget.py: Blackwell + Ada + PL2 <= budget_w. PL1 is never in the sum. */
+const BOARD_LIMIT_KEYS = new Set(["nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl2_w"]);
 
 /** Display name for a budget split key. An unknown key shows itself. */
 export function splitName(key: string): string {

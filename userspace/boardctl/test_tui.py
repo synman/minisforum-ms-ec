@@ -406,7 +406,7 @@ class StateTableTests(unittest.TestCase):
                     "nvml-gpu/ada_power_limit_w": 80, "nvml-gpu/ada_power_draw_w": 62,
                     "cpu-power/pl1_w": 100, "cpu-power/pl2_w": 170,
                     "cpu/rapl.package-0.power_w": 40}
-        self.assertEqual(tui._power_rows(readings)[-1], "sum 198 of 290 W · EcoFlow in — W")
+        self.assertEqual(tui._power_rows(readings)[-1], "sum 198 of 360 W · EcoFlow in — W")
 
 
 class RenderTests(unittest.TestCase):

@@ -639,10 +639,10 @@ def _power_rows(readings):
         bar = "█" * filled + "░" * (BAR_W - filled)
         rows.append(f"{name:<10}{_whole(limit, ' W'):>6} {bar} {_whole(draw, ' W'):>6}")
         values[name] = (limit, draw)
-    # CPU PL1 and PL2 read the same package draw, so the sum takes it once, from PL1.
-    gpus_and_pl1 = [values[name] for name in ("Blackwell", "Ada", "CPU PL1")]
-    limit_total = _total([limit for limit, _ in gpus_and_pl1])
-    draw_total = _total([draw for _, draw in gpus_and_pl1])
+    # The budget rule in budget.py is Blackwell + Ada + PL2 <= budget_w, so the limit sums those three.
+    # CPU PL1 and PL2 read the same package draw, so the draw takes it once.
+    limit_total = _total([values[name][0] for name in ("Blackwell", "Ada", "CPU PL2")])
+    draw_total = _total([values[name][1] for name in ("Blackwell", "Ada", "CPU PL2")])
     rows.append(f"sum {_whole(draw_total)} of {_whole(limit_total)} W · EcoFlow in "
                 f"{_whole(readings.get('ecoflow/input_watts'))} W")
     return rows
