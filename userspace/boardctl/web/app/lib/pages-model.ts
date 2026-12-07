@@ -1,6 +1,6 @@
 // View-models for the pages beyond Overview. Same contract as board-model.ts: every accessor takes
 // unknown input and never throws. Write bodies are built here so the preview and the POST are one string.
-import { actuatorRows, asObject, canonicalJson, CPU_PACKAGE_TEMP, cpuPackageDraws, DASH, finiteNumber, fmt, splitRows, text, type ActuatorRow } from "./board-model";
+import { actuatorRows, asObject, boardDrawW, canonicalJson, CPU_PACKAGE_TEMP, cpuPackageDraws, DASH, finiteNumber, fmt, splitRows, sumIfAll, text, type ActuatorRow } from "./board-model";
 import type { Bounds, Point } from "./curve";
 
 type Obj = Record<string, unknown>;
@@ -47,22 +47,9 @@ export function powerModel(status: unknown, list: unknown, doc: unknown) {
     rows,
     limitSum,
     drawSum,
-    boardDraw: boardDrawComplete(list),
+    boardDraw: boardDrawW(list),
     cap,
   };
-}
-
-/** The sum when every part is numeric, else null: a partial sum is never shown as a whole one. */
-function sumIfAll(values: (number | null)[]): number | null {
-  return values.every((n): n is number => n !== null) ? values.reduce((a, b) => a + b, 0) : null;
-}
-
-/** Board draw when the Blackwell and Ada draws and at least one CPU package draw are all present, else null. */
-export function boardDrawComplete(list: unknown): number | null {
-  const readings = asObject(asObject(list).readings);
-  const gpu = [finiteNumber(readings["nvml-gpu/blackwell_power_draw_w"]), finiteNumber(readings["nvml-gpu/ada_power_draw_w"])];
-  const cpu = cpuPackageDraws(readings);
-  return cpu.length === 0 ? null : sumIfAll([...gpu, cpu.reduce((a, b) => a + b, 0)]);
 }
 
 // ---- GPUs ----

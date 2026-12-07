@@ -4,7 +4,8 @@ import { useMemo, useState } from "react";
 import { Alert, Box, Button, Card, CardContent, Chip, LinearProgress, Stack, Table, TableBody, TableCell, TableHead, TableRow, ToggleButton, ToggleButtonGroup, Typography } from "@mui/material";
 import { Gauge } from "@mui/x-charts/Gauge";
 import { DataGrid, type GridColDef } from "@mui/x-data-grid";
-import { DASH, overview, splitName, type ActuatorRow } from "@/lib/board-model";
+import { DASH, finiteNumber, overview, splitName, type ActuatorRow } from "@/lib/board-model";
+import { configOf } from "@/lib/pages-model";
 import SetDialog from "./SetDialog";
 import { usePoll } from "./usePoll";
 import { useBoardWrite } from "./useBoardWrite";
@@ -39,6 +40,7 @@ function Stat({ label, value, sub, gauge }: { label: string; value: string; sub:
 export default function Overview() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
+  const config = usePoll("/api/board/config", null);
   const model = useMemo(() => overview(status.data, list.data), [status.data, list.data]);
   const stale = status.stale || list.stale;
   const { dialog, notice, open, onEvent } = useBoardWrite(model.actuators);
@@ -71,7 +73,8 @@ export default function Overview() {
   const now = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" });
 
   const boardDraw = model.boardDraw === null ? null : Math.round(model.boardDraw);
-  const limitSum = model.splitLimitSumW === null ? null : Math.round(model.splitLimitSumW);
+  const budgetW = finiteNumber((configOf(config.data).doc as { budget_w?: unknown } | null)?.budget_w);
+  const budget = budgetW === null ? null : Math.round(budgetW);
   const cpu = model.cpuPackageC === null ? null : Math.round(model.cpuPackageC);
   const hottest = model.hottestGpu;
   const soc = model.ecoflowBatteryPct === null ? null : Math.round(model.ecoflowBatteryPct);
@@ -95,8 +98,8 @@ export default function Overview() {
         <Stat
           label="Board draw"
           value={watts(model.boardDraw)}
-          sub={`of ${limitSum === null ? DASH : `${limitSum} W`} limits`}
-          gauge={boardDraw !== null && limitSum !== null && limitSum > 0 ? { value: boardDraw, max: limitSum } : null}
+          sub={`of ${budget === null ? DASH : `${budget} W`} budget`}
+          gauge={boardDraw !== null && budget !== null && budget > 0 ? { value: boardDraw, max: budget } : null}
         />
         <Stat
           label="CPU package"

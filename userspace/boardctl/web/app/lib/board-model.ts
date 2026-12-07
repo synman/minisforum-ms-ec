@@ -31,7 +31,6 @@ export function rangeText(min: unknown, max: unknown, unit: unknown): string {
   return `${lo}–${hi}${u ? ` ${u}` : ""}`;
 }
 
-const GPU_POWER_DRAW = /^nvml-gpu\/(blackwell|ada)_power_draw_w$/;
 const CPU_PACKAGE_POWER = /^cpu\/rapl\.package.*\.power_w$/;
 
 /** Draw for a budget split key. nvml-gpu/<card>_power_limit_w reads that card's draw; cpu-power/pl1_w
@@ -65,17 +64,16 @@ const SPLIT_NAMES = new Map<string, string>([
 ]);
 
 /** Limits that make up the board limit, by the budget rule in budget.py: Blackwell + Ada + PL2 <= budget_w. PL1 is never in the sum. */
-const BOARD_LIMIT_KEYS = new Set(["nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl2_w"]);
+const BOARD_LIMIT_KEYS = ["nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl2_w"];
 
 /** Display name for a budget split key. An unknown key shows itself. */
 export function splitName(key: string): string {
   return SPLIT_NAMES.get(key) ?? key;
 }
 
-/** Sum of the numeric values, or null when none is numeric. */
-export function sumOrNull(values: (number | null)[]): number | null {
-  const nums = values.filter((n): n is number => n !== null);
-  return nums.length === 0 ? null : nums.reduce((a, b) => a + b, 0);
+/** The sum when every part is numeric, else null: a partial sum is never shown as a whole one. */
+export function sumIfAll(values: (number | null)[]): number | null {
+  return values.every((n): n is number => n !== null) ? values.reduce((a, b) => a + b, 0) : null;
 }
 
 export function splitRows(status: unknown, list: unknown): SplitRow[] {
@@ -88,20 +86,14 @@ export function splitRows(status: unknown, list: unknown): SplitRow[] {
   }));
 }
 
-/** Board draw: every GPU power draw plus each CPU package once. Null when none is numeric. */
+/** Board draw: the Blackwell and Ada draws plus each CPU package once. Null unless both GPU draws and at least one
+ *  CPU package draw are numeric, so a partial sum is never shown as a whole one. */
 export function boardDrawW(list: unknown): number | null {
   const readings = asObject(asObject(list).readings);
-  let total = 0;
-  let any = false;
-  for (const [k, v] of Object.entries(readings)) {
-    const n = finiteNumber(v);
-    if (n === null) continue;
-    if (GPU_POWER_DRAW.test(k) || CPU_PACKAGE_POWER.test(k)) {
-      total += n;
-      any = true;
-    }
-  }
-  return any ? total : null;
+  const cpu = cpuPackageDraws(readings);
+  if (cpu.length === 0) return null;
+  const gpus = ["nvml-gpu/blackwell_power_draw_w", "nvml-gpu/ada_power_draw_w"].map((k) => finiteNumber(readings[k]));
+  return sumIfAll([...gpus, cpu.reduce((a, b) => a + b, 0)]);
 }
 
 /** Source is the request kind that drives the actuator, or — when nothing requests it. */
@@ -243,7 +235,7 @@ export function overview(status: unknown, list: unknown): Overview {
     cpuPackageC: readingOrNull(readings, CPU_PACKAGE_TEMP),
     hottestGpu: hottestGpu(list),
     policy: Object.prototype.hasOwnProperty.call(asObject(s.clients), "policy"),
-    splitLimitSumW: sumOrNull(splits.filter((r) => BOARD_LIMIT_KEYS.has(r.key)).map((r) => r.limit)),
+    splitLimitSumW: sumIfAll(BOARD_LIMIT_KEYS.map((k) => splits.find((r) => r.key === k)?.limit ?? null)),
     ecoflowInputW: readingOrNull(readings, "ecoflow/input_watts"),
     ecoflowBatteryPct: readingOrNull(readings, "ecoflow/soc_percent"),
     actuators: actuatorRows(list, status),

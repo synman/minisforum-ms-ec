@@ -162,10 +162,11 @@ const statusFixture = {
   requests: { "ec/pwm1": { kind: "config" } },
 };
 
-// Draws sum to 79.82 W (GPU only, no CPU package reading).
+// Draws sum to 80.22 W: both GPUs and one CPU package.
 const gpuOnlyReadings = {
   "nvml-gpu/blackwell_power_draw_w": 41.82,
   "nvml-gpu/ada_power_draw_w": 38,
+  "cpu/rapl.package-0.power_w": 0.4,
   "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4": 61.4,
   "nvml-fan/blackwell_temp": 52,
   "nvml-fan/ada_temp": 47,
@@ -181,8 +182,15 @@ const fullReadings = {
   "cpu/rapl.package-1.power_w": 31,
 };
 
-const overviewFetch = (status: unknown, list: unknown) =>
-  vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(url.includes("/status") ? status : list), { status: 200 })));
+const CONFIG = { doc: { budget_w: 400 }, expect: "sig" };
+
+const overviewFetch = (status: unknown, list: unknown, config: unknown = CONFIG) =>
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) =>
+      new Response(JSON.stringify(url.includes("/status") ? status : url.includes("/config") ? config : list), { status: 200 }),
+    ),
+  );
 
 const card = (label: string) => screen.getByText(label).parentElement as HTMLElement;
 const valueOf = (label: string) => card(label).querySelector("h5")?.textContent;
@@ -195,9 +203,9 @@ describe("Overview", () => {
     render(<Overview />);
     await screen.findByText("312 W");
     expect(valueOf("Board draw")).toBe("80 W");
-    expect(captionOf("Board draw")).toBe("of 360 W limits");
+    expect(captionOf("Board draw")).toBe("of 400 W budget");
     expect(gaugeOf("Board draw")?.getAttribute("data-value")).toBe("80");
-    expect(gaugeOf("Board draw")?.getAttribute("data-max")).toBe("360");
+    expect(gaugeOf("Board draw")?.getAttribute("data-max")).toBe("400");
     expect(valueOf("CPU package")).toBe("61 °C");
     expect(captionOf("CPU package")).toBe("trip at —");
     expect(gaugeOf("CPU package")?.getAttribute("data-value")).toBe("61");
@@ -213,7 +221,7 @@ describe("Overview", () => {
   });
 
   it("shows split names, whole watts and the exact sum line", async () => {
-    overviewFetch(statusFixture, { readings: { ...fullReadings, ...gpuOnlyReadings, "nvml-gpu/blackwell_power_draw_w": 96, "nvml-gpu/ada_power_draw_w": 62 }, actuators: {} });
+    overviewFetch(statusFixture, { readings: { ...gpuOnlyReadings, ...fullReadings }, actuators: {} });
     render(<Overview />);
     const split = (await screen.findByText("Power budget split")).parentElement as HTMLElement;
     const table = within(split);
@@ -266,6 +274,15 @@ describe("Overview", () => {
     expect(valueOf("Hottest GPU")).toBe("75 °C");
     expect(captionOf("Hottest GPU")).toBe("B70");
     expect(gaugeOf("Hottest GPU")?.getAttribute("data-value")).toBe("75");
+  });
+
+  it("board draw with no budget_w in the config shows of — budget and no gauge", async () => {
+    overviewFetch(statusFixture, { readings: gpuOnlyReadings, actuators: {} }, { doc: {}, expect: "sig" });
+    render(<Overview />);
+    await screen.findByText("312 W");
+    expect(valueOf("Board draw")).toBe("80 W");
+    expect(captionOf("Board draw")).toBe("of — budget");
+    expect(gaugeOf("Board draw")).toBeNull();
   });
 
   it("a card with no value shows — and no gauge, and nothing throws", async () => {

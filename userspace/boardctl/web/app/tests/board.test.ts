@@ -175,6 +175,18 @@ describe("stock and rendering (W4, W7)", () => {
     expect(boardDrawW({})).toBeNull();
   });
 
+  it("board draw and the budget limit sum are null when any part is missing, never a partial sum", () => {
+    const draws = { "nvml-gpu/blackwell_power_draw_w": 96, "nvml-gpu/ada_power_draw_w": 62, "cpu/rapl.package-0.power_w": 40 };
+    expect(boardDrawW({ readings: draws })).toBe(198);
+    expect(boardDrawW({ readings: { ...draws, "cpu/rapl.package-0.power_w": undefined } })).toBeNull();
+    expect(boardDrawW({ readings: { ...draws, "nvml-gpu/ada_power_draw_w": undefined } })).toBeNull();
+    const split = { "nvml-gpu/blackwell_power_limit_w": 110, "nvml-gpu/ada_power_limit_w": 80, "cpu-power/pl2_w": 170 };
+    expect(overview({ budget: { split } }, {}).splitLimitSumW).toBe(360);
+    expect(overview({ budget: { split: { ...split, "cpu-power/pl2_w": undefined } } }, {}).splitLimitSumW).toBeNull();
+    const { "cpu-power/pl2_w": _dropped, ...noPl2 } = split;
+    expect(overview({ budget: { split: noPl2 } }, {}).splitLimitSumW).toBeNull();
+  });
+
   it("takes Source from the request kind, or a dash when nothing requests the actuator", () => {
     const list = {
       actuators: {
