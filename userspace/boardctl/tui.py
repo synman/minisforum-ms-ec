@@ -16,8 +16,11 @@ State model (one thread; the only timer is the curses input timeout of --period)
   digits with one leading + or -, no dot, and parses to an int (the daemon's set takes ints only). Tab
   moves focus, Space toggles persist. Enter goes to CONFIRM when the value parses as an int, else shows
   an inline error. Esc returns to BROWSE with nothing sent.
-- CONFIRM: shows the exact request as json.dumps(sort_keys=True). Enter sends that object once and
-  returns to BROWSE. Esc returns to BROWSE with nothing sent.
+- CONFIRM: shows the exact request as json.dumps(sort_keys=True). Enter returns that object once and
+  moves to SENDING. Esc returns to BROWSE with nothing sent.
+- SENDING: the request is in flight; keys are ignored. send() then moves to BROWSE, or to ERROR when the
+  socket call raises ClientError.
+- ERROR: the error overlay. Enter or Esc returns to BROWSE; nothing is resent.
 - HELP: any key returns to BROWSE.
 - Refresh: status and list are polled only when due(last_poll, now, period) holds, on the monotonic
   clock. Any other key between polls only re-renders, so a dead socket never stalls a keystroke.
@@ -52,6 +55,7 @@ MAX_REASON = 200
 MAX_FILTER = 80
 TABS = ("main", "plugins", "journal")
 BROWSE, FILTER, SET_EDIT, CONFIRM, HELP = "BROWSE", "FILTER", "SET_EDIT", "CONFIRM", "HELP"
+SENDING, ERROR = "SENDING", "ERROR"
 OPS = frozenset({"status", "list", "set", "clear", "plugin"})
 TAB, ESC, SPACE, UP, DOWN = 9, 27, 32, 259, 258
 ENTER_KEYS = frozenset({10, 13, 343})
@@ -99,20 +103,24 @@ def _act_cols(keys):
     """Column widths for the actuators table: KEY fits the longest visible key, and the fixed columns follow it."""
     longest = max([len(ACT_HEADER[0])] + [len(key) for key in keys])
     return (min(ACT_KEY_CAP, longest + 2),) + ACT_FIXED
-PLUGIN_HEADER = ("NAME", "STATE", "KEYS", "ERROR")
-PLUGIN_COLS = (16, 12, 6, 30)
+PLUGIN_HEADER = ("NAME", "STATE", "KEYS", "ERROR", "SWITCH")
+PLUGIN_COLS = (16, 12, 6, 30, 8)
 FOOTERS = {
-    BROWSE: "s set  c clear  p plugin  / filter  up/down select  tab panes  ? help  q quit",
+    BROWSE: "s set  c clear  p plugin  / filter  ↑↓ select  tab panes  ? help  q quit",
     SET_EDIT: "Tab field  Space persist  Enter review  Esc cancel",
     CONFIRM: "Enter confirm  Esc cancel",
     FILTER: "type to filter  Enter keep  Esc clear",
     HELP: "any key returns",
+    SENDING: "sending…",
+    ERROR: "Enter or Esc close",
 }
 HELP_LINES = (
     "BROWSE    s set  c clear  p plugin (on tab 2)  / filter  ? help  q quit",
     "          Tab or 1 2 3 pick a pane; up and down move the selection",
     "SET_EDIT  Tab next field  Space toggles persist  Enter review  Esc cancel",
     "CONFIRM   Enter sends the request shown, once  Esc cancels",
+    "SENDING   the request is in flight; keys are ignored until it answers",
+    "ERROR     Enter or Esc close the error; nothing is resent",
     "Stock values are shown, never enforced: the daemon owns range checks",
 )
 _INT = re.compile(r"[+-]?[0-9]+\Z")
@@ -311,7 +319,7 @@ def due(last_poll, now, period):
 
 def new_state():
     return {"mode": BROWSE, "tab": 0, "sel": None, "psel": None, "filter": "", "form": None,
-            "confirm": None, "journal": [], "quit": False}
+            "confirm": None, "pending": None, "error": None, "journal": [], "quit": False}
 
 
 def _code(key):
@@ -468,10 +476,23 @@ def _set_edit(state, code):
 def _confirm(state, code):
     confirm = state["confirm"]
     if code in ENTER_KEYS and confirm is not None:
-        _close(state)
+        state["mode"] = SENDING
+        state["pending"] = describe(confirm["request"])
+        state["confirm"] = None
         return state, confirm["request"]
     if code == ESC or confirm is None:
         _close(state)
+    return state, None
+
+
+def _sending(state, code):
+    return state, None
+
+
+def _error(state, code):
+    if code in ENTER_KEYS or code == ESC:
+        state["mode"] = BROWSE
+        state["error"] = None
     return state, None
 
 
@@ -480,7 +501,8 @@ def _help(state, code):
     return state, None
 
 
-_MODE_HANDLERS = {FILTER: _filter, SET_EDIT: _set_edit, CONFIRM: _confirm, HELP: _help}
+_MODE_HANDLERS = {FILTER: _filter, SET_EDIT: _set_edit, CONFIRM: _confirm, HELP: _help,
+                  SENDING: _sending, ERROR: _error}
 
 
 def handle_key(state, key, model):
@@ -510,11 +532,15 @@ def add_journal(state, line):
 def send(client, request, state, clock):
     """Send one request and log its outcome to the journal. Never raises ClientError."""
     what = describe(request)
+    state["pending"] = None
     try:
         reply = client.call(request)
     except ClientError as exc:
         add_journal(state, f"{clock} {what} {exc}")
+        state["mode"] = ERROR
+        state["error"] = {"what": what, "text": str(exc)}
         return
+    state["mode"] = BROWSE
     if reply.get("saved") is False:
         add_journal(state, f"{clock} {what} saved: false ({_show(reply.get('reason'))})")
     else:
@@ -598,8 +624,13 @@ def _thermal_rows(readings, history):
     return [f"{cells[row]}  {cells[row + 3]}" for row in range(3)]
 
 
+def _total(parts):
+    """The sum of the parts, or None when any part is missing: a partial sum would read as a whole one."""
+    return None if None in parts else sum(parts)
+
+
 def _power_rows(readings):
-    rows, draws = [], []
+    rows, values = [], {}
     for name, limit_key, draw_key in POWER:
         limit, draw = _num(readings.get(limit_key)), _num(readings.get(draw_key))
         filled = 0
@@ -607,10 +638,12 @@ def _power_rows(readings):
             filled = min(BAR_W, max(0, round(BAR_W * draw / limit)))
         bar = "█" * filled + "░" * (BAR_W - filled)
         rows.append(f"{name:<10}{_whole(limit, ' W'):>6} {bar} {_whole(draw, ' W'):>6}")
-        draws.append(draw)
-    known = [draw for draw in draws if draw is not None]
-    total = sum(known) if known else None
-    rows.append(f"sum {_whole(total)} of {NOT_REPORTED} W · EcoFlow in "
+        values[name] = (limit, draw)
+    # CPU PL1 and PL2 read the same package draw, so the sum takes it once, from PL1.
+    gpus_and_pl1 = [values[name] for name in ("Blackwell", "Ada", "CPU PL1")]
+    limit_total = _total([limit for limit, _ in gpus_and_pl1])
+    draw_total = _total([draw for _, draw in gpus_and_pl1])
+    rows.append(f"sum {_whole(draw_total)} of {_whole(limit_total)} W · EcoFlow in "
                 f"{_whole(readings.get('ecoflow/input_watts'))} W")
     return rows
 
@@ -692,7 +725,8 @@ def _plugin_body(model, ui, width, avail):
         keys = sum(1 for key in actuator_keys if key.split("/", 1)[0] == name)
         if name == selected:
             anchor = len(rows)
-        cells = (name, _show(entry.get("state")), str(keys), _show(entry.get("error")))
+        switch = "off" if entry.get("state") in ("off", "skipped") else "on"
+        cells = (name, _show(entry.get("state")), str(keys), _show(entry.get("error")), switch)
         rows.append(("▶ " if name == selected else "  ") + _columns(cells, PLUGIN_COLS))
     head = [_rule("plugins", width), _fit("  " + _columns(PLUGIN_HEADER, PLUGIN_COLS), width)]
     return head + _window(rows, anchor, avail - len(head))
@@ -706,7 +740,7 @@ def _journal_tab(ui, width, avail):
     return lines
 
 
-def _set_lines(form):
+def _set_lines(form, width):
     focus = form.get("focus", 0)
 
     def mark(index):
@@ -718,6 +752,13 @@ def _set_lines(form):
              f"{mark(2)} reason [{form.get('reason', '')}]"]
     if form.get("error"):
         lines.append(f"! {form['error']}")
+    number = parse_int(form.get("value", ""))
+    if number is not None:  # the live preview: exactly the request Enter would confirm
+        request, _ = _set_request(form, number)
+        text = "will send " + json.dumps(request, sort_keys=True)
+        chunk = max(width - 4, 1)
+        lines += [text[i:i + chunk] for i in range(0, len(text), chunk)]
+        lines.append("[ Enter confirm ]  [ Esc ]")
     return lines
 
 
@@ -734,9 +775,15 @@ def _confirm_lines(confirm, width):
 def _overlay(ui, width):
     if ui["mode"] == SET_EDIT:
         form = ui["form"] or {}
-        title, lines = f"set {form.get('key', '?')}", _set_lines(form)
+        title, lines = f"set {form.get('key', '?')}", _set_lines(form, width)
     elif ui["mode"] == CONFIRM:
         title, lines = "confirm", _confirm_lines(ui["confirm"] or {}, width)
+    elif ui["mode"] == SENDING:
+        title, lines = "sending", [f"sending {ui.get('pending') or '?'}"]
+    elif ui["mode"] == ERROR:
+        error = ui.get("error") or {}
+        title = "error"
+        lines = [f"{error.get('what', '?')} failed", str(error.get("text", "")), "[ Enter ]  [ Esc ]"]
     else:
         title, lines = "help", list(HELP_LINES)
     return [_rule(title, width)] + [_frame_row(line, width) for line in lines]
@@ -800,7 +847,7 @@ def render(model, width, height):
     if not isinstance(ui, dict) or "mode" not in ui:
         ui = new_state()
     mode = ui["mode"]
-    overlay = mode in (SET_EDIT, CONFIRM, HELP)
+    overlay = mode in (SET_EDIT, CONFIRM, HELP, SENDING, ERROR)
     main = ui["tab"] == 0 and not overlay
     head = _main_head(model, width) if main else _head(model, ui)
     avail = height - len(head) - 1
@@ -812,12 +859,24 @@ def render(model, width, height):
         body = _journal_tab(ui, width, avail)
     else:
         body = _main_body(model, ui, width, avail)
-    footer = _key_bar(width) if main and mode == BROWSE else FOOTERS[mode]
+    footer = _key_bar(width) if mode == BROWSE else FOOTERS[mode]
     lines = head + body[:max(avail, 0)] + [footer]
     return [_pad(line, width) for line in lines[:height]]
 
 
 # ---------------------------------------------------------------- curses loop
+
+def _draw(stdscr, model, state):
+    height, width = stdscr.getmaxyx()
+    frame = render(dict(model, ui=state), width, height)
+    stdscr.erase()
+    for row, line in enumerate(frame):
+        try:
+            stdscr.addnstr(row, 0, line, max(width - 1, 0))
+        except curses.error:
+            pass
+    stdscr.refresh()
+
 
 def _run(stdscr, client, host, period):
     try:
@@ -834,20 +893,13 @@ def _run(stdscr, client, host, period):
         if due(last_poll, now, period):
             poll(client, model, now, time.time())
             last_poll = now
-        height, width = stdscr.getmaxyx()
-        frame = render(dict(model, ui=state), width, height)
-        stdscr.erase()
-        for row, line in enumerate(frame):
-            try:
-                stdscr.addnstr(row, 0, line, max(width - 1, 0))
-            except curses.error:
-                pass
-        stdscr.refresh()
+        _draw(stdscr, model, state)
         code = stdscr.getch()
         if code == -1:
             continue
         state, request = handle_key(state, code, model)
         if request is not None:
+            _draw(stdscr, model, state)  # the SENDING frame is on screen before the send blocks
             send(client, request, state, model["clock"])
 
 

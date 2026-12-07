@@ -113,7 +113,7 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(state["mode"], tui.CONFIRM)
         state, requests = press(state, model, ENTER)
         self.assertEqual(requests, [{"op": "set", "key": "ec/pwm2", "value": 120, "persist": True}])
-        self.assertEqual(state["mode"], tui.BROWSE)
+        self.assertEqual(state["mode"], tui.SENDING)
 
     def test_non_number_stays_in_set_edit_with_error(self):
         state, requests = press(tui.new_state(), fixture(), ord("s"), ord("-"), ord("."), ENTER)
@@ -216,6 +216,197 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(state["tab"], 0)
         state, _ = press(state, model, ord("3"))
         self.assertEqual(state["tab"], 2)
+
+
+class StateTableTests(unittest.TestCase):
+    """One test per row of the state table in the packet brief."""
+
+    def test_row_1_s_on_selected_actuator_opens_set_edit(self):
+        state, requests = press(tui.new_state(), fixture(), ord("s"))
+        self.assertEqual(requests, [])
+        self.assertEqual(state["mode"], tui.SET_EDIT)
+        self.assertEqual(state["form"]["key"], "cpu-power/pl1_w")
+
+    def test_row_2_s_or_c_with_nothing_selected_stays_browse(self):
+        empty = {"status": None, "list": None}
+        state, requests = press(tui.new_state(), empty, ord("s"), ord("c"))
+        self.assertEqual(requests, [])
+        self.assertEqual(state["mode"], tui.BROWSE)
+
+    def test_row_3_c_on_selected_actuator_opens_clear_confirm(self):
+        state, requests = press(tui.new_state(), fixture(), ord("c"))
+        self.assertEqual(requests, [])
+        self.assertEqual(state["mode"], tui.CONFIRM)
+        self.assertEqual(state["confirm"]["request"], {"op": "clear", "key": "cpu-power/pl1_w", "persist": True})
+
+    def test_row_4_p_on_plugins_tab_opens_plugin_confirm(self):
+        state, requests = press(tui.new_state(), fixture(), ord("2"), ord("p"))
+        self.assertEqual(requests, [])
+        self.assertEqual(state["mode"], tui.CONFIRM)
+        self.assertEqual(state["confirm"]["request"],
+                         {"op": "plugin", "name": "cpu-power", "enabled": True})
+
+    def test_row_5_p_off_the_plugins_tab_stays_browse(self):
+        state, requests = press(tui.new_state(), fixture(), ord("p"))
+        self.assertEqual(requests, [])
+        self.assertEqual(state["mode"], tui.BROWSE)
+
+    def test_row_6_slash_opens_filter(self):
+        state, requests = press(tui.new_state(), fixture(), ord("/"))
+        self.assertEqual((state["mode"], requests), (tui.FILTER, []))
+
+    def test_row_7_question_mark_opens_help(self):
+        state, requests = press(tui.new_state(), fixture(), ord("?"))
+        self.assertEqual((state["mode"], requests), (tui.HELP, []))
+
+    def test_row_8_tab_and_digits_change_the_tab(self):
+        state, requests = press(tui.new_state(), fixture(), TAB)
+        self.assertEqual((state["mode"], state["tab"], requests), (tui.BROWSE, 1, []))
+        state, _ = press(state, fixture(), ord("3"))
+        self.assertEqual((state["mode"], state["tab"]), (tui.BROWSE, 2))
+        state, _ = press(state, fixture(), ord("1"))
+        self.assertEqual(state["tab"], 0)
+
+    def test_row_9_q_sets_quit_and_stays_browse(self):
+        state, requests = press(tui.new_state(), fixture(), ord("q"))
+        self.assertEqual((state["mode"], state["quit"], requests), (tui.BROWSE, True, []))
+
+    def test_row_10_filter_takes_printable_and_backspace_and_caps(self):
+        state, _ = press(tui.new_state(), fixture(), ord("/"), ord("a"), ord("b"), BACKSPACE)
+        self.assertEqual((state["mode"], state["filter"]), (tui.FILTER, "a"))
+        state, _ = press(state, fixture(), *keys_of("x" * 100))
+        self.assertEqual(len(state["filter"]), tui.MAX_FILTER)
+
+    def test_row_11_filter_enter_keeps_the_filter(self):
+        state, requests = press(tui.new_state(), fixture(), ord("/"), *keys_of("pwm"), ENTER)
+        self.assertEqual((state["mode"], state["filter"], requests), (tui.BROWSE, "pwm", []))
+
+    def test_row_12_filter_esc_clears_the_filter(self):
+        state, requests = press(tui.new_state(), fixture(), ord("/"), ord("x"), ESC)
+        self.assertEqual((state["mode"], state["filter"], requests), (tui.BROWSE, "", []))
+
+    def test_row_13_set_edit_keys_tab_space_and_reason_edit_the_form(self):
+        state, requests = press(tui.new_state(), fixture(), ord("s"), ord("5"), TAB, SPACE, TAB,
+                                *keys_of("ab"))
+        self.assertEqual((state["mode"], requests), (tui.SET_EDIT, []))
+        self.assertEqual((state["form"]["value"], state["form"]["persist"], state["form"]["reason"]),
+                         ("5", False, "ab"))
+
+    def test_row_14_set_edit_enter_on_whole_number_goes_to_confirm(self):
+        state, requests = press(tui.new_state(), fixture(), ord("s"), *keys_of("50"), ENTER)
+        self.assertEqual(requests, [])
+        self.assertEqual(state["mode"], tui.CONFIRM)
+        self.assertEqual(state["confirm"]["request"],
+                         {"op": "set", "key": "cpu-power/pl1_w", "value": 50, "persist": True})
+        self.assertIsNone(state["confirm"]["warn"])
+
+    def test_row_15_set_edit_enter_on_non_number_shows_inline_error(self):
+        state, requests = press(tui.new_state(), fixture(), ord("s"), ord("-"), ENTER)
+        self.assertEqual(requests, [])
+        self.assertEqual(state["mode"], tui.SET_EDIT)
+        self.assertEqual(state["form"]["error"], "value must be a whole number")
+
+    def test_row_16_set_edit_esc_drops_the_form(self):
+        state, requests = press(tui.new_state(), fixture(), ord("s"), ord("5"), ESC)
+        self.assertEqual((state["mode"], state["form"], requests), (tui.BROWSE, None, []))
+
+    def test_row_17_confirm_enter_returns_request_once_and_moves_to_sending(self):
+        state, _ = press(tui.new_state(), fixture(), ord("c"))
+        state, requests = press(state, fixture(), ENTER)
+        self.assertEqual(requests, [{"op": "clear", "key": "cpu-power/pl1_w", "persist": True}])
+        self.assertEqual(state["mode"], tui.SENDING)
+        self.assertIsNone(state["confirm"])
+        state, again = press(state, fixture(), ENTER)
+        self.assertEqual(again, [])
+
+    def test_row_18_confirm_esc_sends_nothing(self):
+        state, requests = press(tui.new_state(), fixture(), ord("c"), ESC)
+        self.assertEqual((state["mode"], requests), (tui.BROWSE, []))
+
+    def test_row_19_confirm_other_key_stays_in_confirm(self):
+        state, requests = press(tui.new_state(), fixture(), ord("c"), ord("x"))
+        self.assertEqual((state["mode"], requests), (tui.CONFIRM, []))
+        self.assertIsNotNone(state["confirm"])
+
+    def test_row_20_successful_send_journals_ok_and_returns_to_browse(self):
+        state, _ = press(tui.new_state(), fixture(), ord("c"), ENTER)
+        tui.send(FakeClient(), {"op": "clear", "key": "cpu-power/pl1_w", "persist": True}, state, "12:00:00")
+        self.assertEqual((state["mode"], state["journal"]),
+                         (tui.BROWSE, ["12:00:00 clear cpu-power/pl1_w ok"]))
+
+    def test_row_20_saved_false_is_journaled_and_returns_to_browse(self):
+        class Refusing(FakeClient):
+            def call(self, request):
+                return {"ok": True, "saved": False, "reason": "busy"}
+        state, _ = press(tui.new_state(), fixture(), ord("c"), ENTER)
+        tui.send(Refusing(), {"op": "clear", "key": "cpu-power/pl1_w", "persist": True}, state, "12:00:00")
+        self.assertEqual((state["mode"], state["journal"]),
+                         (tui.BROWSE, ["12:00:00 clear cpu-power/pl1_w saved: false (busy)"]))
+
+    def test_row_21_client_error_journals_and_enters_error_with_overlay(self):
+        model = fixture()
+        state, requests = press(tui.new_state(), model, ord("c"), ENTER)
+        tui.send(FakeClient(fail=("clear",)), requests[0], state, "12:00:00")
+        self.assertEqual(state["mode"], tui.ERROR)
+        self.assertEqual(state["journal"], ["12:00:00 clear cpu-power/pl1_w boom"])
+        lines = tui.render(dict(model, ui=state), 100, 30)
+        self.assertTrue(any("clear cpu-power/pl1_w failed" in line for line in lines))
+        self.assertTrue(any("boom" in line for line in lines))
+
+    def test_row_22_sending_ignores_every_key(self):
+        state, _ = press(tui.new_state(), fixture(), ord("c"), ENTER)
+        state, requests = press(state, fixture(), ord("x"), ESC, ENTER, TAB)
+        self.assertEqual((state["mode"], requests), (tui.SENDING, []))
+
+    def test_row_23_error_enter_or_esc_returns_to_browse_without_resending(self):
+        for close_key in (ENTER, ESC):
+            state, requests = press(tui.new_state(), fixture(), ord("c"), ENTER)
+            tui.send(FakeClient(fail=("clear",)), requests[0], state, "12:00:00")
+            state, resent = press(state, fixture(), close_key)
+            self.assertEqual((state["mode"], state["error"], resent), (tui.BROWSE, None, []))
+
+    def test_row_24_error_other_key_changes_nothing(self):
+        state, requests = press(tui.new_state(), fixture(), ord("c"), ENTER)
+        tui.send(FakeClient(fail=("clear",)), requests[0], state, "12:00:00")
+        state, resent = press(state, fixture(), ord("x"))
+        self.assertEqual((state["mode"], state["error"] is not None, resent), (tui.ERROR, True, []))
+
+    def test_row_25_help_any_key_returns_to_browse(self):
+        state, _ = press(tui.new_state(), fixture(), ord("?"))
+        state, requests = press(state, fixture(), ord("x"))
+        self.assertEqual((state["mode"], requests), (tui.BROWSE, []))
+
+    def test_set_dialog_live_preview_shows_the_request_json(self):
+        model = fixture()
+        state, _ = press(tui.new_state(), model, ord("s"), *keys_of("150"))
+        shown = json.dumps({"op": "set", "key": "cpu-power/pl1_w", "value": 150, "persist": True},
+                           sort_keys=True)
+        lines = tui.render(dict(model, ui=state), 160, 50)
+        self.assertTrue(any("will send " + shown in line for line in lines))
+        self.assertTrue(any("[ Enter confirm ]  [ Esc ]" in line for line in lines))
+        state, _ = press(tui.new_state(), model, ord("s"), ord("-"))
+        lines = tui.render(dict(model, ui=state), 160, 50)
+        self.assertFalse(any("will send" in line for line in lines))
+
+    def test_plugins_switch_column_is_on_for_running_and_off_for_off(self):
+        state, _ = press(tui.new_state(), fixture(), TAB)
+        lines = [line.rstrip() for line in tui.render(dict(fixture(), ui=state), 120, 30)]
+        ec_row = next(line for line in lines if line.lstrip("▶ ").startswith("ec "))
+        cpu_row = next(line for line in lines if line.lstrip("▶ ").startswith("cpu-power"))
+        self.assertTrue(ec_row.endswith("on"), ec_row)
+        self.assertTrue(cpu_row.endswith("off"), cpu_row)
+
+    def test_key_bar_in_browse_is_the_wireframe_text(self):
+        lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
+        self.assertTrue(lines[-1].startswith(
+            "└ s set  c clear  p plugin  / filter  ↑↓ select  tab panes  ? help  q quit ─"), lines[-1])
+
+    def test_power_sum_counts_the_cpu_package_once_and_sums_limits(self):
+        readings = {"nvml-gpu/blackwell_power_limit_w": 110, "nvml-gpu/blackwell_power_draw_w": 96,
+                    "nvml-gpu/ada_power_limit_w": 80, "nvml-gpu/ada_power_draw_w": 62,
+                    "cpu-power/pl1_w": 100, "cpu-power/pl2_w": 170,
+                    "cpu/rapl.package-0.power_w": 40}
+        self.assertEqual(tui._power_rows(readings)[-1], "sum 198 of 290 W · EcoFlow in — W")
 
 
 class RenderTests(unittest.TestCase):
@@ -344,7 +535,8 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(rows[0], "Blackwell  110 W ████████████░░   96 W")
         self.assertEqual(rows[1], "Ada            —" + " " + "░" * 14 + "      —")  # Ada has no reading
         self.assertEqual(rows[2], "CPU PL1    100 W ██████████░░░░   71 W")  # 71 of 100 W fills 10 of 14 cells
-        self.assertEqual(rows[-1], "sum 238 of — W · EcoFlow in 312 W")  # status reports no budget watts
+        # Ada has no reading, so both totals are a dash; the CPU package draw is never counted twice.
+        self.assertEqual(rows[-1], "sum — of — W · EcoFlow in 312 W")
 
     def test_due_polls_only_after_the_period(self):
         self.assertTrue(tui.due(None, 5.0, 1.0))
@@ -453,10 +645,14 @@ class SparklineTests(unittest.TestCase):
         self.assertEqual(tui._spark([5.0] * 60), tui.SPARK[0] * tui.SPARK_W)
 
 
+MODES = {tui.BROWSE, tui.FILTER, tui.SET_EDIT, tui.CONFIRM, tui.SENDING, tui.ERROR, tui.HELP}
+
+
 def _fuzz_seed(seed):
     rng = random.Random(seed)
     state = tui.new_state()
-    client = FakeClient()
+    # Odd seeds fail every write, so the ERROR path runs; even seeds never fail.
+    client = FakeClient(fail=("set", "clear", "plugin") if seed % 2 else ())
     problems = []
     for step in range(FUZZ_STEPS):
         model = rng.choice(MODELS)
@@ -471,18 +667,39 @@ def _fuzz_seed(seed):
         state, request = tui.handle_key(state, key, model)
         state["quit"] = False
         if request is None:
-            if pre_mode == tui.CONFIRM and key == ENTER:
+            if pre_mode == tui.CONFIRM and key in tui.ENTER_KEYS:
                 problems.append((step, "T1 Enter in CONFIRM sent nothing"))
-            continue
-        if not (pre_mode == tui.CONFIRM and key == ENTER):
-            problems.append((step, "T1 write outside Enter in CONFIRM"))
-        if pre is None or json.dumps(request, sort_keys=True) != json.dumps(pre, sort_keys=True):
-            problems.append((step, "T2 sent object differs from shown object"))
-        if request.get("op") not in OPS:
-            problems.append((step, "T3 op outside the allowed set"))
-        if request.get("op") == "set" and type(request.get("value")) is not int:
-            problems.append((step, "set value is not an int"))
-        tui.send(client, request, state, "00:00:00")
+        else:
+            # (a) a request is returned only by row 17: an Enter in CONFIRM, moving to SENDING.
+            if not (pre_mode == tui.CONFIRM and key in tui.ENTER_KEYS and state["mode"] == tui.SENDING):
+                problems.append((step, "a request returned outside row 17"))
+            # (b) the Enter returns the shown request once, and the confirm is cleared.
+            if pre is None or json.dumps(request, sort_keys=True) != json.dumps(pre, sort_keys=True):
+                problems.append((step, "T2 sent object differs from shown object"))
+            if state["confirm"] is not None:
+                problems.append((step, "(b) confirm not cleared after its Enter"))
+            if request.get("op") not in OPS:
+                problems.append((step, "T3 op outside the allowed set"))
+            if request.get("op") == "set" and type(request.get("value")) is not int:
+                problems.append((step, "set value is not an int"))
+            tui.send(client, request, state, "00:00:00")
+            if state["mode"] == tui.ERROR and client.sent[-1]["op"] not in client.fail:
+                problems.append((step, "(e) ERROR without a ClientError from the send"))
+        # (c) Esc never returns a request.
+        if key == ESC and request is not None:
+            problems.append((step, "(c) Esc returned a request"))
+        # (d) the mode is always one of the seven.
+        if state["mode"] not in MODES:
+            problems.append((step, "(d) mode outside the seven"))
+        # (f) render at 160x50 and 80x24 never raises and every line is exactly the width.
+        for width, height in ((160, 50), (80, 24)):
+            try:
+                lines = tui.render(dict(model, ui=state), width, height)
+            except Exception as exc:  # any render failure is a finding, not a crash of the fuzz
+                problems.append((step, f"(f) render raised {exc!r}"))
+                continue
+            if any(len(line) != width for line in lines):
+                problems.append((step, f"(f) a line is not {width} wide"))
     if any(sent.get("op") not in OPS for sent in client.sent):
         problems.append((FUZZ_STEPS, "T3 recorded op outside the allowed set"))
     return problems
