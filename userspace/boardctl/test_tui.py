@@ -236,7 +236,7 @@ class RenderTests(unittest.TestCase):
         lines = tui.render(dict(fixture(), ui=tui.new_state()), 80, 24)
         self.assertTrue(any("SOURCE" in line for line in lines))
         row = next(line for line in lines if "ec/pwm2" in line and "..255" in line)
-        self.assertTrue(row.rstrip().endswith("operator"), row)
+        self.assertTrue(row.rstrip(" │").endswith("operator"), row)  # the row sits inside its frame
         self.assertTrue(all(len(line) <= 80 for line in lines))
 
     def test_t4_set_dialog_shows_stock_or_dash(self):
@@ -337,27 +337,120 @@ class ReworkTests(unittest.TestCase):
         self.assertEqual(state["mode"], tui.SET_EDIT)
         self.assertEqual(state["form"]["error"], "value must be a whole number")
 
-    def test_power_draw_and_bar_for_each_key(self):
-        model = {"status": {"budget": {"state": "enforcing", "split": {
-            "cpu-power/pl1_w": 100, "cpu-power/pl2_w": 80,
-            "nvml-gpu/blackwell_power_limit_w": 200, "nvml-gpu/ada_power_limit_w": 150,
-            "other/pl9_w": 10}}},
-            "list": {"readings": {"cpu/rapl.package-0.power_w": 50.0, "cpu/rapl.core.power_w": 9.0,
-                                  "nvml-gpu/blackwell_power_draw_w": 100, "nvml-gpu/ada_power_draw_w": 30,
-                                  "nvml-gpu/ada_power_limit_w": 150}}}
-        self.assertEqual(tui.power_lines(model), [
-            "cpu-power/pl1_w 100 W █████░░░░░ 50 W",
-            "cpu-power/pl2_w 80 W ██████░░░░ 50 W",
-            "nvml-gpu/ada_power_limit_w 150 W ██░░░░░░░░ 30 W",
-            "nvml-gpu/blackwell_power_limit_w 200 W █████░░░░░ 100 W",
-            "other/pl9_w 10 W ░░░░░░░░░░ — W",
-        ])
+    def test_power_rows_name_limit_draw_bar_and_sum(self):
+        readings = {"nvml-gpu/blackwell_power_limit_w": 110, "nvml-gpu/blackwell_power_draw_w": 96,
+                    "cpu-power/pl1_w": 100, "cpu/rapl.package-0.power_w": 71, "ecoflow/input_watts": 312}
+        rows = tui._power_rows(readings)
+        self.assertEqual(rows[0], "Blackwell  110 W ████████████░░   96 W")
+        self.assertEqual(rows[1], "Ada            —" + " " + "░" * 14 + "      —")  # Ada has no reading
+        self.assertEqual(rows[2], "CPU PL1    100 W ██████████░░░░   71 W")  # 71 of 100 W fills 10 of 14 cells
+        self.assertEqual(rows[-1], "sum 238 of — W · EcoFlow in 312 W")  # status reports no budget watts
 
     def test_due_polls_only_after_the_period(self):
         self.assertTrue(tui.due(None, 5.0, 1.0))
         self.assertFalse(tui.due(5.0, 5.5, 1.0))
         self.assertFalse(tui.due(5.0, 5.999, 1.0))
         self.assertTrue(tui.due(5.0, 6.0, 1.0))
+
+
+class MainScreenTests(unittest.TestCase):
+    def test_160x50_has_six_panes_every_line_160_wide_and_straight_joins(self):
+        lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
+        self.assertEqual({len(line) for line in lines}, {160})
+        self.assertTrue(lines[0].startswith("┌ boardctl ─ ms02 ─ — ─ tick — ") and lines[0].endswith(" ┐"))
+        self.assertTrue(lines[-1].startswith("└ s set") and lines[-1].endswith("─┘"))
+        rules = [line for line in lines if line.startswith("├")]
+        self.assertEqual([line[:line.index("─")] for line in rules],
+                         ["├ power budget ", "├ fans ", "├ actuators (filter: all) ", "├ journal "])
+        self.assertEqual(rules[0][80:], "┬" + " thermals ".ljust(78, "─") + "┤")
+        self.assertEqual(rules[1][80], "┼")  # the fans rule continues the join above it
+        self.assertEqual(rules[2][80], "┴")  # the actuators rule closes the join above it
+        self.assertEqual(rules[3][1:], " journal ".ljust(158, "─") + "┤")
+        for line in lines:
+            if "░" in line[1:80]:  # a power row: the pane join runs straight through
+                self.assertEqual((line[0], line[80], line[159]), ("│", "│", "│"))
+
+    def test_sensor_names_values_and_sparklines_start_at_fixed_columns(self):
+        readings = {"hwmon-ro/thermal.x86_pkg_temp.thermal_zone4": 61.0, "nvml-fan/blackwell_temp": 52.0,
+                    "hwmon-ro/nvme.nvme0.temp1": 39.0, "nvml-fan/ada_temp": 48.0,
+                    "hwmon-ro/xe.0000:89:00.0.temp1": 44.0, "ec/temp_board2": 41.0}
+        history = {key: [float((i * (n + 3)) % 17) for i in range(60)] for n, key in enumerate(readings)}
+        model = dict(fixture(), ui=tui.new_state())
+        model["list"] = dict(model["list"], readings=readings)
+        model["history"] = history
+        lines = tui.render(model, 160, 50)
+        rows = [line[81:] for line in lines if "°C" in line[81:]]  # the thermals pane, right of the join
+        self.assertEqual(len(rows), 3)
+        # Column one, then column two: each cell is name at 0, value at 10 to 14, sparkline at 16 to 27.
+        left = [("CPU pkg", "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4", 61.0),
+                ("Blackwell", "nvml-fan/blackwell_temp", 52.0), ("NVMe0", "hwmon-ro/nvme.nvme0.temp1", 39.0)]
+        right = [("Ada", "nvml-fan/ada_temp", 48.0), ("B70", "hwmon-ro/xe.0000:89:00.0.temp1", 44.0),
+                 ("EC sys2", "ec/temp_board2", 41.0)]
+        for row, (lcell, rcell) in zip(rows, zip(left, right)):
+            for offset, (name, key, value) in ((0, lcell), (30, rcell)):
+                self.assertEqual(row[offset:offset + 10], f"{name:<10}")
+                self.assertEqual(row[offset + 10:offset + 15], f"{round(value)}°C".rjust(5))
+                self.assertEqual(row[offset + 15], " ")
+                self.assertEqual(row[offset + 16:offset + 28], tui._spark(history[key]))
+        fan_rows = [line for line in lines if line[1:11].strip() in ("CPU Fan", "SYS Fan 1", "SYS Fan 2", "PCIE")]
+        self.assertEqual([line[1:11].strip() for line in fan_rows], ["CPU Fan", "SYS Fan 1", "SYS Fan 2", "PCIE"])
+        self.assertEqual([line[22:25] for line in fan_rows], ["pwm"] * 4)  # the pwm column is fixed
+        bar_rows = [line for line in lines if "░" in line[1:80] or "█" in line[1:80]]
+        self.assertEqual([line[18:32] for line in bar_rows], ["░" * 14] * 4)  # no power readings: empty bars
+
+    def test_status_line_is_exact_with_policy_derived_from_clients(self):
+        def status_line(model):
+            return tui.render(dict(model, ui=tui.new_state()), 160, 50)[1]
+
+        self.assertEqual(status_line(fixture()),
+                         ("│● live  plugins 1/3  budget — W enforcing  policy off  drift —  trip none").ljust(159) + "│")
+        on_model = fixture()
+        on_model["status"] = dict(on_model["status"], clients={"policy": {"period_s": 2}})
+        self.assertEqual(status_line(on_model),
+                         ("│● live  plugins 1/3  budget — W enforcing  policy on  drift —  trip none").ljust(159) + "│")
+
+    def test_title_box_top_is_exact_with_dashes_for_unreported_fields(self):
+        top = tui.render(dict(fixture(), zone="EST", ui=tui.new_state()), 160, 50)[0]
+        left = "┌ boardctl ─ ms02 ─ — ─ tick — "  # 32 columns
+        right = " 12:00:00 EST ┐"  # 15 columns
+        self.assertEqual(top, left + "─" * (160 - len(left) - len(right)) + right)
+
+    def test_actuator_key_column_fits_the_longest_visible_key_capped_at_44(self):
+        self.assertEqual(tui._act_cols(["ec/pwm2", "cpu-power/pl1_w"]), (17, 6, 6, 6, 10, 8, 8))
+        self.assertEqual(tui._act_cols(["k" * 80]), (44, 6, 6, 6, 10, 8, 8))
+        self.assertEqual(tui._act_cols([]), (5, 6, 6, 6, 10, 8, 8))
+
+    def test_actuator_columns_follow_the_key_column_directly(self):
+        lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
+        header = next(line for line in lines if "KEY" in line)
+        self.assertEqual(header.index("NOW"), 1 + 2 + 17 + 1)  # frame bar, marker column, KEY width, one space
+        self.assertEqual(header[21:24], "NOW")
+
+    def test_empty_right_title_draws_a_plain_rule_at_the_join(self):
+        rule = tui._split_rule("actuators", "", 160, "┴")
+        self.assertEqual(rule, "├" + " actuators ".ljust(79, "─") + "┴" + "─" * 78 + "┤")
+
+    def test_glob_sensor_history_is_the_max_across_keys_so_it_never_jumps(self):
+        glob = "hwmon-ro/xe.0000:89:00.0.temp*"
+        history = {"hwmon-ro/xe.0000:89:00.0.temp1": [1.0, 5.0, 2.0],
+                   "hwmon-ro/xe.0000:89:00.0.temp2": [4.0, 1.0, 3.0]}
+        self.assertEqual(tui._sensor_series(history, glob), [4.0, 5.0, 3.0])
+        self.assertEqual(tui._sensor_value({"hwmon-ro/xe.0000:89:00.0.temp1": 44.0,
+                                            "hwmon-ro/xe.0000:89:00.0.temp2": 40.0}, glob), 44.0)
+
+    def test_missing_key_prints_a_dash_and_does_not_raise(self):
+        lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)  # the fixture has no thermal keys
+        cpu = next(line for line in lines if "CPU pkg" in line)
+        self.assertEqual(cpu[81:109], "CPU pkg".ljust(10) + "    —" + " " + " " * 12)
+
+
+class SparklineTests(unittest.TestCase):
+    def test_sixty_samples_scale_to_all_eight_levels(self):
+        line = tui._spark([float(i) for i in range(60)], width=60)
+        self.assertEqual(line, "".join(tui.SPARK[round(i / 59 * 7)] for i in range(60)))  # level = scaled min..max
+
+    def test_constant_series_is_a_flat_line_not_an_error(self):
+        self.assertEqual(tui._spark([5.0] * 60), tui.SPARK[0] * tui.SPARK_W)
 
 
 def _fuzz_seed(seed):

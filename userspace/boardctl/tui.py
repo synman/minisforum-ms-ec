@@ -58,29 +58,47 @@ ENTER_KEYS = frozenset({10, 13, 343})
 BACKSPACE_KEYS = frozenset({8, 127, 263})
 UNKNOWN = -2
 SPARK = "▁▂▃▄▅▆▇█"
-PANEL_RULES = (
-    ("thermals", lambda key: "temp" in key or key.endswith("_c")),
-    ("fans", lambda key: any(word in key for word in ("rpm", "fan", "pwm"))),
-    ("gpus", lambda key: key.startswith(("nvml-gpu/", "nvml-fan/", "xe-b70", "igpu/"))),
+SPARK_W = 12  # the sparkline cell; a series keeps HISTORY_LEN samples and scales to their min..max
+BAR_W = 14
+# The daemon's status does not report these yet, so the header and sum line show a dash, never a guessed field.
+NOT_REPORTED = "—"
+# The main screen's panes, each named by the reading or status key it shows. A key the reply lacks shows a dash.
+THERMALS = (  # the left column of three, then the right column of three
+    ("CPU pkg", "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4"),
+    ("Blackwell", "nvml-fan/blackwell_temp"),
+    ("NVMe0", "hwmon-ro/nvme.nvme0.temp1"),
+    ("Ada", "nvml-fan/ada_temp"),
+    ("B70", "hwmon-ro/xe.0000:89:00.0.temp*"),  # the glob's key that reads hottest now
+    ("EC sys2", "ec/temp_board2"),
 )
-PREDICATES = dict(PANEL_RULES)
-# A power-budget key -> where its draw comes from: a literal reading key, or a glob matched against
-# reading keys (the first match wins). A key not in this table shows a dash for its draw.
-POWER_DRAW = (
-    ("nvml-gpu/blackwell_power_limit_w", "nvml-gpu/blackwell_power_draw_w"),
-    ("nvml-gpu/ada_power_limit_w", "nvml-gpu/ada_power_draw_w"),
-    ("cpu-power/pl1_w", "cpu/rapl.*package*.power_w"),
-    ("cpu-power/pl2_w", "cpu/rapl.*package*.power_w"),
+POWER = (  # name, limit key, draw key
+    ("Blackwell", "nvml-gpu/blackwell_power_limit_w", "nvml-gpu/blackwell_power_draw_w"),
+    ("Ada", "nvml-gpu/ada_power_limit_w", "nvml-gpu/ada_power_draw_w"),
+    ("CPU PL1", "cpu-power/pl1_w", "cpu/rapl.package-0.power_w"),
+    ("CPU PL2", "cpu-power/pl2_w", "cpu/rapl.package-0.power_w"),
+)
+FANS = (  # name, rpm key (None when the fan reports none), pwm key
+    ("CPU Fan", "ec/fan_cpu", "ec/pwm1"),
+    ("SYS Fan 1", "ec/fan_sys1", "ec/pwm2"),
+    ("SYS Fan 2", "ec/fan_sys2", "ec/pwm3"),
+    ("PCIE", None, "ec/pwm4"),
+)
+GPUS = (  # name, gfx clock, mem clock, gfx offset, mem offset, offset states differ
+    ("Blackwell", "nvml-gpu/blackwell_gfx_clock_mhz", "nvml-gpu/blackwell_mem_clock_mhz",
+     "nvml-gpu/blackwell_gfx_offset_mhz", "nvml-gpu/blackwell_mem_offset_mhz",
+     "nvml-gpu/blackwell_offset_states_differ"),
+    ("Ada", "nvml-gpu/ada_gfx_clock_mhz", "nvml-gpu/ada_mem_clock_mhz",
+     "nvml-gpu/ada_gfx_offset_mhz", "nvml-gpu/ada_mem_offset_mhz", "nvml-gpu/ada_offset_states_differ"),
 )
 ACT_HEADER = ("KEY", "NOW", "TARGET", "STOCK", "RANGE", "OWNER", "SOURCE")
-ACT_FIXED = (6, 6, 6, 10, 8, 8)  # NOW TARGET STOCK RANGE OWNER SOURCE; KEY takes the rest of the line
-ACT_KEY_MIN = 16
+ACT_FIXED = (6, 6, 6, 10, 8, 8)  # NOW TARGET STOCK RANGE OWNER SOURCE
+ACT_KEY_CAP = 44  # KEY is as wide as the longest visible key plus 2, never wider than this
 
 
-def _act_cols(width):
-    """Column widths for the actuators table: every column fits an 80-column terminal, and KEY grows with the width."""
-    key = max(ACT_KEY_MIN, width - 2 - sum(ACT_FIXED) - len(ACT_FIXED))
-    return (key,) + ACT_FIXED
+def _act_cols(keys):
+    """Column widths for the actuators table: KEY fits the longest visible key, and the fixed columns follow it."""
+    longest = max([len(ACT_HEADER[0])] + [len(key) for key in keys])
+    return (min(ACT_KEY_CAP, longest + 2),) + ACT_FIXED
 PLUGIN_HEADER = ("NAME", "STATE", "KEYS", "ERROR")
 PLUGIN_COLS = (16, 12, 6, 30)
 FOOTERS = {
@@ -212,24 +230,27 @@ def _current(keys, selected):
     return keys[0] if keys else None
 
 
-def _draw_for(key, readings):
-    source = dict(POWER_DRAW).get(key)
-    if source is None:
-        return None
-    for rkey, value in readings:
-        if fnmatch.fnmatchcase(rkey, source):
-            return _num(value)
-    return None
+def _sensor_value(readings, pattern):
+    """The sensor's reading now: the exact key, or for a glob the highest matching reading."""
+    nums = [num for key, value in readings.items() if fnmatch.fnmatchcase(key, pattern)
+            for num in [_num(value)] if num is not None]
+    return max(nums) if nums else None
 
 
-def power_lines(model):
-    """One power-budget line per split key: its limit, a bar of draw against it, and its draw."""
-    split = _dict(_dict(model.get("status")).get("budget")).get("split")
-    readings = _readings(model)
-    return [_power_line(key, _num(watts), _draw_for(key, readings)) for key, watts in _items(split)]
+def _sensor_series(history, pattern):
+    """The sensor's history: for a glob, the max across its matching series at each sample, so it never jumps between keys."""
+    series = [[num for num in map(_num, values) if num is not None] for key, values in history.items()
+              if fnmatch.fnmatchcase(key, pattern) and isinstance(values, list)]
+    if not series:
+        return []
+    length = min(len(values) for values in series)
+    if length == 0:
+        return []
+    return [max(column) for column in zip(*(values[-length:] for values in series))]
 
 
-def _spark(values):
+def _spark(values, width=SPARK_W):
+    """The last width samples as block levels, scaled to the min..max of the whole series."""
     if not isinstance(values, list):
         return ""
     nums = [n for n in map(_num, values) if n is not None][-HISTORY_LEN:]
@@ -237,7 +258,7 @@ def _spark(values):
         return ""
     lo, hi = min(nums), max(nums)
     top = len(SPARK) - 1
-    return "".join(SPARK[0 if hi == lo else round((n - lo) / (hi - lo) * top)] for n in nums)
+    return "".join(SPARK[0 if hi == lo else round((n - lo) / (hi - lo) * top)] for n in nums[-width:])
 
 
 def record_history(history, readings):
@@ -277,6 +298,7 @@ def poll(client, model, now, wall):
     good_at = model["good_at"]
     model["stale_s"] = int(now - good_at) if errors and good_at is not None else None
     model["clock"] = time.strftime("%H:%M:%S", time.localtime(wall))
+    model["zone"] = time.strftime("%Z", time.localtime(wall))
     return model
 
 
@@ -516,6 +538,8 @@ def _columns(cells, widths):
 
 def _seg(title, width):
     width = max(width, 0)
+    if not title:
+        return "─" * width
     return f" {title} ".ljust(width, "─")[:width]
 
 
@@ -527,10 +551,16 @@ def _frame_row(text, width):
     return "│" + _pad(text, width - 2) + "│"
 
 
-def _two_col(left_title, left, right_title, right, width):
+def _split_rule(left_title, right_title, width, mid):
+    """A full-width rule split at the middle column; mid is the join drawn there."""
+    half = width // 2
+    return "├" + _seg(left_title, max(half - 1, 0)) + mid + _seg(right_title, max(width - half - 2, 0)) + "┤"
+
+
+def _two_col(left_title, left, right_title, right, width, mid="┬"):
     half = width // 2
     left_w, right_w = max(half - 1, 0), max(width - half - 2, 0)
-    out = ["├" + _seg(left_title, left_w) + "┬" + _seg(right_title, right_w) + "┤"]
+    out = [_split_rule(left_title, right_title, width, mid)]
     for index in range(max(len(left), len(right), 1)):
         cell_l = left[index] if index < len(left) else ""
         cell_r = right[index] if index < len(right) else ""
@@ -547,50 +577,81 @@ def _window(rows, anchor, count):
     return rows[start:start + count]
 
 
-def _power_line(key, limit, draw):
-    filled = 0
-    if limit and draw is not None and limit > 0:
-        filled = min(10, max(0, round(10 * draw / limit)))
-    bar = "█" * filled + "░" * (10 - filled)
-    return f"{key} {_show(limit)} W {bar} {_show(draw)} W"
+def _whole(value, unit=""):
+    number = _num(value)
+    return "—" if number is None else f"{round(number)}{unit}"
 
 
-def _panel_block(model, width):
-    status = _dict(model.get("status"))
-    budget = _dict(status.get("budget"))
-    readings = _readings(model)
-    history = _dict(model.get("history"))
-    actuators = dict(_actuator_items(model))
-    budget_lines = [f"{_show(budget.get('state'))} {_show(budget.get('reason'))}"] + power_lines(model)
-    thermals, fans, gpus = [], [], []
-    for key, value in readings:
-        if PREDICATES["thermals"](key):
-            unit = "°C" if _num(value) is not None else ""
-            thermals.append(f"{key} {_show(value)}{unit} {_spark(history.get(key))}")
-        if PREDICATES["fans"](key):
-            row = actuators.get(key)
-            tail = "" if row is None else f" pwm {_show(row.get('value'))} {_show(row.get('owner'))}"
-            fans.append(f"{key} {_show(value)}{tail}")
-        if PREDICATES["gpus"](key):
-            gpus.append(f"{key} {_show(value)}")
-    return (_two_col("power budget", budget_lines, "thermals", thermals, width)
-            + _two_col("fans", fans, "GPUs", gpus, width))
+def _signed(value):
+    number = _num(value)
+    return "—" if number is None else f"{round(number):+d}"
+
+
+def _sensor_cell(name, readings, history, pattern):
+    """A fixed 28-character cell: name at 0, value ending at 14, sparkline from 16."""
+    temp = _whole(_sensor_value(readings, pattern), "°C")
+    return f"{name:<10}{temp:>5} {_spark(_sensor_series(history, pattern)):<{SPARK_W}}"
+
+
+def _thermal_rows(readings, history):
+    cells = [_sensor_cell(name, readings, history, pattern) for name, pattern in THERMALS]
+    return [f"{cells[row]}  {cells[row + 3]}" for row in range(3)]
+
+
+def _power_rows(readings):
+    rows, draws = [], []
+    for name, limit_key, draw_key in POWER:
+        limit, draw = _num(readings.get(limit_key)), _num(readings.get(draw_key))
+        filled = 0
+        if limit is not None and limit > 0 and draw is not None:
+            filled = min(BAR_W, max(0, round(BAR_W * draw / limit)))
+        bar = "█" * filled + "░" * (BAR_W - filled)
+        rows.append(f"{name:<10}{_whole(limit, ' W'):>6} {bar} {_whole(draw, ' W'):>6}")
+        draws.append(draw)
+    known = [draw for draw in draws if draw is not None]
+    total = sum(known) if known else None
+    rows.append(f"sum {_whole(total)} of {NOT_REPORTED} W · EcoFlow in "
+                f"{_whole(readings.get('ecoflow/input_watts'))} W")
+    return rows
+
+
+def _fan_rows(readings, claims):
+    rows = []
+    for name, rpm_key, pwm_key in FANS:
+        driven = "policy" if pwm_key in claims else "bios"
+        rpm = _whole(readings.get(rpm_key), " rpm")
+        rows.append(f"{name:<10}{rpm:>9}  pwm {_whole(readings.get(pwm_key)):>3}  {driven}")
+    return rows
+
+
+def _gpu_rows(readings):
+    rows = []
+    for name, gfx, mem, gfx_off, mem_off, differ in GPUS:
+        differs = _num(readings.get(differ))
+        states = "—" if differs is None else ("P0≠P2" if differs else "P0=P2")
+        rows.append(f"{name:<10} gfx {_whole(readings.get(gfx)):>5} MHz  mem {_whole(readings.get(mem)):>5}"
+                    f"  off {_signed(readings.get(gfx_off))}/{_signed(readings.get(mem_off))}  {states}")
+    rows.append(f"{'B70':<10} gfx {_whole(readings.get('xe-b70-power/gt_act_mhz')):>5} MHz  cap "
+                f"{_whole(readings.get('xe-b70-power/power_cap_w'), ' W')}")
+    rows.append(f"offset states covered {_whole(readings.get('nvml-gpu/ada_offset_states_covered'))}/2")
+    return rows
 
 
 def _journal_block(ui, count, width):
     lines = [_rule("journal", width)]
-    lines += [_fit(line, width) for line in ui["journal"][-count:]] if count > 0 else []
+    lines += [_frame_row(line, width) for line in ui["journal"][-count:]] if count > 0 else []
     return lines
 
 
 def _filter_title(ui):
     cursor = "_" if ui["mode"] == FILTER else ""
-    return f"actuators (filter: {ui['filter']}{cursor})"
+    return f"actuators (filter: {ui['filter'] or 'all'}{cursor})"
 
 
-def _actuator_rows(model, ui, width):
+def _actuator_rows(model, ui):
     requests = _requests(model)
     keys = _visible(model, ui["filter"])
+    cols = _act_cols(keys)
     selected = _current(keys, ui["sel"])
     rows, anchor = [], 0
     for key, row in _actuator_items(model):
@@ -602,17 +663,23 @@ def _actuator_rows(model, ui, width):
                  _show(req.get("kind")))
         if key == selected:
             anchor = len(rows)
-        rows.append(("▶ " if key == selected else "  ") + _columns(cells, _act_cols(width)))
+        rows.append(("▶ " if key == selected else "  ") + _columns(cells, cols))
     return rows, anchor
 
 
 def _main_body(model, ui, width, avail):
-    panels = _panel_block(model, width)
+    status = _dict(model.get("status"))
+    readings = dict(_readings(model))
+    panes = (_two_col("power budget", _power_rows(readings), "thermals",
+                      _thermal_rows(readings, _dict(model.get("history"))), width)
+             + _two_col("fans", _fan_rows(readings, _dict(status.get("claims"))), "GPUs",
+                        _gpu_rows(readings), width, mid="┼"))
+    rows, anchor = _actuator_rows(model, ui)
+    table = [_split_rule(_filter_title(ui), "", width, "┴"),
+             _frame_row("  " + _columns(ACT_HEADER, _act_cols(_visible(model, ui["filter"]))), width)]
     journal = _journal_block(ui, 2, width)
-    rows, anchor = _actuator_rows(model, ui, width)
-    room = avail - len(panels) - 2 - len(journal)
-    table = [_rule(_filter_title(ui), width), _fit("  " + _columns(ACT_HEADER, _act_cols(width)), width)]
-    return panels + table + _window(rows, anchor, room) + journal
+    room = avail - len(panes) - len(table) - len(journal)
+    return panes + table + [_frame_row(row, width) for row in _window(rows, anchor, room)] + journal
 
 
 def _plugin_body(model, ui, width, avail):
@@ -675,16 +742,46 @@ def _overlay(ui, width):
     return [_rule(title, width)] + [_frame_row(line, width) for line in lines]
 
 
+def _live(model):
+    if model.get("error"):
+        return f"● stale {_show(model.get('stale_s'))}s: {model['error']}"
+    if model.get("status") is None:
+        return "○ no data yet"
+    return "● live"
+
+
+def _trip(value):
+    if value is None:
+        return "—"
+    return "yes" if value else "none"
+
+
+def _main_head(model, width):
+    """The main screen's two header lines: the title box top, then the status line."""
+    status = _dict(model.get("status"))
+    plugins = _plugins(model)
+    running = sum(1 for _, entry in plugins if entry.get("state") == "running")
+    budget = _dict(status.get("budget"))
+    policy = "on" if "policy" in _dict(status.get("clients")) else "off"
+    left = f"┌ boardctl ─ {_show(model.get('host'))} ─ {NOT_REPORTED} ─ tick {NOT_REPORTED} "
+    right = f" {_show(model.get('clock'))} {_show(model.get('zone'))} ┐"
+    fill = max(width - len(left) - len(right), 0)
+    line = (f"{_live(model)}  plugins {running}/{len(plugins)}  budget {NOT_REPORTED} W "
+            f"{_show(budget.get('state'))}  policy {policy}  drift {NOT_REPORTED}  "
+            f"trip {_trip(status.get('tripped'))}")
+    return [_pad(left + "─" * fill + right, width), _frame_row(line, width)]
+
+
+def _key_bar(width):
+    text = f"└ {FOOTERS[BROWSE]} "
+    return _pad(text + "─" * max(width - len(text) - 1, 0) + "┘", width)
+
+
 def _head(model, ui):
     status = _dict(model.get("status"))
     plugins = _plugins(model)
     running = sum(1 for _, entry in plugins if entry.get("state") == "running")
-    if model.get("error"):
-        live = f"● stale {_show(model.get('stale_s'))}s: {model['error']}"
-    elif model.get("status") is None:
-        live = "○ no data yet"
-    else:
-        live = "● live"
+    live = _live(model)
     budget = _dict(status.get("budget"))
     tabs = " ".join(f"[{i + 1} {name}]" if i == ui["tab"] else f" {i + 1} {name} "
                     for i, name in enumerate(TABS))
@@ -697,15 +794,17 @@ def _head(model, ui):
 
 
 def render(model, width, height):
-    """The frame as plain lines, at most height lines, each at most width characters."""
+    """The frame as plain lines, at most height lines, each exactly width characters."""
     width, height = max(int(width), 1), max(int(height), 1)
     ui = model.get("ui")
     if not isinstance(ui, dict) or "mode" not in ui:
         ui = new_state()
-    head = _head(model, ui)
-    avail = height - len(head) - 1
     mode = ui["mode"]
-    if mode in (SET_EDIT, CONFIRM, HELP):
+    overlay = mode in (SET_EDIT, CONFIRM, HELP)
+    main = ui["tab"] == 0 and not overlay
+    head = _main_head(model, width) if main else _head(model, ui)
+    avail = height - len(head) - 1
+    if overlay:
         body = _overlay(ui, width)
     elif ui["tab"] == 1:
         body = _plugin_body(model, ui, width, avail)
@@ -713,8 +812,9 @@ def render(model, width, height):
         body = _journal_tab(ui, width, avail)
     else:
         body = _main_body(model, ui, width, avail)
-    lines = head + body[:max(avail, 0)] + [FOOTERS[mode]]
-    return [_fit(line, width) for line in lines[:height]]
+    footer = _key_bar(width) if main and mode == BROWSE else FOOTERS[mode]
+    lines = head + body[:max(avail, 0)] + [footer]
+    return [_pad(line, width) for line in lines[:height]]
 
 
 # ---------------------------------------------------------------- curses loop
