@@ -1,9 +1,9 @@
 "use client";
 
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { AppBar, Box, Button, Chip, Drawer, List, ListItemButton, ListItemIcon, ListItemText, Stack, Toolbar, Typography } from "@mui/material";
+import { AppBar, Box, Button, Chip, Drawer, IconButton, List, ListItemButton, ListItemIcon, ListItemText, Stack, Toolbar, Tooltip, Typography } from "@mui/material";
 import { keyframes } from "@mui/material/styles";
 import { DASH, statusChips } from "@/lib/board-model";
 import { cssGradient, MONO } from "@/lib/tokens";
@@ -27,6 +27,8 @@ export const NAV = [
   { slug: "config", label: "Config", icon: ConfigIcon },
 ];
 
+const NAV_STORAGE_KEY = "boardctl.nav.collapsed";
+
 const pulse = keyframes`
   from { box-shadow: 0 0 0 0 rgba(255, 92, 122, 0.5); }
   to { box-shadow: 0 0 0 6px rgba(255, 92, 122, 0); }
@@ -34,6 +36,23 @@ const pulse = keyframes`
 
 export default function Frame({ user, active, children }: { user: string; active: string; children: ReactNode }) {
   const router = useRouter();
+  const [collapsed, setCollapsed] = useState(false);
+  useEffect(() => {
+    try {
+      setCollapsed(localStorage.getItem(NAV_STORAGE_KEY) === "1");
+    } catch {
+      // storage unavailable (private mode): keep the expanded default
+    }
+  }, []);
+  const toggleNav = () => {
+    const next = !collapsed;
+    setCollapsed(next);
+    try {
+      localStorage.setItem(NAV_STORAGE_KEY, next ? "1" : "0");
+    } catch {
+      // storage unavailable: the toggle still works for this session
+    }
+  };
   const status = usePoll("/api/board/status");
   const chips = useMemo(() => statusChips(status.data), [status.data]);
   const now = new Date().toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" });
@@ -46,6 +65,15 @@ export default function Frame({ user, active, children }: { user: string; active
     <Box sx={{ display: "flex", minHeight: "100vh" }}>
       <AppBar position="fixed" color="inherit" elevation={0} sx={{ zIndex: (t) => t.zIndex.drawer + 1 }}>
         <Toolbar variant="dense">
+          <IconButton
+            size="small"
+            aria-label={collapsed ? "Expand navigation" : "Collapse navigation"}
+            aria-pressed={collapsed}
+            onClick={toggleNav}
+            sx={{ mr: 1 }}
+          >
+            ☰
+          </IconButton>
           <Stack direction="row" spacing={1} sx={{ flex: 1, alignItems: "center" }}>
             <Box sx={{ width: 22, height: 22, borderRadius: "6px", backgroundImage: cssGradient("power", 135), color: "#04121A", display: "grid", placeItems: "center" }}>
               <PowerIcon sx={{ fontSize: 14 }} />
@@ -74,25 +102,34 @@ export default function Frame({ user, active, children }: { user: string; active
       <Drawer
         variant="permanent"
         sx={{
-          width: { xs: 64, md: 220 }, flexShrink: 0,
-          "& .MuiDrawer-paper": { width: { xs: 64, md: 220 }, top: 48, height: "calc(100% - 48px)", overflowX: "hidden" },
+          width: collapsed ? 64 : { xs: 64, md: 220 }, flexShrink: 0,
+          "& .MuiDrawer-paper": {
+            top: 48, height: "calc(100% - 48px)", width: collapsed ? 64 : { xs: 64, md: 220 }, overflowX: "hidden",
+          },
         }}
       >
         <List dense>
-          {NAV.map((item) => (
-            <ListItemButton
-              key={item.label}
-              aria-label={item.label}
-              component={Link}
-              href={item.slug === "" ? "/" : `/${item.slug}`}
-              selected={item.slug === active}
-            >
-              <ListItemIcon sx={{ minWidth: 32, color: "inherit" }}>
-                <item.icon fontSize="small" />
-              </ListItemIcon>
-              <ListItemText primary={item.label} sx={{ display: { xs: "none", md: "block" } }} />
-            </ListItemButton>
-          ))}
+          {NAV.map((item) => {
+            const button = (
+              <ListItemButton
+                key={item.label}
+                aria-label={item.label}
+                component={Link}
+                href={item.slug === "" ? "/" : `/${item.slug}`}
+                selected={item.slug === active}
+              >
+                <ListItemIcon sx={{ minWidth: 32, color: "inherit" }}>
+                  <item.icon fontSize="small" />
+                </ListItemIcon>
+                {!collapsed && <ListItemText primary={item.label} sx={{ display: { xs: "none", md: "block" } }} />}
+              </ListItemButton>
+            );
+            return collapsed ? (
+              <Tooltip key={item.label} title={item.label} placement="right">{button}</Tooltip>
+            ) : (
+              button
+            );
+          })}
         </List>
       </Drawer>
       <Box component="main" sx={{ flex: 1, minWidth: 0, p: { xs: 1.5, md: 3 }, mt: "48px" }}>{children}</Box>

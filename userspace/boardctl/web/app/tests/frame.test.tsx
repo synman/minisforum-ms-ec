@@ -1,10 +1,25 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import Frame from "@/components/Frame";
 
 const nav = vi.hoisted(() => ({ replace: vi.fn() }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: nav.replace }) }));
+
+// This runtime's global localStorage is undefined under jsdom, so the nav toggle's storage is an in-memory stand-in.
+const memoryStorage = () => {
+  const data = new Map<string, string>();
+  return {
+    getItem: (key: string) => data.get(key) ?? null,
+    setItem: (key: string, value: string) => void data.set(key, String(value)),
+    removeItem: (key: string) => void data.delete(key),
+    clear: () => data.clear(),
+  };
+};
+
+beforeEach(() => {
+  vi.stubGlobal("localStorage", memoryStorage());
+});
 
 afterEach(() => {
   cleanup();
@@ -136,5 +151,84 @@ describe("Frame", () => {
     const root = docked.className.split(" ").find((c) => c.startsWith("css-"));
     const css = Array.from(document.querySelectorAll("style")).map((e) => e.textContent ?? "").join("\n");
     expect(css).toContain(`.${root} .MuiDrawer-paper{top:48px;height:calc(100% - 48px);`);
+  });
+
+  it("the nav toggle collapses the names and stores 1", () => {
+    render(<Frame user="shell" active="overview">x</Frame>);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse navigation" }));
+    expect(screen.getByRole("button", { name: "Expand navigation" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.queryByText("Power budget")).toBeNull();
+    expect(localStorage.getItem("boardctl.nav.collapsed")).toBe("1");
+  });
+
+  it("a stored 1 starts collapsed after mount", async () => {
+    localStorage.setItem("boardctl.nav.collapsed", "1");
+    render(<Frame user="shell" active="overview">x</Frame>);
+    expect(await screen.findByRole("button", { name: "Expand navigation" })).toBeTruthy();
+    expect(screen.queryByText("Power budget")).toBeNull();
+  });
+
+  it("clicking the collapsed toggle restores the names and stores 0", async () => {
+    localStorage.setItem("boardctl.nav.collapsed", "1");
+    render(<Frame user="shell" active="overview">x</Frame>);
+    fireEvent.click(await screen.findByRole("button", { name: "Expand navigation" }));
+    expect(screen.getByText("Power budget")).toBeTruthy();
+    expect(localStorage.getItem("boardctl.nav.collapsed")).toBe("0");
+  });
+
+  it("every nav entry stays a named link when collapsed", async () => {
+    localStorage.setItem("boardctl.nav.collapsed", "1");
+    render(<Frame user="shell" active="overview">x</Frame>);
+    await screen.findByRole("button", { name: "Expand navigation" });
+    const expected: [string, string][] = [
+      ["Overview", "/"], ["Power budget", "/power"], ["Fans and curves", "/fans"], ["GPUs", "/gpus"], ["CPU", "/cpu"],
+      ["EcoFlow", "/ecoflow"], ["Plugins", "/plugins"], ["Journal", "/journal"], ["History", "/history"], ["Alerts", "/alerts"], ["Config", "/config"],
+    ];
+    expect(screen.getAllByRole("link")).toHaveLength(expected.length);
+    for (const [name, href] of expected) expect(screen.getByRole("link", { name }).getAttribute("href")).toBe(href);
+  });
+
+  it("collapsed, the drawer root and paper are 64 px outside any media query", () => {
+    localStorage.setItem("boardctl.nav.collapsed", "1");
+    const { container } = render(<Frame user="shell" active="overview">x</Frame>);
+    const docked = container.ownerDocument.querySelector(".MuiDrawer-docked") as HTMLElement;
+    const root = docked.className.split(" ").find((c) => c.startsWith("css-"));
+    const css = Array.from(document.querySelectorAll("style")).map((e) => e.textContent ?? "").join("\n");
+    // Emitted rules are split on "}", so a rule nested in an @media block keeps its @media prefix in its segment.
+    const segments = css.split("}");
+    const rootRules = segments.filter((s) => s.includes(`.${root}`));
+    expect(rootRules.some((s) => s.includes("width:64px"))).toBe(true);
+    expect(rootRules.some((s) => s.includes("220px"))).toBe(false);
+    expect(css).toContain(`.${root} .MuiDrawer-paper{top:48px;height:calc(100% - 48px);width:64px;`);
+    expect(segments.filter((s) => s.includes(`.${root} .MuiDrawer-paper`)).some((s) => s.includes("@media"))).toBe(false);
+  });
+
+  it("collapsed, hovering a nav link shows a tooltip with its label", async () => {
+    localStorage.setItem("boardctl.nav.collapsed", "1");
+    render(<Frame user="shell" active="overview">x</Frame>);
+    await screen.findByRole("button", { name: "Expand navigation" });
+    fireEvent.mouseOver(screen.getByRole("link", { name: "Power budget" }));
+    expect((await screen.findByRole("tooltip")).textContent).toBe("Power budget");
+  });
+
+  it("a storage that throws still lets the toggle flip the label", async () => {
+    const broken = () => {
+      throw new Error("storage denied");
+    };
+    vi.stubGlobal("localStorage", { getItem: broken, setItem: broken, removeItem: broken, clear: broken });
+    // An exception inside an event listener is reported to the window, not thrown to the caller, so capture it there.
+    const thrown: unknown[] = [];
+    const onError = (e: ErrorEvent) => thrown.push(e.error);
+    window.addEventListener("error", onError);
+    try {
+      render(<Frame user="shell" active="overview">x</Frame>);
+      fireEvent.click(screen.getByRole("button", { name: "Collapse navigation" }));
+      expect(screen.getByRole("button", { name: "Expand navigation" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Expand navigation" }));
+      expect(screen.getByRole("button", { name: "Collapse navigation" })).toBeTruthy();
+      expect(thrown).toEqual([]);
+    } finally {
+      window.removeEventListener("error", onError);
+    }
   });
 });
