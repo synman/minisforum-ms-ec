@@ -34,6 +34,7 @@ class FakeDaemon:
         self.refuse = set()
         self.lost = set()  # keys whose set or clear loses the socket
         self.down = False
+        self.holds = {}  # key -> the core's own held value; a clear of its transient returns the key to hold
         self.writes = []
 
     def call(self, req):
@@ -55,7 +56,10 @@ class FakeDaemon:
         if op == "set":
             self.requests[key] = {"kind": "transient", "value": req["value"]}
         elif self.requests.get(key, {}).get("kind") == "transient":
-            self.requests[key] = {"kind": "none", "value": None}
+            if key in self.holds:
+                self.requests[key] = {"kind": "hold", "value": self.holds[key]}
+            else:
+                self.requests[key] = {"kind": "none", "value": None}
         return {"ok": True}
 
 
@@ -345,7 +349,7 @@ class P1Hold(unittest.TestCase):
 class C4WhoseKey(Rig):
     def test_C4_foreign_kind_left_alone_and_never_cleared(self):
         self.loop()  # 128
-        for kind in ("override", "target", "hold", "budget"):
+        for kind in ("override", "target", "budget"):
             with self.subTest(kind=kind):
                 n = len(self.d.writes)
                 self.d.requests["ec/pwm1"] = {"kind": kind, "value": 200}
@@ -356,6 +360,21 @@ class C4WhoseKey(Rig):
         self.d.requests["ec/pwm1"] = {"kind": "none", "value": None}  # returning to none resumes
         self.loop()
         self.assertEqual(self.sets()[-1], ("ec/pwm1", 255))
+
+    def test_C4_hold_is_driven_after_restart(self):
+        self.d.requests["ec/pwm1"] = {"kind": "hold", "value": 1200}  # the core's own claim after a restart
+        self.d.readings["ec/temp_cpu"] = 80  # balanced curve: 243
+        self.loop()
+        self.assertEqual(self.sets(), [("ec/pwm1", 243)])
+
+    def test_C4_hold_reassert_after_clear(self):
+        self.loop()  # 128
+        self.d.holds["ec/pwm1"] = 128  # the core's own hold holds the same value the policy sent
+        self.d.call({"op": "clear", "key": "ec/pwm1", "persist": False, "reason": "test"})  # the clear lands: back to hold
+        self.assertEqual(self.d.requests["ec/pwm1"], {"kind": "hold", "value": 128})
+        self.loop()
+        self.assertEqual(self.sets()[-1], ("ec/pwm1", 128))
+        self.assertEqual(len(self.sets()), 2)
 
     def test_C4_unmanaged_key_skipped_and_logged_once(self):
         del self.d.requests["ec/pwm1"]
@@ -641,7 +660,7 @@ def fuzz_seed(seed):
             where = f"seed {seed} loop {loop} {op} {key} {value}"
             if op == "clear":
                 continue
-            assert kind in ("none", "transient"), f"{where}: set on a foreign kind {kind}"
+            assert kind in ("none", "transient", "hold"), f"{where}: set on a foreign kind {kind}"
             assert not tripped, f"{where}: set while tripped"
             assert pol._num(readings[inputs[key]]), f"{where}: set with a missing input"
             act = d.actuators[key]
@@ -659,7 +678,7 @@ def fuzz_seed(seed):
         held = {k for k, v in before.items() if v["sent"] is not None}  # a key the policy held a value for entering the loop
         for key in sorted(held):
             kind = (d.requests.get(key) or {}).get("kind")
-            if d.tripped or kind not in ("none", "transient"):
+            if d.tripped or kind not in ("none", "transient", "hold"):
                 continue  # R2 sends nothing while tripped; a foreign kind is left alone (C4)
             where = f"seed {seed} loop {loop} {key}"
             cleared = any(w[0] == "clear" and w[1] == key for w in loop_writes)

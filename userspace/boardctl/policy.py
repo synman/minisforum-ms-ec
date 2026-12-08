@@ -8,7 +8,7 @@ It is an API client of the boardctl daemon. It reads its config from status["cli
 loop and sends transient sets only, never persisted ones. Per driven key it keeps in memory only:
 e (the effective input), sent (the last value sent), changed_at (monotonic time of the last sent
 change), below_since (when the target first went below sent, unbroken, for the curve's hold_s), and the set of owed clears (a clear that was refused or lost, retried every loop until it
-lands). A key is driven only while its request kind is none or transient. Rules P1 to P7 are in
+lands). A key is driven only while its request kind is none, transient or hold (the core's own claim). Rules P1 to P7 are in
 README.md, section "Policy module".
 """
 import argparse
@@ -24,7 +24,7 @@ import time
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 5.0
 DEFAULT_PERIOD_S, DEFAULT_DWELL_S = 2, 10
-DRIVEN_KINDS = ("none", "transient")
+DRIVEN_KINDS = ("none", "transient", "hold")
 CURVE_FIELDS = {"input", "points", "hysteresis", "hold_s"}
 LOG_CAP = 256  # the most distinct log lines remembered; the oldest is forgotten first
 WATCHDOG_SLICE_S = 10  # a wait is cut into slices no longer than this, each one a WATCHDOG ping (the unit's WatchdogSec is 30)
@@ -223,7 +223,7 @@ class Policy:
         if _kind(req) not in DRIVEN_KINDS:
             if req is None:
                 self.log_once(f"policy: {key} is not managed; skipped")
-            self.state.pop(key, None)  # C4: never clear a set that someone else asked for
+            self.state.pop(key, None)  # C4: never clear a set that someone else asked for; a hold is the core's own claim, driven above
             return
         kind = req["kind"]
         act = listing.get("actuators", {}).get(key)
@@ -247,7 +247,7 @@ class Policy:
             st["below_since"] = now
         dwell = self.good.get("dwell_s", DEFAULT_DWELL_S)
         hold = curve.get("hold_s", 0)
-        reassert = sent is not None and (kind == "none" or req.get("value") != sent)  # R3
+        reassert = sent is not None and (kind in ("none", "hold") or req.get("value") != sent)  # R3
         if sent is None or target > sent or (target < sent and now - st["changed_at"] >= dwell
                                              and now - st["below_since"] >= hold):  # C3
             value = target
