@@ -168,6 +168,17 @@ describe("Frame", () => {
     expect(screen.queryByText("Power budget")).toBeNull();
   });
 
+  it("a stored 0 or any other value starts expanded after mount", async () => {
+    for (const stored of ["0", "x"]) {
+      localStorage.setItem("boardctl.nav.collapsed", stored);
+      const { unmount } = render(<Frame user="shell" active="overview">x</Frame>);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(screen.getByRole("button", { name: "Collapse navigation" })).toBeTruthy();
+      expect(screen.getByText("Power budget")).toBeTruthy();
+      unmount();
+    }
+  });
+
   it("clicking the collapsed toggle restores the names and stores 0", async () => {
     localStorage.setItem("boardctl.nav.collapsed", "1");
     render(<Frame user="shell" active="overview">x</Frame>);
