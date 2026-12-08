@@ -47,7 +47,7 @@ export function TimeSeriesChart({ title, unit, rows, series, startS, endS, yMin,
               <Typography variant="caption" sx={{ color: TEXT.primary }}>{s.label}</Typography>
               <Typography variant="caption" sx={{ fontWeight: 600 }}>{last === null ? DASH : `${fmtInt(last)}${unit}`}</Typography>
               {last !== null && (
-                <Typography variant="caption" color="text.secondary">{`${fmtInt(Math.min(...finite))}–${fmtInt(Math.max(...finite))}`}</Typography>
+                <Typography variant="caption" color="textSecondary">{`${fmtInt(Math.min(...finite))}–${fmtInt(Math.max(...finite))}`}</Typography>
               )}
             </Stack>
           );

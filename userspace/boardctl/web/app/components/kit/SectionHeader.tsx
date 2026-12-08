@@ -20,7 +20,7 @@ export function SectionHeader({ title, subtitle, icon, action, accent = COLOR.cy
       <Box sx={{ width: 3, height: page ? 22 : 16, borderRadius: "2px", bgcolor: accent }} />
       {icon ? <Box sx={{ color: accent, display: "flex", "& > svg": { fontSize: 18 } }}>{icon}</Box> : null}
       <Typography variant={page ? "h6" : "subtitle2"} component={page ? "h2" : "h3"}>{title}</Typography>
-      {subtitle ? <Typography variant="caption" color="text.secondary">{subtitle}</Typography> : null}
+      {subtitle ? <Typography variant="caption" color="textSecondary">{subtitle}</Typography> : null}
       <Box sx={{ flex: 1 }} />
       {action}
     </Box>

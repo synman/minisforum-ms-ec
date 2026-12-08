@@ -26,7 +26,7 @@ export function GradientMeter({ label, value, max, min = 0, valueText, gradient,
   return (
     <Box>
       <Box sx={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 1 }}>
-        <Typography variant="body2" color="text.secondary">{label}</Typography>
+        <Typography variant="body2" color="textSecondary">{label}</Typography>
         <Typography variant="body2" sx={{ fontWeight: 600 }}>{valueText}</Typography>
       </Box>
       {hasBar ? (
@@ -50,7 +50,7 @@ export function GradientMeter({ label, value, max, min = 0, valueText, gradient,
         </Box>
       ) : null}
       {markers && markers.length > 0 ? (
-        <Typography variant="caption" color="text.secondary" component="div">
+        <Typography variant="caption" color="textSecondary" component="div">
           {markers.map((m) => m.label).join(" · ")}
         </Typography>
       ) : null}

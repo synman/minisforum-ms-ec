@@ -59,7 +59,7 @@ export default function Power() {
                 gradient={budget && m.boardDraw !== null ? loadBand(m.boardDraw / budget).gradient : "power"}
                 text={fmtW(m.boardDraw)} label="Board draw"
               />
-              <Typography variant="caption" color="text.secondary">{`of ${fmtW(budget)} budget`}</Typography>
+              <Typography variant="caption" color="textSecondary">{`of ${fmtW(budget)} budget`}</Typography>
             </Stack>
             <Stack direction="row" spacing={1} sx={{ mt: 1, alignItems: "center" }}>
               <StatePill state={m.state} />
@@ -113,7 +113,7 @@ export default function Power() {
               <Grid key={r.key} size={{ xs: 12, md: 6 }}>
                 <Box role="group" aria-label={splitName(r.key)}>
                   <GradientMeter label={splitName(r.key)} value={r.draw} max={r.limit} valueText={fmtRatio(r.draw, r.limit, " W")} />
-                  {pct !== null && <Typography variant="caption" color="text.secondary">{`${pct} of limit${note}`}</Typography>}
+                  {pct !== null && <Typography variant="caption" color="textSecondary">{`${pct} of limit${note}`}</Typography>}
                 </Box>
               </Grid>
             );
@@ -122,7 +122,7 @@ export default function Power() {
             <Box role="group" aria-label="B70 · not in budget" sx={{ border: `1px dashed ${DIVIDER}`, borderRadius: "10px", p: 1.5 }}>
               <GradientMeter label="B70 · not in budget" value={m.b70.draw} max={m.b70.limit} valueText={fmtRatio(m.b70.draw, m.b70.limit, " W")} />
               <Divider sx={{ my: 1 }} />
-              <Typography variant="caption" color="text.secondary">outside the budget sum</Typography>
+              <Typography variant="caption" color="textSecondary">outside the budget sum</Typography>
             </Box>
           </Grid>
         </Grid>

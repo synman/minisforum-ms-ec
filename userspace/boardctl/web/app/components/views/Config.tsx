@@ -26,7 +26,7 @@ function Section({ name, value, children }: { name: string; value: unknown; chil
     <Accordion defaultExpanded={!isNested(value)} disableGutters>
       <AccordionSummary expandIcon={<Box component="span" aria-hidden>▾</Box>}>
         <Typography component="span" sx={{ fontFamily: MONO, fontWeight: 600, mr: 2 }}>{name}</Typography>
-        <Typography component="span" variant="caption" color="text.secondary">{summaryOf(value)}</Typography>
+        <Typography component="span" variant="caption" color="textSecondary">{summaryOf(value)}</Typography>
       </AccordionSummary>
       <AccordionDetails>{children}</AccordionDetails>
     </Accordion>
@@ -45,7 +45,7 @@ export default function Config() {
           title="Config"
           action={<Button size="small" variant="outlined" onClick={config.reload}>Reload</Button>}
         >
-          <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>Read-only. Edited only through the CLI.</Typography>
+          <Typography variant="body2" color="textSecondary" sx={{ mb: 1 }}>Read-only. Edited only through the CLI.</Typography>
           {waiting ? <LoadingBlock height={300} /> : doc === null ? <EmptyState text="no config entry" /> : !isPlainObject(doc) ? (
             <JsonBlock label="config" value={doc} />
           ) : (

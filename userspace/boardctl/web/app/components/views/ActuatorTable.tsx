@@ -13,7 +13,7 @@ export function ActuatorTable({
   onOpen: (mode: DialogMode, row: ActuatorRow) => void;
   renderNow?: (row: ActuatorRow) => ReactNode;
 }) {
-  if (rows.length === 0) return <Typography variant="body2" color="text.secondary">No actuators listed.</Typography>;
+  if (rows.length === 0) return <Typography variant="body2" color="textSecondary">No actuators listed.</Typography>;
   return (
     <TableContainer>
       <Table size="small">

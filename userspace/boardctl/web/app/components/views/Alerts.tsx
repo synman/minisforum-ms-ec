@@ -40,7 +40,7 @@ export default function Alerts() {
       <Dim when={stale}>
         <Panel title="Alert rules (read-only)" icon={<AlertIcon />}>
           {configWaiting ? <LoadingBlock height={200} /> : rows.length === 0 ? (
-            <Typography variant="body2" color="text.secondary">No alert rules in the config entry.</Typography>
+            <Typography variant="body2" color="textSecondary">No alert rules in the config entry.</Typography>
           ) : (
             <TableContainer>
               <Table size="small">
@@ -65,7 +65,7 @@ export default function Alerts() {
           )}
         </Panel>
         <Panel title="Recent alert events">
-          <Typography variant="caption" color="text.secondary" component="div" sx={{ mb: 1 }}>{SENDER_CAPTION}</Typography>
+          <Typography variant="caption" color="textSecondary" component="div" sx={{ mb: 1 }}>{SENDER_CAPTION}</Typography>
           {journalWaiting ? <LoadingBlock height={160} /> : events.length === 0 ? (
             <EmptyState text="none in the journal" height={80} />
           ) : (

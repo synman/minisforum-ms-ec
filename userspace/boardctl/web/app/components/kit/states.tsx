@@ -10,7 +10,7 @@ export function EmptyState({ text, height = 120 }: { text: string; height?: numb
       height, display: "flex", alignItems: "center", justifyContent: "center",
       border: `1px dashed ${DIVIDER}`, borderRadius: "10px",
     }}>
-      <Typography variant="body2" color="text.secondary">{text}</Typography>
+      <Typography variant="body2" color="textSecondary">{text}</Typography>
     </Box>
   );
 }

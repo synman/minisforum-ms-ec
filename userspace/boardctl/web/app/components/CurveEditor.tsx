@@ -84,7 +84,7 @@ export default function CurveEditor({
 
   return (
     <Box>
-      <Typography variant="caption" color="text.secondary">{label}</Typography>
+      <Typography variant="caption" color="textSecondary">{label}</Typography>
       <svg
         viewBox={`0 0 ${W} ${H}`}
         width="100%"

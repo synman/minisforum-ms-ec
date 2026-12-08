@@ -65,7 +65,7 @@ function GpuCard({ g, history, open }: { g: GpuView; history: HistoryRow[]; open
               size={128} value={power.draw === null ? null : Math.round(power.draw)} max={power.limit ?? 0}
               gradient={powerGradient} text={fmtW(power.draw)} label={`${g.name} power`}
             />
-            <Typography variant="caption" color="text.secondary">
+            <Typography variant="caption" color="textSecondary">
               {power.draw === null
                 ? `${power.limitLabel} ${fmtW(power.limit)} · draw not published`
                 : `of ${fmtW(power.limit)} ${power.limitLabel}`}
@@ -78,7 +78,7 @@ function GpuCard({ g, history, open }: { g: GpuView; history: HistoryRow[]; open
                   size={128} value={temp === null ? null : Math.round(temp)} max={100}
                   gradient="heat" text={fmtC(temp)} label={`${g.name} temperature`}
                 />
-                <Typography variant="caption" color="text.secondary">GPU</Typography>
+                <Typography variant="caption" color="textSecondary">GPU</Typography>
               </>
             ) : (
               <>
@@ -86,7 +86,7 @@ function GpuCard({ g, history, open }: { g: GpuView; history: HistoryRow[]; open
                   size={128} value={g.utilPct === null ? null : Math.round(g.utilPct)} max={100}
                   gradient="power" text={fmtPct(g.utilPct)} label="B70 busy"
                 />
-                <Typography variant="caption" color="text.secondary">{g.utilNote}</Typography>
+                <Typography variant="caption" color="textSecondary">{g.utilNote}</Typography>
               </>
             )}
           </Stack>
@@ -119,11 +119,11 @@ function GpuCard({ g, history, open }: { g: GpuView; history: HistoryRow[]; open
 
           <Stack direction="row" spacing={2}>
             <Box sx={{ flex: 1, minWidth: 0 }}>
-              <Typography variant="caption" color="text.secondary">power draw</Typography>
+              <Typography variant="caption" color="textSecondary">power draw</Typography>
               <SparkCell data={seriesOf(history, keys.draw)} color={g.color} height={36} label={`${g.name} power history`} />
             </Box>
             <Box sx={{ flex: 1, minWidth: 0 }}>
-              <Typography variant="caption" color="text.secondary">temperature</Typography>
+              <Typography variant="caption" color="textSecondary">temperature</Typography>
               <SparkCell data={seriesOf(history, keys.temp)} color={tempColor} height={36} label={`${g.name} temperature history`} />
             </Box>
           </Stack>
@@ -135,7 +135,7 @@ function GpuCard({ g, history, open }: { g: GpuView; history: HistoryRow[]; open
             <>
               <Typography variant="overline" component="div" sx={{ mt: 1 }}>VBIOS</Typography>
               {g.vbios.length === 0 ? (
-                <Typography variant="body2" color="text.secondary">{DASH}</Typography>
+                <Typography variant="body2" color="textSecondary">{DASH}</Typography>
               ) : (
                 <Box component="dl" sx={{ display: "grid", gridTemplateColumns: "auto 1fr", columnGap: 2, rowGap: 0.5, m: 0 }}>
                   {g.vbios.map((r) => (

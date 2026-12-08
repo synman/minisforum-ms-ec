@@ -23,7 +23,7 @@ export function ArcGauge({ value, max, min = 0, gradient, text, label, size = 14
   if (value === null || max <= min) {
     return (
       <Box sx={{ width: size, height, display: "flex", alignItems: "center", justifyContent: "center" }}>
-        <Typography variant="h5" color="text.disabled">{DASH}</Typography>
+        <Typography variant="h5" color="textDisabled">{DASH}</Typography>
       </Box>
     );
   }

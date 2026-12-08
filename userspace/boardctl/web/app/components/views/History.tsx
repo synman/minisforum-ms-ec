@@ -117,7 +117,7 @@ export default function History() {
                 <ToggleButton key={w.label} value={w.seconds}>{w.label}</ToggleButton>
               ))}
             </ToggleButtonGroup>
-            {caption !== null && <Typography variant="caption" color="text.secondary">{caption}</Typography>}
+            {caption !== null && <Typography variant="caption" color="textSecondary">{caption}</Typography>}
           </Stack>
         )}
       />
@@ -150,7 +150,7 @@ export default function History() {
         </Grid>
       </Dim>
       {newest !== undefined && nowS - newest.t > STALE_S && (
-        <Typography variant="body2" color="warning.main">the history recorder may not be running</Typography>
+        <Typography variant="body2" color="warning">the history recorder may not be running</Typography>
       )}
       {error !== null && (
         <Typography variant="body2" color="error">{`history unavailable: ${error}`}</Typography>

@@ -126,7 +126,7 @@ export default function Fans() {
           {floor !== null && <Chip size="small" label={`floor ${floor}`} />}
         </Stack>
         {bounds === null ? (
-          <Typography variant="body2" color="text.secondary">
+          <Typography variant="body2" color="textSecondary">
             {c.key} is not in the actuator list, so this curve is shown read-only.
           </Typography>
         ) : (
@@ -142,10 +142,10 @@ export default function Fans() {
             accent={view?.color}
           />
         )}
-        <Typography variant="caption" color="text.secondary" component="div">
+        <Typography variant="caption" color="textSecondary" component="div">
           Drag points to edit. Values snap to whole degrees and PWM steps.
         </Typography>
-        <Typography variant="caption" color="text.secondary">
+        <Typography variant="caption" color="textSecondary">
           Points: {current.map((p) => `${p[0]}→${p[1]}`).join("  ")}
         </Typography>
         <Stack direction="row" spacing={1} sx={{ mt: 1 }}>
@@ -200,7 +200,7 @@ export default function Fans() {
 
       <SectionHeader title="Curves" subtitle={`profile ${profile}`} />
       {policy === null ? (
-        <Typography variant="body2" color="text.secondary">
+        <Typography variant="body2" color="textSecondary">
           No policy curves in the config entry{doc === null ? " (the entry is absent)" : ""}.
         </Typography>
       ) : (

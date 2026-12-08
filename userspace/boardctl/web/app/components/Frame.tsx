@@ -63,7 +63,7 @@ export default function Frame({ user, active, children }: { user: string; active
               sx={chips.tripped ? { animation: `${pulse} 1.2s ease-in-out infinite` } : undefined}
             />
             {status.stale && <Chip size="small" variant="filled" color="warning" label="stale" />}
-            <Typography variant="caption" color="text.secondary" sx={{ fontFamily: MONO }}>
+            <Typography variant="caption" color="textSecondary" sx={{ fontFamily: MONO }}>
               {chips.commit === null ? DASH : chips.commit.slice(0, 7)} · {now} ET
             </Typography>
           </Stack>

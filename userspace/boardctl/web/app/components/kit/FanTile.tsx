@@ -50,7 +50,7 @@ export function FanTile({ fan, spark, dense = false }: Props) {
           />
           <Stack>
             <Typography variant="h5" data-testid="fan-speed">{fan.speedText}</Typography>
-            <Typography variant="caption" color="text.secondary" data-testid="fan-sub">{fan.subText}</Typography>
+            <Typography variant="caption" color="textSecondary" data-testid="fan-sub">{fan.subText}</Typography>
           </Stack>
         </Stack>
         <Box sx={{ mt: 1 }}>
@@ -60,7 +60,7 @@ export function FanTile({ fan, spark, dense = false }: Props) {
           />
         </Box>
         {curve !== null && (
-          <Typography variant="caption" color="text.secondary" component="div">
+          <Typography variant="caption" color="textSecondary" component="div">
             {`${INPUT_LABELS[curve.input] ?? curve.input} ${curveNow ?? DASH} → target ${curve.target ?? DASH}`}
           </Typography>
         )}

@@ -34,11 +34,11 @@ export function SignIn() {
   return (
     <Stack spacing={2} sx={{ maxWidth: 360, mx: "auto", mt: 10, p: 3 }}>
       <Typography variant="h6">Board Center · ms-02-ultra</Typography>
-      <Typography variant="body2" color="text.secondary">Sign in with your passkey. There is no password.</Typography>
+      <Typography variant="body2" color="textSecondary">Sign in with your passkey. There is no password.</Typography>
       <TextField label="Username" value="shell" disabled />
       <Button variant="contained" onClick={usePasskey}>Use passkey</Button>
       {message && <Alert severity="error">{message}</Alert>}
-      <Typography variant="caption" color="text.secondary">
+      <Typography variant="caption" color="textSecondary">
         Five failed tries lock sign-in for 15 minutes. Sessions end after 7 days.
       </Typography>
     </Stack>

@@ -48,7 +48,7 @@ export default function Journal() {
       <Dim when={journal.stale}>
         <Panel title="Journal">
           {waiting ? <LoadingBlock height={300} /> : rows === null ? (
-            <Typography variant="body2" color="text.secondary">journal unavailable</Typography>
+            <Typography variant="body2" color="textSecondary">journal unavailable</Typography>
           ) : (
             <Box>
               <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1.5, alignItems: "center", mb: 1 }}>
@@ -71,13 +71,13 @@ export default function Journal() {
               {hasActivity && (
                 <Box sx={{ mb: 1 }}>
                   <SparkLineChart plotType="bar" height={40} color={COLOR.cyan} data={activity} />
-                  <Typography variant="caption" color="text.secondary" component="div">changes per minute, last 30 minutes</Typography>
+                  <Typography variant="caption" color="textSecondary" component="div">changes per minute, last 30 minutes</Typography>
                 </Box>
               )}
-              <Typography variant="caption" color="text.secondary" component="div" sx={{ mb: 1 }}>
+              <Typography variant="caption" color="textSecondary" component="div" sx={{ mb: 1 }}>
                 {`${visible.length} of ${all.length} entries${hidden > 0 ? ` · ${hidden} unchanged writes hidden` : ""}`}
               </Typography>
-              {visible.length === 0 && <Typography variant="body2" color="text.secondary">no matching entries</Typography>}
+              {visible.length === 0 && <Typography variant="body2" color="textSecondary">no matching entries</Typography>}
               {visible.slice(0, MAX_ROWS).map((e, i) => {
                 const tokens = journalLine(e).split(" ");
                 const differs = JSON.stringify(e.old) !== JSON.stringify(e.new);
@@ -98,7 +98,7 @@ export default function Journal() {
                 );
               })}
               {visible.length > MAX_ROWS && (
-                <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 1 }}>showing the newest 500</Typography>
+                <Typography variant="caption" color="textSecondary" component="div" sx={{ mt: 1 }}>showing the newest 500</Typography>
               )}
             </Box>
           )}

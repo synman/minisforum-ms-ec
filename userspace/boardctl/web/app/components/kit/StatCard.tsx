@@ -24,9 +24,9 @@ export function StatCard({ label, value, caption, accent, gauge, spark, icon }: 
       <CardContent>
         <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
           <Stack sx={{ flex: 1, minWidth: 0 }}>
-            <Typography variant="overline" color="text.secondary">{icon}{label}</Typography>
+            <Typography variant="overline" color="textSecondary">{icon}{label}</Typography>
             <Typography variant="h4" data-testid="stat-value">{value}</Typography>
-            <Typography variant="caption" color="text.secondary" data-testid="stat-caption">{caption}</Typography>
+            <Typography variant="caption" color="textSecondary" data-testid="stat-caption">{caption}</Typography>
           </Stack>
           {gauge && gauge.value !== null && (
             <ArcGauge size={112} value={gauge.value} max={gauge.max} gradient={gauge.gradient} text="" label={label} />
