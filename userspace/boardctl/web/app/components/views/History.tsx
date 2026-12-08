@@ -1,46 +1,26 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Chip, Stack, Typography } from "@mui/material";
-import { LineChart } from "@mui/x-charts/LineChart";
-import { Panel } from "./Panel";
+import { useEffect, useMemo, useState } from "react";
+import { Card, CardContent, Grid, Stack, ToggleButton, ToggleButtonGroup, Typography } from "@mui/material";
+import { asObject, finiteNumber } from "@/lib/board-model";
+import { fmtW } from "@/lib/format";
+import { COLOR } from "@/lib/tokens";
+import { GROUPS, HISTORY_KEYS, WINDOWS, downsample, type Group } from "@/lib/history-model";
+import { usePoll } from "@/components/usePoll";
+import { Dim, LoadingBlock, StaleChip } from "@/components/kit/states";
+import { HistoryIcon } from "@/components/kit/icons";
+import { SectionHeader } from "@/components/kit/SectionHeader";
+import { TimeSeriesChart } from "@/components/kit/TimeSeriesChart";
+import type { HistoryRow } from "@/components/kit/useHistory";
 
-type Series = { label: string; key: string };
-type Row = { t: number; r: Record<string, unknown> };
+type Row = HistoryRow;
+type RefLine = { y: number; label: string; color: string };
+type AxisItem = { axisId: string | number; dataIndex: number };
 
-const TEMPERATURES: Series[] = [
-  { label: "CPU pkg", key: "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4" },
-  { label: "Blackwell", key: "nvml-fan/blackwell_temp" },
-  { label: "Ada", key: "nvml-fan/ada_temp" },
-  { label: "NVMe0", key: "hwmon-ro/nvme.nvme0.temp1" },
-  { label: "EC sys2", key: "ec/temp_board2" },
-];
-const POWER: Series[] = [
-  { label: "Blackwell", key: "nvml-gpu/blackwell_power_draw_w" },
-  { label: "Ada", key: "nvml-gpu/ada_power_draw_w" },
-  { label: "CPU package", key: "cpu/rapl.package-0.power_w" },
-  { label: "B70", key: "xe-b70-power/power_draw_w" },
-];
-const FAN_RPM: Series[] = [
-  { label: "CPU Fan", key: "ec/fan_cpu" },
-  { label: "SYS Fan 1", key: "ec/fan_sys1" },
-  { label: "SYS Fan 2", key: "ec/fan_sys2" },
-  { label: "B70", key: "xe-b70/fan_rpm" },
-];
-const GPU_FAN_DUTY: Series[] = [
-  { label: "Blackwell", key: "nvml-fan/blackwell_fan" },
-  { label: "Ada", key: "nvml-fan/ada_fan" },
-];
-const KEYS = [...TEMPERATURES, ...POWER, ...FAN_RPM, ...GPU_FAN_DUTY].map((s) => s.key);
-const WINDOWS = [
-  { label: "1 h", seconds: 3600 },
-  { label: "6 h", seconds: 21600 },
-  { label: "12 h", seconds: 43200 },
-];
 const POLL_MS = 30_000;
 const STALE_S = 300;
+const MAX_POINTS = 720;
 const NY = "America/New_York";
-const HHMM = new Intl.DateTimeFormat("en-US", { timeZone: NY, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 const HHMMSS_ZONE = new Intl.DateTimeFormat("en-US", {
   timeZone: NY,
   hour: "2-digit",
@@ -50,21 +30,28 @@ const HHMMSS_ZONE = new Intl.DateTimeFormat("en-US", {
   timeZoneName: "short",
 });
 
-// A row missing a key is a gap (null), never 0.
-function seriesData(rows: Row[], specs: Series[]) {
-  return specs.map((s) => ({
-    label: s.label,
-    data: rows.map((row) => {
-      const v = row.r[s.key];
-      return typeof v === "number" && Number.isFinite(v) ? v : null;
-    }),
-  }));
+const TEMP_BANDS: RefLine[] = [
+  { y: 85, label: "critical band 85 °C", color: COLOR.red },
+  { y: 75, label: "hot band 75 °C", color: COLOR.orange },
+];
+
+function refLinesOf(g: Group, budget: number | null): RefLine[] {
+  if (g.title === "Temperatures °C") return TEMP_BANDS;
+  if (g.title === "Power W" && budget !== null) return [{ y: budget, label: `budget ${fmtW(budget)}`, color: COLOR.red }];
+  return [];
+}
+
+function yMaxOf(g: Group, budget: number | null): number | undefined {
+  return g.title === "Power W" && budget !== null ? budget * 1.05 : g.yMax;
 }
 
 export default function History() {
-  const [windowS, setWindowS] = useState(WINDOWS[0].seconds);
+  const [windowS, setWindowS] = useState(WINDOWS[1].seconds);
   const [reply, setReply] = useState<Row[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [hl, setHl] = useState<AxisItem[]>([]);
+  const status = usePoll("/api/board/status");
+  const budget = finiteNumber(asObject(status.data).budget_w);
 
   useEffect(() => {
     let alive = true;
@@ -74,7 +61,7 @@ export default function History() {
         const res = await fetch("/api/history", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ keys: KEYS, since, limit: 5000 }),
+          body: JSON.stringify({ keys: HISTORY_KEYS, since, limit: 5000 }),
           cache: "no-store",
         });
         if (res.status === 401) {
@@ -102,43 +89,72 @@ export default function History() {
   }, [windowS]);
 
   const rows = reply ?? [];
+  const shown = useMemo(() => downsample(reply ?? [], MAX_POINTS), [reply]);
   const newest = rows[rows.length - 1];
   const nowS = Date.now() / 1000;
-  const xAxis = [{ scaleType: "point" as const, data: rows.map((row) => row.t), valueFormatter: (t: number) => HHMM.format(new Date(t * 1000)) }];
+  const caption = reply === null ? null : newest === undefined
+    ? "no rows in this window"
+    : `${rows.length} rows · newest ${HHMMSS_ZONE.format(new Date(newest.t * 1000))}`;
 
   return (
-    <Panel title="History">
-      <Stack direction="row" spacing={1} sx={{ mb: 2 }}>
-        {WINDOWS.map((w) => (
-          <Chip
-            key={w.label}
-            label={w.label}
-            clickable
-            variant={w.seconds === windowS ? "filled" : "outlined"}
-            color={w.seconds === windowS ? "primary" : "default"}
-            onClick={() => setWindowS(w.seconds)}
-          />
-        ))}
-      </Stack>
-      <Typography variant="body2" sx={{ mb: 0.5 }}>Temperatures °C</Typography>
-      <LineChart height={260} xAxis={xAxis} series={seriesData(rows, TEMPERATURES)} />
-      <Typography variant="body2" sx={{ mb: 0.5, mt: 2 }}>Power W</Typography>
-      <LineChart height={260} xAxis={xAxis} series={seriesData(rows, POWER)} />
-      <Typography variant="body2" sx={{ mb: 0.5, mt: 2 }}>Fan speed rpm</Typography>
-      <LineChart height={260} xAxis={xAxis} series={seriesData(rows, FAN_RPM)} />
-      <Typography variant="body2" sx={{ mb: 0.5, mt: 2 }}>GPU fan duty %</Typography>
-      <LineChart height={260} xAxis={xAxis} series={seriesData(rows, GPU_FAN_DUTY)} />
-      {reply !== null && (
-        <Typography variant="body2" color="text.secondary" sx={{ mt: 1 }}>
-          {newest === undefined ? "no rows in this window" : `${rows.length} rows · newest ${HHMMSS_ZONE.format(new Date(newest.t * 1000))}`}
-        </Typography>
-      )}
+    <Stack spacing={2}>
+      <SectionHeader
+        variant="page"
+        title="History"
+        icon={<HistoryIcon />}
+        action={(
+          <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap", rowGap: 0.5 }}>
+            <StaleChip show={error !== null} />
+            <ToggleButtonGroup
+              exclusive
+              size="small"
+              value={windowS}
+              onChange={(_, v: number | null) => {
+                if (v !== null) setWindowS(v);
+              }}
+            >
+              {WINDOWS.map((w) => (
+                <ToggleButton key={w.label} value={w.seconds}>{w.label}</ToggleButton>
+              ))}
+            </ToggleButtonGroup>
+            {caption !== null && <Typography variant="caption" color="text.secondary">{caption}</Typography>}
+          </Stack>
+        )}
+      />
+      <Dim when={error !== null}>
+        <Grid container spacing={2}>
+          {GROUPS.map((g) => (
+            <Grid key={g.title} size={{ xs: 12, xl: 6 }}>
+              <Card sx={{ height: "100%" }}>
+                <CardContent>
+                  {reply === null ? <LoadingBlock height={300} /> : (
+                    <TimeSeriesChart
+                      title={g.title}
+                      unit={g.unit}
+                      rows={shown}
+                      series={g.series}
+                      yMin={g.yMin}
+                      yMax={yMaxOf(g, budget)}
+                      refLines={refLinesOf(g, budget)}
+                      startS={nowS - windowS}
+                      endS={nowS}
+                      height={260}
+                      highlighted={hl}
+                      onHighlight={setHl}
+                    />
+                  )}
+                </CardContent>
+              </Card>
+            </Grid>
+          ))}
+        </Grid>
+      </Dim>
       {newest !== undefined && nowS - newest.t > STALE_S && (
         <Typography variant="body2" color="warning.main">the history recorder may not be running</Typography>
       )}
       {error !== null && (
         <Typography variant="body2" color="error">{`history unavailable: ${error}`}</Typography>
       )}
-    </Panel>
+    </Stack>
   );
 }

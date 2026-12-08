@@ -1,40 +1,53 @@
 // @vitest-environment jsdom
 // The History page and its route: the route checks the session and forwards POST /history unchanged; the page
-// posts the fourteen keys, charts gaps as null, and keeps the last good rows when a fetch fails.
+// posts the 27 keys, charts gaps as null, and keeps the last good rows when a fetch fails.
+import type { ReactNode } from "react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { FakeBridge } from "./helpers";
 import { SESSION_COOKIE, signSession } from "@/lib/session";
 import { POST as historyRoute } from "@/app/api/history/route";
+import { HISTORY_KEYS } from "@/lib/history-model";
 import History from "@/components/views/History";
 
 // The chart is replaced by a probe that exposes its x values and series, so the tests assert exact data.
 vi.mock("@mui/x-charts/LineChart", () => ({
-  LineChart: (p: { xAxis: { data: number[] }[]; series: { label: string; data: (number | null)[] }[] }) => (
-    <div data-testid="line" data-x={JSON.stringify(p.xAxis[0].data)} data-series={JSON.stringify(p.series)} />
+  LineChart: (p: {
+    xAxis: { data: number[]; min?: number; max?: number }[];
+    yAxis?: { min?: number; max?: number }[];
+    highlightedAxis?: unknown[];
+    onHighlightedAxisChange?: (items: { axisId: string; dataIndex: number }[]) => void;
+    series: { label: string; data: (number | null)[]; color: string }[];
+    children?: ReactNode;
+  }) => (
+    <div
+      data-testid="line"
+      data-x={JSON.stringify(p.xAxis[0].data)}
+      data-series={JSON.stringify(p.series.map((s) => ({ label: s.label, data: s.data })))}
+      data-colors={JSON.stringify(p.series.map((s) => s.color))}
+      data-ymin={p.yAxis?.[0]?.min ?? ""}
+      data-ymax={p.yAxis?.[0]?.max ?? ""}
+      data-xmin={p.xAxis[0].min ?? ""}
+      data-xmax={p.xAxis[0].max ?? ""}
+      data-highlight={JSON.stringify(p.highlightedAxis ?? [])}
+    >
+      <button type="button" data-testid="hover" onClick={() => p.onHighlightedAxisChange?.([{ axisId: "t", dataIndex: 0 }])} />
+      {p.children}
+    </div>
   ),
 }));
 
-const KEYS = [
-  "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4",
-  "nvml-fan/blackwell_temp",
-  "nvml-fan/ada_temp",
-  "hwmon-ro/nvme.nvme0.temp1",
-  "ec/temp_board2",
-  "nvml-gpu/blackwell_power_draw_w",
-  "nvml-gpu/ada_power_draw_w",
-  "cpu/rapl.package-0.power_w",
-  "xe-b70-power/power_draw_w",
-  "ec/fan_cpu",
-  "ec/fan_sys1",
-  "ec/fan_sys2",
-  "xe-b70/fan_rpm",
-  "nvml-fan/blackwell_fan",
-  "nvml-fan/ada_fan",
-];
+// This file's own probe also exposes the line's colour, so a band's colour is asserted.
+vi.mock("@mui/x-charts/ChartsReferenceLine", () => ({
+  ChartsReferenceLine: (p: { y?: number; label?: string; lineStyle?: { stroke?: string } }) => (
+    <span data-testid="refline" data-label={p.label ?? ""} data-color={p.lineStyle?.stroke ?? ""} />
+  ),
+}));
+
 const NOW_MS = Date.UTC(2026, 11, 6, 15, 0, 0);
 const NOW_S = NOW_MS / 1000;
-const FULL_ROW = (t: number) => ({ t, r: Object.fromEntries(KEYS.map((k, i) => [k, 10 + i])) });
+const FULL_ROW = (t: number) => ({ t, r: Object.fromEntries(HISTORY_KEYS.map((k, i) => [k, 10 + i])) });
+const seriesOf = (el: Element) => JSON.parse(el.getAttribute("data-series") ?? "[]") as { label: string; data: (number | null)[] }[];
 
 const bridge = new FakeBridge();
 beforeAll(async () => {
@@ -46,17 +59,20 @@ afterAll(async () => {
 
 const realFetch = globalThis.fetch;
 let reply: [number, unknown] = [200, { ok: true, rows: [] }];
+let statusBody: unknown = {};
 let posts: { url: string; body: { keys: string[]; since: number; limit: number } }[] = [];
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW_MS);
   reply = [200, { ok: true, rows: [] }];
+  statusBody = {};
   posts = [];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init: RequestInit) => {
       // The route's own bridge call goes through the real fetch; only the page's /api/history calls are answered here.
+      if (url === "/api/board/status") return new Response(JSON.stringify(statusBody), { status: 200 });
       if (!url.startsWith("/api/history")) return realFetch(url, init);
       posts.push({ url, body: JSON.parse(String(init.body)) });
       return new Response(JSON.stringify(reply[1]), { status: reply[0] });
@@ -115,12 +131,12 @@ describe("POST /api/history route", () => {
 });
 
 describe("History page", () => {
-  it("posts the fifteen keys, limit 5000 and since = now - 1 h, then now - 6 h after the 6 h chip", async () => {
+  it("posts the 27 keys, limit 5000 and since = now - 1 h, then now - 6 h after the 6 h button", async () => {
     render(<History />);
     await waitFor(() => expect(posts.length).toBe(1));
     expect(posts[0].url).toBe("/api/history");
-    expect(posts[0].body.keys).toEqual(KEYS);
-    expect(posts[0].body.keys).toHaveLength(15);
+    expect(posts[0].body.keys).toEqual(HISTORY_KEYS);
+    expect(posts[0].body.keys).toHaveLength(27);
     expect(posts[0].body.limit).toBe(5000);
     expect(posts[0].body.since).toBe(NOW_S - 3600);
     fireEvent.click(screen.getByRole("button", { name: "6 h" }));
@@ -128,44 +144,75 @@ describe("History page", () => {
     expect(posts[1].body.since).toBe(NOW_S - 21600);
   });
 
+  it("the range selector offers 15 m, 1 h, 6 h and 12 h, and 15 m posts since = now - 900", async () => {
+    render(<History />);
+    for (const name of ["15 m", "1 h", "6 h", "12 h"]) expect(screen.getByRole("button", { name })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "15 m" }));
+    await waitFor(() => expect(posts.length).toBe(2));
+    expect(posts[1].body.since).toBe(NOW_S - 900);
+  });
+
   it("charts a row missing a key as null, not 0", async () => {
-    const missing = { t: NOW_S - 10, r: Object.fromEntries(KEYS.filter((k) => k !== "nvml-fan/ada_temp").map((k) => [k, 33])) };
+    const missing = { t: NOW_S - 10, r: Object.fromEntries(HISTORY_KEYS.filter((k) => k !== "nvml-fan/ada_temp").map((k) => [k, 33])) };
     reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 20), missing] }];
     render(<History />);
     const [temps] = await screen.findAllByTestId("line");
-    const series = JSON.parse(temps.getAttribute("data-series") ?? "[]") as { label: string; data: (number | null)[] }[];
-    const ada = series.find((s) => s.label === "Ada");
+    const ada = seriesOf(temps).find((s) => s.label === "Ada");
     expect(ada?.data).toEqual([12, null]);
-    expect(JSON.parse(temps.getAttribute("data-x") ?? "[]")).toEqual([NOW_S - 20, NOW_S - 10]);
+    expect(JSON.parse(temps.getAttribute("data-x") ?? "[]")).toEqual([(NOW_S - 20) * 1000, (NOW_S - 10) * 1000]);
   });
 
-  it("charts the fan rpm and GPU fan duty series with their exact labels and data, a missing key as null", async () => {
-    const missing = { t: NOW_S - 10, r: Object.fromEntries(KEYS.filter((k) => k !== "nvml-fan/ada_fan").map((k) => [k, 33])) };
+  it("charts fan rpm with exact labels and data", async () => {
+    const missing = { t: NOW_S - 10, r: Object.fromEntries(HISTORY_KEYS.filter((k) => k !== "nvml-fan/ada_fan").map((k) => [k, 33])) };
     reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 20), missing] }];
     render(<History />);
-    const [, , rpm, duty] = await screen.findAllByTestId("line");
-    const series = (el: Element) => JSON.parse(el.getAttribute("data-series") ?? "[]") as { label: string; data: (number | null)[] }[];
-    expect(series(rpm)).toEqual([
-      { label: "CPU Fan", data: [19, 33] },
-      { label: "SYS Fan 1", data: [20, 33] },
-      { label: "SYS Fan 2", data: [21, 33] },
-      { label: "B70", data: [22, 33] },
-    ]);
-    expect(series(duty)).toEqual([
-      { label: "Blackwell", data: [23, 33] },
-      { label: "Ada", data: [24, null] },
+    const [, , rpm] = await screen.findAllByTestId("line");
+    expect(seriesOf(rpm)).toEqual([
+      { label: "CPU Fan", data: [20, 33] },
+      { label: "SYS Fan 1", data: [21, 33] },
+      { label: "SYS Fan 2", data: [22, 33] },
+      { label: "B70", data: [23, 33] },
     ]);
     expect(screen.getByText("Fan speed rpm")).toBeTruthy();
-    expect(screen.getByText("GPU fan duty %")).toBeTruthy();
+  });
+
+  it("charts fan duty for all seven fans, EC duties as percent, and no GPU-only title", async () => {
+    reply = [200, { ok: true, rows: [{ t: NOW_S - 10, r: { "ec/pwm1": 91, "ec/pwm4": 255, "nvml-fan/ada_fan": 38 } }] }];
+    render(<History />);
+    const [, , , duty] = await screen.findAllByTestId("line");
+    const data = (label: string) => seriesOf(duty).find((s) => s.label === label)?.data;
+    expect(data("CPU Fan")).toEqual([36]);
+    expect(data("PCIE")).toEqual([100]);
+    expect(data("Ada")).toEqual([38]);
+    expect(seriesOf(duty)).toHaveLength(7);
+    expect(screen.getByText("Fan duty %")).toBeTruthy();
+    expect(screen.queryByText("GPU fan duty %")).toBeNull();
   });
 
   it("charts the B70 draw as the last Power series, a missing key as null", async () => {
-    const missing = { t: NOW_S - 10, r: Object.fromEntries(KEYS.filter((k) => k !== "xe-b70-power/power_draw_w").map((k) => [k, 33])) };
+    const missing = { t: NOW_S - 10, r: Object.fromEntries(HISTORY_KEYS.filter((k) => k !== "xe-b70-power/power_draw_w").map((k) => [k, 33])) };
     reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 20), missing] }];
     render(<History />);
     const [, power] = await screen.findAllByTestId("line");
-    const series = JSON.parse(power.getAttribute("data-series") ?? "[]") as { label: string; data: (number | null)[] }[];
-    expect(series.at(-1)).toEqual({ label: "B70", data: [18, null] });
+    expect(seriesOf(power).at(-1)).toEqual({ label: "B70", data: [19, null] });
+  });
+
+  it("all six charts share one x array", async () => {
+    reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 20), FULL_ROW(NOW_S - 10)] }];
+    render(<History />);
+    const lines = await screen.findAllByTestId("line");
+    expect(lines).toHaveLength(6);
+    expect(new Set(lines.map((l) => l.getAttribute("data-x"))).size).toBe(1);
+  });
+
+  it("the power chart marks the budget from the status, and the temperature chart its bands", async () => {
+    statusBody = { budget_w: 400 };
+    reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 10)] }];
+    render(<History />);
+    const labels = () => screen.getAllByTestId("refline").map((el) => el.getAttribute("data-label"));
+    await waitFor(() => expect(labels()).toContain("budget 400 W"));
+    expect(labels()).toContain("critical band 85 °C");
+    expect(labels()).toContain("hot band 75 °C");
   });
 
   it("captions a fresh reply with its row count and newest time in EST, and an empty reply as no rows", async () => {
@@ -177,7 +224,8 @@ describe("History page", () => {
 
     reply = [200, { ok: true, rows: [] }];
     render(<History />);
-    expect(await screen.findByText("no rows in this window")).toBeTruthy();
+    // The caption and each chart's own empty state carry the same text, so every match is checked.
+    expect((await screen.findAllByText("no rows in this window")).length).toBeGreaterThan(0);
   });
 
   it("warns that the recorder may not be running when the newest row is 6 minutes old", async () => {
@@ -214,5 +262,98 @@ describe("History page", () => {
     render(<History />);
     await waitFor(() => expect(assign).toHaveBeenCalledWith("/signin"));
     expect(screen.queryByText(/history unavailable/)).toBeNull();
+  });
+
+  it("shows a loading block for each chart before the first reply", () => {
+    render(<History />);
+    expect(screen.getAllByLabelText("loading")).toHaveLength(6);
+  });
+
+  it("draws each temperature series in its entity colour", async () => {
+    reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 10)] }];
+    render(<History />);
+    const [temps] = await screen.findAllByTestId("line");
+    expect(JSON.parse(temps.getAttribute("data-colors") ?? "[]")).toEqual([
+      "#4CC9F0", "#9B8CFF", "#3DDC97", "#FFB454", "#5AA9FF", "#F78FB3",
+    ]);
+  });
+
+  it("pins every series colour of the six charts against the spec table", async () => {
+    reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 10)] }];
+    render(<History />);
+    const lines = await screen.findAllByTestId("line");
+    expect(lines).toHaveLength(6);
+    expect(lines.map((l) => JSON.parse(l.getAttribute("data-colors") ?? "[]"))).toEqual([
+      ["#4CC9F0", "#9B8CFF", "#3DDC97", "#FFB454", "#5AA9FF", "#F78FB3"],
+      ["#9B8CFF", "#3DDC97", "#4CC9F0", "#FFB454"],
+      ["#4CC9F0", "#5AA9FF", "#F78FB3", "#FFB454"],
+      ["#4CC9F0", "#5AA9FF", "#F78FB3", "#94A3B8", "#FFB454", "#9B8CFF", "#3DDC97"],
+      ["#9B8CFF", "#3DDC97", "#FFB454"],
+      ["#4CC9F0", "#9B8CFF", "#3DDC97"],
+    ]);
+  });
+
+  it("sets the temperature axis to 20 to 100 and the power axis to the budget times 1.05", async () => {
+    statusBody = { budget_w: 400 };
+    reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 10)] }];
+    render(<History />);
+    await waitFor(() => expect(screen.getAllByTestId("line")[1].getAttribute("data-ymax")).toBe(String(400 * 1.05)));
+    const [temps, power] = screen.getAllByTestId("line");
+    expect(temps.getAttribute("data-ymin")).toBe("20");
+    expect(temps.getAttribute("data-ymax")).toBe("100");
+    expect(power.getAttribute("data-ymin")).toBe("0");
+  });
+
+  it("colours the critical and hot bands and the budget line", async () => {
+    statusBody = { budget_w: 400 };
+    reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 10)] }];
+    render(<History />);
+    const colourOf = (label: string) => screen.getAllByTestId("refline").find((r) => r.getAttribute("data-label") === label)?.getAttribute("data-color");
+    await waitFor(() => expect(colourOf("budget 400 W")).toBe("#FF5C7A"));
+    expect(colourOf("critical band 85 °C")).toBe("#FF5C7A");
+    expect(colourOf("hot band 75 °C")).toBe("#FF8A5C");
+  });
+
+  it("charts at most 720 points, averaging pairs of a 1000-row reply into 500", async () => {
+    const many = Array.from({ length: 1000 }, (_, i) => FULL_ROW(NOW_S - 1000 + i));
+    reply = [200, { ok: true, rows: many }];
+    render(<History />);
+    await waitFor(() => expect(JSON.parse(screen.getAllByTestId("line")[0].getAttribute("data-x") ?? "[]")).toHaveLength(500));
+  });
+
+  it("dims the charts and shows stale after a failed poll", async () => {
+    reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 10)] }];
+    render(<History />);
+    const line = (await screen.findAllByTestId("line"))[0];
+    reply = [502, { ok: false, error: "bridge unreachable" }];
+    fireEvent.click(screen.getByRole("button", { name: "6 h" }));
+    expect(await screen.findByText("history unavailable: bridge unreachable")).toBeTruthy();
+    expect(screen.getByText("stale")).toBeTruthy();
+    let dim: HTMLElement | null = line;
+    while (dim !== null && getComputedStyle(dim).opacity !== "0.55") dim = dim.parentElement;
+    expect(dim).not.toBeNull();
+  });
+
+  it("pins the shared start and end on every chart", async () => {
+    reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 10)] }];
+    render(<History />);
+    const lines = await screen.findAllByTestId("line");
+    expect(lines).toHaveLength(6);
+    for (const l of lines) {
+      expect(l.getAttribute("data-xmin")).toBe(String((NOW_S - 3600) * 1000));
+      expect(l.getAttribute("data-xmax")).toBe(String(NOW_S * 1000));
+    }
+  });
+
+  it("a hover on one chart sets the same highlight on all six", async () => {
+    reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 10)] }];
+    render(<History />);
+    await screen.findAllByTestId("line");
+    fireEvent.click(screen.getAllByTestId("hover")[0]);
+    await waitFor(() => {
+      const lines = screen.getAllByTestId("line");
+      expect(lines).toHaveLength(6);
+      for (const l of lines) expect(l.getAttribute("data-highlight")).toBe('[{"axisId":"t","dataIndex":0}]');
+    });
   });
 });
