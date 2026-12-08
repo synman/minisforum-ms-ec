@@ -11,6 +11,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+/** The text of one card section: its overline heading plus its content. */
+const sectionText = (group: HTMLElement, name: string) =>
+  within(group).getAllByTestId("gpu-section").find((el) => el.textContent === name)?.parentElement?.textContent;
+
 describe("page table: one test per row", () => {
   it("GPUs on the live snapshot: three rich cards", async () => {
     serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
@@ -30,7 +34,6 @@ describe("page table: one test per row", () => {
     expect(bw.getByText("30%")).toBeTruthy();
     expect(bw.getByText("firmware")).toBeTruthy();
     expect(bw.getByRole("img", { name: "floor 30%" })).toBeTruthy();
-    expect(getComputedStyle(bwGroup.firstElementChild as HTMLElement).backgroundImage).toContain("#9B8CFF");
 
     const ada = within(screen.getByRole("group", { name: "Ada" }));
     expect(ada.getByText("210 MHz of 3,105 MHz")).toBeTruthy();
@@ -42,21 +45,76 @@ describe("page table: one test per row", () => {
     expect(b70.getByText("0 MHz of 2,800 MHz")).toBeTruthy();
     expect(b70.getByText("cap 275 W · draw not published")).toBeTruthy();
     expect(b70.queryByLabelText("B70 power")).toBeNull();
-    expect(b70.getByLabelText("B70 busy").getAttribute("data-value")).toBe("0");
+    expect(b70.getByText("utilization")).toBeTruthy();
+    expect(b70.getByText("0% · idle")).toBeTruthy();
     expect(b70.getByText("1,035 rpm · 20%")).toBeTruthy();
     expect(b70.getByText("pkg 28 °C")).toBeTruthy();
     expect(b70.getByText("VRAM 30 °C")).toBeTruthy();
-    expect(b70.queryByText("utilization")).toBeNull();
     expect(bw.getByText("utilization")).toBeTruthy();
+    expect(bw.getByText("utilization").parentElement?.textContent).toBe("utilization0%");
+    expect(sectionText(bwGroup, "Offsets")).toContain("gfx +180 MHz");
   });
 
-  it("GPUs: the B70 overclock keys are collapsed and reachable", async () => {
+  it("GPUs: the B70 Offsets section reads — because the card has no offsets", async () => {
+    serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
+    render(<Gpus />);
+    const b70 = await screen.findByRole("group", { name: "B70" });
+    expect(sectionText(b70, "Offsets")).toBe("Offsets—");
+  });
+
+  it("GPUs: the actuator table is fixed-layout", async () => {
     serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
     render(<Gpus />);
     await screen.findByRole("group", { name: "B70" });
+    const table = screen.getAllByRole("table")[0];
+    expect(getComputedStyle(table).getPropertyValue("table-layout")).toBe("fixed");
+  });
+
+  it("GPUs: the overclock summary reads applied VRAM — with no unit when the reading is absent", async () => {
+    const readings: Record<string, unknown> = { ...SNAP_LIST.readings };
+    delete readings["hwmon-ro/xe_oc.0000:89:00.0.freq1"];
+    serve({ ...ROUTES, "/api/board/list": { ...SNAP_LIST, readings }, "/api/board/status": SNAP_STATUS }, []);
+    render(<Gpus />);
+    const b70 = within(await screen.findByRole("group", { name: "B70" }));
+    expect(b70.getByText("applied VRAM — · 88 keys")).toBeTruthy();
+    expect(b70.queryByText(/applied VRAM .* MHz/)).toBeNull();
+  });
+
+  it("GPUs: each card's sections run in the same order, B70 ends in Overclock", async () => {
+    serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
+    render(<Gpus />);
+    const names = async (card: string) => {
+      const group = await screen.findByRole("group", { name: card });
+      return within(group).getAllByTestId("gpu-section").map((el) => el.textContent);
+    };
+    expect(await names("Blackwell")).toEqual(["Gauges", "Clocks", "Fan", "Offsets", "History", "Limits", "VBIOS"]);
+    expect(await names("Ada")).toEqual(["Gauges", "Clocks", "Fan", "Offsets", "History", "Limits", "VBIOS"]);
+    expect(await names("B70")).toEqual(["Gauges", "Clocks", "Fan", "Offsets", "History", "Limits", "Overclock"]);
+  });
+
+  it("GPUs: the B70 mem clock row keeps its row and reads —", async () => {
+    serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
+    render(<Gpus />);
+    const b70 = within(await screen.findByRole("group", { name: "B70" }));
+    expect(b70.getByText("mem clock").parentElement?.textContent).toBe("mem clock—");
+  });
+
+  it("GPUs: the B70 second gauge is its package temperature", async () => {
+    serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
+    render(<Gpus />);
+    const b70 = within(await screen.findByRole("group", { name: "B70" }));
+    expect(b70.getByLabelText("B70 temperature").getAttribute("data-value")).toBe("28");
+    expect(b70.getByLabelText("B70 temperature").getAttribute("data-max")).toBe("100");
+    expect(b70.queryByLabelText("B70 busy")).toBeNull();
+  });
+
+  it("GPUs: the B70 overclock sits inside its card, collapsed, with the applied VRAM clock", async () => {
+    serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
+    render(<Gpus />);
+    const b70 = within(await screen.findByRole("group", { name: "B70" }));
     expect(screen.queryByText(/xe-b70-oc\//)).toBeNull();
-    expect(screen.getByText("B70 overclock table · 88 keys")).toBeTruthy();
-    fireEvent.click(screen.getByText("B70 overclock table · 88 keys"));
+    expect(b70.getByText("applied VRAM 2625 MHz · 88 keys")).toBeTruthy();
+    fireEvent.click(b70.getByText("applied VRAM 2625 MHz · 88 keys"));
     expect(await screen.findByText((_, el) => el?.tagName === "TD" && el.textContent === "xe-b70-oc/mem_speed_mbps")).toBeTruthy();
     expect(await screen.findByText("xe-b70-oc/vf0_mv")).toBeTruthy();
     expect(screen.getByText("No values are published. The xe-b70-oc plugin is off.")).toBeTruthy();
@@ -74,7 +132,19 @@ describe("page table: one test per row", () => {
     expect(screen.getByRole("group", { name: "B70" })).toBeTruthy();
     expect(screen.queryByText("n/a")).toBeNull();
     expect(screen.queryAllByTestId("gauge")).toHaveLength(0);
-    expect(screen.queryByText(/B70 overclock table/)).toBeNull();
+    expect(screen.queryByText(/applied VRAM/)).toBeNull();
+    expect(sectionText(screen.getByRole("group", { name: "Blackwell" }), "VBIOS")).toBe("VBIOS—");
+    expect(sectionText(screen.getByRole("group", { name: "B70" }), "Offsets")).toBe("Offsets—");
+    expect(sectionText(screen.getByRole("group", { name: "B70" }), "Overclock")).toBe("Overclock—");
+  });
+
+  it("GPUs: the Key cell carries the full key as its title", async () => {
+    serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
+    render(<Gpus />);
+    await screen.findByRole("group", { name: "B70" });
+    fireEvent.click(screen.getByText(/applied VRAM/));
+    const keyCell = await screen.findByText((_, el) => el?.tagName === "TD" && el.textContent === "xe-b70-oc/mem_speed_mbps");
+    expect(keyCell.getAttribute("title")).toBe("xe-b70-oc/mem_speed_mbps");
   });
 
   it("GPUs: the differ flag reads P0≠P2 when the states differ", async () => {
@@ -121,9 +191,10 @@ describe("GPUs loading and stale states", () => {
     }));
     render(<Gpus />);
     expect(await screen.findByText("stale")).toBeTruthy();
-    expect(screen.getByRole("group", { name: "Blackwell" })).toBeTruthy();
-    const dim = screen.getByRole("group", { name: "Blackwell" }).closest(".MuiGrid-container")?.parentElement;
-    expect(getComputedStyle(dim as HTMLElement).opacity).toBe("0.55");
+    const group = screen.getByRole("group", { name: "Blackwell" });
+    expect(group).toBeTruthy();
+    const dim = group.parentElement?.parentElement as HTMLElement;
+    expect(getComputedStyle(dim).opacity).toBe("0.55");
   });
 });
 
@@ -134,7 +205,7 @@ describe("B70 voltage curve", () => {
     serve({ ...ROUTES, "/api/board/list": { ...SNAP_LIST, actuators }, "/api/board/status": SNAP_STATUS }, []);
     render(<Gpus />);
     await screen.findByRole("group", { name: "B70" });
-    fireEvent.click(screen.getByText("B70 overclock table · 88 keys"));
+    fireEvent.click(screen.getByText("applied VRAM 2625 MHz · 88 keys"));
     expect(await screen.findByTestId("line")).toBeTruthy();
     expect(screen.queryByText("No values are published. The xe-b70-oc plugin is off.")).toBeNull();
   });

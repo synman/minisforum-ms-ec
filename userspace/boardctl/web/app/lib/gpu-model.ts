@@ -24,9 +24,17 @@ export type GpuView = {
   vbios: { key: string; value: string }[];
   actuators: ActuatorRow[];
   oc: { scalars: ActuatorRow[]; vf: ActuatorRow[] };
+  ocAppliedMhz: number | null;
 };
 
 const VF = /^xe-b70-oc\/vf(\d+)_mv$/;
+const OC_APPLIED = /^hwmon-ro\/xe_oc\..+\.freq1$/;
+
+/** The applied B70 VRAM overclock. The card slot address in the key may change, so match the pattern. */
+function ocAppliedOf(readings: Obj): number | null {
+  const key = Object.keys(readings).find((k) => OC_APPLIED.test(k));
+  return key === undefined ? null : finiteNumber(readings[key]);
+}
 
 function fanOf(fans: FanView[], dutyKey: string): FanView {
   const fan = fans.find((f) => f.dutyKey === dutyKey);
@@ -66,6 +74,7 @@ function nvidia(
     vbios: vbiosOf(readings, c),
     actuators: rows.filter((a) => prefixes.some((p) => a.key.startsWith(p))),
     oc: { scalars: [], vf: [] },
+    ocAppliedMhz: null,
   };
 }
 
@@ -95,6 +104,7 @@ function b70(readings: Obj, rows: ActuatorRow[], fans: FanView[]): GpuView {
     vbios: [],
     actuators: rows.filter((a) => a.key.startsWith("xe-b70/") || a.key.startsWith("xe-b70-power/")),
     oc: { scalars: ocRows.filter((a) => !VF.test(a.key)), vf },
+    ocAppliedMhz: ocAppliedOf(readings),
   };
 }
 

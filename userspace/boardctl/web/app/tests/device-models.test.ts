@@ -50,6 +50,16 @@ describe("device models on the live snapshot", () => {
     expect(b70.oc.vf[0].key).toBe("xe-b70-oc/vf0_mv");
     expect(b70.oc.vf[10].key).toBe("xe-b70-oc/vf10_mv");
     expect(b70.oc.vf[85].key).toBe("xe-b70-oc/vf85_mv");
+    expect(b70.ocAppliedMhz).toBe(2625);
+  });
+
+  it("gpuViews: the applied B70 VRAM clock is read by pattern, whatever the card slot address", () => {
+    const rest: Record<string, unknown> = { ...SNAP_LIST.readings };
+    delete rest["hwmon-ro/xe_oc.0000:89:00.0.freq1"];
+    const b70Applied = (readings: Record<string, unknown>) => gpuViews({ ...SNAP_LIST, readings }, SNAP_STATUS)[2].ocAppliedMhz;
+    expect(b70Applied({ ...rest, "hwmon-ro/xe_oc.0000:8a:00.0.freq1": 2700 })).toBe(2700);
+    expect(b70Applied(rest)).toBeNull();
+    expect(gpuViews({ ...SNAP_LIST, readings: rest }, SNAP_STATUS)[0].ocAppliedMhz).toBeNull();
   });
 
   it("gpuViews tolerates null, [], and {}", () => {

@@ -26,7 +26,7 @@ import { useBoardWrite } from "./useBoardWrite";
 
 const HISTORY_KEYS = [
   "nvml-gpu/blackwell_power_draw_w", "nvml-gpu/ada_power_draw_w", "cpu/rapl.package-0.power_w", CPU_PACKAGE_TEMP,
-  "nvml-fan/blackwell_temp", "nvml-fan/ada_temp", "xe-b70/temp_pkg", "hwmon-ro/nvme.nvme0.temp1", "ec/temp_board2", "ecoflow/input_watts",
+  "nvml-fan/blackwell_temp", "nvml-fan/ada_temp", "xe-b70/temp_pkg", "hwmon-ro/nvme.nvme0.temp1", "ec/temp_board2", "ecoflow/soc_percent",
 ];
 const BOARD_DRAW_KEYS = ["nvml-gpu/blackwell_power_draw_w", "nvml-gpu/ada_power_draw_w", "cpu/rapl.package-0.power_w"];
 
@@ -125,9 +125,9 @@ export default function Overview() {
         </Grid>
         <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
           <StatCard
-            label="EcoFlow input" value={fmtW(model.ecoflowInputW)} caption={soc === null ? DASH : `battery ${fmtPct(soc)}`}
+            label="EcoFlow" value={fmtPct(soc)} caption={`input ${fmtW(model.ecoflowInputW)}`}
             accent={ENTITY.ecoflow}
-            gauge={soc === null ? null : { value: Math.round(soc), max: 100, gradient: "battery" }} spark={seriesOf(rows, "ecoflow/input_watts")}
+            gauge={soc === null ? null : { value: Math.round(soc), max: 100, gradient: "battery" }} spark={seriesOf(rows, "ecoflow/soc_percent")}
           />
         </Grid>
       </Grid>

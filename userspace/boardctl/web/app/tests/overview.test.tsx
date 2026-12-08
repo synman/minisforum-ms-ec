@@ -69,7 +69,7 @@ describe("Overview", () => {
   it("renders each stat card with a Gauge at its rounded value and max", async () => {
     overviewFetch(statusFixture, { readings: gpuOnlyReadings, actuators: {} });
     render(<Overview />);
-    await screen.findByText("312 W");
+    await screen.findByText("input 312 W");
     expect(valueOf("Board draw")).toBe("80 W");
     expect(captionOf("Board draw")).toBe("of 400 W budget");
     expect(gaugeOf("Board draw")?.getAttribute("data-value")).toBe("80");
@@ -82,16 +82,35 @@ describe("Overview", () => {
     expect(captionOf("Hottest GPU")).toBe("Blackwell");
     expect(gaugeOf("Hottest GPU")?.getAttribute("data-value")).toBe("52");
     expect(gaugeOf("Hottest GPU")?.getAttribute("data-max")).toBe("100");
-    expect(valueOf("EcoFlow input")).toBe("312 W");
-    expect(captionOf("EcoFlow input")).toBe("battery 84%");
-    expect(gaugeOf("EcoFlow input")?.getAttribute("data-value")).toBe("84");
-    expect(gaugeOf("EcoFlow input")?.getAttribute("data-max")).toBe("100");
+    expect(valueOf("EcoFlow")).toBe("84%");
+    expect(captionOf("EcoFlow")).toBe("input 312 W");
+    expect(gaugeOf("EcoFlow")?.getAttribute("data-value")).toBe("84");
+    expect(gaugeOf("EcoFlow")?.getAttribute("data-max")).toBe("100");
+  });
+
+  it("EcoFlow card: the spark plots the battery series, not input watts", async () => {
+    const rows = [
+      { t: 1, r: { "ecoflow/soc_percent": 80, "ecoflow/input_watts": 300 } },
+      { t: 2, r: { "ecoflow/soc_percent": 81, "ecoflow/input_watts": 310 } },
+      { t: 3, r: { "ecoflow/soc_percent": 82, "ecoflow/input_watts": 320 } },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url === "/api/history") return new Response(JSON.stringify({ ok: true, rows }), { status: 200 });
+      if (url.includes("/status")) return new Response(JSON.stringify(statusFixture), { status: 200 });
+      if (url.includes("/config")) return new Response(JSON.stringify(CONFIG), { status: 200 });
+      return new Response(JSON.stringify({ readings: gpuOnlyReadings, actuators: {} }), { status: 200 });
+    }));
+    render(<Overview />);
+    await vi.waitFor(() => {
+      const spark = screen.getByRole("img", { name: "EcoFlow history" }).querySelector('[data-testid="spark"]');
+      expect(spark?.getAttribute("data-values")).toBe("[80,81,82]");
+    });
   });
 
   it("the CPU caption names the hottest core when a coretemp reading is present", async () => {
     overviewFetch(statusFixture, { readings: { ...gpuOnlyReadings, "hwmon-ro/coretemp.coretemp.0.temp2": 50 }, actuators: {} });
     render(<Overview />);
-    await screen.findByText("312 W");
+    await screen.findByText("input 312 W");
     expect(captionOf("CPU package")).toBe("hottest core 50 °C");
   });
 
@@ -157,7 +176,7 @@ describe("Overview", () => {
   it("renders no status chip row of its own; the chips live in the Frame", async () => {
     overviewFetch(statusFixture, { readings: gpuOnlyReadings, actuators: {} });
     render(<Overview />);
-    await screen.findByText("312 W");
+    await screen.findByText("input 312 W");
     expect(screen.queryByText("policy on")).toBeNull();
     expect(screen.queryByText(/ ET$/)).toBeNull();
   });
@@ -174,7 +193,7 @@ describe("Overview", () => {
   it("board draw with no budget_w in the config shows of — budget and no gauge", async () => {
     overviewFetch(statusFixture, { readings: gpuOnlyReadings, actuators: {} }, { doc: {}, expect: "sig" });
     render(<Overview />);
-    await screen.findByText("312 W");
+    await screen.findByText("input 312 W");
     expect(valueOf("Board draw")).toBe("80 W");
     expect(captionOf("Board draw")).toBe("of — budget");
     expect(gaugeOf("Board draw")).toBeNull();
@@ -184,8 +203,9 @@ describe("Overview", () => {
     overviewFetch({}, { readings: {}, actuators: {} });
     render(<Overview />);
     await screen.findByText("Board draw");
-    await vi.waitFor(() => expect(valueOf("EcoFlow input")).toBe("—"));
-    for (const label of ["Board draw", "CPU package", "Hottest GPU", "EcoFlow input"]) {
+    await vi.waitFor(() => expect(valueOf("EcoFlow")).toBe("—"));
+    expect(captionOf("EcoFlow")).toBe("input —");
+    for (const label of ["Board draw", "CPU package", "Hottest GPU", "EcoFlow"]) {
       expect(valueOf(label)).toBe("—");
       expect(gaugeOf(label)).toBeNull();
     }
@@ -203,9 +223,9 @@ describe("Overview", () => {
     expect(captionOf("CPU package")).toBe("hottest core 50 °C");
     expect(valueOf("Hottest GPU")).toBe("44 °C");
     expect(captionOf("Hottest GPU")).toBe("Ada");
-    expect(valueOf("EcoFlow input")).toBe("59 W");
-    expect(captionOf("EcoFlow input")).toBe("battery 98%");
-    expect(gaugeOf("EcoFlow input")?.getAttribute("data-value")).toBe("98");
+    expect(valueOf("EcoFlow")).toBe("98%");
+    expect(captionOf("EcoFlow")).toBe("input 59 W");
+    expect(gaugeOf("EcoFlow")?.getAttribute("data-value")).toBe("98");
     expect(await screen.findByText("Sum 35 W of 360 W")).toBeTruthy();
     expect(screen.getByText("budget 400 W · 40 W unallocated")).toBeTruthy();
     const gpus = within(panel("GPUs"));

@@ -16,7 +16,7 @@ export function ActuatorTable({
   if (rows.length === 0) return <Typography variant="body2" color="textSecondary">No actuators listed.</Typography>;
   return (
     <TableContainer>
-      <Table size="small">
+      <Table size="small" sx={{ tableLayout: "fixed", width: "100%" }}>
         <TableHead>
           <TableRow>
             <TableCell>Key</TableCell>
@@ -36,7 +36,7 @@ export function ActuatorTable({
             const rest = r.key.slice(prefix.length);
             return (
               <TableRow key={r.key}>
-                <TableCell sx={{ fontFamily: MONO }}>
+                <TableCell title={r.key} sx={{ fontFamily: MONO, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   <Box component="span" sx={{ color: TEXT.secondary }}>{prefix}</Box>
                   <Box component="span" sx={{ color: TEXT.primary }}>{rest}</Box>
                 </TableCell>

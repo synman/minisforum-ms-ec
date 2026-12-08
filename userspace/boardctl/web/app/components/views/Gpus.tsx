@@ -1,7 +1,7 @@
 "use client";
 
-import { Fragment, useMemo } from "react";
-import { Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Card, CardContent, Chip, Grid, Stack, Typography } from "@mui/material";
+import { Fragment, useMemo, type ReactNode } from "react";
+import { Accordion, AccordionDetails, AccordionSummary, Alert, Box, Button, Card, Chip, Stack, Typography } from "@mui/material";
 import { LineChart } from "@mui/x-charts/LineChart";
 import { DataGrid, type GridColDef } from "@mui/x-data-grid";
 import { actuatorRows, asObject, DASH, text, type ActuatorRow } from "@/lib/board-model";
@@ -37,7 +37,17 @@ const HISTORY_KEYS = [
   "xe-b70-power/gt_act_mhz",
 ];
 
-function GpuCard({ g, history, open }: { g: GpuView; history: HistoryRow[]; open: Open }) {
+/** One card row: an overline heading with its name, then the row's content. */
+function Section({ name, children }: { name: string; children: ReactNode }) {
+  return (
+    <Stack spacing={1} sx={{ minWidth: 0 }}>
+      <Typography variant="overline" component="div" data-testid="gpu-section">{name}</Typography>
+      {children}
+    </Stack>
+  );
+}
+
+function GpuCard({ g, history, open, ocState }: { g: GpuView; history: HistoryRow[]; open: Open; ocState: string }) {
   const nvidia = g.id !== "b70";
   const { power, fan } = g;
   const keys = HISTORY[g.id];
@@ -46,19 +56,26 @@ function GpuCard({ g, history, open }: { g: GpuView; history: HistoryRow[]; open
     ? loadBand(power.draw / power.limit).gradient
     : "power";
   const tempColor = temp === null ? COLOR.slate : tempBand(temp).color;
+  const ocCount = g.oc.scalars.length + g.oc.vf.length;
 
   return (
-    <Card role="group" aria-label={g.name} sx={{ height: "100%", position: "relative", overflow: "hidden" }}>
-      <Box sx={{ position: "absolute", top: 0, left: 0, right: 0, height: 3, background: `linear-gradient(90deg, ${g.color}, transparent)` }} />
-      <CardContent>
-        <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap", rowGap: 0.5, mb: 1.5 }}>
-          <Typography variant="h6">{g.name}</Typography>
-          <Box sx={{ flex: 1 }} />
-          {g.temps.map((t) => <TempChip key={t.label} c={t.c} label={t.label} />)}
-          {g.differ !== null && <StatePill state={g.differ} />}
-          {g.statesCovered !== null && <Chip size="small" label={`states ${g.statesCovered}/2`} />}
-        </Stack>
+    <Card
+      role="group" aria-label={g.name}
+      sx={{
+        p: 2, position: "relative", overflow: "hidden", rowGap: 1.5,
+        display: "grid", gridTemplateRows: "subgrid", gridRow: "span 8",
+        "&::before": { content: '""', position: "absolute", top: 0, left: 0, right: 0, height: 3, background: `linear-gradient(90deg, ${g.color}, transparent)` },
+      }}
+    >
+      <Stack direction="row" spacing={1} sx={{ alignItems: "center", flexWrap: "wrap", rowGap: 0.5 }}>
+        <Typography variant="h6">{g.name}</Typography>
+        <Box sx={{ flex: 1 }} />
+        {g.temps.map((t) => <TempChip key={t.label} c={t.c} label={t.label} />)}
+        {g.differ !== null && <StatePill state={g.differ} />}
+        {g.statesCovered !== null && <Chip size="small" label={`states ${g.statesCovered}/2`} />}
+      </Stack>
 
+      <Section name="Gauges">
         <Stack direction="row" sx={{ justifyContent: "space-around", flexWrap: "wrap", gap: 2 }}>
           <Stack sx={{ alignItems: "center" }}>
             <ArcGauge
@@ -72,84 +89,90 @@ function GpuCard({ g, history, open }: { g: GpuView; history: HistoryRow[]; open
             </Typography>
           </Stack>
           <Stack sx={{ alignItems: "center" }}>
-            {nvidia ? (
-              <>
-                <ArcGauge
-                  size={128} value={temp === null ? null : Math.round(temp)} max={100}
-                  gradient="heat" text={fmtC(temp)} label={`${g.name} temperature`}
-                />
-                <Typography variant="caption" color="textSecondary">GPU</Typography>
-              </>
-            ) : (
-              <>
-                <ArcGauge
-                  size={128} value={g.utilPct === null ? null : Math.round(g.utilPct)} max={100}
-                  gradient="power" text={fmtPct(g.utilPct)} label="B70 busy"
-                />
-                <Typography variant="caption" color="textSecondary">{g.utilNote}</Typography>
-              </>
-            )}
+            <ArcGauge
+              size={128} value={temp === null ? null : Math.round(temp)} max={100}
+              gradient="heat" text={fmtC(temp)} label={`${g.name} temperature`}
+            />
+            <Typography variant="caption" color="textSecondary">{g.temps[0].label}</Typography>
           </Stack>
         </Stack>
+      </Section>
 
-        <Stack spacing={1.25} sx={{ mt: 1.5 }}>
-          <GradientMeter
-            label={g.clock.label} value={g.clock.mhz} max={g.clock.maxMhz}
-            valueText={fmtRatio(g.clock.mhz, g.clock.maxMhz, " MHz")} gradient="power" markers={g.clock.markers}
-          />
-          {nvidia && <GradientMeter label="mem clock" value={g.memClockMhz} max={null} valueText={fmtMhz(g.memClockMhz)} />}
-          {nvidia && g.utilPct !== null && (
-            <GradientMeter label="utilization" value={g.utilPct} max={100} valueText={fmtPct(g.utilPct)} />
-          )}
-          <GradientMeter
-            label="fan" value={fan.speedPct} max={100} gradient="fan"
-            valueText={fan.hasRpm && fan.rpm !== null ? `${fmtRpm(fan.rpm)} · ${fmtPct(fan.speedPct)}` : fmtPct(fan.speedPct)}
-            markers={fan.floorPct === null ? [] : [{ at: fan.floorPct, label: `floor ${fan.floorPct}%`, color: COLOR.amber }]}
-          />
-          <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
-            <FanGlyph speedPct={fan.speedPct} stopped={fan.hasRpm && fan.rpm === 0} color={fan.color} size={18} />
-            <DriverChip driver={fan.driver} />
-          </Stack>
+      <Section name="Clocks">
+        <GradientMeter
+          label={g.clock.label} value={g.clock.mhz} max={g.clock.maxMhz}
+          valueText={fmtRatio(g.clock.mhz, g.clock.maxMhz, " MHz")} gradient="power" markers={g.clock.markers}
+        />
+        <GradientMeter label="mem clock" value={g.memClockMhz} max={null} valueText={fmtMhz(g.memClockMhz)} />
+        <GradientMeter
+          label="utilization" value={g.utilPct} max={100}
+          valueText={nvidia ? fmtPct(g.utilPct) : `${fmtPct(g.utilPct)} · ${g.utilNote}`}
+        />
+      </Section>
 
-          {g.offsets.length > 0 && (
-            <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1 }}>
-              {g.offsets.map((o) => <SignedChip key={o.label} label={o.label} value={o.value} unit={o.unit} />)}
-            </Stack>
-          )}
-
-          <Stack direction="row" spacing={2}>
-            <Box sx={{ flex: 1, minWidth: 0 }}>
-              <Typography variant="caption" color="textSecondary">power draw</Typography>
-              <SparkCell data={seriesOf(history, keys.draw)} color={g.color} height={36} label={`${g.name} power history`} />
-            </Box>
-            <Box sx={{ flex: 1, minWidth: 0 }}>
-              <Typography variant="caption" color="textSecondary">temperature</Typography>
-              <SparkCell data={seriesOf(history, keys.temp)} color={tempColor} height={36} label={`${g.name} temperature history`} />
-            </Box>
-          </Stack>
-
-          <Typography variant="overline" component="div" sx={{ mt: 1 }}>Limits and offsets</Typography>
-          <ActuatorTable rows={g.actuators} onOpen={open} />
-
-          {nvidia && (
-            <>
-              <Typography variant="overline" component="div" sx={{ mt: 1 }}>VBIOS</Typography>
-              {g.vbios.length === 0 ? (
-                <Typography variant="body2" color="textSecondary">{DASH}</Typography>
-              ) : (
-                <Box component="dl" sx={{ display: "grid", gridTemplateColumns: "auto 1fr", columnGap: 2, rowGap: 0.5, m: 0 }}>
-                  {g.vbios.map((r) => (
-                    <Fragment key={r.key}>
-                      <Box component="dt" sx={{ fontFamily: MONO, color: TEXT.secondary, fontSize: 12 }}>{r.key}</Box>
-                      <Box component="dd" sx={{ m: 0, fontWeight: 600, fontSize: 12 }}>{r.value}</Box>
-                    </Fragment>
-                  ))}
-                </Box>
-              )}
-            </>
-          )}
+      <Section name="Fan">
+        <GradientMeter
+          label="fan" value={fan.speedPct} max={100} gradient="fan"
+          valueText={fan.hasRpm && fan.rpm !== null ? `${fmtRpm(fan.rpm)} · ${fmtPct(fan.speedPct)}` : fmtPct(fan.speedPct)}
+          markers={fan.floorPct === null ? [] : [{ at: fan.floorPct, label: `floor ${fan.floorPct}%`, color: COLOR.amber }]}
+        />
+        <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+          <FanGlyph speedPct={fan.speedPct} stopped={fan.hasRpm && fan.rpm === 0} color={fan.color} size={18} />
+          <DriverChip driver={fan.driver} />
         </Stack>
-      </CardContent>
+      </Section>
+
+      <Section name="Offsets">
+        {g.offsets.length === 0 ? (
+          <Typography variant="body2" color="textSecondary">{DASH}</Typography>
+        ) : (
+          <Stack direction="row" sx={{ flexWrap: "wrap", gap: 1 }}>
+            {g.offsets.map((o) => <SignedChip key={o.label} label={o.label} value={o.value} unit={o.unit} />)}
+          </Stack>
+        )}
+      </Section>
+
+      <Section name="History">
+        <Stack direction="row" spacing={2}>
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Typography variant="caption" color="textSecondary">power draw</Typography>
+            <SparkCell data={seriesOf(history, keys.draw)} color={g.color} height={36} min={0} label={`${g.name} power history`} />
+          </Box>
+          <Box sx={{ flex: 1, minWidth: 0 }}>
+            <Typography variant="caption" color="textSecondary">temperature</Typography>
+            <SparkCell data={seriesOf(history, keys.temp)} color={tempColor} height={36} label={`${g.name} temperature history`} />
+          </Box>
+        </Stack>
+      </Section>
+
+      <Section name="Limits">
+        <ActuatorTable rows={g.actuators} onOpen={open} />
+      </Section>
+
+      {nvidia ? (
+        <Section name="VBIOS">
+          {g.vbios.length === 0 ? (
+            <Typography variant="body2" color="textSecondary">{DASH}</Typography>
+          ) : (
+            <Box component="dl" sx={{ display: "grid", gridTemplateColumns: "auto 1fr", columnGap: 2, rowGap: 0.5, m: 0 }}>
+              {g.vbios.map((r) => (
+                <Fragment key={r.key}>
+                  <Box component="dt" sx={{ fontFamily: MONO, color: TEXT.secondary, fontSize: 12 }}>{r.key}</Box>
+                  <Box component="dd" sx={{ m: 0, fontWeight: 600, fontSize: 12 }}>{r.value}</Box>
+                </Fragment>
+              ))}
+            </Box>
+          )}
+        </Section>
+      ) : (
+        <Section name="Overclock">
+          {ocCount > 0 ? (
+            <OcAccordion g={g} ocState={ocState} open={open} />
+          ) : (
+            <Typography variant="body2" color="textSecondary">{DASH}</Typography>
+          )}
+        </Section>
+      )}
     </Card>
   );
 }
@@ -172,11 +195,12 @@ function OcAccordion({ g, ocState, open }: { g: GpuView; ocState: string; open: 
       renderCell: ({ row }) => <Button size="small" variant="text" color="inherit" onClick={() => open("clear", row)}>Clear</Button>,
     },
   ];
+  const applied = g.ocAppliedMhz === null ? `applied VRAM ${DASH}` : `applied VRAM ${g.ocAppliedMhz} MHz`;
   return (
     <Accordion slotProps={{ transition: { unmountOnExit: true } }}>
       <AccordionSummary expandIcon={<span aria-hidden>▾</span>}>
         <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
-          <Typography variant="subtitle2">{`B70 overclock table · ${all.length} keys`}</Typography>
+          <Typography variant="subtitle2">{`${applied} · ${all.length} keys`}</Typography>
           <StatePill state={ocState} />
         </Stack>
       </AccordionSummary>
@@ -211,7 +235,6 @@ export default function Gpus() {
   const { rows: history } = useHistory(HISTORY_KEYS, 900);
   const stale = status.stale || list.stale;
   const waiting = list.data === null && !list.stale;
-  const b70 = views.find((g) => g.id === "b70");
   const ocState = text(asObject(asObject(asObject(status.data).plugins)["xe-b70-oc"]).state) ?? DASH;
 
   return (
@@ -219,18 +242,13 @@ export default function Gpus() {
       <SectionHeader variant="page" title="GPUs" icon={<GpuIcon />} action={<StaleChip show={stale} />} />
       {notice && <Alert severity={notice === "Sent." ? "success" : "error"} sx={{ mb: 2 }}>{notice}</Alert>}
       <Dim when={stale}>
-        <Grid container spacing={2}>
+        <Box sx={{ display: "grid", gap: 2, gridTemplateColumns: { xs: "minmax(0, 1fr)", lg: "repeat(3, minmax(0, 1fr))" } }}>
           {views.map((g) => (
-            <Grid key={g.id} size={{ xs: 12, md: 6, lg: 4 }}>
-              {waiting ? <LoadingBlock height={220} /> : <GpuCard g={g} history={history} open={open} />}
-            </Grid>
+            waiting
+              ? <LoadingBlock key={g.id} height={220} />
+              : <GpuCard key={g.id} g={g} history={history} open={open} ocState={ocState} />
           ))}
-          {b70 && !waiting && b70.oc.scalars.length + b70.oc.vf.length > 0 && (
-            <Grid size={12}>
-              <OcAccordion g={b70} ocState={ocState} open={open} />
-            </Grid>
-          )}
-        </Grid>
+        </Box>
       </Dim>
       <SetDialog state={dialog} onEvent={onEvent} />
     </Box>
