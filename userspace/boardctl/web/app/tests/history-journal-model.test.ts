@@ -13,7 +13,20 @@ describe("history model", () => {
   });
 
   it("GROUPS titles are in page order", () => {
-    expect(GROUPS.map((g) => g.title)).toEqual(["Temperatures °C", "Power W", "Fan speed rpm", "Fan duty %", "GPU clocks MHz", "EcoFlow"]);
+    expect(GROUPS.map((g) => g.title)).toEqual(["Temperatures °C", "Power W", "Fan speed rpm", "Fan duty %", "GPU clocks MHz", "EcoFlow W", "EcoFlow battery %"]);
+  });
+
+  it("every group pins its unit, bounds and exact series keys", () => {
+    const shape = GROUPS.map((g) => ({ title: g.title, unit: g.unit, yMin: g.yMin, yMax: g.yMax, keys: g.series.map((s) => s.key) }));
+    expect(shape).toEqual([
+      { title: "Temperatures °C", unit: " °C", yMin: 20, yMax: 100, keys: ["hwmon-ro/thermal.x86_pkg_temp.thermal_zone4", "nvml-fan/blackwell_temp", "nvml-fan/ada_temp", "xe-b70/temp_pkg", "hwmon-ro/nvme.nvme0.temp1", "ec/temp_board2"] },
+      { title: "Power W", unit: " W", yMin: 0, yMax: undefined, keys: ["nvml-gpu/blackwell_power_draw_w", "nvml-gpu/ada_power_draw_w", "cpu/rapl.package-0.power_w", "xe-b70-power/power_draw_w"] },
+      { title: "Fan speed rpm", unit: " rpm", yMin: 0, yMax: undefined, keys: ["ec/fan_cpu", "ec/fan_sys1", "ec/fan_sys2", "xe-b70/fan_rpm"] },
+      { title: "Fan duty %", unit: "%", yMin: 0, yMax: 100, keys: ["ec/pwm1", "ec/pwm2", "ec/pwm3", "ec/pwm4", "xe-b70/fan", "nvml-fan/blackwell_fan", "nvml-fan/ada_fan"] },
+      { title: "GPU clocks MHz", unit: " MHz", yMin: 0, yMax: undefined, keys: ["nvml-gpu/blackwell_gfx_clock_mhz", "nvml-gpu/ada_gfx_clock_mhz", "xe-b70-power/gt_act_mhz"] },
+      { title: "EcoFlow W", unit: " W", yMin: 0, yMax: undefined, keys: ["ecoflow/input_watts", "ecoflow/output_watts"] },
+      { title: "EcoFlow battery %", unit: "%", yMin: 0, yMax: 100, keys: ["ecoflow/soc_percent"] },
+    ]);
   });
 
   it("the EC duty scale turns 91 into 36 and 255 into 100", () => {

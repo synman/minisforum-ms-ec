@@ -14,15 +14,23 @@ describe("tokens", () => {
     expect(tempBand(85)).toEqual({ band: "critical", color: "#FF5C7A" });
   });
 
+  it("loadBand bands and colours share one green to red gradient", () => {
+    expect(loadBand(0.3)).toEqual({ band: "low", color: "#3DDC97", gradient: "load" });
+    expect(loadBand(0.7)).toEqual({ band: "busy", color: "#FFB454", gradient: "load" });
+    expect(loadBand(0.9)).toEqual({ band: "high", color: "#FF8A5C", gradient: "load" });
+    expect(loadBand(0.98)).toEqual({ band: "limit", color: "#FF5C7A", gradient: "load" });
+  });
+
   it("loadBand boundaries", () => {
-    expect(loadBand(0.59)).toMatchObject({ band: "low", gradient: "power" });
-    expect(loadBand(0.6)).toMatchObject({ band: "busy", gradient: "power" });
-    expect(loadBand(0.85)).toMatchObject({ band: "high", gradient: "warn" });
-    expect(loadBand(0.97)).toMatchObject({ band: "limit", gradient: "danger" });
+    expect(loadBand(0.59)).toMatchObject({ band: "low", gradient: "load" });
+    expect(loadBand(0.6)).toMatchObject({ band: "busy", gradient: "load" });
+    expect(loadBand(0.85)).toMatchObject({ band: "high", gradient: "load" });
+    expect(loadBand(0.97)).toMatchObject({ band: "limit", gradient: "load" });
   });
 
   it("cssGradient and tint", () => {
     expect(cssGradient("power")).toBe("linear-gradient(90deg, #4CC9F0 0%, #9B8CFF 100%)");
+    expect(cssGradient("load")).toBe("linear-gradient(90deg, #3DDC97 0%, #FFB454 60%, #FF5C7A 100%)");
     expect(cssGradient("heat", 0)).toBe("linear-gradient(0deg, #3DDC97 0%, #FFB454 55%, #FF5C7A 100%)");
     expect(tint("#3DDC97", 0.16)).toBe("rgba(61,220,151,0.16)");
   });

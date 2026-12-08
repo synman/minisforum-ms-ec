@@ -25,6 +25,7 @@ export const GRADIENT = {
   warn:    [[0, "#FFB454"], [100, "#FF8A5C"]],
   danger:  [[0, "#FF8A5C"], [100, "#FF5C7A"]],
   ok:      [[0, "#3DDC97"], [100, "#4CC9F0"]],
+  load:    [[0, "#3DDC97"], [60, "#FFB454"], [100, "#FF5C7A"]],
 } as const satisfies Record<string, readonly Stop[]>;
 export type GradientName = keyof typeof GRADIENT;
 
@@ -60,10 +61,10 @@ export function tempBand(c: number): { band: TempBand; color: string } {
 export type LoadBand = "low" | "busy" | "high" | "limit";
 /** `fraction` is value / limit. */
 export function loadBand(fraction: number): { band: LoadBand; color: string; gradient: GradientName } {
-  if (fraction < 0.6) return { band: "low", color: COLOR.cyan, gradient: "power" };
-  if (fraction < 0.85) return { band: "busy", color: COLOR.violet, gradient: "power" };
-  if (fraction < 0.97) return { band: "high", color: COLOR.amber, gradient: "warn" };
-  return { band: "limit", color: COLOR.red, gradient: "danger" };
+  if (fraction < 0.6) return { band: "low", color: COLOR.green, gradient: "load" };
+  if (fraction < 0.85) return { band: "busy", color: COLOR.amber, gradient: "load" };
+  if (fraction < 0.97) return { band: "high", color: COLOR.orange, gradient: "load" };
+  return { band: "limit", color: COLOR.red, gradient: "load" };
 }
 
 /** rgba() of a #RRGGBB colour. tint("#3DDC97", 0.16) === "rgba(61,220,151,0.16)" */

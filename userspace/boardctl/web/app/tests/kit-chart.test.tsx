@@ -35,4 +35,20 @@ describe("TimeSeriesChart", () => {
     render(<TimeSeriesChart {...base} rows={rows} stacked />);
     expect(screen.getByTestId("line").getAttribute("data-series")).toBe('[{"label":"A","data":[1,3]},{"label":"B","data":[10,null]}]');
   });
+
+  it("the legend shows last, min and max through the series scale, never the raw duty", () => {
+    const scaled = [{ key: "a", label: "A", color: "#4CC9F0", scale: (v: number) => Math.round((v * 100) / 255) }];
+    render(
+      <TimeSeriesChart {...base} unit="%" series={scaled} rows={[{ t: 100, r: { a: 255 } }, { t: 105, r: { a: 128 } }]} />,
+    );
+    expect(screen.getAllByTestId("legend-item").map((i) => i.textContent)).toEqual(["A50%50–100"]);
+  });
+
+  it("the area fill and line stroke selectors match MUI X 9 classes, with the area keyed by series", () => {
+    render(<TimeSeriesChart {...base} rows={rows} />);
+    const keys = JSON.parse(screen.getByTestId("line").getAttribute("data-sx") ?? "[]") as string[];
+    expect(keys).toContain('& .MuiLineChart-area[data-series="a"]');
+    expect(keys).toContain('& .MuiLineChart-line');
+    expect(keys.some((k) => k.includes("MuiAreaElement"))).toBe(false);
+  });
 });

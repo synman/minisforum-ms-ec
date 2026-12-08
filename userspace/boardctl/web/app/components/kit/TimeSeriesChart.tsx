@@ -39,7 +39,7 @@ export function TimeSeriesChart({ title, unit, rows, series, startS, endS, yMin,
       <Typography variant="subtitle2">{title}</Typography>
       <Stack direction="row" spacing={2} useFlexGap sx={{ flexWrap: "wrap", my: 1 }}>
         {series.map((s) => {
-          const finite = seriesOf(rows, s.key).filter((v): v is number => v !== null);
+          const finite = seriesOf(rows, s.key).filter((v): v is number => v !== null).map((v) => (s.scale ? s.scale(v) : v));
           const last = finite.length === 0 ? null : finite[finite.length - 1];
           return (
             <Stack key={s.key} data-testid="legend-item" direction="row" spacing={0.75} sx={{ alignItems: "center" }}>
@@ -72,8 +72,8 @@ export function TimeSeriesChart({ title, unit, rows, series, startS, endS, yMin,
           }))}
           highlightedAxis={highlighted} onHighlightedAxisChange={onHighlight}
           sx={{
-            ...Object.fromEntries(series.map((s, i) => [`& .MuiAreaElement-root[data-series="${s.key}"]`, { fill: `url(#${id}-${i})` }])),
-            "& .MuiLineElement-root": { strokeWidth: 2 },
+            ...Object.fromEntries(series.map((s, i) => [`& .MuiLineChart-area[data-series="${s.key}"]`, { fill: `url(#${id}-${i})` }])),
+            "& .MuiLineChart-line": { strokeWidth: 2 },
             "& .MuiChartsAxis-line, & .MuiChartsAxis-tick": { stroke: DIVIDER },
             "& .MuiChartsAxis-tickLabel": { fill: TEXT.secondary, fontSize: 11 },
             "& .MuiChartsGrid-line": { stroke: DIVIDER, strokeDasharray: "3 5" },

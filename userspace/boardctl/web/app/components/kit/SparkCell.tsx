@@ -19,12 +19,19 @@ export function SparkCell({ data, color, height = 32, width, label, min, max }: 
   const id = `g${useId().replace(/:/g, "")}`;
   const finite = data.filter((v): v is number => v !== null && Number.isFinite(v));
   if (finite.length < 2) return <Box sx={{ height }} aria-hidden />;
+  const lo = Math.min(...finite);
+  const hi = Math.max(...finite);
+  const span = Math.max(hi - lo, 0.1 * Math.max(...finite.map(Math.abs)));
+  const mid = (lo + hi) / 2;
+  const yAxis = min === undefined && max === undefined && span > 0
+    ? { min: mid - span / 2, max: mid + span / 2 }
+    : { min, max };
   return (
     <Box role="img" aria-label={label ?? "history"} sx={{ width: width ?? "100%", height }}>
       <SparkLineChart
         data={finite} height={height} color={color} area curve="monotoneX" showHighlight showTooltip
-        yAxis={{ min, max }} margin={2}
-        sx={{ "& .MuiAreaElement-root": { fill: `url(#${id})` }, "& .MuiLineElement-root": { strokeWidth: 1.6 } }}
+        yAxis={yAxis} margin={2}
+        sx={{ "& .MuiLineChart-area": { fill: `url(#${id})` }, "& .MuiLineChart-line": { strokeWidth: 1.6 } }}
       >
         <defs>
           <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">

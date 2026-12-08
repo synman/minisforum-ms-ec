@@ -197,11 +197,11 @@ describe("History page", () => {
     expect(seriesOf(power).at(-1)).toEqual({ label: "B70", data: [19, null] });
   });
 
-  it("all six charts share one x array", async () => {
+  it("all seven charts share one x array", async () => {
     reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 20), FULL_ROW(NOW_S - 10)] }];
     render(<History />);
     const lines = await screen.findAllByTestId("line");
-    expect(lines).toHaveLength(6);
+    expect(lines).toHaveLength(7);
     expect(new Set(lines.map((l) => l.getAttribute("data-x"))).size).toBe(1);
   });
 
@@ -266,7 +266,7 @@ describe("History page", () => {
 
   it("shows a loading block for each chart before the first reply", () => {
     render(<History />);
-    expect(screen.getAllByLabelText("loading")).toHaveLength(6);
+    expect(screen.getAllByLabelText("loading")).toHaveLength(7);
   });
 
   it("draws each temperature series in its entity colour", async () => {
@@ -278,18 +278,19 @@ describe("History page", () => {
     ]);
   });
 
-  it("pins every series colour of the six charts against the spec table", async () => {
+  it("pins every series colour of the seven charts against the spec table", async () => {
     reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 10)] }];
     render(<History />);
     const lines = await screen.findAllByTestId("line");
-    expect(lines).toHaveLength(6);
+    expect(lines).toHaveLength(7);
     expect(lines.map((l) => JSON.parse(l.getAttribute("data-colors") ?? "[]"))).toEqual([
       ["#4CC9F0", "#9B8CFF", "#3DDC97", "#FFB454", "#5AA9FF", "#F78FB3"],
       ["#9B8CFF", "#3DDC97", "#4CC9F0", "#FFB454"],
       ["#4CC9F0", "#5AA9FF", "#F78FB3", "#FFB454"],
       ["#4CC9F0", "#5AA9FF", "#F78FB3", "#94A3B8", "#FFB454", "#9B8CFF", "#3DDC97"],
       ["#9B8CFF", "#3DDC97", "#FFB454"],
-      ["#4CC9F0", "#9B8CFF", "#3DDC97"],
+      ["#4CC9F0", "#9B8CFF"],
+      ["#3DDC97"],
     ]);
   });
 
@@ -338,21 +339,21 @@ describe("History page", () => {
     reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 10)] }];
     render(<History />);
     const lines = await screen.findAllByTestId("line");
-    expect(lines).toHaveLength(6);
+    expect(lines).toHaveLength(7);
     for (const l of lines) {
       expect(l.getAttribute("data-xmin")).toBe(String((NOW_S - 3600) * 1000));
       expect(l.getAttribute("data-xmax")).toBe(String(NOW_S * 1000));
     }
   });
 
-  it("a hover on one chart sets the same highlight on all six", async () => {
+  it("a hover on one chart sets the same highlight on all seven", async () => {
     reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 10)] }];
     render(<History />);
     await screen.findAllByTestId("line");
     fireEvent.click(screen.getAllByTestId("hover")[0]);
     await waitFor(() => {
       const lines = screen.getAllByTestId("line");
-      expect(lines).toHaveLength(6);
+      expect(lines).toHaveLength(7);
       for (const l of lines) expect(l.getAttribute("data-highlight")).toBe('[{"axisId":"t","dataIndex":0}]');
     });
   });

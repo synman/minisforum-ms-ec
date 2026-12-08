@@ -11,14 +11,15 @@ vi.mock("@mui/x-charts/Gauge", () => ({
   ),
 }));
 vi.mock("@mui/x-charts/LineChart", () => ({
-  LineChart: (p: { xAxis?: { data?: unknown[] }[]; yAxis?: { min?: number; max?: number }[]; series?: S[]; children?: ReactNode }) => (
+  LineChart: (p: { xAxis?: { data?: unknown[] }[]; yAxis?: { min?: number; max?: number }[]; series?: S[]; sx?: object; children?: ReactNode }) => (
     <div data-testid="line" data-x={JSON.stringify(p.xAxis?.[0]?.data ?? [])} data-series={pick(p.series)}
-      data-ymin={p.yAxis?.[0]?.min ?? ""} data-ymax={p.yAxis?.[0]?.max ?? ""}>{p.children}</div>
+      data-ymin={p.yAxis?.[0]?.min ?? ""} data-ymax={p.yAxis?.[0]?.max ?? ""} data-sx={JSON.stringify(Object.keys(p.sx ?? {}))}>{p.children}</div>
   ),
 }));
 vi.mock("@mui/x-charts/SparkLineChart", () => ({
-  SparkLineChart: (p: { data: unknown[]; color?: unknown; plotType?: string }) => (
-    <div data-testid="spark" data-values={JSON.stringify(p.data)} data-color={String(p.color ?? "")} data-plot={p.plotType ?? "line"} />
+  SparkLineChart: (p: { data: unknown[]; color?: unknown; plotType?: string; yAxis?: { min?: number; max?: number }; sx?: object }) => (
+    <div data-testid="spark" data-values={JSON.stringify(p.data)} data-color={String(p.color ?? "")} data-plot={p.plotType ?? "line"}
+      data-ymin={p.yAxis?.min ?? ""} data-ymax={p.yAxis?.max ?? ""} data-sx={JSON.stringify(Object.keys(p.sx ?? {}))} />
   ),
 }));
 vi.mock("@mui/x-charts/BarChart", () => ({

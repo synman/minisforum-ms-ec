@@ -58,12 +58,15 @@ export const GROUPS: Group[] = [
     ],
   },
   {
-    title: "EcoFlow", unit: " W", yMin: 0,
+    title: "EcoFlow W", unit: " W", yMin: 0,
     series: [
       { label: "Input", key: "ecoflow/input_watts", color: COLOR.cyan },
       { label: "Output", key: "ecoflow/output_watts", color: COLOR.violet },
-      { label: "Battery %", key: "ecoflow/soc_percent", color: ENTITY.ecoflow },
     ],
+  },
+  {
+    title: "EcoFlow battery %", unit: "%", yMin: 0, yMax: 100,
+    series: [{ label: "Battery", key: "ecoflow/soc_percent", color: ENTITY.ecoflow }],
   },
 ];
 

@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { SectionHeader } from "@/components/kit/SectionHeader";
 import { ArcGauge } from "@/components/kit/ArcGauge";
 import { GradientMeter } from "@/components/kit/GradientMeter";
+import { SparkCell } from "@/components/kit/SparkCell";
 import { DriverChip, SignedChip, StatePill, TempChip } from "@/components/kit/chips";
 import { EmptyState, StaleChip } from "@/components/kit/states";
 import { Panel } from "@/components/views/Panel";
@@ -88,6 +89,30 @@ describe("GradientMeter", () => {
     render(<GradientMeter label="Blackwell" value={50} max={null} valueText="50 W" />);
     expect(screen.queryByRole("progressbar")).toBeNull();
     expect(screen.getByText("50 W")).toBeTruthy();
+  });
+});
+
+describe("SparkCell", () => {
+  it("exposes the area and line selectors of MUI X 9", () => {
+    render(<SparkCell data={[1, 2, 3]} color="#4CC9F0" />);
+    const keys = JSON.parse(screen.getByTestId("spark").getAttribute("data-sx") ?? "[]") as string[];
+    expect(keys).toContain("& .MuiLineChart-area");
+    expect(keys).toContain("& .MuiLineChart-line");
+    expect(keys).not.toContain("& .MuiAreaElement-root");
+  });
+
+  it("a flat series gets a y span of at least 10% of its magnitude, centred on the data", () => {
+    render(<SparkCell data={[50, 50, 50]} color="#4CC9F0" />);
+    const spark = screen.getByTestId("spark");
+    const ymin = Number(spark.getAttribute("data-ymin"));
+    const ymax = Number(spark.getAttribute("data-ymax"));
+    expect(ymax - ymin).toBeGreaterThanOrEqual(5);
+    expect((ymin + ymax) / 2).toBe(50);
+  });
+
+  it("an explicit min is kept as passed", () => {
+    render(<SparkCell data={[50, 60, 70]} color="#4CC9F0" min={0} />);
+    expect(screen.getByTestId("spark").getAttribute("data-ymin")).toBe("0");
   });
 });
 
