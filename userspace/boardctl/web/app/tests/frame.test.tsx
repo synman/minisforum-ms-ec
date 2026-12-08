@@ -127,4 +127,14 @@ describe("Frame", () => {
     expect(screen.getAllByRole("link")).toHaveLength(expected.length);
     for (const [name, href] of expected) expect(screen.getByRole("link", { name }).getAttribute("href")).toBe(href);
   });
+
+  it("the drawer paper starts under the 48 px app bar", () => {
+    // jsdom does not rank selector specificity, so the paper's own top: 0 wins in getComputedStyle.
+    // Read the rule the drawer root emits for its paper instead.
+    const { container } = render(<Frame user="shell" active="overview">x</Frame>);
+    const docked = container.ownerDocument.querySelector(".MuiDrawer-docked") as HTMLElement;
+    const root = docked.className.split(" ").find((c) => c.startsWith("css-"));
+    const css = Array.from(document.querySelectorAll("style")).map((e) => e.textContent ?? "").join("\n");
+    expect(css).toContain(`.${root} .MuiDrawer-paper{top:48px;height:calc(100% - 48px);`);
+  });
 });
