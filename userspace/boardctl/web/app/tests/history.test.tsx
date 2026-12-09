@@ -8,6 +8,7 @@ import { FakeBridge } from "./helpers";
 import { SESSION_COOKIE, signSession } from "@/lib/session";
 import { POST as historyRoute } from "@/app/api/history/route";
 import { HISTORY_KEYS } from "@/lib/history-model";
+import { COLOR, ENTITY } from "@/lib/tokens";
 import History from "@/components/views/History";
 
 // The chart is replaced by a probe that exposes its x values and series, so the tests assert exact data.
@@ -274,7 +275,7 @@ describe("History page", () => {
     render(<History />);
     const [temps] = await screen.findAllByTestId("line");
     expect(JSON.parse(temps.getAttribute("data-colors") ?? "[]")).toEqual([
-      "#4CC9F0", "#9B8CFF", "#3DDC97", "#FFB454", "#5AA9FF", "#F78FB3",
+      ENTITY.cpu, ENTITY.blackwell, ENTITY.ada, ENTITY.b70, ENTITY.nvme, ENTITY.board,
     ]);
   });
 
@@ -284,13 +285,13 @@ describe("History page", () => {
     const lines = await screen.findAllByTestId("line");
     expect(lines).toHaveLength(7);
     expect(lines.map((l) => JSON.parse(l.getAttribute("data-colors") ?? "[]"))).toEqual([
-      ["#4CC9F0", "#9B8CFF", "#3DDC97", "#FFB454", "#5AA9FF", "#F78FB3"],
-      ["#9B8CFF", "#3DDC97", "#4CC9F0", "#FFB454"],
-      ["#4CC9F0", "#5AA9FF", "#F78FB3", "#FFB454"],
-      ["#4CC9F0", "#5AA9FF", "#F78FB3", "#94A3B8", "#FFB454", "#9B8CFF", "#3DDC97"],
-      ["#9B8CFF", "#3DDC97", "#FFB454"],
-      ["#4CC9F0", "#9B8CFF"],
-      ["#3DDC97"],
+      [COLOR.cyan, COLOR.violet, COLOR.green, COLOR.amber, COLOR.blue, COLOR.pink],
+      [COLOR.violet, COLOR.green, COLOR.cyan, COLOR.amber],
+      [COLOR.cyan, COLOR.blue, COLOR.pink, COLOR.amber],
+      [COLOR.cyan, COLOR.blue, COLOR.pink, COLOR.slate, COLOR.amber, COLOR.violet, COLOR.green],
+      [COLOR.violet, COLOR.green, COLOR.amber],
+      [COLOR.cyan, COLOR.violet],
+      [COLOR.green],
     ]);
   });
 
@@ -310,9 +311,9 @@ describe("History page", () => {
     reply = [200, { ok: true, rows: [FULL_ROW(NOW_S - 10)] }];
     render(<History />);
     const colourOf = (label: string) => screen.getAllByTestId("refline").find((r) => r.getAttribute("data-label") === label)?.getAttribute("data-color");
-    await waitFor(() => expect(colourOf("budget 400 W")).toBe("#FF5C7A"));
-    expect(colourOf("critical band 85 °C")).toBe("#FF5C7A");
-    expect(colourOf("hot band 75 °C")).toBe("#FF8A5C");
+    await waitFor(() => expect(colourOf("budget 400 W")).toBe(COLOR.red));
+    expect(colourOf("critical band 85 °C")).toBe(COLOR.red);
+    expect(colourOf("hot band 75 °C")).toBe(COLOR.orange);
   });
 
   it("charts at most 720 points, averaging pairs of a 1000-row reply into 500", async () => {

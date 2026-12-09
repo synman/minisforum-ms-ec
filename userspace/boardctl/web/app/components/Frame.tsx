@@ -4,11 +4,12 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AppBar, Box, Button, Chip, Drawer, IconButton, List, ListItemButton, ListItemIcon, ListItemText, Stack, Toolbar, Tooltip, Typography } from "@mui/material";
-import { keyframes } from "@mui/material/styles";
+import { keyframes, useColorScheme } from "@mui/material/styles";
 import { DASH, statusChips } from "@/lib/board-model";
-import { cssGradient, MONO } from "@/lib/tokens";
+import { CHROME, COLOR, cssGradient, MONO, tint } from "@/lib/tokens";
 import {
   AlertIcon, BatteryIcon, ConfigIcon, CpuIcon, FanIcon, GpuIcon, HistoryIcon, JournalIcon, OverviewIcon, PluginIcon, PowerIcon,
+  ThemeDarkIcon, ThemeLightIcon, ThemeSystemIcon,
 } from "@/components/kit/icons";
 import { usePoll } from "./usePoll";
 
@@ -30,9 +31,33 @@ export const NAV = [
 const NAV_STORAGE_KEY = "boardctl.nav.collapsed";
 
 const pulse = keyframes`
-  from { box-shadow: 0 0 0 0 rgba(255, 92, 122, 0.5); }
-  to { box-shadow: 0 0 0 6px rgba(255, 92, 122, 0); }
+  from { box-shadow: 0 0 0 0 ${tint(COLOR.red, 0.5)}; }
+  to { box-shadow: 0 0 0 6px transparent; }
 `;
+
+// The cycle visits system, light, dark, system. The glyph shows the chosen mode; the name carries it too.
+const THEME_LABEL = { system: "System", light: "Light", dark: "Dark" } as const;
+const THEME_NEXT = { system: "light", light: "dark", dark: "system" } as const;
+const THEME_GLYPH = { system: ThemeSystemIcon, light: ThemeLightIcon, dark: ThemeDarkIcon } as const;
+
+function ThemeToggle() {
+  // mode is undefined until mount (and outside a provider), so server and first client render both show system.
+  const { mode, setMode, colorScheme } = useColorScheme();
+  const shown = mode ?? "system";
+  const next = THEME_NEXT[shown];
+  const resolved = shown === "system" && colorScheme ? ` (now ${THEME_LABEL[colorScheme as keyof typeof THEME_LABEL]})` : "";
+  const label = `Theme: ${THEME_LABEL[shown]}${resolved}. Switch to ${THEME_LABEL[next]}`;
+  const Glyph = THEME_GLYPH[shown];
+  return (
+    <Tooltip title={label}>
+      <span>
+        <IconButton size="small" aria-label={label} disabled={mode === undefined} onClick={() => setMode(next)} sx={{ width: 28, height: 28, mr: 1 }}>
+          <Glyph fontSize="small" />
+        </IconButton>
+      </span>
+    </Tooltip>
+  );
+}
 
 export default function Frame({ user, active, children }: { user: string; active: string; children: ReactNode }) {
   const router = useRouter();
@@ -75,7 +100,7 @@ export default function Frame({ user, active, children }: { user: string; active
             ☰
           </IconButton>
           <Stack direction="row" spacing={1} sx={{ flex: 1, alignItems: "center" }}>
-            <Box sx={{ width: 22, height: 22, borderRadius: "6px", backgroundImage: cssGradient("power", 135), color: "#04121A", display: "grid", placeItems: "center" }}>
+            <Box sx={{ width: 22, height: 22, borderRadius: "6px", backgroundImage: cssGradient("power", 135), color: CHROME.onAccent, display: "grid", placeItems: "center" }}>
               <PowerIcon sx={{ fontSize: 14 }} />
             </Box>
             <Typography variant="subtitle1">Board Center</Typography>
@@ -95,6 +120,7 @@ export default function Frame({ user, active, children }: { user: string; active
               {chips.commit === null ? DASH : chips.commit.slice(0, 7)} · {now} ET
             </Typography>
           </Stack>
+          <ThemeToggle />
           <Typography variant="body2" sx={{ mr: 2 }}>{user}</Typography>
           <Button size="small" variant="outlined" color="inherit" onClick={signOut}>Sign out</Button>
         </Toolbar>

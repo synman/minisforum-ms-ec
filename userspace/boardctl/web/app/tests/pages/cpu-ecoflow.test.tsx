@@ -4,7 +4,7 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import Cpu from "@/components/views/Cpu";
 import Ecoflow from "@/components/views/Ecoflow";
 import { SNAP_LIST, SNAP_STATUS } from "../fixtures/snap";
-import { tempBand, tint } from "@/lib/tokens";
+import { COLOR, tempBand, tint } from "@/lib/tokens";
 import { ROUTES, serve } from "./fixtures";
 
 afterEach(() => {
@@ -38,12 +38,12 @@ describe("page table: one test per row", () => {
     expect(screen.getAllByRole("img", { name: /^core \d+ \d+ °C$/ })).toHaveLength(24);
     expect(screen.getByTestId("bar").getAttribute("data-ymax")).toBe("5500");
     expect(JSON.parse(screen.getByTestId("bar").getAttribute("data-colormap") ?? "null")).toEqual({
-      type: "piecewise", thresholds: [1000, 3000, 4500], colors: ["#1E2A3D", "#5AA9FF", "#4CC9F0", "#9B8CFF"],
+      type: "piecewise", thresholds: [1000, 3000, 4500], colors: [COLOR.idle, COLOR.blue, COLOR.cyan, COLOR.violet],
     });
     for (const band of ["< 45", "45–59", "60–74", "75–84", "≥ 85"]) expect(screen.getByText(band)).toBeTruthy();
     const cell = screen.getAllByRole("img", { name: /^core \d+ \d+ °C$/ })[0];
     const value = Number(/(\d+) °C$/.exec(cell.getAttribute("aria-label") ?? "")?.[1]);
-    expect(getComputedStyle(cell).backgroundColor.replace(/\s/g, "")).toBe(tint(tempBand(value).color, 0.22));
+    expect(getComputedStyle(cell).backgroundColor).toBe(tint(tempBand(value).color, 0.22));
     expect(screen.queryByText(/trip at/)).toBeNull();
     expect(screen.getByText("EC CPU 49 °C")).toBeTruthy();
     expect(screen.getByText("NVMe0 30 °C")).toBeTruthy();

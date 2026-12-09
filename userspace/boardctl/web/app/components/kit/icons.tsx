@@ -24,3 +24,13 @@ export const HistoryIcon = outline("M4 19V5M4 19h16M7 15l4-5 3 3 5-7");
 export const AlertIcon = outline("M6 17h12l-1.5-2.5V10a4.5 4.5 0 0 0-9 0v4.5zM10.5 20h3");
 export const ConfigIcon = outline("M5 7h8M17 7h2M5 17h2M11 17h8M15 5v4M9 15v4");
 export const ThermoIcon = outline("M12 4a2 2 0 0 1 2 2v8.5a4 4 0 1 1-4 0V6a2 2 0 0 1 2-2z");
+
+/** Theme cycle glyphs. System is a circle with its left half filled; it is not a single outline path, so it is drawn inline. */
+export const ThemeSystemIcon = (props: SvgIconProps) => (
+  <SvgIcon {...props} viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" strokeWidth="1.8" />
+    <path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor" />
+  </SvgIcon>
+);
+export const ThemeLightIcon = outline("M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zM12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8");
+export const ThemeDarkIcon = outline("M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z");

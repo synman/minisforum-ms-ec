@@ -121,10 +121,10 @@ describe("P6 Journal", () => {
     ] } }, []);
     render(<Journal />);
     const changed = await screen.findByText(/ec\/pwm1 →88/);
-    expect(getComputedStyle(changed).color).toMatch(/E6EDF7|230, 237, 247/i);
+    expect(getComputedStyle(changed).color).toMatch(/var\(--bc-text-primary\)/);
     fireEvent.click(screen.getByLabelText("Hide unchanged writes"));
     const unchanged = await screen.findByText(/cpu-power\/pl1_w 100→100/);
-    expect(getComputedStyle(unchanged).color).toMatch(/94A3B8|148, 163, 184/i);
+    expect(getComputedStyle(unchanged).color).toMatch(/var\(--bc-text-secondary\)/);
   });
 
   it("says showing the newest 500 when more than 500 entries are shown", async () => {

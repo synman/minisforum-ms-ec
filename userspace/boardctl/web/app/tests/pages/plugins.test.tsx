@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import Plugins from "@/components/views/Plugins";
 import { pluginBody } from "@/lib/pages-model";
+import { COLOR } from "@/lib/tokens";
 import { ROUTES, STATUS, serve } from "./fixtures";
 import { SNAP_LIST, SNAP_STATUS } from "../fixtures/snap";
 
@@ -39,6 +40,13 @@ describe("page table: one test per row", () => {
   });
 });
 
+// jsdom drops a var() inside a gradient, so the card bar's background is read from the emitted rule for its class.
+const emittedRule = (el: HTMLElement) => {
+  const cls = [...el.classList].find((c) => c.startsWith("css-"));
+  const css = Array.from(document.querySelectorAll("style")).map((s) => s.textContent ?? "").join("\n");
+  return css.split("}").filter((r) => cls !== undefined && r.includes(`.${cls}`)).join("}");
+};
+
 describe("Plugins on the live snapshot", () => {
   it("counts Running, Off and Faulted and shows cpu-freq as six chips and +118 more", async () => {
     // The subset fixture holds two cpu-freq keys. The live list has 124; this builds the same 124 names (two from the subset, 122 added).
@@ -53,7 +61,7 @@ describe("Plugins on the live snapshot", () => {
     expect(within(screen.getByRole("group", { name: "Running" })).getByText("of 21 plugins")).toBeTruthy();
     expect(within(screen.getByRole("group", { name: "Off" })).getByText("switched off or skipped")).toBeTruthy();
     expect(within(screen.getByRole("group", { name: "Faulted" })).getByText("none")).toBeTruthy();
-    expect(getComputedStyle(screen.getByRole("group", { name: "Running" }).firstElementChild as HTMLElement).backgroundImage).toMatch(/3DDC97|61, 220, 151/i);
+    expect(emittedRule(screen.getByRole("group", { name: "Running" }).firstElementChild as HTMLElement)).toContain(COLOR.green);
 
     const row = screen.getByText("cpu-freq").closest("tr");
     expect(row).not.toBeNull();
@@ -81,16 +89,16 @@ describe("Plugins on the live snapshot", () => {
     const pill = await screen.findByText("faulted");
     expect(pill.closest(".MuiChip-colorError")).not.toBeNull();
     expect(screen.getByText("boom")).toBeTruthy();
-    expect(screen.getByText("boom").style.color).toBe("rgb(255, 92, 122)");
+    expect(screen.getByText("boom").style.color).toBe(COLOR.red);
   });
 
   it("a faulted row gets the red edge, and the Faulted card's bar is red", async () => {
     serve({ ...ROUTES, "/api/board/status": { ...STATUS, plugins: { ec: { state: "faulted", error: "boom" } } } }, []);
     render(<Plugins />);
     const td = (await screen.findByText("ec", { selector: "td" })).closest("td") as HTMLElement;
-    expect(getComputedStyle(td).boxShadow).toMatch(/FF5C7A|255, 92, 122/i);
+    expect(getComputedStyle(td).boxShadow).toContain(COLOR.red);
     const card = screen.getByRole("group", { name: "Faulted" });
-    expect(getComputedStyle(card.firstElementChild as HTMLElement).backgroundImage).toMatch(/FF5C7A|255, 92, 122/i);
+    expect(emittedRule(card.firstElementChild as HTMLElement)).toContain(COLOR.red);
     expect(within(card).getByText("need attention")).toBeTruthy();
   });
 
@@ -98,7 +106,7 @@ describe("Plugins on the live snapshot", () => {
     serve({ ...ROUTES, "/api/board/status": { ...STATUS, plugins: { ec: { state: "off", error: null }, xe: { state: "running", error: null } } } }, []);
     render(<Plugins />);
     const card = await screen.findByRole("group", { name: "Faulted" });
-    expect(getComputedStyle(card.firstElementChild as HTMLElement).backgroundImage).toMatch(/94A3B8|148, 163, 184/i);
+    expect(emittedRule(card.firstElementChild as HTMLElement)).toContain(COLOR.slate);
     expect(within(card).getByText("none")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Turn on" }).classList.contains("MuiButton-colorSuccess")).toBe(true);
     expect(screen.getByRole("button", { name: "Turn off" }).classList.contains("MuiButton-colorInherit")).toBe(true);

@@ -6,7 +6,7 @@ import { BarChart } from "@mui/x-charts/BarChart";
 import { actuatorRows, CPU_PACKAGE_TEMP } from "@/lib/board-model";
 import { cpuView } from "@/lib/cpu-model";
 import { fmtC, fmtInt, fmtMhz, fmtRatio, fmtW } from "@/lib/format";
-import { COLOR, ENTITY, SURFACE, loadBand, tempBand, tint } from "@/lib/tokens";
+import { COLOR, ENTITY, loadBand, tempBand, tint } from "@/lib/tokens";
 import { ActuatorTable } from "./ActuatorTable";
 import { Panel } from "./Panel";
 import { StatCard } from "@/components/kit/StatCard";
@@ -101,7 +101,7 @@ export default function Cpu() {
                     xAxis={[{ scaleType: "band", data: c.freq.map((f) => String(f.policy)) }]}
                     yAxis={[{
                       min: 0, max: freqCeiling > 0 ? freqCeiling : undefined, valueFormatter: (v: number) => fmtInt(v),
-                      colorMap: { type: "piecewise", thresholds: [1000, 3000, 4500], colors: [SURFACE.track, COLOR.blue, COLOR.cyan, COLOR.violet] },
+                      colorMap: { type: "piecewise", thresholds: [1000, 3000, 4500], colors: [COLOR.idle, COLOR.blue, COLOR.cyan, COLOR.violet] },
                     }]}
                     series={[{ label: "MHz", data: c.freq.map((f) => Math.round(f.mhz)) }]}
                   />

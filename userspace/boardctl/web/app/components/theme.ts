@@ -1,22 +1,16 @@
 import { createTheme } from "@mui/material/styles";
-import { BACKDROP, COLOR, DIVIDER, MONO, SANS, SURFACE, TABULAR, TEXT, cssGradient, tint } from "@/lib/tokens";
+import "@mui/material/themeCssVarsAugmentation";
+import { BACKDROP, CHROME, COLOR, DIVIDER, MONO, PALETTE, SANS, SURFACE, TABULAR, TEXT, cssGradient, schemeVars, tint } from "@/lib/tokens";
+
+/** The <html> attribute the theme's CSS keys on; app/layout.tsx hands the same name to the no-flash script, or the
+ *  first paint would key on an attribute the CSS never reads ("data" alone makes MUI write data-dark / data-light). */
+export const COLOR_SCHEME_ATTRIBUTE = "data-mui-color-scheme";
 
 const tinted = (c: string) => ({ backgroundColor: tint(c, 0.16), color: c, border: `1px solid ${tint(c, 0.4)}` });
 
 export const theme = createTheme({
-  palette: {
-    mode: "dark",
-    primary:   { main: COLOR.cyan,   light: "#8BE0F7", dark: "#1B9CC4", contrastText: "#04121A" },
-    secondary: { main: COLOR.violet, light: COLOR.lilac, dark: "#6C5CE7", contrastText: "#0B0820" },
-    success:   { main: COLOR.green,  contrastText: "#04160E" },
-    warning:   { main: COLOR.amber,  contrastText: "#1A1002" },
-    error:     { main: COLOR.red,    contrastText: "#1A0308" },
-    info:      { main: COLOR.blue,   contrastText: "#03101F" },
-    background: { default: SURFACE.base, paper: SURFACE.paper },
-    text: { primary: TEXT.primary, secondary: TEXT.secondary, disabled: TEXT.disabled },
-    divider: DIVIDER,
-    action: { hover: "rgba(148,163,184,0.08)", selected: "rgba(76,201,240,0.14)" },
-  },
+  cssVariables: { colorSchemeSelector: COLOR_SCHEME_ATTRIBUTE },
+  colorSchemes: { light: { palette: PALETTE.light }, dark: { palette: PALETTE.dark } },
   shape: { borderRadius: 12 },
   typography: {
     fontFamily: SANS,
@@ -35,6 +29,8 @@ export const theme = createTheme({
   components: {
     MuiCssBaseline: {
       styleOverrides: {
+        ":root": schemeVars("light"),
+        ':root[data-mui-color-scheme="dark"]': schemeVars("dark"),
         body: { background: BACKDROP.page, backgroundAttachment: "fixed", ...TABULAR },
         "pre, code": { fontFamily: MONO },
         "*::-webkit-scrollbar": { width: 10, height: 10 },
@@ -85,7 +81,7 @@ export const theme = createTheme({
         },
       },
     },
-    MuiTableRow: { styleOverrides: { root: { "&:hover td": { backgroundColor: "rgba(148,163,184,0.05)" }, "&:last-child td": { borderBottom: "none" } } } },
+    MuiTableRow: { styleOverrides: { root: { "&:hover td": { backgroundColor: CHROME.hoverRow }, "&:last-child td": { borderBottom: "none" } } } },
     MuiAppBar: {
       defaultProps: { elevation: 0, color: "transparent" },
       styleOverrides: { root: { backgroundImage: BACKDROP.appBar, borderBottom: `1px solid ${DIVIDER}`, backdropFilter: "blur(8px)" } },
@@ -96,14 +92,14 @@ export const theme = createTheme({
         root: {
           borderRadius: 8, margin: "2px 8px", padding: "6px 10px", color: TEXT.secondary,
           "&.Mui-selected": { backgroundImage: BACKDROP.navSelected, backgroundColor: "transparent", color: TEXT.primary, boxShadow: `inset 3px 0 0 ${COLOR.cyan}` },
-          "&.Mui-selected:hover": { backgroundColor: "rgba(76,201,240,0.08)" },
+          "&.Mui-selected:hover": { backgroundColor: tint(COLOR.cyan, 0.08) },
         },
       },
     },
     MuiButton: {
       defaultProps: { disableElevation: true },
       styleOverrides: { root: { borderRadius: 8 } },
-      variants: [{ props: { variant: "contained", color: "primary" }, style: { backgroundImage: cssGradient("power", 135), color: "#04121A" } }],
+      variants: [{ props: { variant: "contained", color: "primary" }, style: { backgroundImage: cssGradient("power", 135), color: CHROME.onAccent } }],
     },
     MuiToggleButton: { styleOverrides: { root: { textTransform: "none", fontWeight: 600, padding: "3px 12px", borderColor: DIVIDER, "&.Mui-selected": { backgroundColor: tint(COLOR.cyan, 0.16), color: COLOR.cyan } } } },
     MuiAlert: {
@@ -116,7 +112,7 @@ export const theme = createTheme({
       ],
     },
     MuiAccordion: { defaultProps: { disableGutters: true, elevation: 0 }, styleOverrides: { root: { backgroundColor: "transparent", border: `1px solid ${DIVIDER}`, borderRadius: 10, "&:before": { display: "none" } } } },
-    MuiTooltip: { styleOverrides: { tooltip: { backgroundColor: SURFACE.raised, border: `1px solid ${DIVIDER}`, fontSize: "0.72rem" } } },
+    MuiTooltip: { styleOverrides: { tooltip: { backgroundColor: SURFACE.raised, color: TEXT.primary, border: `1px solid ${DIVIDER}`, fontSize: "0.72rem" } } },
     MuiDialog: { styleOverrides: { paper: { backgroundColor: SURFACE.paper, backgroundImage: BACKDROP.card, border: `1px solid ${DIVIDER}` } } },
     MuiSkeleton: { styleOverrides: { root: { backgroundColor: SURFACE.track } } },
   },
@@ -127,5 +123,5 @@ export const dataGridSx = {
   "& .MuiDataGrid-columnHeaders": { backgroundColor: SURFACE.raised, borderRadius: 8 },
   "& .MuiDataGrid-columnHeaderTitle": { fontSize: "0.68rem", fontWeight: 600, letterSpacing: "0.08em", textTransform: "uppercase", color: TEXT.secondary },
   "& .MuiDataGrid-cell": { borderColor: DIVIDER },
-  "& .MuiDataGrid-row:hover": { backgroundColor: "rgba(148,163,184,0.05)" },
+  "& .MuiDataGrid-row:hover": { backgroundColor: CHROME.hoverRow },
 } as const;

@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { ThemeProvider } from "@mui/material/styles";
 import Frame from "@/components/Frame";
+import { theme } from "@/components/theme";
 
 const nav = vi.hoisted(() => ({ replace: vi.fn() }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: nav.replace }) }));
@@ -237,6 +239,46 @@ describe("Frame", () => {
       expect(screen.getByRole("button", { name: "Expand navigation" })).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "Expand navigation" }));
       expect(screen.getByRole("button", { name: "Collapse navigation" })).toBeTruthy();
+      expect(thrown).toEqual([]);
+    } finally {
+      window.removeEventListener("error", onError);
+    }
+  });
+});
+
+// jsdom has no matchMedia. MUI reads the OS scheme through the deprecated addListener/removeListener pair.
+const stubMatchMedia = (dark: boolean) => {
+  const query = { matches: dark, media: "(prefers-color-scheme: dark)", addListener: () => {}, removeListener: () => {} };
+  vi.stubGlobal("matchMedia", vi.fn(() => query));
+};
+
+describe("Frame theme button", () => {
+  beforeEach(() => {
+    vi.stubGlobal("localStorage", memoryStorage());
+    stubMatchMedia(false);
+  });
+
+  it("with no ThemeProvider the button shows the system glyph and stays disabled", () => {
+    render(<Frame user="shell" active="overview">x</Frame>);
+    const button = screen.getByRole("button", { name: "Theme: System. Switch to Light" });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("a storage that throws still lets the theme button change the scheme for the session", async () => {
+    const broken = () => {
+      throw new Error("storage denied");
+    };
+    vi.stubGlobal("localStorage", { getItem: broken, setItem: broken, removeItem: broken, clear: broken });
+    const thrown: unknown[] = [];
+    const onError = (e: ErrorEvent) => thrown.push(e.error);
+    window.addEventListener("error", onError);
+    try {
+      render(<ThemeProvider theme={theme} defaultMode="system" modeStorageKey="boardctl.theme.mode"><Frame user="shell" active="overview">x</Frame></ThemeProvider>);
+      const button = await screen.findByRole("button", { name: /^Theme: System/ });
+      await vi.waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false));
+      fireEvent.click(button);
+      expect(await screen.findByRole("button", { name: "Theme: Light. Switch to Dark" })).toBeTruthy();
+      expect(document.documentElement.getAttribute("data-mui-color-scheme")).toBe("light");
       expect(thrown).toEqual([]);
     } finally {
       window.removeEventListener("error", onError);

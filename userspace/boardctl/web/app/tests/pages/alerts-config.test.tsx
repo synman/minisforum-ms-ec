@@ -78,16 +78,16 @@ describe("P6 Config and Alerts", () => {
   it("colours a rule value by its JSON type: string green, number amber", async () => {
     serve({ ...ROUTES, "/api/board/config": { doc: { clients: { alerts: { hot: { above: 90 }, label: "x", n: 5 } } }, expect: "e" } }, []);
     render(<Alerts />);
-    expect(getComputedStyle(await screen.findByText('"x"')).color).toMatch(/3DDC97|61, 220, 151/i);
-    expect(getComputedStyle(screen.getByText("5")).color).toMatch(/FFB454|255, 180, 84/i);
-    expect(getComputedStyle(screen.getByText('{"above":90}')).color).toMatch(/E6EDF7|230, 237, 247/i);
+    expect(getComputedStyle(await screen.findByText('"x"')).color).toMatch(/var\(--bc-green\)/);
+    expect(getComputedStyle(screen.getByText("5")).color).toMatch(/var\(--bc-amber\)/);
+    expect(getComputedStyle(screen.getByText('{"above":90}')).color).toMatch(/var\(--bc-text-primary\)/);
   });
 
   it("colours the recent trip dot red", async () => {
     serve({ ...ROUTES, "/api/board/journal": { ok: true, entries: [{ ts: 1, event: "trip", reason: "hot", source: "alerts" }] } }, []);
     render(<Alerts />);
     const dot = (await screen.findByText(/trip \(hot\) alerts$/)).previousElementSibling as HTMLElement;
-    expect(getComputedStyle(dot).backgroundColor).toMatch(/FF5C7A|255, 92, 122/i);
+    expect(getComputedStyle(dot).backgroundColor).toMatch(/var\(--bc-red\)/);
   });
 
   it("Config: a loading block before the first reply, and colours the JSON tokens", async () => {
@@ -98,16 +98,16 @@ describe("P6 Config and Alerts", () => {
     serve(ROUTES, []);
     render(<Config />);
     await screen.findByRole("button", { name: /budget_w/ });
-    expect(getComputedStyle(screen.getByLabelText("budget_w").firstElementChild as HTMLElement).color).toMatch(/FFB454|255, 180, 84/i);
-    expect(getComputedStyle(within(screen.getByRole("button", { name: /budget_w/ })).getByText("400")).color).toMatch(/FFB454|255, 180, 84/i);
-    expect(getComputedStyle(screen.getByLabelText("policy").firstElementChild as HTMLElement).color).toMatch(/4CC9F0|76, 201, 240/i);
+    expect(getComputedStyle(screen.getByLabelText("budget_w").firstElementChild as HTMLElement).color).toMatch(/var\(--bc-amber\)/);
+    expect(getComputedStyle(within(screen.getByRole("button", { name: /budget_w/ })).getByText("400")).color).toMatch(/var\(--bc-amber\)/);
+    expect(getComputedStyle(screen.getByLabelText("policy").firstElementChild as HTMLElement).color).toMatch(/var\(--bc-cyan\)/);
   });
 
   it("colours a faulted plugin's dot amber", async () => {
     serve({ ...ROUTES, "/api/board/journal": { ok: true, entries: [{ ts: 1, event: "plugin", name: "ecoflow", new: "faulted" }] } }, []);
     render(<Alerts />);
     const dot = (await screen.findByText(/plugin ecoflow →faulted$/)).previousElementSibling as HTMLElement;
-    expect(getComputedStyle(dot).backgroundColor).toMatch(/FFB454|255, 180, 84/i);
+    expect(getComputedStyle(dot).backgroundColor).toMatch(/var\(--bc-amber\)/);
   });
 
   it("Config: a key opens by default only when its value is not an object, and clients shows its key count", async () => {
@@ -130,7 +130,7 @@ describe("P6 Config and Alerts", () => {
   it("JSON strings are green and literals violet", async () => {
     serve({ ...ROUTES, "/api/board/config": { doc: { s: "x", b: true }, expect: "e" } }, []);
     render(<Config />);
-    expect(getComputedStyle(within(await screen.findByLabelText("s")).getByText('"x"')).color).toMatch(/3DDC97|61, 220, 151/i);
-    expect(getComputedStyle(within(screen.getByLabelText("b")).getByText("true")).color).toMatch(/9B8CFF|155, 140, 255/i);
+    expect(getComputedStyle(within(await screen.findByLabelText("s")).getByText('"x"')).color).toMatch(/var\(--bc-green\)/);
+    expect(getComputedStyle(within(screen.getByLabelText("b")).getByText("true")).color).toMatch(/var\(--bc-violet\)/);
   });
 });

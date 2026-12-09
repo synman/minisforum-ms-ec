@@ -28,7 +28,18 @@ describe("Typography colour props", () => {
   });
 
   it("an empty state caption renders in the secondary text colour", () => {
+    // Colours are CSS variables now, so jsdom cannot resolve them to rgb: assert the variable and the dark value behind it.
     render(<ThemeProvider theme={theme}><EmptyState text="nothing here" /></ThemeProvider>);
-    expect(getComputedStyle(screen.getByText("nothing here")).color).toBe("rgb(148, 163, 184)");
+    expect(getComputedStyle(screen.getByText("nothing here")).color).toBe("var(--mui-palette-text-secondary)");
+    expect(theme.colorSchemes.dark?.palette.text.secondary).toBe("#94A3B8");
+  });
+});
+
+describe("tooltip text", () => {
+  it("is the primary text token, since MUI's default white is 1.17:1 on the light raised tooltip", async () => {
+    const { theme } = await import("@/components/theme");
+    const { TEXT } = await import("@/lib/tokens");
+    const tooltip = (theme.components?.MuiTooltip?.styleOverrides as { tooltip: { color?: string } }).tooltip;
+    expect(tooltip.color).toBe(TEXT.primary);
   });
 });
