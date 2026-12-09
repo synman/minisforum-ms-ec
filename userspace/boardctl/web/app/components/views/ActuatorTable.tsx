@@ -1,9 +1,20 @@
 import type { ReactNode } from "react";
-import { Box, Button, LinearProgress, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography } from "@mui/material";
+import { Box, Button, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography } from "@mui/material";
 import { StatePill } from "@/components/kit/chips";
+import { GradientBar } from "@/components/kit/GradientMeter";
 import { DASH, type ActuatorRow } from "@/lib/board-model";
 import type { DialogMode } from "@/lib/set-dialog";
 import { MONO, TEXT } from "@/lib/tokens";
+
+/** Where the value sits in its range, when the row has a numeric value, min and max. */
+function RangeBar({ row: r }: { row: ActuatorRow }) {
+  if (typeof r.value !== "number" || typeof r.min !== "number" || typeof r.max !== "number" || r.max <= r.min) return null;
+  return (
+    <Box data-range-bar="" sx={{ mt: 0.5 }}>
+      <GradientBar pct={((r.value - r.min) / (r.max - r.min)) * 100} gradient="power" height={4} />
+    </Box>
+  );
+}
 
 /** Actuators with Set and Clear. Every button opens the core's Set/Clear dialog; nothing is sent from here. */
 export function ActuatorTable({
@@ -37,6 +48,7 @@ export function ActuatorTable({
                 <Button variant="outlined" size="small" onClick={() => onOpen("set", r)}>Set</Button>
                 <Button variant="text" size="small" color="inherit" onClick={() => onOpen("clear", r)}>Clear</Button>
               </Box>
+              <RangeBar row={r} />
             </Box>
           );
         })}
@@ -74,12 +86,7 @@ export function ActuatorTable({
                 <TableCell align="right">{r.stock}</TableCell>
                 <TableCell>
                   {r.range}
-                  {typeof r.value === "number" && typeof r.min === "number" && typeof r.max === "number" && r.max > r.min ? (
-                    <LinearProgress
-                      aria-hidden variant="determinate" sx={{ height: 4, mt: 0.5 }}
-                      value={((r.value - r.min) / (r.max - r.min)) * 100}
-                    />
-                  ) : null}
+                  <RangeBar row={r} />
                 </TableCell>
                 <TableCell>{r.source === DASH ? DASH : <StatePill state={r.source} />}</TableCell>
                 <TableCell><Button variant="outlined" size="small" onClick={() => onOpen("set", r)}>Set</Button></TableCell>

@@ -78,6 +78,12 @@ describe("GradientMeter", () => {
     expect(fill.style.backgroundSize).toBe("400% 100%");
   });
 
+  it("the fill keeps the track's rounded ends", () => {
+    const { container } = render(<GradientMeter label="Blackwell" value={50} max={200} valueText="x" />);
+    const fill = container.querySelector("[data-meter-fill]") as HTMLElement;
+    expect(getComputedStyle(fill).borderRadius).toBe("999px");
+  });
+
   it("an empty meter keeps a finite background size", () => {
     const { container } = render(<GradientMeter label="Idle" value={0} max={200} valueText="x" />);
     const fill = container.querySelector("[data-meter-fill]") as HTMLElement;
@@ -215,6 +221,17 @@ describe("ActuatorTable", () => {
     expect(screen.getByText("budget").closest(".MuiChip-root")).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
     expect(onOpen).toHaveBeenCalledWith("clear", rows[0]);
+  });
+
+  it("the range bar grows from the left in both layouts", () => {
+    const r = row({ value: 400, min: 400, max: 2800 });
+    for (const compact of [false, true]) {
+      const { container, unmount } = render(<ActuatorTable rows={[r, row({ id: "x/y", key: "x/y", value: 1600, min: 400, max: 2800 })]} onOpen={vi.fn()} compact={compact} />);
+      const fills = [...container.querySelectorAll("[data-range-bar] [data-meter-fill]")] as HTMLElement[];
+      expect(fills.map((f) => f.style.width)).toEqual(["0%", "50%"]);
+      expect(fills[1].style.backgroundSize).toBe("200% 100%");
+      unmount();
+    }
   });
 
   it("renderNow replaces the Now cell", () => {

@@ -17,6 +17,25 @@ type Props = {
 
 const clamp = (n: number) => Math.min(Math.max(n, 0), 100);
 
+/** A determinate bar whose gradient spans the whole track. MUI slides a full-width bar left, which shows only the
+ *  gradient's far end on a low value; this fill grows from the left instead. With no label the bar is aria-hidden. */
+export function GradientBar({ pct, gradient, height, label }: { pct: number; gradient: GradientName; height: number; label?: string }) {
+  const p = clamp(pct);
+  return (
+    <Box sx={{ position: "relative" }} aria-hidden={label === undefined ? true : undefined}>
+      <LinearProgress
+        variant="determinate" aria-label={label} value={p}
+        sx={{ height, "& .MuiLinearProgress-bar": { display: "none" } }}
+      />
+      <Box
+        aria-hidden data-meter-fill=""
+        style={{ width: `${p}%`, backgroundSize: p > 0 ? `${10000 / p}% 100%` : "100% 100%" }}
+        sx={{ position: "absolute", left: 0, top: 0, height, borderRadius: "999px", backgroundImage: cssGradient(gradient) }}
+      />
+    </Box>
+  );
+}
+
 export function GradientMeter({ label, value, max, min = 0, valueText, gradient, markers, dense }: Props) {
   const hasBar = value !== null && max !== null && max > min;
   const g: GradientName = gradient ?? (value !== null && max !== null && max > min ? loadBand(value / max).gradient : "power");
@@ -31,17 +50,7 @@ export function GradientMeter({ label, value, max, min = 0, valueText, gradient,
       </Box>
       {hasBar ? (
         <Box sx={{ position: "relative" }}>
-          <LinearProgress
-            variant="determinate" aria-label={label} value={pct}
-            sx={{ height: barHeight, "& .MuiLinearProgress-bar": { display: "none" } }}
-          />
-          {/* MUI slides a full-width bar left, which shows only the gradient's far (red) end on a low value.
-              This fill grows from the left instead, sized so the gradient spans the whole track. */}
-          <Box
-            aria-hidden data-meter-fill=""
-            style={{ width: `${pct}%`, backgroundSize: pct > 0 ? `${10000 / pct}% 100%` : "100% 100%" }}
-            sx={{ position: "absolute", left: 0, top: 0, height: barHeight, borderRadius: "inherit", backgroundImage: cssGradient(g) }}
-          />
+          <GradientBar pct={pct} gradient={g} height={barHeight} label={label} />
           {(markers ?? []).map((m) => (
             <Tooltip key={m.label} title={m.label}>
               <Box
