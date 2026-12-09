@@ -70,6 +70,21 @@ describe("GradientMeter", () => {
     expect(left.endsWith("%")).toBe(true);
   });
 
+  it("fills from the left with the gradient spanning the whole track", () => {
+    const { container } = render(<GradientMeter label="Blackwell" value={50} max={200} valueText="x" />);
+    const fill = container.querySelector("[data-meter-fill]") as HTMLElement;
+    // 25 % filled; a 400 % background keeps the fill showing the gradient's first quarter (green), not its red end.
+    expect(fill.style.width).toBe("25%");
+    expect(fill.style.backgroundSize).toBe("400% 100%");
+  });
+
+  it("an empty meter keeps a finite background size", () => {
+    const { container } = render(<GradientMeter label="Idle" value={0} max={200} valueText="x" />);
+    const fill = container.querySelector("[data-meter-fill]") as HTMLElement;
+    expect(fill.style.width).toBe("0%");
+    expect(fill.style.backgroundSize).toBe("100% 100%");
+  });
+
   it("bar percentage honours a nonzero min", () => {
     render(<GradientMeter label="Load" value={1600} min={400} max={2800} valueText="x" />);
     // (1600 - 400) / (2800 - 400) = 50; a formula ignoring min would give 57.14.
@@ -187,6 +202,19 @@ describe("ActuatorTable", () => {
     expect(screen.getAllByRole("button", { name: "Clear" })).toHaveLength(2);
     fireEvent.click(screen.getAllByRole("button", { name: "Set" })[0]);
     expect(onOpen).toHaveBeenCalledWith("set", rows[0]);
+  });
+
+  it("compact stacks one row per key with the full key as title, no table", () => {
+    const rows = [row({ id: "xe-b70-power/gt_min_mhz", key: "xe-b70-power/gt_min_mhz", source: "budget", target: "400", stock: "400", range: "400–2800 MHz" })];
+    const onOpen = vi.fn();
+    const { container } = render(<ActuatorTable rows={rows} onOpen={onOpen} compact />);
+    expect(container.querySelector("table")).toBeNull();
+    expect(container.querySelectorAll("[data-actuator-row]")).toHaveLength(1);
+    expect(screen.getByText("gt_min_mhz").getAttribute("title")).toBe("xe-b70-power/gt_min_mhz");
+    expect(screen.getByText("target 400 · stock 400 · 400–2800 MHz")).toBeTruthy();
+    expect(screen.getByText("budget").closest(".MuiChip-root")).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(onOpen).toHaveBeenCalledWith("clear", rows[0]);
   });
 
   it("renderNow replaces the Now cell", () => {

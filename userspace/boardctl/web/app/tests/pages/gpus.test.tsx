@@ -62,12 +62,14 @@ describe("page table: one test per row", () => {
     expect(sectionText(b70, "Offsets")).toBe("Offsets—");
   });
 
-  it("GPUs: the actuator table is fixed-layout", async () => {
+  it("GPUs: each card lists its limits as stacked rows, never an eight-column table", async () => {
     serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
     render(<Gpus />);
-    await screen.findByRole("group", { name: "B70" });
-    const table = screen.getAllByRole("table")[0];
-    expect(getComputedStyle(table).getPropertyValue("table-layout")).toBe("fixed");
+    for (const name of ["Blackwell", "Ada", "B70"]) {
+      const card = await screen.findByRole("group", { name });
+      expect(card.querySelectorAll("[data-actuator-row]").length).toBeGreaterThan(0);
+      expect(within(card).queryByRole("table")).toBeNull();
+    }
   });
 
   it("GPUs: the overclock summary reads applied VRAM — with no unit when the reading is absent", async () => {
@@ -115,10 +117,10 @@ describe("page table: one test per row", () => {
     expect(screen.queryByText(/xe-b70-oc\//)).toBeNull();
     expect(b70.getByText("applied VRAM 2625 MHz · 88 keys")).toBeTruthy();
     fireEvent.click(b70.getByText("applied VRAM 2625 MHz · 88 keys"));
-    expect(await screen.findByText((_, el) => el?.tagName === "TD" && el.textContent === "xe-b70-oc/mem_speed_mbps")).toBeTruthy();
+    expect((await screen.findByTitle("xe-b70-oc/mem_speed_mbps")).textContent).toBe("mem_speed_mbps");
     expect(await screen.findByText("xe-b70-oc/vf0_mv")).toBeTruthy();
     expect(screen.getByText("No values are published. The xe-b70-oc plugin is off.")).toBeTruthy();
-    const tempRow = (await screen.findByText("temp_limit_c")).closest("tr");
+    const tempRow = (await screen.findByText("temp_limit_c")).closest("[data-actuator-row]");
     fireEvent.click(within(tempRow as HTMLElement).getByRole("button", { name: "Set" }));
     expect(await screen.findByText("Set xe-b70-oc/temp_limit_c")).toBeTruthy();
     expect(screen.queryByTestId("line")).toBeNull();
@@ -138,12 +140,12 @@ describe("page table: one test per row", () => {
     expect(sectionText(screen.getByRole("group", { name: "B70" }), "Overclock")).toBe("Overclock—");
   });
 
-  it("GPUs: the Key cell carries the full key as its title", async () => {
+  it("GPUs: each row's key carries the full key as its title", async () => {
     serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
     render(<Gpus />);
     await screen.findByRole("group", { name: "B70" });
     fireEvent.click(screen.getByText(/applied VRAM/));
-    const keyCell = await screen.findByText((_, el) => el?.tagName === "TD" && el.textContent === "xe-b70-oc/mem_speed_mbps");
+    const keyCell = await screen.findByText("mem_speed_mbps");
     expect(keyCell.getAttribute("title")).toBe("xe-b70-oc/mem_speed_mbps");
   });
 

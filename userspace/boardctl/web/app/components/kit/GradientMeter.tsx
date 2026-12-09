@@ -33,7 +33,14 @@ export function GradientMeter({ label, value, max, min = 0, valueText, gradient,
         <Box sx={{ position: "relative" }}>
           <LinearProgress
             variant="determinate" aria-label={label} value={pct}
-            sx={{ height: barHeight, "& .MuiLinearProgress-bar": { backgroundImage: cssGradient(g) } }}
+            sx={{ height: barHeight, "& .MuiLinearProgress-bar": { display: "none" } }}
+          />
+          {/* MUI slides a full-width bar left, which shows only the gradient's far (red) end on a low value.
+              This fill grows from the left instead, sized so the gradient spans the whole track. */}
+          <Box
+            aria-hidden data-meter-fill=""
+            style={{ width: `${pct}%`, backgroundSize: pct > 0 ? `${10000 / pct}% 100%` : "100% 100%" }}
+            sx={{ position: "absolute", left: 0, top: 0, height: barHeight, borderRadius: "inherit", backgroundImage: cssGradient(g) }}
           />
           {(markers ?? []).map((m) => (
             <Tooltip key={m.label} title={m.label}>

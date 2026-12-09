@@ -146,7 +146,7 @@ function GpuCard({ g, history, open, ocState }: { g: GpuView; history: HistoryRo
       </Section>
 
       <Section name="Limits">
-        <ActuatorTable rows={g.actuators} onOpen={open} />
+        <ActuatorTable rows={g.actuators} onOpen={open} compact />
       </Section>
 
       {nvidia ? (
@@ -208,7 +208,7 @@ function OcAccordion({ g, ocState, open }: { g: GpuView; ocState: string; open: 
         {!published && (
           <Alert severity="info" sx={{ mb: 1 }}>No values are published. The xe-b70-oc plugin is off.</Alert>
         )}
-        <ActuatorTable rows={g.oc.scalars} onOpen={open} />
+        <ActuatorTable rows={g.oc.scalars} onOpen={open} compact />
         {g.oc.vf.some((r) => r.value !== null) && (
           <LineChart
             height={200} skipAnimation hideLegend

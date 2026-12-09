@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Box, Button, LinearProgress, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography } from "@mui/material";
+import { Box, Button, LinearProgress, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography } from "@mui/material";
 import { StatePill } from "@/components/kit/chips";
 import { DASH, type ActuatorRow } from "@/lib/board-model";
 import type { DialogMode } from "@/lib/set-dialog";
@@ -7,13 +7,42 @@ import { MONO, TEXT } from "@/lib/tokens";
 
 /** Actuators with Set and Clear. Every button opens the core's Set/Clear dialog; nothing is sent from here. */
 export function ActuatorTable({
-  rows, onOpen, renderNow,
+  rows, onOpen, renderNow, compact,
 }: {
   rows: ActuatorRow[];
   onOpen: (mode: DialogMode, row: ActuatorRow) => void;
   renderNow?: (row: ActuatorRow) => ReactNode;
+  compact?: boolean;  // a narrow card: one stacked row per key, since eight fixed columns clip at card width
 }) {
   if (rows.length === 0) return <Typography variant="body2" color="textSecondary">No actuators listed.</Typography>;
+  if (compact) {
+    return (
+      <Stack divider={<Box sx={{ borderTop: 1, borderColor: "divider" }} />} spacing={0.75}>
+        {rows.map((r) => {
+          const slash = r.key.indexOf("/");
+          return (
+            <Box key={r.key} data-actuator-row="">
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
+                <Typography title={r.key} variant="body2"
+                  sx={{ fontFamily: MONO, flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {slash >= 0 ? r.key.slice(slash + 1) : r.key}
+                </Typography>
+                {r.source === DASH ? null : <StatePill state={r.source} />}
+              </Box>
+              <Box sx={{ display: "flex", alignItems: "center", gap: 1.5 }}>
+                <Typography variant="body2" sx={{ fontWeight: 600 }}>{renderNow ? renderNow(r) : r.now}</Typography>
+                <Typography variant="caption" color="textSecondary" sx={{ flex: 1, minWidth: 0 }}>
+                  target {r.target} · stock {r.stock} · {r.range}
+                </Typography>
+                <Button variant="outlined" size="small" onClick={() => onOpen("set", r)}>Set</Button>
+                <Button variant="text" size="small" color="inherit" onClick={() => onOpen("clear", r)}>Clear</Button>
+              </Box>
+            </Box>
+          );
+        })}
+      </Stack>
+    );
+  }
   return (
     <TableContainer>
       <Table size="small" sx={{ tableLayout: "fixed", width: "100%" }}>
