@@ -6,6 +6,7 @@ import { LineChart } from "@mui/x-charts/LineChart";
 import { DataGrid, type GridColDef } from "@mui/x-data-grid";
 import { actuatorRows, asObject, DASH, text, type ActuatorRow } from "@/lib/board-model";
 import { gpuViews, type GpuView } from "@/lib/gpu-model";
+import { ownerOf, pageCurves } from "@/lib/pages-model";
 import { fmtC, fmtMhz, fmtPct, fmtRatio, fmtRpm, fmtW } from "@/lib/format";
 import { COLOR, ENTITY, MONO, TEXT, loadBand, tempBand } from "@/lib/tokens";
 import { dataGridSx } from "@/components/theme";
@@ -21,11 +22,14 @@ import { seriesOf, useHistory, type HistoryRow } from "@/components/kit/useHisto
 import { usePoll } from "@/components/usePoll";
 import { useBoardWrite } from "@/components/useBoardWrite";
 import SetDialog from "@/components/SetDialog";
+import CurveDialog from "@/components/CurveDialog";
+import PageCurves from "@/components/PageCurves";
 import WriteNotice from "@/components/WriteNotice";
 import type { DialogMode } from "@/lib/set-dialog";
 import { ActuatorTable } from "./ActuatorTable";
 
 type Open = (mode: DialogMode, row: ActuatorRow) => void;
+type OpenCurve = (key: string) => void;
 
 const HISTORY: Record<GpuView["id"], { draw: string; temp: string }> = {
   blackwell: { draw: "nvml-gpu/blackwell_power_draw_w", temp: "nvml-fan/blackwell_temp" },
@@ -48,7 +52,7 @@ function Section({ name, children }: { name: string; children: ReactNode }) {
   );
 }
 
-function GpuCard({ g, history, open, ocState }: { g: GpuView; history: HistoryRow[]; open: Open; ocState: string }) {
+function GpuCard({ g, history, open, openCurve, ocState }: { g: GpuView; history: HistoryRow[]; open: Open; openCurve: OpenCurve; ocState: string }) {
   const nvidia = g.id !== "b70";
   const { power, fan } = g;
   const keys = HISTORY[g.id];
@@ -147,7 +151,7 @@ function GpuCard({ g, history, open, ocState }: { g: GpuView; history: HistoryRo
       </Section>
 
       <Section name="Limits">
-        <ActuatorTable rows={g.actuators} onOpen={open} compact />
+        <ActuatorTable rows={g.actuators} onOpen={open} onCurve={(r) => openCurve(r.key)} compact />
       </Section>
 
       {nvidia ? (
@@ -168,7 +172,7 @@ function GpuCard({ g, history, open, ocState }: { g: GpuView; history: HistoryRo
       ) : (
         <Section name="Overclock">
           {ocCount > 0 ? (
-            <OcAccordion g={g} ocState={ocState} open={open} />
+            <OcAccordion g={g} ocState={ocState} open={open} openCurve={openCurve} />
           ) : (
             <Typography variant="body2" color="textSecondary">{DASH}</Typography>
           )}
@@ -178,7 +182,7 @@ function GpuCard({ g, history, open, ocState }: { g: GpuView; history: HistoryRo
   );
 }
 
-function OcAccordion({ g, ocState, open }: { g: GpuView; ocState: string; open: Open }) {
+function OcAccordion({ g, ocState, open, openCurve }: { g: GpuView; ocState: string; open: Open; openCurve: OpenCurve }) {
   const all = [...g.oc.scalars, ...g.oc.vf];
   const published = all.some((r) => r.value !== null);
   const cols: GridColDef<ActuatorRow>[] = [
@@ -195,6 +199,10 @@ function OcAccordion({ g, ocState, open }: { g: GpuView; ocState: string; open: 
       field: "clear", headerName: "Clear", width: 90, sortable: false,
       renderCell: ({ row }) => <Button size="small" variant="text" color="inherit" onClick={() => open("clear", row)}>Clear</Button>,
     },
+    {
+      field: "curve", headerName: "Curve", width: 90, sortable: false,
+      renderCell: ({ row }) => <Button size="small" variant="text" color="inherit" onClick={() => openCurve(row.key)}>Curve</Button>,
+    },
   ];
   const applied = g.ocAppliedMhz === null ? `applied VRAM ${DASH}` : `applied VRAM ${g.ocAppliedMhz} MHz`;
   return (
@@ -209,7 +217,7 @@ function OcAccordion({ g, ocState, open }: { g: GpuView; ocState: string; open: 
         {!published && (
           <Alert severity="info" sx={{ mb: 1 }}>No values are published. The xe-b70-oc plugin is off.</Alert>
         )}
-        <ActuatorTable rows={g.oc.scalars} onOpen={open} compact />
+        <ActuatorTable rows={g.oc.scalars} onOpen={open} onCurve={(r) => openCurve(r.key)} compact />
         {g.oc.vf.some((r) => r.value !== null) && (
           <LineChart
             height={200} skipAnimation hideLegend
@@ -231,7 +239,8 @@ export default function Gpus() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
   const rows = useMemo(() => actuatorRows(list.data, status.data), [list.data, status.data]);
-  const { dialog, notice, setNotice, open, onEvent } = useBoardWrite(rows);
+  // The hook's config is the page's only config read, so the Set dialog and the curve dialog see one doc.
+  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, doc, expect, reloadConfig } = useBoardWrite(rows);
   const views = useMemo(() => gpuViews(list.data, status.data), [list.data, status.data]);
   const { rows: history } = useHistory(HISTORY_KEYS, 900);
   const stale = status.stale || list.stale;
@@ -241,17 +250,22 @@ export default function Gpus() {
   return (
     <Box>
       <SectionHeader variant="page" title="GPUs" icon={<GpuIcon />} action={<StaleChip show={stale} />} />
-      <WriteNotice text={notice} ok={notice === "Sent."} onClose={() => setNotice(null)} />
+      <WriteNotice text={notice} ok={noticeOk} onClose={() => setNotice(null)} />
       <Dim when={stale}>
         <Box sx={{ display: "grid", gap: 2, gridTemplateColumns: { xs: "minmax(0, 1fr)", lg: "repeat(3, minmax(0, 1fr))" } }}>
           {views.map((g) => (
             waiting
               ? <LoadingBlock key={g.id} height={220} />
-              : <GpuCard key={g.id} g={g} history={history} open={open} ocState={ocState} />
+              : <GpuCard key={g.id} g={g} history={history} open={open} openCurve={openCurve} ocState={ocState} />
           ))}
         </Box>
+        <PageCurves title="GPU curves" rows={pageCurves(doc, status.data, (k) => ownerOf(k) === "gpus")} onEdit={openCurve} />
       </Dim>
       <SetDialog state={dialog} onEvent={onEvent} />
+      <CurveDialog
+        actuatorKey={curveKey} doc={doc} expect={expect} list={list.data} onClose={closeCurve}
+        onResult={showNotice} reloadConfig={reloadConfig}
+      />
     </Box>
   );
 }

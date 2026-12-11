@@ -1,6 +1,6 @@
 // P2 and P6 at the model level: the one body a Confirm posts, and the plugin switch object.
 import { describe, expect, it } from "vitest";
-import { configPutBody, journalLine, journalRows, pluginBody, pluginRows, policyCurves, powerModel } from "@/lib/pages-model";
+import { configPutBody, journalLine, journalRows, ownerOf, pageCurves, pluginBody, pluginRows, policyCurves, powerModel } from "@/lib/pages-model";
 
 // 2026-12-07 16:29:58 in America/New_York (EST, UTC-5).
 const TS = Date.UTC(2026, 11, 7, 21, 29, 58) / 1000;
@@ -93,5 +93,110 @@ describe("the budget sum is B + A + PL2 against budget_w, never PL1", () => {
     expect(m.limitSum).toBe(360);
     expect(m.boardDraw).toBe(96 + 62 + 38);
     expect(m.cap).toBe(400);
+  });
+});
+
+describe("ownerOf: the page that owns an actuator key", () => {
+  it.each([
+    ["ec/pwm1", "fans"],
+    ["nvml-fan/ada_fan", "fans"],
+    ["xe-b70/fan", "fans"],
+    ["xe-b70/fan_rpm", "plugins"],
+    ["nvml-gpu/ada_power_limit_w", "gpus"],
+    ["nvbios/blackwell_offset", "gpus"],
+    ["xe-b70-power/gt_min_mhz", "gpus"],
+    ["xe-b70-oc/vf_0", "gpus"],
+    ["cpu-power/pl1_w", "cpu"],
+    ["cpu-power-mmio/limit", "cpu"],
+    ["cpu-freq/governor", "cpu"],
+    ["ecoflow/ac_output", "ecoflow"],
+    ["xe-b70/temp_pkg", "plugins"],
+    ["mystery/key", "plugins"],
+  ])("%s is owned by %s", (key, owner) => {
+    expect(ownerOf(key)).toBe(owner);
+  });
+});
+
+describe("pageCurves: every profile's curves for the keys a page keeps", () => {
+  const curve = (input: string, points: [number, number][], extra: Record<string, unknown> = {}) => ({ input, points, ...extra });
+  const DOC = {
+    clients: {
+      policy: {
+        profile: "quiet",
+        profiles: {
+          zeta: { "ec/pwm1": curve("ec/temp_cpu", [[30, 0], [90, 9]]) },
+          quiet: {
+            "ec/pwm2": curve("ec/temp_sys", [[30, 0], [90, 9]], { hold_s: 5 }),
+            "ec/pwm1": curve("ec/temp_cpu", [[30, 40], [90, 200]], { hysteresis: 3 }),
+            "xe-b70-power/gt_min_mhz": curve("xe-b70/temp_pkg", [[0, 400], [1, 2800]]),
+          },
+          alpha: { "ec/pwm1": curve("ec/temp_cpu", [[30, 1], [90, 2]]) },
+        },
+      },
+    },
+  };
+  const fans = (k: string) => ownerOf(k) === "fans";
+
+  it("lists the active profile first, then the others by name, keys sorted within each", () => {
+    const rows = pageCurves(DOC, {}, fans);
+    expect(rows.map((r) => `${r.profile}/${r.key}`)).toEqual(["quiet/ec/pwm1", "quiet/ec/pwm2", "alpha/ec/pwm1", "zeta/ec/pwm1"]);
+    expect(rows.map((r) => r.active)).toEqual([true, true, false, false]);
+  });
+
+  it("keeps only the keys the filter accepts", () => {
+    expect(pageCurves(DOC, {}, (k) => k === "ec/pwm2").map((r) => `${r.profile}/${r.key}`)).toEqual(["quiet/ec/pwm2"]);
+    expect(pageCurves(DOC, {}, (k) => ownerOf(k) === "gpus").map((r) => r.key)).toEqual(["xe-b70-power/gt_min_mhz"]);
+  });
+
+  it("carries the points, input, hysteresis and hold_s of each entry", () => {
+    const [first, second] = pageCurves(DOC, {}, fans);
+    expect(first).toMatchObject({ input: "ec/temp_cpu", points: [[30, 40], [90, 200]], hysteresis: 3 });
+    expect(first.hold_s).toBeUndefined();
+    expect(second).toMatchObject({ input: "ec/temp_sys", hold_s: 5 });
+    expect(second.hysteresis).toBeUndefined();
+  });
+
+  it("reads kind and driven from the key's request: none, transient and hold drive; override, target and budget do not; absent drives", () => {
+    const doc = {
+      clients: {
+        policy: {
+          profile: "p",
+          profiles: {
+            p: {
+              "k/none": curve("a/b", [[0, 0], [1, 1]]),
+              "k/transient": curve("a/b", [[0, 0], [1, 1]]),
+              "k/hold": curve("a/b", [[0, 0], [1, 1]]),
+              "k/override": curve("a/b", [[0, 0], [1, 1]]),
+              "k/target": curve("a/b", [[0, 0], [1, 1]]),
+              "k/budget": curve("a/b", [[0, 0], [1, 1]]),
+              "k/absent": curve("a/b", [[0, 0], [1, 1]]),
+            },
+          },
+        },
+      },
+    };
+    const status = {
+      requests: {
+        "k/none": { kind: "none" },
+        "k/transient": { kind: "transient" },
+        "k/hold": { kind: "hold" },
+        "k/override": { kind: "override" },
+        "k/target": { kind: "target" },
+        "k/budget": { kind: "budget" },
+      },
+    };
+    expect(pageCurves(doc, status, () => true).map((r) => [r.key, r.kind, r.driven])).toEqual([
+      ["k/absent", null, true],
+      ["k/budget", "budget", false],
+      ["k/hold", "hold", true],
+      ["k/none", "none", true],
+      ["k/override", "override", false],
+      ["k/target", "target", false],
+      ["k/transient", "transient", true],
+    ]);
+  });
+
+  it("returns no rows for a doc without a policy section", () => {
+    expect(pageCurves({}, {}, () => true)).toEqual([]);
   });
 });

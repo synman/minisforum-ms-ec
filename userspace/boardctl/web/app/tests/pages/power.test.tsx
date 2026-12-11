@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import Power from "@/components/views/Power";
-import { GPU_CARDS } from "@/lib/pages-model";
+import { BUDGET_GROUP, GPU_CARDS } from "@/lib/pages-model";
 import { LIST, ROUTES, STATUS, serve } from "./fixtures";
 import { SNAP_LIST, SNAP_STATUS } from "../fixtures/snap";
 
@@ -154,5 +154,63 @@ describe("Power charts on the live snapshot", () => {
     const line = await screen.findByTestId("line");
     const refs = within(line).getAllByTestId("refline");
     expect(refs.map((r) => r.getAttribute("data-label"))).toEqual(["budget 400 W", "limits 360 W"]);
+  });
+});
+
+describe("Budget controls: Set, Clear and Curve on each of the five budget rows", () => {
+  const BUDGET_KEYS = [
+    "nvml-gpu/blackwell_power_limit_w",
+    "nvml-gpu/ada_power_limit_w",
+    "cpu-power/pl1_w",
+    "cpu-power/pl2_w",
+    "xe-b70-power/power_cap_w",
+  ];
+
+  it("each budget row offers Set, Clear and Curve, and the Power curves list is shown", async () => {
+    serve(
+      {
+        ...ROUTES,
+        "/api/board/status": SNAP_STATUS,
+        "/api/board/list": SNAP_LIST,
+        "/api/board/config": { doc: { budget_w: 400, clients: SNAP_STATUS.clients }, expect: "e" },
+      },
+      [],
+    );
+    render(<Power />);
+    expect(await screen.findByText("Budget controls")).toBeTruthy();
+    expect(screen.getByText("Power curves")).toBeTruthy();
+    for (const key of BUDGET_KEYS) {
+      const row = await waitFor(() => {
+        const found = screen.getAllByRole("row").find((r) => within(r).queryAllByRole("button").length > 0 && r.textContent?.includes(key));
+        if (!found) throw new Error(`no budget row for ${key} yet`);
+        return found;
+      });
+      expect(within(row).getAllByRole("button").map((b) => b.textContent)).toEqual(["Set", "Clear", "Curve"]);
+    }
+  });
+
+  it("a refused Set on Power shows its error in the page notice", async () => {
+    const writes: string[] = [];
+    serve(
+      {
+        ...ROUTES,
+        "/api/board/status": SNAP_STATUS,
+        "/api/board/list": SNAP_LIST,
+        "/api/board/config": { doc: { budget_w: 400, manage: [...BUDGET_GROUP, "xe-b70-power/power_cap_w"], clients: SNAP_STATUS.clients }, expect: "e" },
+      },
+      writes,
+      { ok: false, error: "boom" },
+    );
+    render(<Power />);
+    const row = await waitFor(() => {
+      const found = screen.getAllByRole("row").find((r) => within(r).queryAllByRole("button").length > 0 && r.textContent?.includes("xe-b70-power/power_cap_w"));
+      if (!found) throw new Error("no power_cap_w row yet");
+      return found;
+    });
+    fireEvent.click(within(row).getByRole("button", { name: "Set" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "Value" }), { target: { value: "300" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText("Not sent: boom")).toBeTruthy();
+    expect(writes.length).toBe(1);
   });
 });

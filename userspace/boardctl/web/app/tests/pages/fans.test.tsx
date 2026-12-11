@@ -5,6 +5,7 @@ import Fans from "@/components/views/Fans";
 import CurveEditor from "@/components/CurveEditor";
 import { LIST, ROUTES, serve } from "./fixtures";
 import { SNAP_LIST, SNAP_STATUS } from "../fixtures/snap";
+import { pageCurves } from "@/lib/pages-model";
 
 afterEach(() => {
   cleanup();
@@ -138,8 +139,9 @@ describe("P3 Fans page on the live snapshot", () => {
   it("shows the driver chips in FAN_ROWS order", async () => {
     serve(snapRoutes, []);
     render(<Fans />);
+    // The seven tiles come first; the Fan controls table below repeats each row's driver, so only the tiles are compared.
     await waitFor(() =>
-      expect(screen.getAllByText(/^(policy: .* curve|BIOS|unclaimed|outside boardctl: .*)$/).map((n) => n.textContent)).toEqual([
+      expect(screen.getAllByText(/^(policy: .* curve|BIOS|unclaimed|outside boardctl: .*)$/).slice(0, 7).map((n) => n.textContent)).toEqual([
         "policy: CPU curve", "BIOS", "policy: Ada curve", "BIOS", "unclaimed",
         "outside boardctl: rtx-fan-curve.service", "outside boardctl: ada-fan-curve.service",
       ]),
@@ -149,11 +151,22 @@ describe("P3 Fans page on the live snapshot", () => {
   it.each([
     ["ec/pwm1", "operating point 49 °C, 91"],
     ["ec/pwm3", "operating point 44 °C, 79"],
-    ["xe-b70-power/gt_min_mhz", "operating point 0, 400"],
   ])("the %s curve card draws its operating point", async (_key, label) => {
     serve(snapRoutes, []);
     render(<Fans />);
     expect(await screen.findByRole("img", { name: label })).toBeTruthy();
+  });
+
+  it("shows no non-fan curve: the B70 power curve moved to the GPUs page", async () => {
+    serve(snapRoutes, []);
+    render(<Fans />);
+    await screen.findByText(/CPU Fan curve/);
+    // The fixture does hold the B70 curve, so its absence below comes from the page's owner filter.
+    expect(pageCurves({ clients: SNAP_STATUS.clients }, SNAP_STATUS, () => true).map((r) => r.key)).toContain("xe-b70-power/gt_min_mhz");
+    expect(screen.queryByText("xe-b70-power/gt_min_mhz")).toBeNull();
+    expect(screen.queryByRole("img", { name: "operating point 0, 400" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "xe-b70-power/gt_min_mhz points" })).toBeNull();
+    expect(screen.queryByText("Other policy curves")).toBeNull();
   });
 
   it("the CPU curve card shows its input, target, actual and floor chips", async () => {
@@ -172,13 +185,6 @@ describe("P3 Fans page on the live snapshot", () => {
     expect(chips).toEqual(expect.arrayContaining(["profile balanced", "period 2 s", "dwell 10 s"]));
   });
 
-  it("the B70 busy curve marker reads now 0 with no °C", async () => {
-    serve(snapRoutes, []);
-    render(<Fans />);
-    const card = within(await screen.findByRole("group", { name: "xe-b70-power/gt_min_mhz points" }));
-    expect(card.getByText("now 0")).toBeTruthy();
-    expect(card.queryByText(/°C/)).toBeNull();
-  });
 });
 
 describe("P3 CurveEditor", () => {
@@ -225,5 +231,75 @@ describe("P3 CurveEditor", () => {
   it("styles the point focus ring through a focus-visible rule", () => {
     const { container } = render(<CurveEditor label="r" points={[[30, 40], [90, 200]]} bounds={{ min: 0, max: 255 }} onChange={() => {}} />);
     expect(container.querySelector("style")?.textContent).toContain(":focus-visible");
+  });
+});
+
+describe("Fan controls: Set, Clear and Curve on each visible fan duty row", () => {
+  const rowOf = (key: string) =>
+    screen.getAllByRole("row").find((r) => within(r).queryAllByRole("button").length > 0 && r.textContent?.includes(key));
+  const fanRoutes = (status: unknown) => ({
+    "/api/board/status": status,
+    "/api/board/list": SNAP_LIST,
+    "/api/board/config": { doc: { clients: SNAP_STATUS.clients }, expect: "e" },
+  });
+
+  it("every visible duty row has Set, Clear and Curve", async () => {
+    serve(fanRoutes(SNAP_STATUS), []);
+    render(<Fans />);
+    await waitFor(() => expect(rowOf("ec/pwm1")).toBeTruthy());
+    for (const key of ["ec/pwm1", "ec/pwm2", "ec/pwm3", "ec/pwm4", "xe-b70/fan", "nvml-fan/blackwell_fan", "nvml-fan/ada_fan"]) {
+      expect(within(rowOf(key) as HTMLElement).getAllByRole("button").map((b) => b.textContent)).toEqual(["Set", "Clear", "Curve"]);
+    }
+  });
+
+  it("a fan the UI setting hides gets no row, so no Set, Clear or Curve", async () => {
+    serve(fanRoutes({ ...SNAP_STATUS, clients: { ...SNAP_STATUS.clients, ui: { hide_fans: ["ec/pwm4"] } } }), []);
+    render(<Fans />);
+    await waitFor(() => expect(rowOf("ec/pwm1")).toBeTruthy());
+    expect(rowOf("ec/pwm4")).toBeUndefined();
+  });
+
+  it("Curve opens the curve dialog for that key", async () => {
+    serve(fanRoutes(SNAP_STATUS), []);
+    render(<Fans />);
+    await waitFor(() => expect(rowOf("ec/pwm1")).toBeTruthy());
+    fireEvent.click(within(rowOf("ec/pwm1") as HTMLElement).getByRole("button", { name: "Curve" }));
+    expect(await screen.findByText("Curve: ec/pwm1")).toBeTruthy();
+  });
+
+  it("a curve saved from the Curve dialog reloads both the page's config and the hook's", async () => {
+    const writes: string[] = [];
+    const fn = serve(ROUTES, writes);
+    render(<Fans />);
+    await waitFor(() => expect(rowOf("ec/pwm1")).toBeTruthy());
+    const reads = () => fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
+    fireEvent.click(within(rowOf("ec/pwm1") as HTMLElement).getByRole("button", { name: "Curve" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Input" }), { target: { value: "ec/fan_cpu" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Preview" }));
+    const before = reads();
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText("ec/pwm1: curve saved.")).toBeTruthy();
+    await waitFor(() => expect(reads()).toBeGreaterThanOrEqual(before + 2));
+  });
+
+  it("All fan curves lists the inactive profiles too, with Edit only on the active one", async () => {
+    const doc = {
+      clients: {
+        policy: {
+          profile: "quiet",
+          profiles: {
+            quiet: { "ec/pwm1": { input: "ec/temp_cpu", points: [[30, 40], [90, 200]] } },
+            alpha: { "ec/pwm1": { input: "ec/temp_cpu", points: [[30, 10], [90, 20]] } },
+          },
+        },
+      },
+    };
+    serve({ ...ROUTES, "/api/board/config": { doc, expect: "sig-1" } }, []);
+    render(<Fans />);
+    await screen.findByText("All fan curves");
+    await waitFor(() => expect(screen.getByText("alpha")).toBeTruthy());
+    expect(screen.getAllByRole("button", { name: "Edit" })).toHaveLength(1);
   });
 });

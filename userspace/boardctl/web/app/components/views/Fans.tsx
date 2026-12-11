@@ -2,20 +2,24 @@
 
 import { useMemo, useState } from "react";
 import { Box, Button, Chip, Grid, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
-import { DASH, FAN_ROWS, asObject, finiteNumber } from "@/lib/board-model";
+import { DASH, FAN_ROWS, actuatorRows, asObject, fanUi, finiteNumber } from "@/lib/board-model";
 import { curveFault, diffRows, type DiffRow, type Point } from "@/lib/curve";
 import { curveValueAt, fanViews } from "@/lib/fan-model";
 import { fmtC, fmtInt } from "@/lib/format";
-import { boundsOf, configOf, configPutBody, isStaleRefusal, policyCurves, type CurveEntry } from "@/lib/pages-model";
+import { boundsOf, configOf, configPutBody, isStaleRefusal, ownerOf, pageCurves, policyCurves, type CurveEntry } from "@/lib/pages-model";
 import { COLOR } from "@/lib/tokens";
 import { usePoll } from "@/components/usePoll";
-import { sendBoardWrite } from "@/components/useBoardWrite";
+import { sendBoardWrite, useBoardWrite } from "@/components/useBoardWrite";
 import CurveEditor from "@/components/CurveEditor";
+import CurveDialog from "@/components/CurveDialog";
+import PageCurves from "@/components/PageCurves";
 import PreviewConfirm from "@/components/PreviewConfirm";
+import SetDialog from "@/components/SetDialog";
 import WriteNotice from "@/components/WriteNotice";
 import { FanTile } from "@/components/kit/FanTile";
 import { SectionHeader } from "@/components/kit/SectionHeader";
 import { seriesOf, useHistory } from "@/components/kit/useHistory";
+import { ActuatorTable } from "./ActuatorTable";
 import { Panel } from "./Panel";
 
 type Preview = { body: string; rows: DiffRow[] };
@@ -61,7 +65,13 @@ export default function Fans() {
   const edits = work.base === baseline ? work.points : {};
   const preview = pv.base === baseline ? pv.map : {};
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ text: string; ok: boolean } | null>(null);
+  const actuators = useMemo(() => actuatorRows(list.data, status.data), [list.data, status.data]);
+  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, reloadConfig } = useBoardWrite(actuators);
+  // A saved curve changes the config the page shows and the one the Set dialog checks, so both reload.
+  const reloadBoth = () => {
+    config.reload();
+    reloadConfig();
+  };
 
   const pointsFor = (c: CurveEntry) => edits[c.key] ?? c.points;
 
@@ -72,12 +82,12 @@ export default function Fans() {
 
   const previewCurve = (c: CurveEntry) => {
     const bounds = boundsOf(list.data, c.key);
-    if (bounds === null) return setNotice({ text: `${c.key}: its actuator is not in the list, so the curve cannot be checked.`, ok: false });
+    if (bounds === null) return showNotice(`${c.key}: its actuator is not in the list, so the curve cannot be checked.`, false);
     const pts = pointsFor(c);
     const fault = curveFault({ ...c.curve, points: pts }, bounds);
-    if (fault !== null) return setNotice({ text: `${c.key}: ${fault}. Nothing to preview.`, ok: false });
+    if (fault !== null) return showNotice(`${c.key}: ${fault}. Nothing to preview.`, false);
     const body = policy === null ? null : configPutBody(doc, expect, policy.profile, c.key, pts);
-    if (body === null) return setNotice({ text: `${c.key}: the config entry has no such curve, so nothing can be sent.`, ok: false });
+    if (body === null) return showNotice(`${c.key}: the config entry has no such curve, so nothing can be sent.`, false);
     setNotice(null);
     setPv({ base: baseline, map: { ...preview, [c.key]: { body, rows: diffRows(c.points, pts) } } });
   };
@@ -90,13 +100,13 @@ export default function Fans() {
     setPv((cur) => ({ base: baseline, map: withoutKey(cur.base === baseline ? cur.map : {}, key) }));
     const r = await sendBoardWrite(p.body);
     if (r.ok) {
-      setNotice({ text: `${key}: saved.`, ok: true });
+      showNotice(`${key}: saved.`, true);
       config.reload();
     } else if (isStaleRefusal(r.error)) {
-      setNotice({ text: "The config changed since it was read. It was reloaded and nothing was written.", ok: false });
+      showNotice("The config changed since it was read. It was reloaded and nothing was written.", false);
       config.reload();
     } else {
-      setNotice({ text: `${key}: not saved, ${r.error}`, ok: false });
+      showNotice(`${key}: not saved, ${r.error}`, false);
     }
   };
 
@@ -182,7 +192,7 @@ export default function Fans() {
 
   return (
     <Box>
-      <WriteNotice text={notice?.text ?? null} ok={notice?.ok ?? false} onClose={() => setNotice(null)} />
+      <WriteNotice text={notice} ok={noticeOk} onClose={() => setNotice(null)} />
       <Stack direction="row" spacing={1} sx={{ mb: 2, alignItems: "center", flexWrap: "wrap" }}>
         <Chip size="small" color="primary" label={`profile ${profile}`} />
         {period !== null && <Chip size="small" label={`period ${Math.round(period)} s`} />}
@@ -199,31 +209,33 @@ export default function Fans() {
         ))}
       </Grid>
 
+      <SectionHeader title="Fan controls" />
+      <ActuatorTable
+        rows={FAN_ROWS.filter((f) => !fanUi(status.data).hidden.has(f.pwm)).flatMap((f) => actuators.filter((a) => a.key === f.pwm))}
+        onOpen={open} onCurve={(r) => openCurve(r.key)}
+      />
+
       <SectionHeader title="Curves" subtitle={`profile ${profile}`} />
       {policy === null ? (
         <Typography variant="body2" color="textSecondary">
           No policy curves in the config entry{doc === null ? " (the entry is absent)" : ""}.
         </Typography>
       ) : (
-        <>
-          <Grid container spacing={2}>
-            {policy.curves.filter(isFanCurve).map((c) => (
-              <Grid key={c.key} size={{ xs: 12, lg: 6 }}>{renderCurve(c)}</Grid>
-            ))}
-          </Grid>
-          {policy.curves.some((c) => !isFanCurve(c)) && (
-            <>
-              <SectionHeader title="Other policy curves" />
-              <Grid container spacing={2}>
-                {policy.curves.filter((c) => !isFanCurve(c)).map((c) => (
-                  <Grid key={c.key} size={{ xs: 12, lg: 6 }}>{renderCurve(c)}</Grid>
-                ))}
-              </Grid>
-            </>
-          )}
-        </>
+        <Grid container spacing={2}>
+          {policy.curves.filter(isFanCurve).map((c) => (
+            <Grid key={c.key} size={{ xs: 12, lg: 6 }}>{renderCurve(c)}</Grid>
+          ))}
+        </Grid>
       )}
+      <PageCurves
+        title="All fan curves" rows={pageCurves(doc, status.data, (k) => ownerOf(k) === "fans")} onEdit={openCurve}
+      />
 
+      <SetDialog state={dialog} onEvent={onEvent} />
+      <CurveDialog
+        actuatorKey={curveKey} doc={doc} expect={expect} list={list.data} onClose={closeCurve}
+        onResult={showNotice} reloadConfig={reloadBoth}
+      />
       <PreviewConfirm
         open={confirmKey !== null && confirming !== undefined}
         title={`Save ${confirmKey ?? ""} curve`}

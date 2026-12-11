@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import Gpus from "@/components/views/Gpus";
 import { GPU_CARDS, gpuCard } from "@/lib/pages-model";
 import { SNAP_LIST, SNAP_STATUS } from "../fixtures/snap";
@@ -210,5 +210,67 @@ describe("B70 voltage curve", () => {
     fireEvent.click(screen.getByText("applied VRAM 2625 MHz · 88 keys"));
     expect(await screen.findByTestId("line")).toBeTruthy();
     expect(screen.queryByText("No values are published. The xe-b70-oc plugin is off.")).toBeNull();
+  });
+});
+
+describe("Curve on every GPU actuator row, and the GPU curves list", () => {
+  const SNAP = {
+    ...ROUTES,
+    "/api/board/list": SNAP_LIST,
+    "/api/board/status": SNAP_STATUS,
+    "/api/board/config": { doc: { clients: SNAP_STATUS.clients }, expect: "e" },
+  };
+
+  it("every GPU actuator row offers Curve", async () => {
+    serve(SNAP, []);
+    render(<Gpus />);
+    for (const name of ["Blackwell", "Ada", "B70"]) {
+      const card = await screen.findByRole("group", { name });
+      const rows = Array.from(card.querySelectorAll("[data-actuator-row]")) as HTMLElement[];
+      expect(rows.length).toBeGreaterThan(0);
+      for (const r of rows) expect(within(r).getByRole("button", { name: "Curve" })).toBeTruthy();
+    }
+  });
+
+  it("the GPU curves section shows the B70 power curve xe-b70-power/gt_min_mhz", async () => {
+    serve(SNAP, []);
+    render(<Gpus />);
+    expect(await screen.findByText("GPU curves")).toBeTruthy();
+    await waitFor(() => expect(screen.getAllByText("xe-b70-power/gt_min_mhz").length).toBeGreaterThan(0));
+  });
+
+  it("the overclock scalars offer Curve: xe-b70-oc/temp_limit_c opens its curve dialog", async () => {
+    serve(SNAP, []);
+    render(<Gpus />);
+    fireEvent.click(await screen.findByText("applied VRAM 2625 MHz · 88 keys"));
+    const row = (await screen.findByTitle("xe-b70-oc/temp_limit_c")).closest("[data-actuator-row]") as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Curve" }));
+    expect(await screen.findByText("Curve: xe-b70-oc/temp_limit_c")).toBeTruthy();
+  });
+
+  it("the overclock voltage grid's Curve button opens the curve dialog for its own row's key", async () => {
+    serve(SNAP, []);
+    render(<Gpus />);
+    fireEvent.click(await screen.findByText("applied VRAM 2625 MHz · 88 keys"));
+    const row = (await screen.findByText("xe-b70-oc/vf0_mv")).closest('[role="row"]') as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Curve" }));
+    expect(await screen.findByText("Curve: xe-b70-oc/vf0_mv")).toBeTruthy();
+  });
+
+  it("the page reads the config through the hook alone, and a saved curve reloads that one read", async () => {
+    const fn = serve(SNAP, []);
+    render(<Gpus />);
+    const b70 = await screen.findByRole("group", { name: "B70" });
+    const reads = () => fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
+    expect(reads()).toBe(1);
+    const gtRow = Array.from(b70.querySelectorAll("[data-actuator-row]")).find((r) => r.textContent?.includes("gt_min_mhz")) as HTMLElement;
+    fireEvent.click(within(gtRow).getByRole("button", { name: "Curve" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Input" }), { target: { value: "ec/fan_cpu" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Preview" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText("xe-b70-power/gt_min_mhz: curve saved.")).toBeTruthy();
+    await waitFor(() => expect(reads()).toBeGreaterThan(1));
   });
 });

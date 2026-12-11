@@ -213,6 +213,13 @@ export function journalMatches(row: Obj, filter: string): boolean {
 
 export type CurveEntry = { key: string; curve: Obj; points: Point[] };
 
+/** The [x, y] pairs of a curve's points array; anything that is not a numeric pair is dropped. */
+function pointsOf(v: unknown): Point[] {
+  return asArray(v).flatMap((p) =>
+    Array.isArray(p) && typeof p[0] === "number" && typeof p[1] === "number" ? [[p[0], p[1]] as Point] : [],
+  );
+}
+
 /** The active profile's curves from the config doc, or null when the doc has no policy section. */
 export function policyCurves(doc: unknown): { profile: string; curves: CurveEntry[] } | null {
   const policy = asObject(asObject(asObject(doc).clients).policy);
@@ -222,12 +229,75 @@ export function policyCurves(doc: unknown): { profile: string; curves: CurveEntr
   const table = asObject(profiles[profile]);
   const curves = Object.keys(table).map((key) => {
     const curve = asObject(table[key]);
-    const points = asArray(curve.points).flatMap((p) =>
-      Array.isArray(p) && typeof p[0] === "number" && typeof p[1] === "number" ? [[p[0], p[1]] as Point] : [],
-    );
-    return { key, curve, points };
+    return { key, curve, points: pointsOf(curve.points) };
   });
   return { profile, curves };
+}
+
+// ---- curve ownership ----
+
+export type Owner = "fans" | "gpus" | "cpu" | "ecoflow" | "plugins";
+
+const OWNER_PREFIXES: readonly [string, Owner][] = [
+  ["ec/", "fans"], ["nvml-fan/", "fans"],
+  ["nvml-gpu/", "gpus"], ["nvbios/", "gpus"], ["xe-b70-power/", "gpus"], ["xe-b70-oc/", "gpus"],
+  ["cpu-power/", "cpu"], ["cpu-power-mmio/", "cpu"], ["cpu-freq/", "cpu"],
+  ["ecoflow/", "ecoflow"],
+];
+
+/** The page that owns an actuator key. Only the B70 fan duty key is exact; the rest of xe-b70/ is a plugin's. */
+export function ownerOf(key: string): Owner {
+  if (key === "xe-b70/fan") return "fans";
+  const hit = OWNER_PREFIXES.find(([prefix]) => key.startsWith(prefix));
+  return hit === undefined ? "plugins" : hit[1];
+}
+
+// ---- curves listed on a page ----
+
+/** Request kinds under which a curve drives its key. Any other kind (override, target, budget) holds the key. */
+const DRIVEN_KINDS: readonly string[] = ["none", "transient", "hold"];
+
+export type PageCurve = {
+  profile: string;
+  active: boolean;
+  key: string;
+  input: string;
+  points: Point[];
+  hysteresis?: number;
+  hold_s?: number;
+  kind: string | null;
+  driven: boolean;
+};
+
+/**
+ * Every curve of every profile whose key `keep` accepts. The active profile comes first, then the others by name;
+ * keys are sorted within each profile. `kind` is the key's request kind (null when it has no request).
+ */
+export function pageCurves(doc: unknown, status: unknown, keep: (key: string) => boolean): PageCurve[] {
+  const policy = asObject(asObject(asObject(doc).clients).policy);
+  const active = text(policy.profile);
+  const profiles = asObject(policy.profiles);
+  const requests = asObject(asObject(status).requests);
+  const names = Object.keys(profiles).sort();
+  const ordered = active !== null && names.includes(active) ? [active, ...names.filter((n) => n !== active)] : names;
+  return ordered.flatMap((profile) => {
+    const table = asObject(profiles[profile]);
+    return Object.keys(table).sort().filter(keep).map((key) => {
+      const curve = asObject(table[key]);
+      const kind = text(asObject(requests[key]).kind);
+      return {
+        profile,
+        active: profile === active,
+        key,
+        input: text(curve.input) ?? DASH,
+        points: pointsOf(curve.points),
+        hysteresis: finiteNumber(curve.hysteresis) ?? undefined,
+        hold_s: finiteNumber(curve.hold_s) ?? undefined,
+        kind,
+        driven: kind === null || DRIVEN_KINDS.includes(kind),
+      };
+    });
+  });
 }
 
 /**
