@@ -261,14 +261,26 @@ export function configOf(body: unknown): { doc: unknown; expect: unknown } {
   return { doc: o.doc ?? null, expect: o.expect ?? null };
 }
 
-/** Whether the config's `manage` list claims `key`. A missing or non-array `manage` claims nothing. */
+/** The packet budget's four keys (budget.py KEYS). The daemon manages them only as a whole group: a partial group manages none. */
+export const BUDGET_GROUP = [
+  "nvml-gpu/blackwell_power_limit_w",
+  "nvml-gpu/ada_power_limit_w",
+  "cpu-power/pl1_w",
+  "cpu-power/pl2_w",
+] as const;
+
+const inGroup = (key: string) => (BUDGET_GROUP as readonly string[]).includes(key);
+
+/** Whether the config's `manage` list claims `key`, as the daemon reads it: a budget key only when all four are listed. */
 export function isManaged(doc: unknown, key: string): boolean {
   const manage = asObject(doc).manage;
-  return Array.isArray(manage) && manage.includes(key);
+  if (!Array.isArray(manage)) return false;
+  return inGroup(key) ? BUDGET_GROUP.every((k) => manage.includes(k)) : manage.includes(key);
 }
 
 /**
- * The whole-entry config_put that appends `key` to `manage` (order kept; a missing `manage` counts as []).
+ * The whole-entry config_put that appends `key` to `manage` (order kept; a missing `manage` counts as []). A budget
+ * key appends every missing key of its group, since the daemon refuses a partial group.
  * Null when the key is already claimed, the doc is not an object, or `manage` is present but not a list.
  */
 export function takeControlBody(doc: unknown, expect: unknown, key: string): string | null {
@@ -277,6 +289,7 @@ export function takeControlBody(doc: unknown, expect: unknown, key: string): str
   const next = structuredClone(doc) as Obj;
   const manage = next.manage === undefined ? [] : next.manage;
   if (!Array.isArray(manage)) return null;
-  next.manage = [...manage, key];
+  const wanted = inGroup(key) ? [...BUDGET_GROUP] : [key];
+  next.manage = [...manage, ...wanted.filter((k) => !manage.includes(k))];
   return canonicalJson({ op: "config_put", doc: next, expect });
 }

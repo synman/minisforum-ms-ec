@@ -124,7 +124,7 @@ class XeB70Tests(unittest.TestCase):
         fan_reads = [c for c in num.call_args_list if c.args[0].endswith("fan1_input")]
         self.assertEqual(len(fan_reads), 4)
         self.assertEqual(self.fake_time.sleep.call_count, 3)
-        self.fake_time.sleep.assert_called_with(xe_mod.FAN_SAMPLE_GAP_S)
+        self.fake_time.sleep.assert_called_with(0.05)
 
     def test_absent_device_gives_none_for_both_fan_readings(self):
         with tempfile.TemporaryDirectory(prefix="xe") as root:

@@ -3,6 +3,8 @@
 // when that config_put succeeds, and the dialog says so. WriteNotice holds the one notice, bottom-right.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useMemo } from "react";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import SetDialog from "@/components/SetDialog";
 import WriteNotice from "@/components/WriteNotice";
@@ -85,6 +87,13 @@ describe("takeControlBody", () => {
   it("returns null when manage is present but not a list, rather than dropping it", () => {
     expect(takeControlBody({ manage: "a/x" }, "E1", "c/z")).toBeNull();
   });
+
+  it("appends every missing key of the budget group for a budget key, never one alone", () => {
+    const body = takeControlBody({ manage: ["a/x", "cpu-power/pl2_w"] }, "E1", "cpu-power/pl1_w");
+    expect(JSON.parse(body ?? "null").doc.manage).toEqual([
+      "a/x", "cpu-power/pl2_w", "nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl1_w",
+    ]);
+  });
 });
 
 describe("isManaged", () => {
@@ -97,6 +106,12 @@ describe("isManaged", () => {
     expect(isManaged({}, "a/x")).toBe(false);
     expect(isManaged({ manage: "a/x" }, "a/x")).toBe(false);
     expect(isManaged(null, "a/x")).toBe(false);
+  });
+
+  it("reads a budget key as managed only when all four budget keys are listed", () => {
+    const four = ["nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl1_w", "cpu-power/pl2_w"];
+    expect(isManaged({ manage: four }, "cpu-power/pl1_w")).toBe(true);
+    expect(isManaged({ manage: four.slice(0, 3) }, "cpu-power/pl1_w")).toBe(false);
   });
 });
 
@@ -198,5 +213,20 @@ describe("WriteNotice", () => {
     expect(onClose).not.toHaveBeenCalled();
     act(() => { vi.advanceTimersByTime(1); });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("anchors bottom-right, so it shows wherever the user clicked", () => {
+    render(<WriteNotice text="Not sent: nope" ok={false} onClose={vi.fn()} />);
+    expect(document.querySelector(".MuiSnackbar-anchorOriginBottomRight")).not.toBeNull();
+  });
+});
+
+describe("every page with a write uses WriteNotice", () => {
+  const PAGES = ["components/Overview.tsx", "components/views/Cpu.tsx", "components/views/Gpus.tsx",
+    "components/views/Fans.tsx", "components/views/Plugins.tsx", "components/views/Ecoflow.tsx"];
+  it.each(PAGES)("%s renders WriteNotice and no inline notice Alert", (page) => {
+    const src = readFileSync(join(__dirname, "..", page), "utf8");
+    expect(src).toContain("<WriteNotice ");
+    expect(src).not.toMatch(/\{notice && <Alert/);
   });
 });
