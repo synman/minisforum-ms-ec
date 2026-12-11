@@ -482,6 +482,8 @@ Run it from the repo root: `python3 -m userspace.boardctl.core --config /etc/boa
 
 **Fan display settings** (`clients.ui`, read by both UIs, never by the core). `hide_fans` lists duty keys whose fan is not shown, for example `["ec/pwm4"]` for the PCIE header, which has no fan on the MS-02 Ultra; the web app also drops that fan's history series. `fan_rpm` maps a duty key to `{"min": rpm, "max": rpm}`, the fan's known speed range (the RTX cards' VBIOS `fan_1_min_rpm` and `fan_1_max_rpm`); the web fan tiles show it beside the duty, and the B70 falls back to its `fan_rpm_max` reading. Set it with `boardctl config set clients.ui '<json>'`. A malformed part is ignored.
 
+**Web Set takes control.** A web Set on a key outside `manage` first sends `config_put` with the key appended to `manage`, then the set; its dialog says so. A refused `config_put` sends no set and shows why, and a stale one reloads the config. While the config is unread the set goes alone and the daemon judges it. Every web write result shows in a bottom-right notice; a success hides after 6 s, an error stays until closed. The TUI has no `config_put`, so a TUI Set on an unmanaged key is still refused.
+
 **Policy module** (`policy.py`, class Feature). A separate program, `python3 -m userspace.boardctl.policy [--socket PATH] [--clear]`, and an API client of the daemon: it turns readings into fan values with curves and sends them as transient sets. Its one switch is its own unit, `packaging/boardctl-policy.service`, installed disabled; the core does not know it exists, and the module and its unit can be removed alone. Its config is read every loop from the config's `clients.policy` slot, so a dashboard edits it like any other setting:
 
 ```json
