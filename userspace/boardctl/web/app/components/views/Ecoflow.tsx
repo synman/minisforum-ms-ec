@@ -4,6 +4,7 @@ import { useMemo } from "react";
 import { Box, Chip, Grid, Stack, Typography } from "@mui/material";
 import { PieChart } from "@mui/x-charts/PieChart";
 import { actuatorRows, type ActuatorRow } from "@/lib/board-model";
+import { ownerOf, pageCurves } from "@/lib/pages-model";
 import { ecoflowView } from "@/lib/ecoflow-model";
 import { fmtDuration, fmtPct, fmtW } from "@/lib/format";
 import { COLOR, ENTITY } from "@/lib/tokens";
@@ -19,6 +20,8 @@ import { seriesOf, useHistory } from "@/components/kit/useHistory";
 import { usePoll } from "@/components/usePoll";
 import { useBoardWrite } from "@/components/useBoardWrite";
 import SetDialog from "@/components/SetDialog";
+import CurveDialog from "@/components/CurveDialog";
+import PageCurves from "@/components/PageCurves";
 import WriteNotice from "@/components/WriteNotice";
 
 const HISTORY_KEYS = ["ecoflow/soc_percent", "ecoflow/input_watts", "ecoflow/output_watts"];
@@ -29,7 +32,7 @@ export default function Ecoflow() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
   const rows = useMemo(() => actuatorRows(list.data, status.data), [list.data, status.data]);
-  const { dialog, notice, setNotice, open, onEvent } = useBoardWrite(rows);
+  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, doc, expect, reloadConfig } = useBoardWrite(rows);
   const e = useMemo(() => ecoflowView(list.data, status.data), [list.data, status.data]);
   const { rows: history } = useHistory(HISTORY_KEYS, 3600);
   const stale = status.stale || list.stale;
@@ -45,7 +48,7 @@ export default function Ecoflow() {
   return (
     <Box>
       <SectionHeader variant="page" title="EcoFlow" icon={<BatteryIcon />} action={<StaleChip show={stale} />} />
-      <WriteNotice text={notice} ok={notice === "Sent."} onClose={() => setNotice(null)} />
+      <WriteNotice text={notice} ok={noticeOk} onClose={() => setNotice(null)} />
       <Dim when={stale}>
         <Grid container spacing={2} sx={{ mb: 2 }}>
           <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
@@ -131,15 +134,20 @@ export default function Ecoflow() {
             {waiting ? <LoadingBlock height={220} /> : groups.map((group) => (
               <Panel key={group.title} title={group.title}>
                 <ActuatorTable
-                  rows={group.rows} onOpen={open}
+                  rows={group.rows} onOpen={open} onCurve={(r) => openCurve(r.key)}
                   renderNow={group.title === "Switches" ? switchNow : undefined}
                 />
               </Panel>
             ))}
           </Grid>
         </Grid>
+        <PageCurves title="EcoFlow curves" rows={pageCurves(doc, status.data, (k) => ownerOf(k) === "ecoflow")} onEdit={openCurve} />
       </Dim>
       <SetDialog state={dialog} onEvent={onEvent} />
+      <CurveDialog
+        actuatorKey={curveKey} doc={doc} expect={expect} list={list.data} onClose={closeCurve}
+        onResult={showNotice} reloadConfig={reloadConfig}
+      />
     </Box>
   );
 }

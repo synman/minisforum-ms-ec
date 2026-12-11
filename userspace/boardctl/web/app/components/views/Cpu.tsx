@@ -1,10 +1,11 @@
 "use client";
 
 import { useMemo } from "react";
-import { Box, Grid, Stack, Typography } from "@mui/material";
+import { Accordion, AccordionDetails, AccordionSummary, Box, Grid, Stack, Typography } from "@mui/material";
 import { BarChart } from "@mui/x-charts/BarChart";
-import { actuatorRows, CPU_PACKAGE_TEMP } from "@/lib/board-model";
+import { actuatorRows, CPU_PACKAGE_TEMP, type ActuatorRow } from "@/lib/board-model";
 import { cpuView } from "@/lib/cpu-model";
+import { ownerOf, pageCurves } from "@/lib/pages-model";
 import { fmtC, fmtInt, fmtMhz, fmtRatio, fmtW } from "@/lib/format";
 import { COLOR, ENTITY, loadBand, tempBand, tint } from "@/lib/tokens";
 import { ActuatorTable } from "./ActuatorTable";
@@ -19,10 +20,26 @@ import { seriesOf, useHistory } from "@/components/kit/useHistory";
 import { usePoll } from "@/components/usePoll";
 import { useBoardWrite } from "@/components/useBoardWrite";
 import SetDialog from "@/components/SetDialog";
+import CurveDialog from "@/components/CurveDialog";
+import PageCurves from "@/components/PageCurves";
 import WriteNotice from "@/components/WriteNotice";
 
 const HISTORY_KEYS = [CPU_PACKAGE_TEMP, "cpu/rapl.package-0.power_w"];
 const IDLE_MHZ = 800;
+const FREQ_PREFIX = "cpu-freq/";
+const FREQ_GLOBAL = ["max_perf_pct", "min_perf_pct", "no_turbo", "hwp_dynamic_boost"];
+const FREQ_PATTERNS = ["policy<N>_max_mhz", "policy<N>_min_mhz", "policy<N>_governor", "policy<N>_epp", "policy<N>_epp_raw"];
+
+/** The per-policy keys matching one pattern, in policy-number order. */
+function policyKeys(rows: ActuatorRow[], pattern: string): ActuatorRow[] {
+  const suffix = pattern.replace("policy<N>_", "");
+  const re = new RegExp(`^${FREQ_PREFIX}policy(\\d+)_${suffix}$`);
+  return rows
+    .map((r) => ({ r, m: re.exec(r.key) }))
+    .filter((x): x is { r: ActuatorRow; m: RegExpExecArray } => x.m !== null)
+    .sort((a, b) => Number(a.m[1]) - Number(b.m[1]))
+    .map((x) => x.r);
+}
 const BANDS = [
   { label: "< 45", color: tempBand(40).color },
   { label: "45–59", color: tempBand(50).color },
@@ -35,7 +52,9 @@ export default function Cpu() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
   const rows = useMemo(() => actuatorRows(list.data, status.data), [list.data, status.data]);
-  const { dialog, notice, setNotice, open, onEvent } = useBoardWrite(rows);
+  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, doc, expect, reloadConfig } = useBoardWrite(rows);
+  const freqRows = useMemo(() => rows.filter((r) => r.key.startsWith(FREQ_PREFIX)), [rows]);
+  const globalFreq = FREQ_GLOBAL.map((g) => freqRows.find((r) => r.key === `${FREQ_PREFIX}${g}`)).filter((r): r is ActuatorRow => r !== undefined);
   const c = useMemo(() => cpuView(list.data, status.data), [list.data, status.data]);
   const { rows: history } = useHistory(HISTORY_KEYS, 900);
   const stale = status.stale || list.stale;
@@ -50,7 +69,7 @@ export default function Cpu() {
   return (
     <Box>
       <SectionHeader variant="page" title="CPU" icon={<CpuIcon />} action={<StaleChip show={stale} />} />
-      <WriteNotice text={notice} ok={notice === "Sent."} onClose={() => setNotice(null)} />
+      <WriteNotice text={notice} ok={noticeOk} onClose={() => setNotice(null)} />
       <Dim when={stale}>
         <Grid container spacing={2} sx={{ mb: 2 }}>
           <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
@@ -162,19 +181,44 @@ export default function Cpu() {
                 <Box sx={{ mt: 1 }}>
                   <GradientMeter label="PL2" value={c.packageW} max={c.pl2} valueText={fmtRatio(c.packageW, c.pl2, " W")} />
                 </Box>
-                <ActuatorTable rows={c.limits} onOpen={open} />
+                <ActuatorTable rows={c.limits} onOpen={open} onCurve={(r) => openCurve(r.key)} />
                 {c.mmio.length > 0 && (
                   <>
                     <Typography variant="overline" component="div" sx={{ mt: 1 }}>MMIO limits</Typography>
-                    <ActuatorTable rows={c.mmio} onOpen={open} />
+                    <ActuatorTable rows={c.mmio} onOpen={open} onCurve={(r) => openCurve(r.key)} />
                   </>
                 )}
               </Panel>
             )}
           </Grid>
+          <Grid size={12}>
+            {waiting ? <LoadingBlock height={220} /> : (
+              <Panel title="Frequency controls">
+                <ActuatorTable rows={globalFreq} onOpen={open} onCurve={(r) => openCurve(r.key)} />
+                {FREQ_PATTERNS.map((pattern) => {
+                  const keys = policyKeys(freqRows, pattern);
+                  return (
+                    <Accordion key={pattern} disableGutters>
+                      <AccordionSummary expandIcon={<span aria-hidden>▾</span>}>
+                        <Typography variant="subtitle2">{`${pattern} · ${keys.length} keys`}</Typography>
+                      </AccordionSummary>
+                      <AccordionDetails>
+                        <ActuatorTable rows={keys} onOpen={open} onCurve={(r) => openCurve(r.key)} />
+                      </AccordionDetails>
+                    </Accordion>
+                  );
+                })}
+              </Panel>
+            )}
+          </Grid>
         </Grid>
+        <PageCurves title="CPU curves" rows={pageCurves(doc, status.data, (k) => ownerOf(k) === "cpu")} onEdit={openCurve} />
       </Dim>
       <SetDialog state={dialog} onEvent={onEvent} />
+      <CurveDialog
+        actuatorKey={curveKey} doc={doc} expect={expect} list={list.data} onClose={closeCurve}
+        onResult={showNotice} reloadConfig={reloadConfig}
+      />
     </Box>
   );
 }

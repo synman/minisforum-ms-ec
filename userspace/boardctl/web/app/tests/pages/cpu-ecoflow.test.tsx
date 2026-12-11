@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import Cpu from "@/components/views/Cpu";
 import Ecoflow from "@/components/views/Ecoflow";
 import { SNAP_LIST, SNAP_STATUS } from "../fixtures/snap";
@@ -107,7 +107,8 @@ describe("CPU and EcoFlow loading and stale states", () => {
   it("CPU: shows a loading block until the first list reply", () => {
     vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
     render(<Cpu />);
-    expect(screen.getAllByLabelText("loading")).toHaveLength(8);
+    // Eight cards, plus the Frequency controls panel.
+    expect(screen.getAllByLabelText("loading")).toHaveLength(9);
   });
 
   it("CPU: a failed status poll marks the page stale and dims the cards", async () => {
@@ -130,6 +131,128 @@ describe("CPU and EcoFlow loading and stale states", () => {
     expect(await screen.findByText("stale")).toBeTruthy();
     const dim = screen.getByRole("group", { name: "Battery" }).closest(".MuiGrid-container")?.parentElement;
     expect(getComputedStyle(dim as HTMLElement).opacity).toBe("0.55");
+  });
+});
+
+/** A cpu-freq list with two policies: the four global keys and each per-policy pattern for N = 0 and 1. */
+function freqList(policies: number[] = [0, 1]) {
+  const row = { unit: "", min: 0, max: 100, safe: 0, value: 1, floor: 0 };
+  const globals = ["max_perf_pct", "min_perf_pct", "no_turbo", "hwp_dynamic_boost"].map((k) => `cpu-freq/${k}`);
+  const per = policies.flatMap((n) => ["max_mhz", "min_mhz", "governor", "epp", "epp_raw"].map((p) => `cpu-freq/policy${n}_${p}`));
+  return { actuators: Object.fromEntries([...globals, ...per].map((k) => [k, row])), readings: {} };
+}
+
+/** A config whose active profile holds one cpu-power curve, so the CPU curves section has a row. */
+const CPU_CONFIG = {
+  doc: { clients: { policy: { profile: "quiet", profiles: { quiet: { "cpu-power/pl1_w": { input: "cpu/rapl.package-0.power_w", points: [[40, 100], [80, 60]] } } } } } },
+  expect: "sig-1",
+};
+
+describe("CPU and EcoFlow curve and control placement", () => {
+  it("CPU limit and MMIO rows have a Curve button that opens the dialog for that key", async () => {
+    serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
+    render(<Cpu />);
+    for (const key of ["cpu-power/pl1_w", "cpu-power-mmio/mmio_pl1_w"]) {
+      const row = (await screen.findByTitle(key)).closest("tr") as HTMLElement;
+      fireEvent.click(within(row).getByRole("button", { name: "Curve" }));
+      expect(await screen.findByText(`Curve: ${key}`)).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await waitFor(() => expect(screen.queryByText(`Curve: ${key}`)).toBeNull());
+    }
+  });
+
+  it("CPU frequency controls: the four global rows have Set, Clear and Curve", async () => {
+    serve({ ...ROUTES, "/api/board/list": freqList(), "/api/board/status": SNAP_STATUS }, []);
+    render(<Cpu />);
+    for (const g of ["max_perf_pct", "min_perf_pct", "no_turbo", "hwp_dynamic_boost"]) {
+      const row = (await screen.findByTitle(`cpu-freq/${g}`)).closest("tr") as HTMLElement;
+      for (const name of ["Set", "Clear", "Curve"]) expect(within(row).getByRole("button", { name })).toBeTruthy();
+    }
+  });
+
+  it("CPU frequency controls: one accordion per pattern, with the key count of the policies present", async () => {
+    serve({ ...ROUTES, "/api/board/list": freqList(), "/api/board/status": SNAP_STATUS }, []);
+    render(<Cpu />);
+    for (const pattern of ["policy<N>_max_mhz", "policy<N>_min_mhz", "policy<N>_governor", "policy<N>_epp", "policy<N>_epp_raw"]) {
+      expect(await screen.findByText(`${pattern} · 2 keys`)).toBeTruthy();
+    }
+    // Keys of one pattern sit in N order.
+    const epp = screen.getAllByTitle(/^cpu-freq\/policy\d+_epp$/).map((el) => el.getAttribute("title"));
+    expect(epp).toEqual(["cpu-freq/policy0_epp", "cpu-freq/policy1_epp"]);
+    const row = screen.getByTitle("cpu-freq/policy1_epp").closest("tr") as HTMLElement;
+    // The accordion is collapsed, so its controls are hidden to the accessibility tree; the Curve button is still mounted.
+    expect(Array.from(row.querySelectorAll("button")).map((b) => b.textContent)).toEqual(["Set", "Clear", "Curve"]);
+  });
+
+  it("CPU frequency controls: a pattern's keys come in policy-number order, not list order", async () => {
+    // The list names policy10 before policy2, so only a sort by N puts policy2 first.
+    serve({ ...ROUTES, "/api/board/list": freqList([10, 2]), "/api/board/status": SNAP_STATUS }, []);
+    render(<Cpu />);
+    await screen.findByText("policy<N>_epp · 2 keys");
+    const epp = screen.getAllByTitle(/^cpu-freq\/policy\d+_epp$/).map((el) => el.getAttribute("title"));
+    expect(epp).toEqual(["cpu-freq/policy2_epp", "cpu-freq/policy10_epp"]);
+  });
+
+  it("CPU: a refused Set shows its notice in the error colour", async () => {
+    serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, [], { ok: false, error: "refused" });
+    render(<Cpu />);
+    const row = (await screen.findByTitle("cpu-power/pl1_w")).closest("tr") as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Set" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "Value" }), { target: { value: "150" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText(/^Not sent: /)).toBeTruthy();
+    expect(document.querySelector(".MuiAlert-colorError")).not.toBeNull();
+    expect(document.querySelector(".MuiAlert-colorSuccess")).toBeNull();
+  });
+
+  it("CPU: a saved curve reloads the config", async () => {
+    const fn = serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS, "/api/board/config": CPU_CONFIG }, []);
+    render(<Cpu />);
+    const row = (await screen.findByTitle("cpu-power/pl1_w")).closest("tr") as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Curve" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Preview" }));
+    const configReads = () => fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
+    const before = configReads();
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText("cpu-power/pl1_w: curve saved.")).toBeTruthy();
+    expect(configReads()).toBeGreaterThan(before);
+  });
+
+  it("CPU curves section lists a cpu-power curve from the active profile", async () => {
+    serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS, "/api/board/config": CPU_CONFIG }, []);
+    render(<Cpu />);
+    expect(await screen.findByText("CPU curves")).toBeTruthy();
+    expect(screen.getByText("cpu-power/pl1_w", { selector: "p" })).toBeTruthy();
+  });
+
+  it("EcoFlow rows have a Curve button that opens the dialog", async () => {
+    serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
+    render(<Ecoflow />);
+    const row = (await screen.findByTitle("ecoflow/xboost")).closest("tr") as HTMLElement;
+    fireEvent.click(within(row).getByRole("button", { name: "Curve" }));
+    expect(await screen.findByText("Curve: ecoflow/xboost")).toBeTruthy();
+  });
+
+  it("EcoFlow curves section renders", async () => {
+    serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
+    render(<Ecoflow />);
+    expect(await screen.findByText("EcoFlow curves")).toBeTruthy();
+  });
+
+  it("EcoFlow curves section lists its own ecoflow/ curve and no other page's curve", async () => {
+    const config = {
+      doc: { clients: { policy: { profile: "quiet", profiles: { quiet: {
+        "ecoflow/xboost": { input: "ecoflow/soc_percent", points: [[20, 0], [80, 1]] },
+        "ec/pwm1": { input: "ec/temp_board2", points: [[30, 0], [60, 121]] },
+      } } } } },
+      expect: "sig-1",
+    };
+    serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS, "/api/board/config": config }, []);
+    render(<Ecoflow />);
+    expect(await screen.findByText("ecoflow/xboost", { selector: "p" })).toBeTruthy();
+    expect(screen.queryByText("ec/pwm1", { selector: "p" })).toBeNull();
   });
 });
 

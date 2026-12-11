@@ -2,18 +2,22 @@
 
 import { useMemo, useState } from "react";
 import { Box, Button, Chip, Collapse, Grid, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography } from "@mui/material";
-import { DASH } from "@/lib/board-model";
-import { pluginBody, pluginRows } from "@/lib/pages-model";
+import { actuatorRows, DASH } from "@/lib/board-model";
+import { ownerOf, pageCurves, pluginBody, pluginRows } from "@/lib/pages-model";
 import { COLOR, MONO } from "@/lib/tokens";
 import { usePoll } from "@/components/usePoll";
-import { sendBoardWrite } from "@/components/useBoardWrite";
+import { sendBoardWrite, useBoardWrite } from "@/components/useBoardWrite";
 import PreviewConfirm from "@/components/PreviewConfirm";
+import SetDialog from "@/components/SetDialog";
+import CurveDialog from "@/components/CurveDialog";
+import PageCurves from "@/components/PageCurves";
 import WriteNotice from "@/components/WriteNotice";
 import { StatCard } from "@/components/kit/StatCard";
 import { StatePill } from "@/components/kit/chips";
 import { PluginIcon } from "@/components/kit/icons";
 import { SectionHeader } from "@/components/kit/SectionHeader";
 import { Dim, LoadingBlock, StaleChip } from "@/components/kit/states";
+import { ActuatorTable } from "./ActuatorTable";
 import { Panel } from "./Panel";
 
 const KEYS_SHOWN = 6;
@@ -58,14 +62,20 @@ export default function Plugins() {
   const waiting = (status.data === null && !status.stale) || (list.data === null && !list.stale);
   // The switch previews the exact object it will send. Confirm posts that same string and nothing else.
   const [pending, setPending] = useState<{ name: string; body: string } | null>(null);
-  const [notice, setNotice] = useState<{ text: string; ok: boolean } | null>(null);
+  const actuators = useMemo(() => actuatorRows(list.data, status.data), [list.data, status.data]);
+  const otherRows = useMemo(
+    () => actuators.filter((a) => ownerOf(a.key) === "plugins").sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)),
+    [actuators],
+  );
+  const board = useBoardWrite(actuators);
+  const keepPlugins = (k: string) => ownerOf(k) === "plugins";
 
   const confirm = async () => {
     const p = pending;
     setPending(null);
     if (!p) return;
     const r = await sendBoardWrite(p.body);
-    setNotice({ text: r.ok ? `${p.name}: sent.` : `${p.name}: not sent, ${r.error}`, ok: r.ok });
+    board.showNotice(r.ok ? `${p.name}: sent.` : `${p.name}: not sent, ${r.error}`, r.ok);
   };
 
   const running = rows.filter((r) => r.state === "running").length;
@@ -75,7 +85,7 @@ export default function Plugins() {
   return (
     <Box>
       <SectionHeader variant="page" title="Plugins" icon={<PluginIcon />} action={<StaleChip show={stale} />} />
-      <WriteNotice text={notice?.text ?? null} ok={notice?.ok ?? false} onClose={() => setNotice(null)} />
+      <WriteNotice text={board.notice} ok={board.noticeOk} onClose={() => board.setNotice(null)} />
       <Dim when={stale}>
         <Grid container spacing={2} sx={{ mb: 2 }}>
           {waiting ? (
@@ -141,7 +151,16 @@ export default function Plugins() {
             </TableContainer>
           )}
         </Panel>
+        <Panel title="Other controls">
+          <ActuatorTable rows={otherRows} onOpen={board.open} onCurve={(r) => board.openCurve(r.key)} />
+        </Panel>
+        <PageCurves title="Other curves" rows={pageCurves(board.doc, status.data, keepPlugins)} onEdit={board.openCurve} />
       </Dim>
+      <SetDialog state={board.dialog} onEvent={board.onEvent} />
+      <CurveDialog
+        actuatorKey={board.curveKey} doc={board.doc} expect={board.expect} list={list.data} onClose={board.closeCurve}
+        onResult={board.showNotice} reloadConfig={board.reloadConfig}
+      />
       <PreviewConfirm
         open={pending !== null}
         title={`Plugin ${pending?.name ?? ""}`}

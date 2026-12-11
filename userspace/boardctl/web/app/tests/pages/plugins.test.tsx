@@ -40,6 +40,61 @@ describe("page table: one test per row", () => {
   });
 });
 
+describe("Other controls: the plugins' own actuators, with Set, Clear and Curve", () => {
+  it("lists thermal, igpu and amt keys with Set, Clear and Curve, and no key another page owns", async () => {
+    const actuator = { unit: "", min: 0, max: 100, safe: 0, value: 1, floor: 0 };
+    const list = {
+      readings: {},
+      actuators: Object.fromEntries(
+        ["thermal/fan_a", "igpu/gt_max", "amt/power", "ec/pwm1", "cpu-freq/policy0_epp", "ecoflow/xboost"].map((k) => [k, actuator]),
+      ),
+    };
+    serve({ ...ROUTES, "/api/board/list": list }, []);
+    render(<Plugins />);
+    for (const key of ["thermal/fan_a", "igpu/gt_max", "amt/power"]) {
+      const row = (await screen.findByTitle(key)).closest("tr") as HTMLElement;
+      for (const name of ["Set", "Clear", "Curve"]) expect(within(row).getByRole("button", { name })).toBeTruthy();
+    }
+    expect(screen.queryByTitle("cpu-freq/policy0_epp")).toBeNull();
+    expect(screen.queryByTitle("ecoflow/xboost")).toBeNull();
+    // ec/ keys are owned by fans (ownerOf), so no ec/ actuator row appears here. The plugin table's chips carry no td.
+    expect(document.querySelectorAll('td[title^="ec/"]')).toHaveLength(0);
+  });
+
+  it("Other curves lists the plugins' thermal and igpu curves and no fans curve", async () => {
+    const config = {
+      doc: { clients: { policy: { profile: "quiet", profiles: { quiet: {
+        "thermal/fan_a": { input: "thermal/temp", points: [[30, 0], [60, 100]] },
+        "igpu/gt_max": { input: "igpu/temp", points: [[30, 0], [60, 100]] },
+        "ec/pwm1": { input: "ec/temp_board2", points: [[30, 0], [60, 121]] },
+      } } } } },
+      expect: "sig-1",
+    };
+    serve({ ...ROUTES, "/api/board/config": config }, []);
+    render(<Plugins />);
+    expect(await screen.findByText("thermal/fan_a", { selector: "p" })).toBeTruthy();
+    expect(screen.getByText("igpu/gt_max", { selector: "p" })).toBeTruthy();
+    expect(screen.queryByText("ec/pwm1", { selector: "p" })).toBeNull();
+  });
+
+  it("a switch result shows one notice, in the error colour", async () => {
+    serve(ROUTES, [], { ok: false, error: "refused" });
+    render(<Plugins />);
+    fireEvent.click(await screen.findByRole("button", { name: "Turn on" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText("ec: not sent, refused")).toBeTruthy();
+    expect(document.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(document.querySelector(".MuiAlert-colorError")).not.toBeNull();
+  });
+
+  it("the Other curves section renders, and the plugin switches still render", async () => {
+    serve(ROUTES, []);
+    render(<Plugins />);
+    expect(await screen.findByText("Other curves")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Turn on" })).toBeTruthy();
+  });
+});
+
 // jsdom drops a var() inside a gradient, so the card bar's background is read from the emitted rule for its class.
 const emittedRule = (el: HTMLElement) => {
   const cls = [...el.classList].find((c) => c.startsWith("css-"));
