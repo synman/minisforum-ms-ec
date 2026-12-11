@@ -142,15 +142,35 @@ export function actuatorRows(list: unknown, status: unknown): ActuatorRow[] {
 
 // Fan rows pair each RPM reading with the PWM it is driven by. ec pwm1..pwm3 are CPU, SYS 1 and
 // SYS 2 (ec/__init__.py docstring); xe-b70 exposes its own fan reading and PWM.
+// rpmMax is the reading holding the fan's top speed (hwmon), or null when the fan reports none.
 export const FAN_ROWS = [
-  { name: "CPU Fan", rpm: "ec/fan_cpu", pwm: "ec/pwm1", unit: "pwm" },
-  { name: "SYS Fan 1", rpm: "ec/fan_sys1", pwm: "ec/pwm2", unit: "pwm" },
-  { name: "SYS Fan 2", rpm: "ec/fan_sys2", pwm: "ec/pwm3", unit: "pwm" },
-  { name: "PCIE", rpm: null, pwm: "ec/pwm4", unit: "pwm" },
-  { name: "B70", rpm: "xe-b70/fan_rpm", pwm: "xe-b70/fan", unit: "pwm255" },
-  { name: "Blackwell", rpm: null, pwm: "nvml-fan/blackwell_fan", unit: "pct" },
-  { name: "Ada", rpm: null, pwm: "nvml-fan/ada_fan", unit: "pct" },
+  { name: "CPU Fan", rpm: "ec/fan_cpu", pwm: "ec/pwm1", unit: "pwm", rpmMax: null },
+  { name: "SYS Fan 1", rpm: "ec/fan_sys1", pwm: "ec/pwm2", unit: "pwm", rpmMax: null },
+  { name: "SYS Fan 2", rpm: "ec/fan_sys2", pwm: "ec/pwm3", unit: "pwm", rpmMax: null },
+  { name: "PCIE", rpm: null, pwm: "ec/pwm4", unit: "pwm", rpmMax: null },
+  { name: "B70", rpm: "xe-b70/fan_rpm", pwm: "xe-b70/fan", unit: "pwm255", rpmMax: "xe-b70/fan_rpm_max" },
+  { name: "Blackwell", rpm: "nvml-fan/blackwell_fan_rpm", pwm: "nvml-fan/blackwell_fan", unit: "pct", rpmMax: null },
+  { name: "Ada", rpm: "nvml-fan/ada_fan_rpm", pwm: "nvml-fan/ada_fan", unit: "pct", rpmMax: null },
 ] as const;
+
+export type FanUi = { hidden: Set<string>; rpmRange: Record<string, { min: number | null; max: number | null }> };
+
+/** Fan display settings from status.clients.ui. hidden holds duty keys; rpmRange is keyed by duty key. A malformed
+ *  part is ignored: a non-string hide entry, a non-object range entry, or a non-finite min or max. Never throws. */
+export function fanUi(status: unknown): FanUi {
+  const ui = asObject(asObject(asObject(status).clients).ui);
+  const hidden = new Set<string>();
+  if (Array.isArray(ui.hide_fans)) {
+    for (const k of ui.hide_fans) if (typeof k === "string") hidden.add(k);
+  }
+  const rpmRange: FanUi["rpmRange"] = {};
+  for (const [key, entry] of Object.entries(asObject(ui.fan_rpm))) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
+    const e = entry as Obj;
+    rpmRange[key] = { min: finiteNumber(e.min), max: finiteNumber(e.max) };
+  }
+  return { hidden, rpmRange };
+}
 
 /** Curve input keys as the wireframe names them. An input outside this map shows its own key. */
 export const INPUT_LABELS: Record<string, string> = {
@@ -166,7 +186,8 @@ export type FanRow = { name: string; rpm: string; pwm: string; drivenBy: string 
 
 export function fanRows(list: unknown, status: unknown): FanRow[] {
   const readings = asObject(asObject(list).readings);
-  return FAN_ROWS.map((f) => ({
+  const { hidden } = fanUi(status);
+  return FAN_ROWS.filter((f) => !hidden.has(f.pwm)).map((f) => ({
     name: f.name,
     rpm: f.rpm === null ? DASH : fmt(readings[f.rpm]),
     pwm: f.unit === "pct" ? pct(readings[f.pwm]) : f.unit === "pwm255" ? pwm255(readings[f.pwm]) : fmt(readings[f.pwm]),

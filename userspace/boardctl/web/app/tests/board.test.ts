@@ -10,7 +10,7 @@ import { signSession, SESSION_COOKIE } from "@/lib/session";
 import { daemonCall, DAEMON_OPS as BRIDGE_DAEMON_OPS } from "@/lib/bridge";
 import {
   overview, splitRows, stockText, boardDrawW, actuatorRows, fanRows, statusChips,
-  fanDriver, policyCurveOf, requestLabel,
+  fanDriver, policyCurveOf, requestLabel, fanUi,
 } from "@/lib/board-model";
 import { SNAP_LIST, SNAP_STATUS } from "./fixtures/snap";
 
@@ -378,5 +378,29 @@ describe("fan driver rule (P3)", () => {
   it("lists PCIE after SYS Fan 2, driven by ec/pwm4", () => {
     expect(fanRows(SNAP_LIST, SNAP_STATUS).map((r) => r.name)).toEqual(["CPU Fan", "SYS Fan 1", "SYS Fan 2", "PCIE", "B70", "Blackwell", "Ada"]);
     expect(fanRows(SNAP_LIST, SNAP_STATUS).find((r) => r.name === "PCIE")).toEqual({ name: "PCIE", rpm: "—", pwm: "255", drivenBy: "BIOS" });
+  });
+
+  it("fanRows skips a hidden fan", () => {
+    const rows = fanRows(SNAP_LIST, { clients: { ui: { hide_fans: ["ec/pwm4"] } } });
+    expect(rows.map((r) => r.name)).toEqual(["CPU Fan", "SYS Fan 1", "SYS Fan 2", "B70", "Blackwell", "Ada"]);
+  });
+});
+
+describe("fanUi (status.clients.ui)", () => {
+  it("parses a valid contract", () => {
+    const ui = fanUi({ clients: { ui: { hide_fans: ["ec/pwm4"], fan_rpm: { "nvml-fan/ada_fan": { min: 1000, max: 8000 } } } } });
+    expect([...ui.hidden]).toEqual(["ec/pwm4"]);
+    expect(ui.rpmRange).toEqual({ "nvml-fan/ada_fan": { min: 1000, max: 8000 } });
+  });
+
+  it("ignores each malformed shape without throwing", () => {
+    expect(fanUi({})).toEqual({ hidden: new Set(), rpmRange: {} });
+    expect(fanUi({ clients: { ui: "x" } })).toEqual({ hidden: new Set(), rpmRange: {} });
+    expect(fanUi({ clients: { ui: { hide_fans: "ec/pwm4" } } }).hidden.size).toBe(0);
+    expect([...fanUi({ clients: { ui: { hide_fans: ["ec/pwm4", 3] } } }).hidden]).toEqual(["ec/pwm4"]);
+    expect(fanUi({ clients: { ui: { fan_rpm: { "nvml-fan/ada_fan": "fast" } } } }).rpmRange).toEqual({});
+    expect(fanUi({ clients: { ui: { fan_rpm: { "nvml-fan/ada_fan": { min: "x", max: Infinity } } } } }).rpmRange).toEqual({
+      "nvml-fan/ada_fan": { min: null, max: null },
+    });
   });
 });

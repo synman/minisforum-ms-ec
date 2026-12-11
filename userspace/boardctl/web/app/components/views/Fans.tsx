@@ -20,8 +20,8 @@ import { Panel } from "./Panel";
 type Preview = { body: string; rows: DiffRow[] };
 
 const HISTORY_KEYS = [
-  "ec/fan_cpu", "ec/fan_sys1", "ec/fan_sys2", "xe-b70/fan_rpm", "ec/pwm1", "ec/pwm2", "ec/pwm3", "ec/pwm4",
-  "xe-b70/fan", "nvml-fan/blackwell_fan", "nvml-fan/ada_fan",
+  "ec/fan_cpu", "ec/fan_sys1", "ec/fan_sys2", "xe-b70/fan_rpm", "nvml-fan/blackwell_fan_rpm", "nvml-fan/ada_fan_rpm",
+  "ec/pwm1", "ec/pwm2", "ec/pwm3", "ec/pwm4", "xe-b70/fan", "nvml-fan/blackwell_fan", "nvml-fan/ada_fan",
 ];
 const WINDOW_S = 900;
 

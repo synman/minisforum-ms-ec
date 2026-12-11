@@ -1,5 +1,5 @@
-import { DASH, FAN_ROWS, asObject, fanDriver, finiteNumber, policyCurveOf, text, type FanDriver } from "@/lib/board-model";
-import { fmtPct, fmtRpm } from "@/lib/format";
+import { DASH, FAN_ROWS, asObject, fanDriver, fanUi, finiteNumber, policyCurveOf, text, type FanDriver } from "@/lib/board-model";
+import { fmtInt, fmtPct, fmtRpm } from "@/lib/format";
 import { ENTITY } from "@/lib/tokens";
 
 export type FanView = {
@@ -9,6 +9,8 @@ export type FanView = {
   dutyKey: string;
   rpmKey: string | null;
   rpm: number | null;
+  rpmMin: number | null;
+  rpmMax: number | null;
   hasRpm: boolean;
   dutyRaw: number | null;
   dutyMax: number;
@@ -49,21 +51,36 @@ export function curveValueAt(points: [number, number][], x: number): number | nu
   return points[points.length - 1][1];
 }
 
-/** One view per FAN_ROWS fan, in that order. */
+/** The rpm range text, or "" when neither bound is known. */
+function rpmRangeText(min: number | null, max: number | null): string {
+  if (min !== null && max !== null) return ` · range ${fmtInt(min)}–${fmtInt(max)} rpm`;
+  if (max !== null) return ` · max ${fmtInt(max)} rpm`;
+  if (min !== null) return ` · min ${fmtInt(min)} rpm`;
+  return "";
+}
+
+/** One view per FAN_ROWS fan, in that order, minus the fans status.clients.ui hides. */
 export function fanViews(list: unknown, status: unknown): FanView[] {
   const readings = asObject(asObject(list).readings);
   const actuators = asObject(asObject(list).actuators);
-  return FAN_ROWS.map((f) => {
+  const { hidden, rpmRange } = fanUi(status);
+  return FAN_ROWS.filter((f) => !hidden.has(f.pwm)).map((f) => {
     const a = asObject(actuators[f.pwm]);
     const dutyMax = (text(a.unit) ?? f.unit) === "pct" ? 100 : 255;
     const dutyRaw = finiteNumber(readings[f.pwm]) ?? finiteNumber(a.value);
     const speedPct = toPct(dutyRaw, dutyMax);
     const rpm = f.rpm === null ? null : finiteNumber(readings[f.rpm]);
     const speedText = rpm !== null ? fmtRpm(rpm) : speedPct !== null ? fmtPct(speedPct) : DASH;
+    const range = rpmRange[f.pwm];
+    const rpmMin = range?.min ?? null;
+    const rpmMax = range?.max ?? (f.rpmMax === null ? null : finiteNumber(readings[f.rpmMax]));
     let subText = DASH;
-    if (rpm !== null && dutyRaw !== null) subText = `${speedPct}% duty · ${dutyRaw} of ${dutyMax}`;
-    else if (rpm !== null) subText = "duty —";
-    else if (dutyRaw !== null) subText = `no tachometer · duty ${speedPct}%`;
+    if (rpm !== null && dutyRaw !== null) {
+      subText = f.unit === "pct" ? `${speedPct}% duty` : `${speedPct}% duty · ${dutyRaw} of ${dutyMax}`;
+    } else if (rpm !== null) subText = "duty —";
+    else if (f.rpm === null && dutyRaw !== null) subText = `no tachometer · duty ${speedPct}%`;
+    else if (dutyRaw !== null) subText = `rpm not read · duty ${speedPct}%`;
+    if (subText !== DASH) subText += rpmRangeText(rpmMin, rpmMax);
 
     const pc = policyCurveOf(status, f.pwm);
     let curve: FanView["curve"] = null;
@@ -80,6 +97,8 @@ export function fanViews(list: unknown, status: unknown): FanView[] {
       dutyKey: f.pwm,
       rpmKey: f.rpm,
       rpm,
+      rpmMin,
+      rpmMax,
       hasRpm: f.rpm !== null,
       dutyRaw,
       dutyMax,

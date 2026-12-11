@@ -52,7 +52,7 @@ describe("FanTile on the live snapshot", () => {
     const { container } = render(<FanTile fan={view("Blackwell")} />);
     const tile = within(screen.getByRole("group", { name: "Blackwell" }));
     expect(tile.getByTestId("fan-speed").textContent).toBe("30%");
-    expect(tile.getByTestId("fan-sub").textContent).toBe("no tachometer · duty 30%");
+    expect(tile.getByTestId("fan-sub").textContent).toBe("rpm not read · duty 30%");
     expect(tile.getByText("firmware")).toBeTruthy();
     expect(tile.getByRole("img", { name: "floor 30%" })).toBeTruthy();
     expect(container.textContent).not.toMatch(/—|n\/a/);

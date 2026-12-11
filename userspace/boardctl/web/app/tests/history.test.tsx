@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // The History page and its route: the route checks the session and forwards POST /history unchanged; the page
-// posts the 27 keys, charts gaps as null, and keeps the last good rows when a fetch fails.
+// posts the 29 keys, charts gaps as null, and keeps the last good rows when a fetch fails.
 import type { ReactNode } from "react";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -137,7 +137,7 @@ describe("History page", () => {
     await waitFor(() => expect(posts.length).toBe(1));
     expect(posts[0].url).toBe("/api/history");
     expect(posts[0].body.keys).toEqual(HISTORY_KEYS);
-    expect(posts[0].body.keys).toHaveLength(27);
+    expect(posts[0].body.keys).toHaveLength(29);
     expect(posts[0].body.limit).toBe(5000);
     expect(posts[0].body.since).toBe(NOW_S - 3600);
     fireEvent.click(screen.getByRole("button", { name: "6 h" }));
@@ -173,6 +173,8 @@ describe("History page", () => {
       { label: "SYS Fan 1", data: [21, 33] },
       { label: "SYS Fan 2", data: [22, 33] },
       { label: "B70", data: [23, 33] },
+      { label: "Blackwell", data: [24, 33] },
+      { label: "Ada", data: [25, 33] },
     ]);
     expect(screen.getByText("Fan speed rpm")).toBeTruthy();
   });
@@ -287,7 +289,7 @@ describe("History page", () => {
     expect(lines.map((l) => JSON.parse(l.getAttribute("data-colors") ?? "[]"))).toEqual([
       [COLOR.cyan, COLOR.violet, COLOR.green, COLOR.amber, COLOR.blue, COLOR.pink],
       [COLOR.violet, COLOR.green, COLOR.cyan, COLOR.amber],
-      [COLOR.cyan, COLOR.blue, COLOR.pink, COLOR.amber],
+      [COLOR.cyan, COLOR.blue, COLOR.pink, COLOR.amber, COLOR.violet, COLOR.green],
       [COLOR.cyan, COLOR.blue, COLOR.pink, COLOR.slate, COLOR.amber, COLOR.violet, COLOR.green],
       [COLOR.violet, COLOR.green, COLOR.amber],
       [COLOR.cyan, COLOR.violet],

@@ -1,5 +1,6 @@
 import type { HistoryRow } from "@/components/kit/useHistory";
 import { ENTITY, COLOR } from "@/lib/tokens";
+import { FAN_ROWS } from "@/lib/board-model";
 
 export type SeriesSpec = { key: string; label: string; color: string; scale?: (v: number) => number };
 export type Group = { title: string; unit: string; yMin?: number; yMax?: number; series: SeriesSpec[] };
@@ -35,6 +36,8 @@ export const GROUPS: Group[] = [
       { label: "SYS Fan 1", key: "ec/fan_sys1", color: ENTITY.sys1 },
       { label: "SYS Fan 2", key: "ec/fan_sys2", color: ENTITY.sys2 },
       { label: "B70", key: "xe-b70/fan_rpm", color: ENTITY.b70 },
+      { label: "Blackwell", key: "nvml-fan/blackwell_fan_rpm", color: ENTITY.blackwell },
+      { label: "Ada", key: "nvml-fan/ada_fan_rpm", color: ENTITY.ada },
     ],
   },
   {
@@ -69,6 +72,16 @@ export const GROUPS: Group[] = [
     series: [{ label: "Battery", key: "ecoflow/soc_percent", color: ENTITY.ecoflow }],
   },
 ];
+
+/** GROUPS without the series of hidden fans: a hidden duty key drops its duty series and its rpm series. A group left
+ *  with no series is dropped. */
+export function visibleGroups(groups: Group[], hidden: Set<string>): Group[] {
+  const dropped = new Set<string>(hidden);
+  for (const f of FAN_ROWS) if (hidden.has(f.pwm) && f.rpm !== null) dropped.add(f.rpm);
+  return groups
+    .map((g) => ({ ...g, series: g.series.filter((s) => !dropped.has(s.key)) }))
+    .filter((g) => g.series.length > 0);
+}
 
 /** Every series key of GROUPS, in page order. */
 export const HISTORY_KEYS: string[] = GROUPS.flatMap((g) => g.series.map((s) => s.key));
