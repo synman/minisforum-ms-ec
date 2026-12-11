@@ -8,6 +8,7 @@ import math
 import os
 import signal
 import subprocess
+import time
 from fractions import Fraction
 
 from userspace.boardctl.plugin import Actuator, Plugin
@@ -22,6 +23,9 @@ RESTORE_TIMEOUT_S = 5  # fanapply.sh is ten sysfs writes and a log line; past th
 # Factory table captured 2026-11-29 (temp C : pwm). Interpolation is linear and rounded up, so
 # it sits at or above the firmware's own step-held curve.
 FACTORY = ((35, 38), (50, 51), (64, 77), (69, 128), (74, 204), (78, 255), (84, 255), (90, 255), (94, 255), (95, 255))
+# The tach drops out at low duty (measured at pwm 51: 0, 682, 0, 953, 938, 1072, 78 rpm, one read per 0.25 s), so fan_rpm takes several samples.
+FAN_SAMPLES = 4
+FAN_SAMPLE_GAP_S = 0.05
 
 
 def _interp(table, temp):
@@ -48,6 +52,18 @@ def _num(path):
         return int(_read(path))
     except (TypeError, ValueError):
         return None
+
+
+def _fan_reads(dev):
+    """The numeric fan1_input reads of FAN_SAMPLES samples, FAN_SAMPLE_GAP_S apart (unreadable samples are dropped)."""
+    reads = []
+    for i in range(FAN_SAMPLES):
+        if i:
+            time.sleep(FAN_SAMPLE_GAP_S)
+        v = _num(os.path.join(dev, "fan1_input"))
+        if v is not None:
+            reads.append(v)
+    return reads
 
 
 def _run_in_group(argv, timeout):
@@ -97,16 +113,19 @@ class XeB70Plugin(Plugin):
     def read(self):
         dev = _hwmon(self.root)
         if dev is None:
-            return {k: None for k in ("temp_pkg", "temp_vram", "fan_rpm", "fan_rpm_max", "pwm1_enable", "pwm1", "fan")}
+            return {k: None for k in ("temp_pkg", "temp_vram", "fan_rpm", "fan_rpm_zero_reads", "fan_rpm_max", "pwm1_enable",
+                                      "pwm1", "fan")}
 
         def milli(name):
             v = _num(os.path.join(dev, name))
             return None if v is None else v / 1000
 
         pwm = _num(os.path.join(dev, "pwm1"))
+        reads = _fan_reads(dev)
         # "fan" is the actuator's own reading, so status and list show its value.
         return {"temp_pkg": milli("temp2_input"), "temp_vram": milli("temp3_input"),
-                "fan_rpm": _num(os.path.join(dev, "fan1_input")),
+                "fan_rpm": max(reads) if reads else None,
+                "fan_rpm_zero_reads": reads.count(0) if reads else None,
                 "fan_rpm_max": _num(os.path.join(dev, "fan1_max")),
                 "pwm1_enable": _num(os.path.join(dev, "pwm1_enable")),
                 "pwm1": pwm, "fan": pwm}

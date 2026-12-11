@@ -54,6 +54,16 @@ def read_file(dev, name):
         return f.read().strip()
 
 
+def feed_fan(dev, samples):
+    """Sleep side effect: the first sample is in place before the first read, and each sleep moves fan1_input to the next one."""
+    queue = list(samples)
+    write_file(dev, "fan1_input", queue.pop(0))
+
+    def sleep(_seconds):
+        write_file(dev, "fan1_input", queue.pop(0))
+    return sleep
+
+
 def private_plugins(parent, *names):
     """A plugins_dir holding copies of only the named plugin directories, never the real one."""
     dest = os.path.join(parent, "plugins")
@@ -73,6 +83,56 @@ def write_config(tmp, manage, targets=None):
 
 
 class XeB70Tests(unittest.TestCase):
+    def setUp(self):
+        # read() samples the tach with sleeps; the plugin's own time module is faked so no test really sleeps
+        patcher = mock.patch.object(xe_mod, "time")
+        self.fake_time = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def read_with_fan_samples(self, samples):
+        with tempfile.TemporaryDirectory(prefix="xe") as root:
+            dev = make_tree(root)
+            self.fake_time.sleep.side_effect = feed_fan(dev, samples)
+            return XeB70Plugin(root=root).read()
+
+    def test_fan_rpm_is_the_max_of_samples_and_zero_reads_counts_zeros(self):
+        readings = self.read_with_fan_samples([0, 953, 0, 78])
+        self.assertEqual(readings["fan_rpm"], 953)
+        self.assertEqual(readings["fan_rpm_zero_reads"], 2)
+
+    def test_all_zero_samples_give_zero_rpm_and_four_zero_reads(self):
+        readings = self.read_with_fan_samples([0, 0, 0, 0])
+        self.assertEqual(readings["fan_rpm"], 0)
+        self.assertEqual(readings["fan_rpm_zero_reads"], 4)
+
+    def test_all_unreadable_samples_give_none_for_both(self):
+        readings = self.read_with_fan_samples(["n/a", "n/a", "n/a", "n/a"])
+        self.assertIsNone(readings["fan_rpm"])
+        self.assertIsNone(readings["fan_rpm_zero_reads"])
+
+    def test_an_unreadable_sample_among_numbers_is_skipped(self):
+        readings = self.read_with_fan_samples(["n/a", 900, "n/a", 700])
+        self.assertEqual(readings["fan_rpm"], 900)
+        self.assertEqual(readings["fan_rpm_zero_reads"], 0)
+
+    def test_four_reads_and_three_sleeps_of_the_gap(self):
+        with tempfile.TemporaryDirectory(prefix="xe") as root:
+            dev = make_tree(root)
+            self.fake_time.sleep.side_effect = feed_fan(dev, [5, 6, 7, 8])
+            with mock.patch.object(xe_mod, "_num", wraps=xe_mod._num) as num:
+                XeB70Plugin(root=root).read()
+        fan_reads = [c for c in num.call_args_list if c.args[0].endswith("fan1_input")]
+        self.assertEqual(len(fan_reads), 4)
+        self.assertEqual(self.fake_time.sleep.call_count, 3)
+        self.fake_time.sleep.assert_called_with(xe_mod.FAN_SAMPLE_GAP_S)
+
+    def test_absent_device_gives_none_for_both_fan_readings(self):
+        with tempfile.TemporaryDirectory(prefix="xe") as root:
+            readings = XeB70Plugin(root=root).read()
+        self.assertIsNone(readings["fan_rpm"])
+        self.assertIsNone(readings["fan_rpm_zero_reads"])
+        self.fake_time.sleep.assert_not_called()
+
     def test_floor_interpolates_factory_table(self):
         plugin = XeB70Plugin(root="/nonexistent")
         cases = [(30, 38), (35, 38), (42.5, 45), (50, 51), (57, 64), (64, 77), (66.5, 103), (69, 128),
