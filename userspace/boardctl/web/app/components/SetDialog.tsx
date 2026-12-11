@@ -19,7 +19,7 @@ export default function SetDialog({ state, onEvent }: { state: DialogState; onEv
           <Typography variant="body2">
             {inGroup(state.key)
               ? `Set takes control of the whole packet power budget: ${BUDGET_GROUP.join(", ")}.`
-              : `Set takes control of ${state.key} from its firmware or owner.`}
+              : `Set takes control of ${state.key}: it is added to manage first.`}
           </Typography>
         )}
         {isSet && (
@@ -46,6 +46,13 @@ export default function SetDialog({ state, onEvent }: { state: DialogState; onEv
           control={<Checkbox checked={state.persist} onChange={() => onEvent({ type: "toggle" })} />}
           label="Persist across restarts"
         />
+        {isSet && (
+          <Typography variant="body2">
+            {state.persist
+              ? "Persist on: the value holds until Clear, and a policy curve does not drive it."
+              : "Persist off: the value is in memory only, and a policy curve on this key takes it back on its next tick."}
+          </Typography>
+        )}
         <Typography variant="body2" sx={{ mt: 2 }}>
           Will send
         </Typography>

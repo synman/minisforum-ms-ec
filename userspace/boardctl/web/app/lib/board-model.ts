@@ -195,7 +195,17 @@ export function fanRows(list: unknown, status: unknown): FanRow[] {
   }));
 }
 
-export type FanDriver = { kind: "policy" | "bios" | "firmware" | "manual" | "other"; label: string; input: string | null };
+export type FanDriver = {
+  kind: "policy" | "bios" | "boardctl" | "outside" | "unclaimed" | "manual" | "other";
+  label: string;
+  input: string | null;
+};
+
+// A boardctl claim with no request: the label names what drives the fan. A claimed key not listed here reads
+// "boardctl: no request".
+const CLAIMED_IDLE: Record<string, string> = { "xe-b70/fan": "boardctl: factory table" };
+// Fans driven by a systemd service outside boardctl, named by the service.
+const OUTSIDE: Record<string, string> = { "nvml-fan/blackwell_fan": "rtx-fan-curve.service", "nvml-fan/ada_fan": "ada-fan-curve.service" };
 
 /** The active policy profile's curve entry for a key, or null. Reads status.clients.policy. */
 export function policyCurveOf(status: unknown, key: string): { input: string; points: [number, number][] } | null {
@@ -214,12 +224,20 @@ export function policyCurveOf(status: unknown, key: string): { input: string; po
   return { input, points };
 }
 
-/** Who drives a duty: BIOS or firmware when nothing requests it, else the policy curve, else the request kind. */
+/** Who drives a duty: with no request, the BIOS, a boardctl claim, an outside service or nothing. Else the policy curve, else the request kind. */
 export function fanDriver(status: unknown, dutyKey: string): FanDriver {
   const kind = text(asObject(asObject(asObject(status).requests)[dutyKey]).kind);
   const curve = policyCurveOf(status, dutyKey);
   if (kind === null || kind === "none") {
-    return dutyKey.startsWith("ec/") ? { kind: "bios", label: "BIOS", input: null } : { kind: "firmware", label: "firmware", input: null };
+    if (dutyKey.startsWith("ec/")) return { kind: "bios", label: "BIOS", input: null };
+    if (Object.prototype.hasOwnProperty.call(asObject(asObject(status).claims), dutyKey)) {
+      const label = Object.prototype.hasOwnProperty.call(CLAIMED_IDLE, dutyKey) ? CLAIMED_IDLE[dutyKey] : "boardctl: no request";
+      return { kind: "boardctl", label, input: null };
+    }
+    if (Object.prototype.hasOwnProperty.call(OUTSIDE, dutyKey)) {
+      return { kind: "outside", label: `outside boardctl: ${OUTSIDE[dutyKey]}`, input: null };
+    }
+    return { kind: "unclaimed", label: "unclaimed", input: null };
   }
   if ((kind === "transient" || kind === "policy") && curve !== null) {
     const label = Object.prototype.hasOwnProperty.call(INPUT_LABELS, curve.input) ? INPUT_LABELS[curve.input] : curve.input;
@@ -236,7 +254,7 @@ export function fanDriver(status: unknown, dutyKey: string): FanDriver {
 /** Source column text for any actuator: DASH when nothing requests it. */
 export function requestLabel(status: unknown, key: string): string {
   const d = fanDriver(status, key);
-  return d.kind === "bios" || d.kind === "firmware" ? DASH : d.label;
+  return d.kind === "bios" || d.kind === "outside" || d.kind === "unclaimed" ? DASH : d.label;
 }
 
 function pct(v: unknown): string {

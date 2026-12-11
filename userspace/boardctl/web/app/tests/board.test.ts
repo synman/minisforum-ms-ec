@@ -248,12 +248,17 @@ describe("stock and rendering (W4, W7)", () => {
       name: "Blackwell",
       rpm: "—",
       pwm: "30%",
-      drivenBy: "firmware",
+      drivenBy: "outside boardctl: rtx-fan-curve.service",
     });
-    expect(rows.find((r) => r.name === "Ada")).toEqual({ name: "Ada", rpm: "—", pwm: "—", drivenBy: "firmware" });
+    expect(rows.find((r) => r.name === "Ada")).toEqual({
+      name: "Ada",
+      rpm: "—",
+      pwm: "—",
+      drivenBy: "outside boardctl: ada-fan-curve.service",
+    });
   });
 
-  it("names the policy curve by its input label, BIOS for unclaimed EC duties, firmware otherwise", () => {
+  it("names the policy curve by its input label, BIOS for EC duties with no request, unclaimed otherwise", () => {
     const status = {
       clients: { policy: { profile: "balanced", profiles: { balanced: { "ec/pwm1": { input: "ec/temp_cpu" } } } } },
       requests: { "ec/pwm1": { kind: "policy" } },
@@ -261,7 +266,7 @@ describe("stock and rendering (W4, W7)", () => {
     const rows = fanRows({ readings: {} }, status);
     expect(rows.find((r) => r.name === "CPU Fan")?.drivenBy).toBe("policy: CPU curve");
     expect(rows.find((r) => r.name === "SYS Fan 1")?.drivenBy).toBe("BIOS");
-    expect(rows.find((r) => r.name === "B70")?.drivenBy).toBe("firmware");
+    expect(rows.find((r) => r.name === "B70")?.drivenBy).toBe("unclaimed");
     const noEntry = fanRows({ readings: {} }, { ...status, clients: { policy: { profile: "balanced", profiles: {} } } });
     expect(noEntry.find((r) => r.name === "CPU Fan")?.drivenBy).toBe("policy");
     const config = fanRows({ readings: {} }, { requests: { "ec/pwm2": { kind: "config" } } });
@@ -341,9 +346,9 @@ describe("fan driver rule (P3)", () => {
     expect(fanDriver(SNAP_STATUS, "ec/pwm2")).toEqual({ kind: "bios", label: "BIOS", input: null });
     expect(fanDriver(SNAP_STATUS, "ec/pwm3")).toEqual({ kind: "policy", label: "policy: Ada curve", input: "nvml-fan/ada_temp" });
     expect(fanDriver(SNAP_STATUS, "ec/pwm4").label).toBe("BIOS");
-    expect(fanDriver(SNAP_STATUS, "xe-b70/fan").label).toBe("firmware");
-    expect(fanDriver(SNAP_STATUS, "nvml-fan/blackwell_fan").label).toBe("firmware");
-    expect(fanDriver(SNAP_STATUS, "nvml-fan/ada_fan").label).toBe("firmware");
+    expect(fanDriver(SNAP_STATUS, "xe-b70/fan").label).toBe("unclaimed");
+    expect(fanDriver(SNAP_STATUS, "nvml-fan/blackwell_fan").label).toBe("outside boardctl: rtx-fan-curve.service");
+    expect(fanDriver(SNAP_STATUS, "nvml-fan/ada_fan").label).toBe("outside boardctl: ada-fan-curve.service");
   });
 
   it("labels a transient with no curve in the active profile by its source, or transient when none is recorded", () => {
@@ -402,5 +407,51 @@ describe("fanUi (status.clients.ui)", () => {
     expect(fanUi({ clients: { ui: { fan_rpm: { "nvml-fan/ada_fan": { min: "x", max: Infinity } } } } }).rpmRange).toEqual({
       "nvml-fan/ada_fan": { min: null, max: null },
     });
+  });
+});
+
+describe("fan driver labels for claims and outside services", () => {
+  const claimed = { claims: { "xe-b70/fan": "xe-b70", "ec/pwm1": "ec" } };
+
+  it("labels a claimed B70 fan with no request as boardctl: factory table", () => {
+    expect(fanDriver({ ...claimed, requests: {} }, "xe-b70/fan")).toEqual({
+      kind: "boardctl",
+      label: "boardctl: factory table",
+      input: null,
+    });
+  });
+
+  it("labels a claimed key with no CLAIMED_IDLE entry as boardctl: no request", () => {
+    const status = { claims: { "cpu-power/pl1_w": "cpu-power" }, requests: {} };
+    expect(fanDriver(status, "cpu-power/pl1_w")).toEqual({ kind: "boardctl", label: "boardctl: no request", input: null });
+  });
+
+  it("names the service driving the Blackwell and Ada fans outside boardctl", () => {
+    expect(fanDriver({ requests: {} }, "nvml-fan/blackwell_fan")).toEqual({
+      kind: "outside",
+      label: "outside boardctl: rtx-fan-curve.service",
+      input: null,
+    });
+    expect(fanDriver({ requests: {} }, "nvml-fan/ada_fan").label).toBe("outside boardctl: ada-fan-curve.service");
+  });
+
+  it("labels an unclaimed non-ec key with no request as unclaimed", () => {
+    expect(fanDriver({ requests: {} }, "xe-b70/fan")).toEqual({ kind: "unclaimed", label: "unclaimed", input: null });
+  });
+
+  it("keeps the BIOS label for an ec key with no request, even when it is claimed", () => {
+    expect(fanDriver({ claims: { "ec/pwm1": "ec" }, requests: {} }, "ec/pwm1")).toEqual({ kind: "bios", label: "BIOS", input: null });
+  });
+
+  it("lets a claim win over the outside table when a key is in both", () => {
+    const status = { claims: { "nvml-fan/ada_fan": "nvml-fan" }, requests: {} };
+    expect(fanDriver(status, "nvml-fan/ada_fan")).toEqual({ kind: "boardctl", label: "boardctl: no request", input: null });
+  });
+
+  it("shows a boardctl driver in the Source column and a dash for bios, outside and unclaimed", () => {
+    expect(requestLabel({ ...claimed, requests: {} }, "xe-b70/fan")).toBe("boardctl: factory table");
+    expect(requestLabel({ requests: {} }, "nvml-fan/ada_fan")).toBe("—");
+    expect(requestLabel({ requests: {} }, "xe-b70/fan")).toBe("—");
+    expect(requestLabel({ requests: {} }, "ec/pwm2")).toBe("—");
   });
 });

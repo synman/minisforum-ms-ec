@@ -24,7 +24,8 @@ describe("fanViews on the live snapshot", () => {
 
   it("gives each fan its driver label, in FAN_ROWS order", () => {
     expect(fanViews(SNAP_LIST, SNAP_STATUS).map((f) => f.driver.label)).toEqual([
-      "policy: CPU curve", "BIOS", "policy: Ada curve", "BIOS", "firmware", "firmware", "firmware",
+      "policy: CPU curve", "BIOS", "policy: Ada curve", "BIOS", "unclaimed",
+      "outside boardctl: rtx-fan-curve.service", "outside boardctl: ada-fan-curve.service",
     ]);
     expect(fanViews(SNAP_LIST, SNAP_STATUS).map((f) => f.name)).toEqual(FAN_ROWS.map((f) => f.name));
   });

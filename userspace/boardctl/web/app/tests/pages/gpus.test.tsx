@@ -32,7 +32,7 @@ describe("page table: one test per row", () => {
     expect(bw.getByLabelText("Blackwell power").getAttribute("data-max")).toBe("110");
     expect(bw.getByLabelText("Blackwell temperature").getAttribute("data-value")).toBe("31");
     expect(bw.getByText("30%")).toBeTruthy();
-    expect(bw.getByText("firmware")).toBeTruthy();
+    expect(bw.getByText("outside boardctl: rtx-fan-curve.service")).toBeTruthy();
     expect(bw.getByRole("img", { name: "floor 30%" })).toBeTruthy();
 
     const ada = within(screen.getByRole("group", { name: "Ada" }));

@@ -106,6 +106,40 @@ describe("set dialog rendering", () => {
   });
 });
 
+describe("set dialog take-control and persist lines", () => {
+  const info = { now: "40", stock: "40", range: "0–255 pwm", min: 0, max: 255, managed: false };
+  const TAKE = "Set takes control of ec/pwm1: it is added to manage first.";
+  const ON = "Persist on: the value holds until Clear, and a policy curve does not drive it.";
+  const OFF = "Persist off: the value is in memory only, and a policy curve on this key takes it back on its next tick.";
+
+  it("shows the take-control line for an unmanaged Set key, and the Persist on line by default", () => {
+    const state = reduce(CLOSED_DIALOG, { type: "open", mode: "set", key: "ec/pwm1", info }).state;
+    render(<SetDialog state={state} onEvent={vi.fn()} />);
+    expect(screen.getByText(TAKE)).toBeTruthy();
+    expect(screen.getByText(ON)).toBeTruthy();
+    expect(screen.queryByText(OFF)).toBeNull();
+  });
+
+  it("switches the Persist line with the toggle", () => {
+    const opened = reduce(CLOSED_DIALOG, { type: "open", mode: "set", key: "ec/pwm1", info }).state;
+    const off = reduce(opened, { type: "toggle" }).state;
+    const { rerender } = render(<SetDialog state={off} onEvent={vi.fn()} />);
+    expect(screen.getByText(OFF)).toBeTruthy();
+    expect(screen.queryByText(ON)).toBeNull();
+    rerender(<SetDialog state={reduce(off, { type: "toggle" }).state} onEvent={vi.fn()} />);
+    expect(screen.getByText(ON)).toBeTruthy();
+    expect(screen.queryByText(OFF)).toBeNull();
+  });
+
+  it("shows neither the take-control nor the Persist line for a Clear", () => {
+    const state = reduce(CLOSED_DIALOG, { type: "open", mode: "clear", key: "ec/pwm1", info }).state;
+    render(<SetDialog state={state} onEvent={vi.fn()} />);
+    expect(screen.queryByText(TAKE)).toBeNull();
+    expect(screen.queryByText(ON)).toBeNull();
+    expect(screen.queryByText(OFF)).toBeNull();
+  });
+});
+
 describe("mounted Overview (W1)", () => {
   const STATUS = { plugins: {}, budget: { state: "on", split: {} }, requests: {}, tripped: null };
   const LIST = {

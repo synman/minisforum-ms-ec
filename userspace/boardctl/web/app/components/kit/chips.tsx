@@ -53,11 +53,18 @@ export function StatePill({ state }: { state: string }) {
 }
 
 export function DriverChip({ driver }: { driver: DriverLike }) {
-  const color = driver.kind === "policy" ? "primary" : driver.kind === "manual" ? "warning" : driver.kind === "other" ? "info" : "default";
+  const color =
+    driver.kind === "policy" ? "primary"
+    : driver.kind === "boardctl" ? "primary"
+    : driver.kind === "manual" ? "warning"
+    : driver.kind === "other" || driver.kind === "outside" ? "info"
+    : "default";
   const tip =
     driver.kind === "policy" ? `curve input ${driver.input}`
     : driver.kind === "bios" ? "No request: the BIOS drives this fan"
-    : driver.kind === "firmware" ? "No request: the device firmware drives this fan"
+    : driver.kind === "boardctl" ? "boardctl claims this fan; with no request its plugin's default drives it"
+    : driver.kind === "outside" ? `Driven by ${driver.label.replace("outside boardctl: ", "")}, outside boardctl`
+    : driver.kind === "unclaimed" ? "No request and not claimed"
     : driver.label;
   return (
     <Tooltip title={tip}>

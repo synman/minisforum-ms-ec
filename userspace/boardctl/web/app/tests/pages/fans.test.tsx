@@ -139,8 +139,9 @@ describe("P3 Fans page on the live snapshot", () => {
     serve(snapRoutes, []);
     render(<Fans />);
     await waitFor(() =>
-      expect(screen.getAllByText(/^(policy: .* curve|BIOS|firmware)$/).map((n) => n.textContent)).toEqual([
-        "policy: CPU curve", "BIOS", "policy: Ada curve", "BIOS", "firmware", "firmware", "firmware",
+      expect(screen.getAllByText(/^(policy: .* curve|BIOS|unclaimed|outside boardctl: .*)$/).map((n) => n.textContent)).toEqual([
+        "policy: CPU curve", "BIOS", "policy: Ada curve", "BIOS", "unclaimed",
+        "outside boardctl: rtx-fan-curve.service", "outside boardctl: ada-fan-curve.service",
       ]),
     );
   });

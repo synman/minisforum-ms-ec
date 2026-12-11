@@ -187,7 +187,7 @@ describe("the Set dialog's take-control line", () => {
     await waitFor(() => expect(unmanaged.fetchMock).toHaveBeenCalledWith("/api/board/config", expect.anything()));
     await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
     fireEvent.click(screen.getByRole("button", { name: "open set" }));
-    expect(screen.getByText("Set takes control of xe-b70/fan from its firmware or owner.")).toBeTruthy();
+    expect(screen.getByText("Set takes control of xe-b70/fan: it is added to manage first.")).toBeTruthy();
     unmount();
     cleanup();
 

@@ -4,6 +4,7 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import { FanGlyph } from "@/components/kit/FanGlyph";
 import { FanTile } from "@/components/kit/FanTile";
 import { SparkCell } from "@/components/kit/SparkCell";
+import { DriverChip } from "@/components/kit/chips";
 import { fanViews } from "@/lib/fan-model";
 import { SNAP_LIST, SNAP_STATUS } from "./fixtures/snap";
 
@@ -47,13 +48,42 @@ describe("FanGlyph", () => {
   });
 });
 
+describe("DriverChip tooltips for the fan driver kinds", () => {
+  const tip = (kind: string, label: string, input: string | null = null) => {
+    const { unmount } = render(<DriverChip driver={{ kind, label, input }} />);
+    const text = screen.getByText(label).closest("[aria-label]")?.getAttribute("aria-label");
+    unmount();
+    return text;
+  };
+
+  it("gives each new kind the tooltip the brief names", () => {
+    expect(tip("bios", "BIOS")).toBe("No request: the BIOS drives this fan");
+    expect(tip("boardctl", "boardctl: factory table")).toBe("boardctl claims this fan; with no request its plugin's default drives it");
+    expect(tip("outside", "outside boardctl: rtx-fan-curve.service")).toBe("Driven by rtx-fan-curve.service, outside boardctl");
+    expect(tip("unclaimed", "unclaimed")).toBe("No request and not claimed");
+  });
+
+  it("renders no firmware text for any fan driver kind", () => {
+    const { container, unmount } = render(
+      <>
+        <DriverChip driver={{ kind: "bios", label: "BIOS", input: null }} />
+        <DriverChip driver={{ kind: "boardctl", label: "boardctl: factory table", input: null }} />
+        <DriverChip driver={{ kind: "outside", label: "outside boardctl: ada-fan-curve.service", input: null }} />
+        <DriverChip driver={{ kind: "unclaimed", label: "unclaimed", input: null }} />
+      </>,
+    );
+    expect(container.textContent).not.toMatch(/firmware/i);
+    unmount();
+  });
+});
+
 describe("FanTile on the live snapshot", () => {
   it("shows the Blackwell fan with its duty and floor, and no dash or n/a", () => {
     const { container } = render(<FanTile fan={view("Blackwell")} />);
     const tile = within(screen.getByRole("group", { name: "Blackwell" }));
     expect(tile.getByTestId("fan-speed").textContent).toBe("30%");
     expect(tile.getByTestId("fan-sub").textContent).toBe("rpm not read · duty 30%");
-    expect(tile.getByText("firmware")).toBeTruthy();
+    expect(tile.getByText("outside boardctl: rtx-fan-curve.service")).toBeTruthy();
     expect(tile.getByRole("img", { name: "floor 30%" })).toBeTruthy();
     expect(container.textContent).not.toMatch(/—|n\/a/);
   });
