@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo } from "react";
-import { Alert, Box, Grid, Stack, Typography } from "@mui/material";
+import { Box, Grid, Stack, Typography } from "@mui/material";
 import { BarChart } from "@mui/x-charts/BarChart";
 import { actuatorRows, CPU_PACKAGE_TEMP } from "@/lib/board-model";
 import { cpuView } from "@/lib/cpu-model";
@@ -19,6 +19,7 @@ import { seriesOf, useHistory } from "@/components/kit/useHistory";
 import { usePoll } from "@/components/usePoll";
 import { useBoardWrite } from "@/components/useBoardWrite";
 import SetDialog from "@/components/SetDialog";
+import WriteNotice from "@/components/WriteNotice";
 
 const HISTORY_KEYS = [CPU_PACKAGE_TEMP, "cpu/rapl.package-0.power_w"];
 const IDLE_MHZ = 800;
@@ -34,7 +35,7 @@ export default function Cpu() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
   const rows = useMemo(() => actuatorRows(list.data, status.data), [list.data, status.data]);
-  const { dialog, notice, open, onEvent } = useBoardWrite(rows);
+  const { dialog, notice, setNotice, open, onEvent } = useBoardWrite(rows);
   const c = useMemo(() => cpuView(list.data, status.data), [list.data, status.data]);
   const { rows: history } = useHistory(HISTORY_KEYS, 900);
   const stale = status.stale || list.stale;
@@ -49,7 +50,7 @@ export default function Cpu() {
   return (
     <Box>
       <SectionHeader variant="page" title="CPU" icon={<CpuIcon />} action={<StaleChip show={stale} />} />
-      {notice && <Alert severity={notice === "Sent." ? "success" : "error"} sx={{ mb: 2 }}>{notice}</Alert>}
+      <WriteNotice text={notice} ok={notice === "Sent."} onClose={() => setNotice(null)} />
       <Dim when={stale}>
         <Grid container spacing={2} sx={{ mb: 2 }}>
           <Grid size={{ xs: 12, sm: 6, lg: 3 }}>

@@ -260,3 +260,23 @@ export function configOf(body: unknown): { doc: unknown; expect: unknown } {
   const o = asObject(body);
   return { doc: o.doc ?? null, expect: o.expect ?? null };
 }
+
+/** Whether the config's `manage` list claims `key`. A missing or non-array `manage` claims nothing. */
+export function isManaged(doc: unknown, key: string): boolean {
+  const manage = asObject(doc).manage;
+  return Array.isArray(manage) && manage.includes(key);
+}
+
+/**
+ * The whole-entry config_put that appends `key` to `manage` (order kept; a missing `manage` counts as []).
+ * Null when the key is already claimed, the doc is not an object, or `manage` is present but not a list.
+ */
+export function takeControlBody(doc: unknown, expect: unknown, key: string): string | null {
+  if (typeof doc !== "object" || doc === null || Array.isArray(doc)) return null;
+  if (isManaged(doc, key)) return null;
+  const next = structuredClone(doc) as Obj;
+  const manage = next.manage === undefined ? [] : next.manage;
+  if (!Array.isArray(manage)) return null;
+  next.manage = [...manage, key];
+  return canonicalJson({ op: "config_put", doc: next, expect });
+}

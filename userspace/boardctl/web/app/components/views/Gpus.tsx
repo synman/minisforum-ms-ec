@@ -21,6 +21,7 @@ import { seriesOf, useHistory, type HistoryRow } from "@/components/kit/useHisto
 import { usePoll } from "@/components/usePoll";
 import { useBoardWrite } from "@/components/useBoardWrite";
 import SetDialog from "@/components/SetDialog";
+import WriteNotice from "@/components/WriteNotice";
 import type { DialogMode } from "@/lib/set-dialog";
 import { ActuatorTable } from "./ActuatorTable";
 
@@ -230,7 +231,7 @@ export default function Gpus() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
   const rows = useMemo(() => actuatorRows(list.data, status.data), [list.data, status.data]);
-  const { dialog, notice, open, onEvent } = useBoardWrite(rows);
+  const { dialog, notice, setNotice, open, onEvent } = useBoardWrite(rows);
   const views = useMemo(() => gpuViews(list.data, status.data), [list.data, status.data]);
   const { rows: history } = useHistory(HISTORY_KEYS, 900);
   const stale = status.stale || list.stale;
@@ -240,7 +241,7 @@ export default function Gpus() {
   return (
     <Box>
       <SectionHeader variant="page" title="GPUs" icon={<GpuIcon />} action={<StaleChip show={stale} />} />
-      {notice && <Alert severity={notice === "Sent." ? "success" : "error"} sx={{ mb: 2 }}>{notice}</Alert>}
+      <WriteNotice text={notice} ok={notice === "Sent."} onClose={() => setNotice(null)} />
       <Dim when={stale}>
         <Box sx={{ display: "grid", gap: 2, gridTemplateColumns: { xs: "minmax(0, 1fr)", lg: "repeat(3, minmax(0, 1fr))" } }}>
           {views.map((g) => (

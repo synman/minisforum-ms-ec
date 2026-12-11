@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { Alert, Box, Button, Chip, Grid, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
+import { Box, Button, Chip, Grid, Stack, Table, TableBody, TableCell, TableHead, TableRow, Typography } from "@mui/material";
 import { DASH, FAN_ROWS, asObject, finiteNumber } from "@/lib/board-model";
 import { curveFault, diffRows, type DiffRow, type Point } from "@/lib/curve";
 import { curveValueAt, fanViews } from "@/lib/fan-model";
@@ -12,6 +12,7 @@ import { usePoll } from "@/components/usePoll";
 import { sendBoardWrite } from "@/components/useBoardWrite";
 import CurveEditor from "@/components/CurveEditor";
 import PreviewConfirm from "@/components/PreviewConfirm";
+import WriteNotice from "@/components/WriteNotice";
 import { FanTile } from "@/components/kit/FanTile";
 import { SectionHeader } from "@/components/kit/SectionHeader";
 import { seriesOf, useHistory } from "@/components/kit/useHistory";
@@ -181,7 +182,7 @@ export default function Fans() {
 
   return (
     <Box>
-      {notice && <Alert severity={notice.ok ? "success" : "warning"} sx={{ mb: 2 }}>{notice.text}</Alert>}
+      <WriteNotice text={notice?.text ?? null} ok={notice?.ok ?? false} onClose={() => setNotice(null)} />
       <Stack direction="row" spacing={1} sx={{ mb: 2, alignItems: "center", flexWrap: "wrap" }}>
         <Chip size="small" color="primary" label={`profile ${profile}`} />
         {period !== null && <Chip size="small" label={`period ${Math.round(period)} s`} />}
