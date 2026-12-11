@@ -169,6 +169,18 @@ describe("Set on a managed key", () => {
 });
 
 describe("the Set dialog's take-control line", () => {
+  it("names all four budget keys for a budget key outside manage", async () => {
+    const budgetRow: ActuatorRow = { ...ROW, id: "cpu-power/pl1_w", key: "cpu-power/pl1_w" };
+    const b = board({ manage: [] });
+    render(<Probe row={budgetRow} />);
+    await waitFor(() => expect(b.fetchMock).toHaveBeenCalledWith("/api/board/config", expect.anything()));
+    await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
+    fireEvent.click(screen.getByRole("button", { name: "open set" }));
+    expect(screen.getByText("Set takes control of the whole packet power budget: nvml-gpu/blackwell_power_limit_w, "
+      + "nvml-gpu/ada_power_limit_w, cpu-power/pl1_w, cpu-power/pl2_w.")).toBeTruthy();
+    cleanup();
+  });
+
   it("shows for an unmanaged key on a Set, and not for a managed one or a Clear", async () => {
     const unmanaged = board({ manage: [] });
     const { unmount } = render(<Probe row={ROW} />);

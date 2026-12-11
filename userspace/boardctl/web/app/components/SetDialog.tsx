@@ -3,6 +3,7 @@
 import { Button, Checkbox, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, TextField, Typography } from "@mui/material";
 import { DASH } from "@/lib/board-model";
 import { REASON_MAX, outOfRange, previewText, type DialogEvent, type DialogState } from "@/lib/set-dialog";
+import { BUDGET_GROUP, inGroup } from "@/lib/pages-model";
 
 export default function SetDialog({ state, onEvent }: { state: DialogState; onEvent: (ev: DialogEvent) => void }) {
   const preview = previewText(state);
@@ -15,7 +16,11 @@ export default function SetDialog({ state, onEvent }: { state: DialogState; onEv
           {`Now ${state.info.now} · stock ${state.info.stock} · range ${state.info.min ?? DASH} to ${state.info.max ?? DASH}`}
         </Typography>
         {isSet && state.info.managed === false && (
-          <Typography variant="body2">{`Set takes control of ${state.key} from its firmware or owner.`}</Typography>
+          <Typography variant="body2">
+            {inGroup(state.key)
+              ? `Set takes control of the whole packet power budget: ${BUDGET_GROUP.join(", ")}.`
+              : `Set takes control of ${state.key} from its firmware or owner.`}
+          </Typography>
         )}
         {isSet && (
           <TextField

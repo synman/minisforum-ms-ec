@@ -269,7 +269,8 @@ export const BUDGET_GROUP = [
   "cpu-power/pl2_w",
 ] as const;
 
-const inGroup = (key: string) => (BUDGET_GROUP as readonly string[]).includes(key);
+/** Whether `key` is one of the packet budget's four keys. */
+export const inGroup = (key: string) => (BUDGET_GROUP as readonly string[]).includes(key);
 
 /** Whether the config's `manage` list claims `key`, as the daemon reads it: a budget key only when all four are listed. */
 export function isManaged(doc: unknown, key: string): boolean {
