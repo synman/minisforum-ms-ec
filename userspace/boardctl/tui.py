@@ -13,6 +13,12 @@ State model (one thread; the only timer is the curses input timeout of --period)
   request. On the plugins tab (2), p opens CONFIRM with a toggle for the selected plugin. / opens FILTER,
   a toggles all keys (the actuators show only claimed keys by default), ? opens HELP, q quits. Tab cycles
   the tabs, 1 2 3 pick one, up and down move the selection.
+- CURVE_VIEW: v on a selected actuator (BROWSE) opens it and reads the config store once. It shows the
+  active policy profile's curve for that key. e opens CURVE_EDIT when a profile exists and the store was
+  read; Esc returns to BROWSE.
+- CURVE_EDIT: three fields, input, hysteresis (blank = none) and points (x:y pairs). Tab cycles the
+  field, Backspace and printable keys edit it. Enter validates; a pass opens CONFIRM with one config_put.
+  Esc returns to CURVE_VIEW with nothing sent.
 - FILTER: edits the actuator key filter. Enter keeps it; Esc clears it. Both return to BROWSE.
 - SET_EDIT: a form with a value field, a persist checkbox and a reason field. The value field takes
   digits with one leading + or -, no dot, and parses to an int (the daemon's set takes ints only). Tab
@@ -29,7 +35,8 @@ State model (one thread; the only timer is the curses input timeout of --period)
 
 Invariants (pinned by test_tui.py):
 - T1 a write is produced only by an Enter in CONFIRM, one write per such Enter.
-- T2 the object sent equals the object shown in CONFIRM, and a set value is an int.
+- T2 the object sent equals the object shown in CONFIRM, and a set value is an int. A curve write shows a
+  one-line summary of its entry in CONFIRM; the whole doc it sends is not shown.
 - T3 only the status, list, set, clear, plugin, journal and config_put ops are sent.
 - T4 every actuator row and every set dialog shows the stock value (floor), or a dash.
 - T5 rendering never raises for any status or list shape, at 40x12 and 200x60.
@@ -61,7 +68,11 @@ MAX_REASON = 200
 MAX_FILTER = 80
 TABS = ("main", "plugins", "journal")
 BROWSE, FILTER, SET_EDIT, CONFIRM, HELP = "BROWSE", "FILTER", "SET_EDIT", "CONFIRM", "HELP"
+CURVE_VIEW, CURVE_EDIT = "CURVE_VIEW", "CURVE_EDIT"
 SENDING, ERROR = "SENDING", "ERROR"
+CURVE_FIELDS = ("input", "hysteresis", "points")  # the curve fields the edit form owns; any other entry field is kept
+CURVE_MAX_POINTS = 16
+STALE_CURVE = "the config changed since it was read; nothing was sent; press v to read it again"
 OPS = frozenset({"status", "list", "set", "clear", "plugin", "journal", "config_put"})
 # A budget key is managed only with the whole group in manage: the daemon manages none of them while it is partial.
 BUDGET = ("nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl1_w", "cpu-power/pl2_w")
@@ -97,9 +108,9 @@ FANS = (  # name, rpm key (None when the fan reports none), duty key, duty unit,
     ("SYS Fan 1", "ec/fan_sys1", "ec/pwm2", "pwm", "bios"),
     ("SYS Fan 2", "ec/fan_sys2", "ec/pwm3", "pwm", "bios"),
     ("PCIE", None, "ec/pwm4", "pwm", "bios"),
-    ("B70", "xe-b70/fan_rpm", "xe-b70/fan", "pwm", "driver"),
-    ("Blackwell", "nvml-fan/blackwell_fan_rpm", "nvml-fan/blackwell_fan", "pct", "driver"),
-    ("Ada", "nvml-fan/ada_fan_rpm", "nvml-fan/ada_fan", "pct", "driver"),
+    ("B70", "xe-b70/fan_rpm", "xe-b70/fan", "pwm", "factory"),
+    ("Blackwell", "nvml-fan/blackwell_fan_rpm", "nvml-fan/blackwell_fan", "pct", "service"),
+    ("Ada", "nvml-fan/ada_fan_rpm", "nvml-fan/ada_fan", "pct", "service"),
 )
 GPUS = (  # name, gfx clock, mem clock, gfx offset, mem offset, offset states differ
     ("Blackwell", "nvml-gpu/blackwell_gfx_clock_mhz", "nvml-gpu/blackwell_mem_clock_mhz",
@@ -129,14 +140,17 @@ FOOTERS = {
     SET_EDIT: "Tab field  Space persist  Enter review  Esc cancel",
     CONFIRM: "Enter confirm  Esc cancel",
     FILTER: "type to filter  Enter keep  Esc clear",
+    CURVE_VIEW: "e edit curve  Esc back",
+    CURVE_EDIT: "Tab field  Enter review  Esc back",
     HELP: "any key returns",
     SENDING: "sending…",
     ERROR: "Enter or Esc close",
 }
 HELP_LINES = (
-    "BROWSE    s set  c clear  p plugin (on tab 2)  / filter  a all keys  ? help  q quit",
+    "BROWSE    s set  c clear  v curve  p plugin (on tab 2)  / filter  a all keys  ? help  q quit",
     "          Tab or 1 2 3 pick a pane; up and down move the selection",
     "SET_EDIT  Tab next field  Space toggles persist  Enter review  Esc cancel",
+    "CURVE     e edits the active profile's curve; Enter in edit reviews the write; Esc backs out",
     "CONFIRM   Enter sends the request shown, once  Esc cancels",
     "SENDING   the request is in flight; keys are ignored until it answers",
     "ERROR     Enter or Esc close the error; nothing is resent",
@@ -355,7 +369,7 @@ def due(last_poll, now, period):
 
 def new_state():
     return {"mode": BROWSE, "tab": 0, "sel": None, "psel": None, "filter": "", "all_keys": False,
-            "form": None, "confirm": None, "pending": None, "error": None, "journal": [], "quit": False}
+            "form": None, "confirm": None, "curve": None, "pending": None, "error": None, "journal": [], "quit": False}
 
 
 def _code(key):
@@ -374,6 +388,7 @@ def _close(state):
     state["mode"] = BROWSE
     state["form"] = None
     state["confirm"] = None
+    state["curve"] = None
 
 
 def _open_confirm(state, request, warn=None):
@@ -444,6 +459,107 @@ def _take_keys(store, key):
     return None if loaded is None else take_control(loaded[1], key)
 
 
+def _policy_profile(doc):
+    """(name, table) of the active policy profile, or (None, None) when none is named or its table is missing."""
+    policy = _dict(_dict(_dict(doc).get("clients")).get("policy"))
+    name = policy.get("profile")
+    table = _dict(policy.get("profiles")).get(name) if isinstance(name, str) else None
+    return (name, table) if isinstance(table, dict) else (None, None)
+
+
+def _curve_entry(table, key):
+    """The curve entry for key in a profile table, or None when there is none."""
+    entry = _dict(table).get(key)
+    return entry if isinstance(entry, dict) else None
+
+
+def _curve_input_ok(entry):
+    """True when an entry names an input, which is what makes it a curve (the web's policyCurveOf rule)."""
+    return entry is not None and isinstance(entry.get("input"), str)
+
+
+def _finite_number(text):
+    """An int when text is a whole number, a float when it is another finite number, else None."""
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(number):
+        return None
+    return int(number) if _INT.match(text) else number
+
+
+def _parse_points(text, lo, hi):
+    """(points, None) for 2 to 16 x:y pairs, x strictly increasing, y a whole number in lo..hi when both are known;
+    else (None, the first problem)."""
+    tokens = text.split()
+    if not 2 <= len(tokens) <= CURVE_MAX_POINTS:
+        return None, f"points need 2 to {CURVE_MAX_POINTS} x:y pairs"
+    points = []
+    for token in tokens:
+        x_text, sep, y_text = token.partition(":")
+        x = _finite_number(x_text) if sep else None
+        if x is None or not _INT.match(y_text):
+            return None, f"bad point {token}: write x:y with x a number and y a whole number"
+        y = int(y_text)
+        if lo is not None and hi is not None and not lo <= y <= hi:
+            return None, f"y {y} is outside {_show(lo)}..{_show(hi)}"
+        if points and x <= points[-1][0]:
+            return None, "x must strictly increase"
+        points.append([x, y])
+    return points, None
+
+
+def _curve_form(curve):
+    """The edit form for a curve: prefilled from its entry, or the new-curve defaults from the actuator's range."""
+    _, table = _policy_profile(curve["loaded"][1])
+    entry = _curve_entry(table, curve["key"])
+    if entry is not None:
+        raw = entry.get("points")
+        pairs = [p for p in raw if isinstance(p, list) and len(p) == 2] if isinstance(raw, list) else []
+        hyst = entry.get("hysteresis")
+        return {"input": entry["input"] if isinstance(entry.get("input"), str) else "",
+                "hysteresis": "" if _num(hyst) is None else _show(hyst),
+                "points": " ".join(f"{_show(x)}:{_show(y)}" for x, y in pairs),
+                "focus": 0, "error": None}
+    return {"input": "", "hysteresis": "", "points": f"40:{_show(curve['lo'])} 80:{_show(curve['hi'])}",
+            "focus": 0, "error": None}
+
+
+def _curve_enter(state):
+    """Enter in CURVE_EDIT: validate the form; a pass opens CONFIRM with the whole config_put on a copy of the doc."""
+    curve = state["curve"]
+    form = curve["form"]
+    text = form["input"].strip()
+    hyst = form["hysteresis"].strip()
+    hysteresis, error, points = None, None, None
+    if "/" not in text:
+        error = "input must be plugin/reading"
+    else:
+        points, error = _parse_points(form["points"], curve["lo"], curve["hi"])
+    if error is None and hyst:
+        hysteresis = _finite_number(hyst)
+        if hysteresis is None or hysteresis < 0:
+            error = "hysteresis must be a number >= 0, or blank"
+    if error is not None:
+        form["error"] = error
+        return
+    sig, doc = curve["loaded"]
+    profile, table = _policy_profile(doc)
+    key = curve["key"]
+    new = copy.deepcopy(doc)
+    entry = {name: value for name, value in (_curve_entry(table, key) or {}).items() if name not in CURVE_FIELDS}
+    entry.update({"input": text, "points": points})
+    if hysteresis is not None:
+        entry["hysteresis"] = hysteresis
+    new["clients"]["policy"]["profiles"][profile][key] = entry
+    summary = f"will send config_put: profile {profile} key {key} = {json.dumps(entry, sort_keys=True)}"
+    state["mode"] = CONFIRM
+    state["curve"] = None
+    state["confirm"] = {"request": {"op": "config_put", "doc": new, "expect": sig}, "warn": None,
+                        "key": key, "summary": summary}
+
+
 def _open_plugin(state, model, name):
     entry = dict(_plugins(model)).get(name, {})
     enabled = entry.get("state") in ("off", "skipped")
@@ -494,6 +610,44 @@ def _browse(state, code, model):
         state["mode"] = FILTER
     elif code == ord("?"):
         state["mode"] = HELP
+    elif code == ord("v"):
+        key = _selected_key(state, model)
+        if key is not None:
+            row = dict(_actuator_items(model)).get(key, {})
+            state["mode"] = CURVE_VIEW
+            state["curve"] = {"key": key, "lo": _num(row.get("min")), "hi": _num(row.get("max")),
+                              "read": False, "loaded": None, "form": None}
+    return state, None
+
+
+def _curve_view(state, code):
+    curve = state["curve"]
+    if code == ESC:
+        state["mode"] = BROWSE
+        state["curve"] = None
+    elif code == ord("e") and curve["loaded"] is not None and _policy_profile(curve["loaded"][1])[0] is not None:
+        state["mode"] = CURVE_EDIT
+        curve["form"] = _curve_form(curve)
+    return state, None
+
+
+def _curve_edit(state, code):
+    curve = state["curve"]
+    form = curve["form"]
+    field = CURVE_FIELDS[form["focus"]]
+    if code == ESC:
+        state["mode"] = CURVE_VIEW
+        form["error"] = None
+    elif code == TAB:
+        form["focus"] = (form["focus"] + 1) % len(CURVE_FIELDS)
+    elif code in ENTER_KEYS:
+        _curve_enter(state)
+    elif code in BACKSPACE_KEYS:
+        form[field] = form[field][:-1]
+        form["error"] = None
+    elif _printable(code) and len(form[field]) < MAX_REASON:
+        form[field] += chr(code)
+        form["error"] = None
     return state, None
 
 
@@ -544,7 +698,7 @@ def _confirm(state, code):
     confirm = state["confirm"]
     if code in ENTER_KEYS and confirm is not None:
         state["mode"] = SENDING
-        state["pending"] = describe(confirm["request"])
+        state["pending"] = describe(confirm["request"], confirm.get("key"))
         state["confirm"] = None
         return state, confirm["request"]
     if code == ESC or confirm is None:
@@ -569,7 +723,7 @@ def _help(state, code):
 
 
 _MODE_HANDLERS = {FILTER: _filter, SET_EDIT: _set_edit, CONFIRM: _confirm, HELP: _help,
-                  SENDING: _sending, ERROR: _error}
+                  SENDING: _sending, ERROR: _error, CURVE_VIEW: _curve_view, CURVE_EDIT: _curve_edit}
 
 
 def handle_key(state, key, model):
@@ -580,7 +734,8 @@ def handle_key(state, key, model):
     return _MODE_HANDLERS[state["mode"]](state, code)
 
 
-def describe(request):
+def describe(request, key=None):
+    """One line naming the request. A curve write is named by its key, which the request itself does not carry."""
     op = request.get("op")
     if op == "set":
         return f"set {request.get('key')} {_show(request.get('value'))}"
@@ -588,6 +743,8 @@ def describe(request):
         return f"clear {request.get('key')}"
     if op == "plugin":
         return f"plugin {request.get('name')} {'on' if request.get('enabled') else 'off'}"
+    if op == "config_put" and key is not None:
+        return f"curve {key}"
     return str(op)
 
 
@@ -622,16 +779,20 @@ def _take_control(client, request, state, clock, store, what):
 
 def send(client, request, state, clock, store):
     """Send one request and log its outcome to the journal. Never raises ClientError."""
-    what = describe(request)
+    curve_label = state.get("pending") if request.get("op") == "config_put" else None  # the request does not name its key
+    what = curve_label or describe(request)
     state["pending"] = None
     if request.get("op") == "set" and _take_control(client, request, state, clock, store, what):
         return
     try:
         reply = client.call(request)
     except ClientError as exc:
-        add_journal(state, f"{clock} {what} {exc}")
+        text = str(exc)
+        if request.get("op") == "config_put" and STALE_CONFIG in text:
+            text = STALE_CURVE
+        add_journal(state, f"{clock} {what} {text}")
         state["mode"] = ERROR
-        state["error"] = {"what": what, "text": str(exc)}
+        state["error"] = {"what": what, "text": text}
         return
     state["mode"] = BROWSE
     if reply.get("saved") is False:
@@ -774,17 +935,21 @@ def _hidden_fans(status):
     return {key for key in keys if isinstance(key, str)}
 
 
-def _fan_rows(readings, claims, history, hidden=()):
-    """One row per fan not in hidden, then blank rows, so the pane keeps its height for every fan in FANS."""
+def _fan_rows(readings, claims, history, hidden=(), curves=None):
+    """One row per fan not in hidden, then blank rows, so the pane keeps its height for every fan in FANS.
+    A claimed fan reads policy when the active profile has a curve for its duty key, else boardctl."""
     rows = []
     for name, rpm_key, duty_key, unit, idle in FANS:
         if duty_key in hidden:
             continue
-        driven = "policy" if duty_key in claims else idle
+        if duty_key in claims:
+            driven = "policy" if _curve_input_ok((curves or {}).get(duty_key)) else "boardctl"
+        else:
+            driven = idle
         rpm = "—" if rpm_key is None else _whole(readings.get(rpm_key), " rpm")
         duty = _whole(readings.get(duty_key), "%" if unit == "pct" else "")
         spark = _spark(history.get(rpm_key or duty_key))
-        rows.append(f"{name:<10}{rpm:>9}  pwm {duty:>3}  {driven:<6} {spark:<{SPARK_W}}")
+        rows.append(f"{name:<10}{rpm:>9}  pwm {duty:>3}  {driven:<8} {spark:<{SPARK_W}}")
     return rows + [""] * (len(FANS) - len(rows))
 
 
@@ -887,7 +1052,8 @@ def _main_body(model, ui, width, avail):
     readings = dict(_readings(model))
     history = _dict(model.get("history"))
     power = _power_rows(readings)
-    fans = _fan_rows(readings, _dict(status.get("claims")), history, _hidden_fans(status))
+    _, curves = _policy_profile(status)
+    fans = _fan_rows(readings, _dict(status.get("claims")), history, _hidden_fans(status), curves)
     left_w = _pane_left(power + fans, width)
     panes = (_two_col("power budget", power, "thermals", _thermal_rows(readings, history), width, left_w)
              + _two_col("fans", fans, "GPUs", _gpu_rows(readings), width, left_w, mid="┼"))
@@ -955,17 +1121,53 @@ def _set_lines(form, width):
 
 
 def _confirm_lines(confirm, width):
-    text = json.dumps(confirm.get("request", {}), sort_keys=True)
+    summary = confirm.get("summary")  # a curve write shows its entry, never the whole doc
+    text = summary or json.dumps(confirm.get("request", {}), sort_keys=True)
     chunk = max(width - 4, 1)
-    lines = ["will send:"] + [text[i:i + chunk] for i in range(0, len(text), chunk)]
+    head = [] if summary else ["will send:"]
+    lines = head + [text[i:i + chunk] for i in range(0, len(text), chunk)]
     if confirm.get("warn"):
         lines.append(f"! {confirm['warn']}")
     lines.append("[ Enter confirm ]  [ Esc ]")
     return lines
 
 
+def _curve_view_lines(curve):
+    """The curve view: the profile and this key's curve, or why there is none. Never raises on a malformed entry."""
+    if curve.get("loaded") is None:
+        return ["config unreadable"]
+    profile, table = _policy_profile(curve["loaded"][1])
+    if profile is None:
+        return ["no active policy profile"]
+    entry = _curve_entry(table, curve["key"])
+    if not _curve_input_ok(entry):
+        return [f"no curve for {curve['key']} in profile {profile}"]
+    raw = entry.get("points")
+    pairs = [p for p in raw if isinstance(p, list) and len(p) == 2] if isinstance(raw, list) else []
+    points = " ".join(f"{_show(x)}:{_show(y)}" for x, y in pairs) or "—"
+    hyst, hold = entry.get("hysteresis"), entry.get("hold_s")
+    return [f"profile {profile}", f"input {entry['input']}",
+            f"hysteresis {'none' if _num(hyst) is None else _show(hyst)}",
+            f"hold_s {'none' if _num(hold) is None else _show(hold)}", f"points {points}"]
+
+
+def _curve_edit_lines(form):
+    labels = (("input", "input"), ("hysteresis", "hysteresis (blank = none)"), ("points", "points x:y ..."))
+    focus = form.get("focus", 0)
+    lines = [f"{'▶' if focus == index else ' '} {label} [{form.get(field, '')}]"
+             for index, (field, label) in enumerate(labels)]
+    if form.get("error"):
+        lines.append(f"! {form['error']}")
+    lines.append("[ Enter review ]  [ Esc ]")
+    return lines
+
+
 def _overlay(ui, width):
-    if ui["mode"] == SET_EDIT:
+    if ui["mode"] in (CURVE_VIEW, CURVE_EDIT):
+        curve = ui.get("curve") or {}
+        title = f"curve {curve.get('key', '?')}"
+        lines = _curve_edit_lines(curve.get("form") or {}) if ui["mode"] == CURVE_EDIT else _curve_view_lines(curve)
+    elif ui["mode"] == SET_EDIT:
         form = ui["form"] or {}
         title, lines = f"set {form.get('key', '?')}", _set_lines(form, width)
     elif ui["mode"] == CONFIRM:
@@ -1044,7 +1246,7 @@ def render(model, width, height):
     if not isinstance(ui, dict) or "mode" not in ui:
         ui = new_state()
     mode = ui["mode"]
-    overlay = mode in (SET_EDIT, CONFIRM, HELP, SENDING, ERROR)
+    overlay = mode in (SET_EDIT, CONFIRM, HELP, SENDING, ERROR, CURVE_VIEW, CURVE_EDIT)
     main = ui["tab"] == 0 and not overlay
     head = _main_head(model, width) if main else _head(model, ui)
     avail = height - len(head) - 1
@@ -1075,7 +1277,7 @@ _DRIFT = re.compile(r"drift (configured|absent)")
 _BUDGET = re.compile(r"budget (\S+) W (\S+)")
 _BAR_RUN = re.compile(r"(?<![█░])[█░]+(?![█░])")
 _BAR_SHAPE = re.compile(r"█*░*")
-_FAN = re.compile(r"pwm +\S+ +(policy|bios|driver)")
+_FAN = re.compile(r"pwm +\S+ +(policy|boardctl|bios|factory|service)")
 _TEMP = re.compile(r"(\d+)°C ([▁▂▃▄▅▆▇█]+)")
 _JOURNAL_TS = re.compile(r"│(\d\d:\d\d:\d\d)")
 _STALE = re.compile(r"● stale.*?(?=  |\Z)")
@@ -1225,6 +1427,10 @@ def _run(stdscr, client, store, host, period, want_color=False):
         form = state["form"]
         if state["mode"] == SET_EDIT and form is not None and "take" not in form:
             form["take"] = _take_keys(store, form["key"])  # read once when the Set dialog opens
+        curve = state.get("curve")
+        if state["mode"] == CURVE_VIEW and curve is not None and not curve["read"]:
+            curve["read"] = True  # the config store is read once when the curve view opens
+            curve["loaded"] = _store_doc(store)
         if request is not None:
             _draw(stdscr, model, state, attrs)  # the SENDING frame is on screen before the send blocks
             send(client, request, state, model["clock"], store)
