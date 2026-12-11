@@ -20,6 +20,7 @@ import { FanIcon, GpuIcon, OverviewIcon, PowerIcon, ThermoIcon } from "@/compone
 import { SectionHeader } from "@/components/kit/SectionHeader";
 import { StaleChip } from "@/components/kit/states";
 import SetDialog from "./SetDialog";
+import CurveDialog from "./CurveDialog";
 import WriteNotice from "./WriteNotice";
 import { Panel } from "./views/Panel";
 import { usePoll } from "./usePoll";
@@ -54,9 +55,11 @@ export default function Overview() {
   const model = useMemo(() => overview(status.data, list.data), [status.data, list.data]);
   const fans = useMemo(() => fanViews(list.data, status.data), [list.data, status.data]);
   const { rows } = useHistory(HISTORY_KEYS, 900);
-  const { dialog, notice, setNotice, open, onEvent } = useBoardWrite(model.actuators);
+  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, doc, expect, reloadConfig } = useBoardWrite(model.actuators);
   const [filter, setFilter] = useState<"claimed" | "all">("claimed");
-  const shownActuators = filter === "claimed" ? model.actuators.filter((a) => a.source !== DASH) : model.actuators;
+  // Claimed is the TUI's default list: the keys the status requests.
+  const requested = new Set(Object.keys(asObject(asObject(status.data).requests)));
+  const shownActuators = filter === "claimed" ? model.actuators.filter((a) => requested.has(a.key)) : model.actuators;
   const stale = list.stale; // a failed status poll shows its stale chip in the Frame
   const readings = asObject(asObject(list.data).readings);
 
@@ -81,6 +84,13 @@ export default function Overview() {
       filterable: false,
       renderCell: (p) => <Button size="small" onClick={() => open("clear", p.row)}>Clear</Button>,
     },
+    {
+      field: "curve",
+      headerName: "Curve",
+      sortable: false,
+      filterable: false,
+      renderCell: (p) => <Button size="small" onClick={() => openCurve(p.row.key)}>Curve</Button>,
+    },
   ];
 
   const budget = finiteNumber(asObject(configOf(config.data).doc).budget_w) ?? model.budgetW;
@@ -100,7 +110,7 @@ export default function Overview() {
   return (
     <Box>
       <SectionHeader variant="page" title="Overview" icon={<OverviewIcon />} action={<StaleChip show={stale} />} />
-      <WriteNotice text={notice} ok={notice === "Sent."} onClose={() => setNotice(null)} />
+      <WriteNotice text={notice} ok={noticeOk} onClose={() => setNotice(null)} />
 
       <Grid container spacing={2} sx={{ mb: 2 }}>
         <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
@@ -239,6 +249,10 @@ export default function Overview() {
       </Panel>
 
       <SetDialog state={dialog} onEvent={onEvent} />
+      <CurveDialog
+        actuatorKey={curveKey} doc={doc} expect={expect} list={list.data} onClose={closeCurve}
+        onResult={showNotice} reloadConfig={reloadConfig}
+      />
     </Box>
   );
 }

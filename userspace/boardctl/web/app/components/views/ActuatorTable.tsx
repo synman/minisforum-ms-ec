@@ -18,12 +18,13 @@ function RangeBar({ row: r }: { row: ActuatorRow }) {
 
 /** Actuators with Set and Clear. Every button opens the core's Set/Clear dialog; nothing is sent from here. */
 export function ActuatorTable({
-  rows, onOpen, renderNow, compact,
+  rows, onOpen, renderNow, compact, onCurve,
 }: {
   rows: ActuatorRow[];
   onOpen: (mode: DialogMode, row: ActuatorRow) => void;
   renderNow?: (row: ActuatorRow) => ReactNode;
   compact?: boolean;  // a narrow card: one stacked row per key, since eight fixed columns clip at card width
+  onCurve?: (row: ActuatorRow) => void;  // when given, every row offers Curve after Clear
 }) {
   if (rows.length === 0) return <Typography variant="body2" color="textSecondary">No actuators listed.</Typography>;
   if (compact) {
@@ -47,6 +48,7 @@ export function ActuatorTable({
                 </Typography>
                 <Button variant="outlined" size="small" onClick={() => onOpen("set", r)}>Set</Button>
                 <Button variant="text" size="small" color="inherit" onClick={() => onOpen("clear", r)}>Clear</Button>
+                {onCurve && <Button variant="text" size="small" color="inherit" onClick={() => onCurve(r)}>Curve</Button>}
               </Box>
               <RangeBar row={r} />
             </Box>
@@ -68,6 +70,7 @@ export function ActuatorTable({
             <TableCell>Source</TableCell>
             <TableCell />
             <TableCell />
+            {onCurve && <TableCell />}
           </TableRow>
         </TableHead>
         <TableBody>
@@ -91,6 +94,7 @@ export function ActuatorTable({
                 <TableCell>{r.source === DASH ? DASH : <StatePill state={r.source} />}</TableCell>
                 <TableCell><Button variant="outlined" size="small" onClick={() => onOpen("set", r)}>Set</Button></TableCell>
                 <TableCell><Button variant="text" size="small" color="inherit" onClick={() => onOpen("clear", r)}>Clear</Button></TableCell>
+                {onCurve && <TableCell><Button variant="text" size="small" color="inherit" onClick={() => onCurve(r)}>Curve</Button></TableCell>}
               </TableRow>
             );
           })}

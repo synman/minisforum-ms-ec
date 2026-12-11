@@ -29,6 +29,12 @@ export async function sendBoardWrite(body: string): Promise<WriteResult> {
 export function useBoardWrite(actuators: ActuatorRow[]) {
   const [dialog, setDialog] = useState<DialogState>(CLOSED_DIALOG);
   const [notice, setNotice] = useState<string | null>(null);
+  const [noticeOk, setNoticeOk] = useState(false);
+  const [curveKey, setCurveKey] = useState<string | null>(null);
+  const showNotice = (text: string, ok: boolean) => {
+    setNotice(text);
+    setNoticeOk(ok);
+  };
   // Read once on mount, like Fans: the manage list a Set may need to claim its key into.
   const config = usePoll("/api/board/config", null);
   const { doc, expect } = configOf(config.data);
@@ -45,7 +51,7 @@ export function useBoardWrite(actuators: ActuatorRow[]) {
 
   const postWrite = async (body: string): Promise<WriteResult> => {
     const result = await sendBoardWrite(body);
-    setNotice(result.ok ? "Sent." : `Not sent: ${result.error}`);
+    showNotice(result.ok ? "Sent." : `Not sent: ${result.error}`, result.ok);
     return result;
   };
 
@@ -55,16 +61,16 @@ export function useBoardWrite(actuators: ActuatorRow[]) {
     if (doc !== null && !isManaged(doc, key)) {
       const take = takeControlBody(doc, expect, key);
       if (take === null) {
-        setNotice(`Not sent: the config cannot take control of ${key}.`);
+        showNotice(`Not sent: the config cannot take control of ${key}.`, false);
         return;
       }
       const claimed = await sendBoardWrite(take);
       if (!claimed.ok) {
         if (isStaleRefusal(claimed.error)) {
           config.reload();
-          setNotice("The config changed since it was read. It was reloaded and nothing was written.");
+          showNotice("The config changed since it was read. It was reloaded and nothing was written.", false);
         } else {
-          setNotice(`Not sent: ${claimed.error}`);
+          showNotice(`Not sent: ${claimed.error}`, false);
         }
         return;
       }
@@ -93,5 +99,9 @@ export function useBoardWrite(actuators: ActuatorRow[]) {
     else void postWrite(r.effect.body);
   };
 
-  return { dialog, notice, setNotice, open, onEvent, postWrite };
+  return {
+    dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, postWrite,
+    curveKey, openCurve: (key: string) => setCurveKey(key), closeCurve: () => setCurveKey(null),
+    doc, expect, reloadConfig: config.reload,
+  };
 }

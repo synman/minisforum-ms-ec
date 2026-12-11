@@ -283,13 +283,143 @@ describe("Overview", () => {
     for (const label of ["CPU pkg", "Blackwell", "Ada", "B70", "NVMe0", "EC sys2"]) expect(within(thermals).getByText(label)).toBeTruthy();
   });
 
-  it("claimed no longer lists a fan nobody requests", async () => {
+  it("claimed lists every key in status.requests, a none-kind key included", async () => {
     overviewFetch(SNAP_STATUS, SNAP_LIST, { doc: { budget_w: 400 }, expect: "e" });
     render(<Overview />);
     await screen.findByText("Actuators · filter claimed");
     await vi.waitFor(() => expect(screen.getByText("ec/pwm1")).toBeTruthy());
-    expect(screen.queryByText("ec/pwm2")).toBeNull();
+    // ec/pwm2 is kind "none" in status.requests: the TUI's claimed list shows it.
+    expect(screen.getByText("ec/pwm2")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "all" }));
     expect(await screen.findByText("ec/pwm2")).toBeTruthy();
+  });
+
+  it.each([
+    { label: "a failed curve save", status: 500, body: { ok: false, error: "boom" }, text: "ec/pwm1: curve not saved, boom", colour: "colorError" },
+    { label: "a good curve save", status: 200, body: { ok: true }, text: "ec/pwm1: curve saved.", colour: "colorSuccess" },
+  ])("the notice shows $label with its own colour, from the dialog's ok flag", async ({ status, body, text, colour }) => {
+    const config = {
+      doc: { budget_w: 400, clients: { policy: { profile: "quiet", profiles: { quiet: { "ec/pwm1": { input: "ec/temp_board2", points: [[30, 0], [60, 121]] } } } } } },
+      expect: "sig",
+    };
+    const list = { readings: gpuOnlyReadings, actuators: { "ec/pwm1": { value: 120, min: 0, max: 255, unit: "pwm", floor: 0 } } };
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === "POST") return new Response(JSON.stringify(body), { status });
+      return new Response(JSON.stringify(url.includes("/status") ? statusFixture : url.includes("/config") ? config : list), { status: 200 });
+    }));
+    render(<Overview />);
+    await screen.findByText("ec/pwm1");
+    const curveCell = await vi.waitFor(() => {
+      const cell = screen.queryAllByRole("gridcell").find((c) => c.getAttribute("data-field") === "curve");
+      if (!cell) throw new Error("no curve cell yet");
+      return cell;
+    });
+    fireEvent.click(within(curveCell).getByRole("button", { name: "Curve" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Input" }), { target: { value: "ec/fan_cpu" } });
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    const alert = (await screen.findByText(text)).closest(".MuiAlert-root");
+    expect(alert?.className).toContain(`MuiAlert-${colour}`);
+  });
+
+  describe("config reload and write notices", () => {
+    type Reply = { status: number; body: unknown };
+    const LIST_PWM1 = { readings: gpuOnlyReadings, actuators: { "ec/pwm1": { value: 120, min: 0, max: 255, unit: "pwm", floor: 0 } } };
+    const CURVE_CFG = {
+      doc: { budget_w: 400, clients: { policy: { profile: "quiet", profiles: { quiet: { "ec/pwm1": { input: "ec/temp_board2", points: [[30, 0], [60, 121]] } } } } } },
+      expect: "sig",
+    };
+    // ec/pwm1 is managed, so a Set goes straight to its write with no take-control write first.
+    const SET_CFG = { doc: { budget_w: 400, manage: ["ec/pwm1"] }, expect: "sig" };
+
+    // Serves status, list and config, and answers every POST with `write`. Counts config fetches.
+    function stubBoard(opts: { config: unknown; write: Reply }) {
+      const calls = { config: 0 };
+      vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+        if (init?.method === "POST") return new Response(JSON.stringify(opts.write.body), { status: opts.write.status });
+        if (url.includes("/config")) {
+          calls.config += 1;
+          return new Response(JSON.stringify(opts.config), { status: 200 });
+        }
+        return new Response(JSON.stringify(url.includes("/status") ? statusFixture : LIST_PWM1), { status: 200 });
+      }));
+      return calls;
+    }
+
+    const cellOf = (field: string) =>
+      vi.waitFor(() => {
+        const cell = screen.queryAllByRole("gridcell").find((c) => c.getAttribute("data-field") === field);
+        if (!cell) throw new Error(`no ${field} cell yet`);
+        return cell;
+      });
+
+    it("a saved curve reloads the config: the config is fetched again after the save", async () => {
+      const calls = stubBoard({ config: CURVE_CFG, write: { status: 200, body: { ok: true } } });
+      render(<Overview />);
+      await screen.findByText("ec/pwm1");
+      fireEvent.click(within(await cellOf("curve")).getByRole("button", { name: "Curve" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Input" }), { target: { value: "ec/fan_cpu" } });
+      fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+      const before = calls.config;
+      fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+      expect(await screen.findByText("ec/pwm1: curve saved.")).toBeTruthy();
+      await vi.waitFor(() => expect(calls.config).toBeGreaterThan(before));
+    });
+
+    it.each([
+      { label: "a refused Set", status: 500, body: { ok: false, error: "boom" }, text: "Not sent: boom", colour: "colorError" },
+      { label: "a good Set", status: 200, body: { ok: true }, text: "Sent.", colour: "colorSuccess" },
+    ])("the notice for $label has its own colour", async ({ status, body, text, colour }) => {
+      stubBoard({ config: SET_CFG, write: { status, body } });
+      render(<Overview />);
+      await screen.findByText("ec/pwm1");
+      fireEvent.click(within(await cellOf("set")).getByRole("button", { name: "Set" }));
+      fireEvent.change(await screen.findByRole("textbox", { name: "Value" }), { target: { value: "100" } });
+      fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+      const alert = (await screen.findByText(text)).closest(".MuiAlert-root");
+      expect(alert?.className).toContain(`MuiAlert-${colour}`);
+    });
+  });
+
+  it("the Curve column opens the curve dialog for that key", async () => {
+    overviewFetch(statusFixture, {
+      readings: gpuOnlyReadings,
+      actuators: { "ec/pwm1": { value: 120, min: 0, max: 255, unit: "pwm", floor: 0 } },
+    });
+    render(<Overview />);
+    await screen.findByText("ec/pwm1");
+    const curveCell = await vi.waitFor(() => {
+      const cell = screen.queryAllByRole("gridcell").find((c) => c.getAttribute("data-field") === "curve");
+      if (!cell) throw new Error("no curve cell yet");
+      return cell;
+    });
+    fireEvent.click(within(curveCell).getByRole("button", { name: "Curve" }));
+    // The config has no policy profile, so the dialog says so and offers no Edit or Add.
+    expect(await screen.findByText("Curve: ec/pwm1")).toBeTruthy();
+    expect(screen.getByText("The config has no active policy profile.")).toBeTruthy();
+  });
+
+  it("claimed shows exactly the keys in status.requests, including a none-kind key", async () => {
+    const status = {
+      ...statusFixture,
+      requests: { "ec/pwm1": { kind: "config" }, "ec/pwm2": { kind: "none" } },
+    };
+    overviewFetch(status, {
+      readings: gpuOnlyReadings,
+      actuators: {
+        "ec/pwm1": { value: 120, min: 0, max: 255, unit: "pwm", floor: 0 },
+        "ec/pwm2": { value: 90, min: 0, max: 255, unit: "pwm", floor: 0 },
+        "ec/pwm3": { value: 10, min: 0, max: 255, unit: "pwm", floor: 0 },
+      },
+    });
+    render(<Overview />);
+    await screen.findByText("Actuators · filter claimed");
+    await vi.waitFor(() => expect(screen.getByText("ec/pwm1")).toBeTruthy());
+    expect(screen.getByText("ec/pwm2")).toBeTruthy();
+    expect(screen.queryByText("ec/pwm3")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "all" }));
+    expect(await screen.findByText("ec/pwm3")).toBeTruthy();
   });
 });
