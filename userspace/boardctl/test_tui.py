@@ -15,7 +15,8 @@ from userspace.boardctl import config, tui
 
 ENTER, ESC, TAB, SPACE, BACKSPACE, DOWN, UP = 10, 27, 9, 32, 127, 258, 259
 UI_KEYS = [TAB, ord("s"), ord("c"), ord("p"), ord("/"), ord("?"), ord("q"), ENTER, ESC, SPACE,
-           BACKSPACE, UP, DOWN, ord("1"), ord("2"), ord("3"), ord("+"), ord("-"), ord("."), ord("x"), ord("a")]
+           BACKSPACE, UP, DOWN, ord("1"), ord("2"), ord("3"), ord("+"), ord("-"), ord("."), ord("x"), ord("a"),
+           ord("v"), ord("e")]
 OPS = {"status", "list", "set", "clear", "plugin", "journal", "config_put"}
 BUDGET = tui.BUDGET
 FUZZ_SEEDS = 300
@@ -679,9 +680,9 @@ class MainScreenTests(unittest.TestCase):
         readings = {"ec/fan_cpu": 1840, "ec/pwm1": 120, "nvml-fan/blackwell_fan": 30,
                     "nvml-fan/ada_fan": 35, "xe-b70/fan": 51, "xe-b70/fan_rpm": 0}
         rows = tui._fan_rows(readings, {"ec/pwm1": "ec"}, {})
-        self.assertTrue(rows[0].startswith("CPU Fan    1840 rpm  pwm 120  policy"))
-        self.assertTrue(rows[4].startswith("B70" + " " * 11 + "0 rpm  pwm  51  driver"))
-        self.assertTrue(rows[5].startswith("Blackwell         —  pwm 30%  driver"))
+        self.assertTrue(rows[0].startswith("CPU Fan    1840 rpm  pwm 120  boardctl"))
+        self.assertTrue(rows[4].startswith("B70" + " " * 11 + "0 rpm  pwm  51  factory"))
+        self.assertTrue(rows[5].startswith("Blackwell         —  pwm 30%  service"))
 
     def test_fan_rows_sparkline_follows_rpm_or_duty_history(self):
         rising = {"ec/fan_cpu": [float(i) for i in range(1, 13)]}
@@ -691,10 +692,10 @@ class MainScreenTests(unittest.TestCase):
         rows = tui._fan_rows({}, {}, duty)
         self.assertTrue(rows[3].rstrip().endswith("█"))
 
-    def test_fan_word_driver_is_dim_on_the_blackwell_row(self):
+    def test_fan_word_service_is_dim_on_the_blackwell_row(self):
         row = tui._fan_rows({"nvml-fan/blackwell_fan": 30}, {}, {})[5]
-        at = row.index("driver")
-        self.assertIn((at, at + 6, "dim"), tui.spans(row))
+        at = row.index("service")
+        self.assertIn((at, at + 7, "dim"), tui.spans(row))
 
     def test_status_line_is_exact_with_policy_derived_from_clients(self):
         def status_line(model):
@@ -925,7 +926,8 @@ class JournalAndLayoutTests(unittest.TestCase):
         self.assertEqual(next(l for l in lines if l.startswith("├ fans")).index("┼"), join)
 
 
-MODES = {tui.BROWSE, tui.FILTER, tui.SET_EDIT, tui.CONFIRM, tui.SENDING, tui.ERROR, tui.HELP}
+MODES = {tui.BROWSE, tui.FILTER, tui.SET_EDIT, tui.CONFIRM, tui.SENDING, tui.ERROR, tui.HELP,
+         tui.CURVE_VIEW, tui.CURVE_EDIT}
 
 
 def _fuzz_seed(seed):
@@ -1069,10 +1071,11 @@ class ColorSpanTests(unittest.TestCase):
 
     def test_fan_word_colored_on_a_live_frame(self):
         lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
-        fan = [line for line in lines if "pwm " in line and ("policy" in line or "bios" in line)]
-        self.assertEqual(len(fan), 4)
+        fan = [line for line in lines if "pwm " in line]
+        self.assertEqual(len(fan), 7)
         for line in fan:
-            word, role = ("policy", "frame") if "policy" in line else ("bios", "dim")
+            word = next(w for w in ("policy", "boardctl", "bios", "factory", "service") if w in line)
+            role = "frame" if word == "policy" else "dim"
             self.assertIn((line.index(word), line.index(word) + len(word), role), tui.spans(line))
 
     def test_row_12_bar_bands_and_dim_empty_cells(self):
@@ -1358,6 +1361,171 @@ class TakeControlTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}), mock.patch.object(tui.curses, "wrapper") as wrapper:
             tui.main([])
         self.assertIsInstance(wrapper.call_args[0][2], config.VaultStore)
+
+
+def curve_doc(hold_s=None, hysteresis=None, entry=True, profile="daily"):
+    """A config doc whose active profile has a curve for ec/pwm2 (the fixture's claimed key) unless entry is False."""
+    curve = {"input": "ec/temp_cpu", "points": [[40, 0], [80, 255]]}
+    if hysteresis is not None:
+        curve["hysteresis"] = hysteresis
+    if hold_s is not None:
+        curve["hold_s"] = hold_s
+    table = {"ec/pwm2": curve} if entry else {}
+    return {"manage": [], "clients": {"policy": {"profile": profile, "profiles": {profile: table}}}}
+
+
+class CurveTests(unittest.TestCase):
+    """The curve view and edit: state-model rows 1 to 14 of the terminal curve packet."""
+
+    def open_view(self, doc=None, error=None, model=None):
+        """v on the selected actuator, then the config store read the way _run reads it when the view opens."""
+        model = model or fixture()
+        state, _ = press(tui.new_state(), model, ord("v"))
+        state["curve"].update(read=True, loaded=tui._store_doc(FakeStore(doc, error)))
+        return state
+
+    def open_edit(self, doc=None):
+        state = self.open_view(doc or curve_doc())
+        state, _ = press(state, fixture(), ord("e"))
+        return state
+
+    def valid_edit(self, doc, points="40:0 90:200", hysteresis=""):
+        state = self.open_edit(doc)
+        state["curve"]["form"].update(points=points, hysteresis=hysteresis)
+        state, requests = press(state, fixture(), ENTER)
+        self.assertEqual(requests, [])
+        return state
+
+    def ops(self, client):
+        return [request["op"] for request in client.sent]
+
+    def test_row_1_v_on_selected_actuator_opens_view_and_run_reads_the_store_once(self):
+        store, screen = FakeStore(curve_doc()), KeyScreen([ord("v"), ord("x"), ESC, ord("q")])
+        good = fixture()
+        with mock.patch.object(tui.curses, "curs_set"), mock.patch.object(tui.curses, "set_escdelay", create=True):
+            tui._run(screen, FakeClient(status=good["status"], listing=good["list"]), store, "ms02", 1.0)
+        self.assertEqual(store.calls, 2)  # one signature and one read, on the v; the x after it reads nothing
+        self.assertTrue(any("profile daily" in line for line in screen.drawn))
+
+    def test_row_2_v_with_no_actuator_selected_stays_browse(self):
+        model = fixture()
+        model["list"]["actuators"] = {}
+        state, requests = press(tui.new_state(), model, ord("v"))
+        self.assertEqual((state["mode"], state["curve"], requests), (tui.BROWSE, None, []))
+
+    def test_row_3_view_lines_show_profile_input_hysteresis_hold_s_and_points(self):
+        state = self.open_view(curve_doc(hold_s=30, hysteresis=2))
+        self.assertEqual(tui._curve_view_lines(state["curve"]),
+                         ["profile daily", "input ec/temp_cpu", "hysteresis 2", "hold_s 30", "points 40:0 80:255"])
+
+    def test_row_4_view_lines_name_the_missing_curve_profile_or_unreadable_store(self):
+        no_curve = self.open_view(curve_doc(entry=False))
+        self.assertEqual(tui._curve_view_lines(no_curve["curve"]), ["no curve for ec/pwm2 in profile daily"])
+        no_profile = self.open_view({"clients": {"policy": {"profiles": {}}}})
+        self.assertEqual(tui._curve_view_lines(no_profile["curve"]), ["no active policy profile"])
+        unreadable = self.open_view(error=config.ConfigError("unreadable"))
+        self.assertEqual(tui._curve_view_lines(unreadable["curve"]), ["config unreadable"])
+
+    def test_row_5_e_opens_edit_prefilled_from_the_curve_or_with_new_curve_defaults(self):
+        state = self.open_edit(curve_doc(hysteresis=2))
+        form = state["curve"]["form"]
+        self.assertEqual((state["mode"], form["input"], form["hysteresis"], form["points"]),
+                         (tui.CURVE_EDIT, "ec/temp_cpu", "2", "40:0 80:255"))
+        fresh = self.open_edit(curve_doc(entry=False))
+        self.assertEqual((fresh["mode"], fresh["curve"]["form"]["input"], fresh["curve"]["form"]["points"]),
+                         (tui.CURVE_EDIT, "", "40:0 80:255"))  # points 40:<min> 80:<max> from the actuator row
+
+    def test_row_6_e_without_a_profile_or_a_readable_store_stays_in_view(self):
+        for state in (self.open_view({"clients": {"policy": {"profiles": {}}}}),
+                      self.open_view(error=config.ConfigError("unreadable"))):
+            state, requests = press(state, fixture(), ord("e"))
+            self.assertEqual((state["mode"], requests), (tui.CURVE_VIEW, []))
+
+    def test_row_7_tab_cycles_focus_and_backspace_and_printable_edit_the_focused_field(self):
+        state = self.open_edit(curve_doc())
+        state, _ = press(state, fixture(), TAB, ord("5"), BACKSPACE, ord("7"))
+        form = state["curve"]["form"]
+        self.assertEqual((form["focus"], form["hysteresis"], form["input"]), (1, "7", "ec/temp_cpu"))
+        state, _ = press(state, fixture(), TAB, BACKSPACE, ord("9"))
+        self.assertEqual((state["curve"]["form"]["focus"], state["curve"]["form"]["points"]), (2, "40:0 80:259"))
+
+    def test_row_8_enter_with_a_bad_field_stays_in_edit_with_the_message(self):
+        cases = [("ec.temp", "40:0 80:255", "", "input must be plugin/reading"),
+                 ("ec/temp", "40:0", "", "points need 2 to 16 x:y pairs"),
+                 ("ec/temp", "80:0 40:255", "", "x must strictly increase"),
+                 ("ec/temp", "40:77 40:128", "", "x must strictly increase"),  # equal x is refused, not only decreasing
+                 ("ec/temp", "40:0 80:300", "", "y 300 is outside 0..255"),
+                 ("ec/temp", "40:0 80:1.5", "", "bad point 80:1.5: write x:y with x a number and y a whole number"),
+                 ("ec/temp", "40:0 80:255", "-1", "hysteresis must be a number >= 0, or blank")]
+        for text, points, hysteresis, message in cases:
+            state = self.open_edit(curve_doc())
+            state["curve"]["form"].update(input=text, points=points, hysteresis=hysteresis)
+            state, requests = press(state, fixture(), ENTER)
+            self.assertEqual((state["mode"], state["curve"]["form"]["error"], requests),
+                             (tui.CURVE_EDIT, message, []), message)
+
+    def test_row_9_enter_valid_confirms_exactly_one_config_put_and_keeps_hold_s(self):
+        doc = curve_doc(hold_s=30, hysteresis=2)
+        original = copy.deepcopy(doc)
+        state = self.valid_edit(doc)
+        self.assertEqual(state["mode"], tui.CONFIRM)
+        request = state["confirm"]["request"]
+        self.assertEqual(set(request), {"op", "doc", "expect"})
+        entry = request["doc"]["clients"]["policy"]["profiles"]["daily"]["ec/pwm2"]
+        self.assertEqual(entry, {"input": "ec/temp_cpu", "points": [[40, 0], [90, 200]], "hold_s": 30})
+        self.assertEqual((request["op"], request["expect"]), ("config_put", "sig0"))
+        self.assertEqual(doc, original)  # the store's doc is not mutated
+        self.assertTrue(tui._confirm_lines(state["confirm"], 120)[0].startswith("will send config_put: profile daily"))
+
+    def test_row_10_confirm_enter_sends_the_one_config_put_and_nothing_else(self):
+        state = self.valid_edit(curve_doc())
+        state, requests = press(state, fixture(), ENTER)
+        self.assertEqual((state["mode"], len(requests)), (tui.SENDING, 1))
+        client = FakeClient()
+        tui.send(client, requests[0], state, "12:00:00", FakeStore(curve_doc()))
+        self.assertEqual(self.ops(client), ["config_put"])
+
+    def test_row_11_config_put_ok_returns_to_browse_and_journals_curve_key_ok(self):
+        state = self.valid_edit(curve_doc())
+        state, requests = press(state, fixture(), ENTER)
+        tui.send(FakeClient(), requests[0], state, "12:00:00", FakeStore(curve_doc()))
+        self.assertEqual((state["mode"], state["journal"]), (tui.BROWSE, ["12:00:00 curve ec/pwm2 ok"]))
+
+    def test_row_12_config_put_stale_goes_to_error_with_the_stale_text_and_no_other_request(self):
+        state = self.valid_edit(curve_doc())
+        state, requests = press(state, fixture(), ENTER)
+        client = ConfigRefusing(tui.STALE_CONFIG)
+        tui.send(client, requests[0], state, "12:00:00", FakeStore(curve_doc()))
+        self.assertEqual((state["mode"], state["error"]["text"]), (tui.ERROR, tui.STALE_CURVE))
+        self.assertIn("press v to read it again", state["error"]["text"])
+        self.assertEqual(self.ops(client), ["config_put"])
+        other = self.valid_edit(curve_doc())
+        other, requests = press(other, fixture(), ENTER)
+        tui.send(ConfigRefusing("not allowed"), requests[0], other, "12:00:00", FakeStore(curve_doc()))
+        self.assertEqual((other["mode"], other["error"]["text"]), (tui.ERROR, "not allowed"))
+
+    def test_row_13_esc_in_edit_returns_to_view_and_esc_in_view_returns_to_browse_sending_nothing(self):
+        state = self.open_edit(curve_doc())
+        state, requests = press(state, fixture(), ESC)
+        self.assertEqual((state["mode"], requests), (tui.CURVE_VIEW, []))
+        state, requests = press(state, fixture(), ESC)
+        self.assertEqual((state["mode"], state["curve"], requests), (tui.BROWSE, None, []))
+
+    def test_row_14_fan_words_are_factory_service_bios_policy_or_boardctl(self):
+        claims = {"xe-b70/fan": "x", "nvml-fan/blackwell_fan": "x", "nvml-fan/ada_fan": "x", "ec/pwm1": "ec"}
+        curve = {"input": "ec/temp_cpu", "points": [[40, 0], [80, 255]]}
+        words = ("policy", "boardctl", "bios", "factory", "service")
+
+        def fan_words(claimed, curves=None):
+            rows = tui._fan_rows({}, claimed, {}, (), curves)
+            return {name: next(w for w in words if w in rows[index].split())
+                    for name, index in (("cpu", 0), ("b70", 4), ("blackwell", 5), ("ada", 6))}
+
+        self.assertEqual(fan_words({}), {"cpu": "bios", "b70": "factory", "blackwell": "service", "ada": "service"})
+        self.assertEqual(fan_words(claims),
+                         {"cpu": "boardctl", "b70": "boardctl", "blackwell": "boardctl", "ada": "boardctl"})
+        self.assertEqual(fan_words(claims, {"ec/pwm1": curve, "xe-b70/fan": curve}),
+                         {"cpu": "policy", "b70": "policy", "blackwell": "boardctl", "ada": "boardctl"})
 
 
 if __name__ == "__main__":
