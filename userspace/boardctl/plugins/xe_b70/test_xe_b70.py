@@ -38,7 +38,7 @@ def make_tree(root, hwmon="hwmon3", name="xe", temps=(60000, 55000), pwm=100):
     dev = os.path.join(root, PCI, "hwmon", hwmon)
     os.makedirs(dev)
     files = {"name": name, "temp2_input": temps[0], "temp3_input": temps[1], "fan1_input": 1200,
-             "pwm1_enable": 2, "pwm1": pwm, "pwm1_auto_point1_temp": 9999, "pwm1_auto_point1_pwm": 7}
+             "fan1_max": 4980, "pwm1_enable": 2, "pwm1": pwm, "pwm1_auto_point1_temp": 9999, "pwm1_auto_point1_pwm": 7}
     for key, value in files.items():
         write_file(dev, key, value)
     return dev
@@ -117,9 +117,12 @@ class XeB70Tests(unittest.TestCase):
             readings = XeB70Plugin(root=root).read()
         self.assertEqual(readings["temp_pkg"], 60)
         self.assertEqual(readings["pwm1"], 100)
+        self.assertEqual(readings["fan_rpm_max"], 4980)
         with tempfile.TemporaryDirectory(prefix="xe") as only_oc:
             make_tree(only_oc, name="xe_oc")
             self.assertIsNone(XeB70Plugin(root=only_oc).read()["temp_pkg"])
+            self.assertIsNone(XeB70Plugin(root=only_oc).read()["fan_rpm_max"])
+        self.assertIsNone(XeB70Plugin(root="/nonexistent").read()["fan_rpm_max"])
 
     def test_claim_writes_manual_and_write_sets_pwm1(self):
         with tempfile.TemporaryDirectory(prefix="xe") as root:

@@ -666,9 +666,9 @@ class MainScreenTests(unittest.TestCase):
         rising = {"ec/fan_cpu": [float(i) for i in range(1, 13)]}
         rows = tui._fan_rows({}, {}, rising)
         self.assertTrue(rows[0].rstrip().endswith("█"))
-        duty = {"nvml-fan/blackwell_fan": [10.0, 20.0, 30.0]}
+        duty = {"ec/pwm4": [10.0, 20.0, 30.0]}  # PCIE reports no rpm, so its sparkline falls back to duty
         rows = tui._fan_rows({}, {}, duty)
-        self.assertTrue(rows[5].rstrip().endswith("█"))
+        self.assertTrue(rows[3].rstrip().endswith("█"))
 
     def test_fan_word_driver_is_dim_on_the_blackwell_row(self):
         row = tui._fan_rows({"nvml-fan/blackwell_fan": 30}, {}, {})[5]
@@ -767,6 +767,34 @@ class MainScreenTests(unittest.TestCase):
         cpu = next(line for line in lines if "CPU pkg" in line)
         self.assertEqual(cpu[join + 1:join + 29], "CPU pkg".ljust(10) + "    —" + " " + " " * 12)
 
+
+    def test_hide_fans_drops_the_pcie_row_and_keeps_every_pane_height(self):
+        shown = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
+        hidden_model = fixture()
+        hidden_model["status"]["clients"] = {"ui": {"hide_fans": ["ec/pwm4"]}}
+        hidden = tui.render(dict(hidden_model, ui=tui.new_state()), 160, 50)
+        self.assertEqual(len(hidden), len(shown))
+        self.assertFalse(any("PCIE" in line for line in hidden))
+        self.assertTrue(any("PCIE" in line for line in shown))
+        self.assertEqual([i for i, line in enumerate(hidden) if line.startswith("├")],
+                         [i for i, line in enumerate(shown) if line.startswith("├")])
+        self.assertEqual(hidden[-1], shown[-1])
+
+    def test_malformed_hide_fans_hides_nothing_and_never_raises(self):
+        shown = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
+        for value in ("ec/pwm4", {"ec/pwm4": True}, [5]):
+            with self.subTest(value=value):
+                model = fixture()
+                model["status"]["clients"] = {"ui": {"hide_fans": value}}
+                self.assertEqual(tui._hidden_fans(model["status"]), set())
+                self.assertEqual(tui.render(dict(model, ui=tui.new_state()), 160, 50), shown)
+        for clients in ("ui", ["ui"], {"ui": "ec/pwm4"}):
+            with self.subTest(clients=clients):
+                self.assertEqual(tui._hidden_fans({"clients": clients}), set())
+
+    def test_blackwell_rpm_reading_is_drawn_in_its_row(self):
+        row = tui._fan_rows({"nvml-fan/blackwell_fan_rpm": 5123}, {}, {})[5]
+        self.assertTrue(row.startswith("Blackwell " + "5123 rpm".rjust(9)))
 
 class SparklineTests(unittest.TestCase):
     def test_sixty_samples_scale_to_all_eight_levels(self):

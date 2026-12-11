@@ -3,6 +3,7 @@
 Actuators: blackwell_fan and ada_fan, pct over the range NVML states for each card (nvmlDeviceGetMinMaxFanSpeed),
 full on fallback. A card with no stated range is listed with no actuator. A card is claimed only
 while its rtx-fan-curve or ada-fan-curve service is inactive, so there is one writer.
+Readings: blackwell_fan_rpm and ada_fan_rpm are the measured fan speeds in rpm (nvmlDeviceGetFanSpeedRPM), read only.
 """
 import ctypes
 import math
@@ -34,6 +35,11 @@ def _curve_floor(curve, temp):
     for (x0, y0), (x1, y1) in zip(curve, curve[1:]):
         if x0 <= t <= x1:
             return math.ceil(y0 + (y1 - y0) * (t - x0) / (x1 - x0))
+
+
+class _FanSpeedInfo(ctypes.Structure):
+    """nvmlFanSpeedInfo_t: the version field is set by the caller before the call."""
+    _fields_ = [("version", ctypes.c_uint), ("fan", ctypes.c_uint), ("speed", ctypes.c_uint)]
 
 
 def _try(fn):
@@ -82,6 +88,15 @@ class _CtypesNvml:
         if rc != 0:
             raise RuntimeError(f"nvmlDeviceGetFanSpeed rc={rc}")
         return value.value
+
+    def fan_speed_rpm(self, uuid):
+        lib, handle, info = self._library(), self._handle(uuid), _FanSpeedInfo()
+        info.fan = 0
+        info.version = ctypes.sizeof(info) | (1 << 24)
+        rc = lib.nvmlDeviceGetFanSpeedRPM(handle, ctypes.byref(info))
+        if rc != 0:
+            raise RuntimeError(f"nvmlDeviceGetFanSpeedRPM rc={rc}")
+        return info.speed
 
     def min_max_fan_speed(self, uuid):
         lib, handle = self._library(), self._handle(uuid)
@@ -134,6 +149,7 @@ class NvmlFanPlugin(Plugin):
         for aid, card in CARDS.items():
             out[card["temp"]] = _try(lambda: self._api().temperature(card["uuid"]))
             out[aid] = _try(lambda: self._api().fan_speed(card["uuid"]))
+            out[f"{aid}_rpm"] = _try(lambda: self._api().fan_speed_rpm(card["uuid"]))
         return out
 
     def floor(self, aid, readings):

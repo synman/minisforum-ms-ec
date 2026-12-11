@@ -91,8 +91,8 @@ FANS = (  # name, rpm key (None when the fan reports none), duty key, duty unit,
     ("SYS Fan 2", "ec/fan_sys2", "ec/pwm3", "pwm", "bios"),
     ("PCIE", None, "ec/pwm4", "pwm", "bios"),
     ("B70", "xe-b70/fan_rpm", "xe-b70/fan", "pwm", "driver"),
-    ("Blackwell", None, "nvml-fan/blackwell_fan", "pct", "driver"),
-    ("Ada", None, "nvml-fan/ada_fan", "pct", "driver"),
+    ("Blackwell", "nvml-fan/blackwell_fan_rpm", "nvml-fan/blackwell_fan", "pct", "driver"),
+    ("Ada", "nvml-fan/ada_fan_rpm", "nvml-fan/ada_fan", "pct", "driver"),
 )
 GPUS = (  # name, gfx clock, mem clock, gfx offset, mem offset, offset states differ
     ("Blackwell", "nvml-gpu/blackwell_gfx_clock_mhz", "nvml-gpu/blackwell_mem_clock_mhz",
@@ -705,15 +705,26 @@ def _power_rows(readings):
     return rows
 
 
-def _fan_rows(readings, claims, history):
+def _hidden_fans(status):
+    """The duty keys the operator hid from the fans pane (clients.ui.hide_fans). Malformed parts hide nothing."""
+    keys = _dict(_dict(status.get("clients")).get("ui")).get("hide_fans")
+    if not isinstance(keys, list):
+        return set()
+    return {key for key in keys if isinstance(key, str)}
+
+
+def _fan_rows(readings, claims, history, hidden=()):
+    """One row per fan not in hidden, then blank rows, so the pane keeps its height for every fan in FANS."""
     rows = []
     for name, rpm_key, duty_key, unit, idle in FANS:
+        if duty_key in hidden:
+            continue
         driven = "policy" if duty_key in claims else idle
         rpm = "—" if rpm_key is None else _whole(readings.get(rpm_key), " rpm")
         duty = _whole(readings.get(duty_key), "%" if unit == "pct" else "")
         spark = _spark(history.get(rpm_key or duty_key))
         rows.append(f"{name:<10}{rpm:>9}  pwm {duty:>3}  {driven:<6} {spark:<{SPARK_W}}")
-    return rows
+    return rows + [""] * (len(FANS) - len(rows))
 
 
 def _gpu_rows(readings):
@@ -814,7 +825,8 @@ def _main_body(model, ui, width, avail):
     status = _dict(model.get("status"))
     readings = dict(_readings(model))
     history = _dict(model.get("history"))
-    power, fans = _power_rows(readings), _fan_rows(readings, _dict(status.get("claims")), history)
+    power = _power_rows(readings)
+    fans = _fan_rows(readings, _dict(status.get("claims")), history, _hidden_fans(status))
     left_w = _pane_left(power + fans, width)
     panes = (_two_col("power budget", power, "thermals", _thermal_rows(readings, history), width, left_w)
              + _two_col("fans", fans, "GPUs", _gpu_rows(readings), width, left_w, mid="┼"))

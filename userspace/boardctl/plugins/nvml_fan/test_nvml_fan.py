@@ -1,4 +1,5 @@
 """nvml_fan tests: fakes only, no real NVML and no systemd."""
+import ctypes
 import json
 import math
 import os
@@ -46,8 +47,9 @@ def curve_floor(curve, temp):
 class FakeNvml:
     """Stands in for the NVML wrapper. A table value that is an exception is raised instead."""
 
-    def __init__(self, temps, fans, bounds=None):
+    def __init__(self, temps, fans, bounds=None, rpms=None):
         self.temps, self.fans = dict(temps), dict(fans)
+        self.rpms = dict(rpms) if rpms is not None else {BLACKWELL: 4123, ADA: 1800}
         self.bounds = dict(bounds) if bounds is not None else {BLACKWELL: (30, 100), ADA: (30, 100)}
         self.sets, self.defaults = [], []
         self.set_rc = self.default_rc = 0
@@ -64,6 +66,9 @@ class FakeNvml:
 
     def fan_speed(self, uuid):
         return self._get(self.fans, uuid)
+
+    def fan_speed_rpm(self, uuid):
+        return self._get(self.rpms, uuid)
 
     def min_max_fan_speed(self, uuid):
         return self._get(self.bounds, uuid)
@@ -166,15 +171,67 @@ class NvmlFanTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "rc=9"):
             plugin.release("blackwell_fan")
 
+    def test_rpm_reading_is_taken_from_nvml(self):
+        nvml = FakeNvml({BLACKWELL: 41, ADA: 50}, {BLACKWELL: 30, ADA: 48}, rpms={BLACKWELL: 4123, ADA: 1800})
+        readings = plugin_for(nvml).read()
+        self.assertEqual(readings["blackwell_fan_rpm"], 4123)
+        self.assertEqual(readings["ada_fan_rpm"], 1800)
+
+    def test_failed_rpm_read_is_none_and_other_keys_still_read(self):
+        nvml = FakeNvml({BLACKWELL: 41, ADA: 50}, {BLACKWELL: 30, ADA: 48},
+                        rpms={BLACKWELL: RuntimeError("nvmlDeviceGetFanSpeedRPM rc=999"), ADA: 1800})
+        readings = plugin_for(nvml).read()
+        self.assertIsNone(readings["blackwell_fan_rpm"])
+        self.assertEqual(readings["ada_fan_rpm"], 1800)
+        self.assertEqual(readings["blackwell_fan"], 30)
+        self.assertEqual(readings["blackwell_temp"], 41)
+
+    def test_fan_speed_rpm_passes_version_and_fan_and_returns_speed(self):
+        class Lib:
+            def __init__(self):
+                self.seen = None
+
+            def nvmlDeviceGetHandleByUUID(self, uuid, handle):
+                return 0
+
+            def nvmlDeviceGetFanSpeedRPM(self, handle, info):
+                self.seen = info
+                info.speed = 5000
+                return 0
+
+        lib = Lib()
+        api = fan_mod._CtypesNvml()
+        api._lib = lib
+        with mock.patch.object(fan_mod.ctypes, "byref", side_effect=lambda obj: obj):
+            self.assertEqual(api.fan_speed_rpm(BLACKWELL), 5000)
+        self.assertEqual(lib.seen.version, ctypes.sizeof(fan_mod._FanSpeedInfo) | (1 << 24))
+        self.assertEqual(lib.seen.fan, 0)
+
+    def test_fan_speed_rpm_raises_on_nonzero_rc(self):
+        class Lib:
+            def nvmlDeviceGetHandleByUUID(self, uuid, handle):
+                return 0
+
+            def nvmlDeviceGetFanSpeedRPM(self, handle, info):
+                return 3
+
+        api = fan_mod._CtypesNvml()
+        api._lib = Lib()
+        with self.assertRaisesRegex(RuntimeError, "rc=3"):
+            api.fan_speed_rpm(BLACKWELL)
+
     def test_missing_library_reads_none_and_does_not_raise(self):
-        none = {"blackwell_temp": None, "ada_temp": None, "blackwell_fan": None, "ada_fan": None}
+        none = {"blackwell_temp": None, "ada_temp": None, "blackwell_fan": None, "ada_fan": None,
+                "blackwell_fan_rpm": None, "ada_fan_rpm": None}
         gone = OSError("no libnvidia-ml.so.1")
-        self.assertEqual(plugin_for(FakeNvml({BLACKWELL: gone, ADA: gone}, {BLACKWELL: gone, ADA: gone})).read(), none)
+        self.assertEqual(plugin_for(FakeNvml({BLACKWELL: gone, ADA: gone}, {BLACKWELL: gone, ADA: gone},
+                                             rpms={BLACKWELL: gone, ADA: gone})).read(), none)
         with mock.patch("ctypes.CDLL", side_effect=OSError("libnvidia-ml.so.1: cannot open")):
             self.assertEqual(NvmlFanPlugin().read(), none)  # the real default wrapper, library absent
         partial = FakeNvml({BLACKWELL: 41, ADA: RuntimeError("rc=999")}, {BLACKWELL: 33, ADA: 48})
         self.assertEqual(plugin_for(partial).read(),
-                         {"blackwell_temp": 41, "ada_temp": None, "blackwell_fan": 33, "ada_fan": 48})
+                         {"blackwell_temp": 41, "ada_temp": None, "blackwell_fan": 33, "ada_fan": 48,
+                          "blackwell_fan_rpm": 4123, "ada_fan_rpm": 1800})
 
     def test_runs_under_core_with_empty_manage(self):
         with tempfile.TemporaryDirectory(prefix="nvml") as tmp:
