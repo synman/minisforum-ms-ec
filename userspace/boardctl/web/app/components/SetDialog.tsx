@@ -14,6 +14,9 @@ export default function SetDialog({ state, onEvent }: { state: DialogState; onEv
         <Typography variant="body2">
           {`Now ${state.info.now} · stock ${state.info.stock} · range ${state.info.min ?? DASH} to ${state.info.max ?? DASH}`}
         </Typography>
+        {isSet && state.info.managed === false && (
+          <Typography variant="body2">{`Set takes control of ${state.key} from its firmware or owner.`}</Typography>
+        )}
         {isSet && (
           <TextField
             label="New value"

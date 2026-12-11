@@ -1,13 +1,14 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { Alert, Box, Button, Chip, Collapse, Grid, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography } from "@mui/material";
+import { Box, Button, Chip, Collapse, Grid, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography } from "@mui/material";
 import { DASH } from "@/lib/board-model";
 import { pluginBody, pluginRows } from "@/lib/pages-model";
 import { COLOR, MONO } from "@/lib/tokens";
 import { usePoll } from "@/components/usePoll";
 import { sendBoardWrite } from "@/components/useBoardWrite";
 import PreviewConfirm from "@/components/PreviewConfirm";
+import WriteNotice from "@/components/WriteNotice";
 import { StatCard } from "@/components/kit/StatCard";
 import { StatePill } from "@/components/kit/chips";
 import { PluginIcon } from "@/components/kit/icons";
@@ -74,7 +75,7 @@ export default function Plugins() {
   return (
     <Box>
       <SectionHeader variant="page" title="Plugins" icon={<PluginIcon />} action={<StaleChip show={stale} />} />
-      {notice && <Alert severity={notice.ok ? "success" : "error"} sx={{ mb: 2 }}>{notice.text}</Alert>}
+      <WriteNotice text={notice?.text ?? null} ok={notice?.ok ?? false} onClose={() => setNotice(null)} />
       <Dim when={stale}>
         <Grid container spacing={2} sx={{ mb: 2 }}>
           {waiting ? (

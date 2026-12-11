@@ -12,6 +12,8 @@ export type DialogInfo = {
   range: string;
   min: number | null;
   max: number | null;
+  /** False when the config's manage list does not claim the key, so a Set takes control first. Absent: unknown. */
+  managed?: boolean;
 };
 
 export type DialogState = {

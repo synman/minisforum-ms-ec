@@ -3,6 +3,8 @@
 import { useEffect, useState } from "react";
 import type { ActuatorRow } from "@/lib/board-model";
 import { CLOSED_DIALOG, reduce, type DialogEvent, type DialogMode, type DialogState } from "@/lib/set-dialog";
+import { configOf, isManaged, isStaleRefusal, takeControlBody } from "@/lib/pages-model";
+import { usePoll } from "@/components/usePoll";
 
 export type WriteResult = { ok: boolean; status: number; error: string | null };
 
@@ -27,19 +29,48 @@ export async function sendBoardWrite(body: string): Promise<WriteResult> {
 export function useBoardWrite(actuators: ActuatorRow[]) {
   const [dialog, setDialog] = useState<DialogState>(CLOSED_DIALOG);
   const [notice, setNotice] = useState<string | null>(null);
+  // Read once on mount, like Fans: the manage list a Set may need to claim its key into.
+  const config = usePoll("/api/board/config", null);
+  const { doc, expect } = configOf(config.data);
+  // Unknown (undefined) until the config has loaded, so the dialog does not claim a key is unmanaged on a guess.
+  const managedFlag = (key: string): boolean | undefined => (doc === null ? undefined : isManaged(doc, key));
 
-  // Keep an open dialog's "Now", stock and range current. Refresh never writes.
+  // Keep an open dialog's "Now", stock, range and managed flag current. Refresh never writes.
   useEffect(() => {
     const info = actuators.find((a) => a.key === dialog.key);
     if (dialog.open && info) {
-      setDialog((prev) => reduce(prev, { type: "refresh", info: { now: info.now, stock: info.stock, range: info.range, min: info.min, max: info.max } }).state);
+      setDialog((prev) => reduce(prev, { type: "refresh", info: { now: info.now, stock: info.stock, range: info.range, min: info.min, max: info.max, managed: managedFlag(info.key) } }).state);
     }
-  }, [actuators, dialog.open, dialog.key]);
+  }, [actuators, dialog.open, dialog.key, doc]);
 
   const postWrite = async (body: string): Promise<WriteResult> => {
     const result = await sendBoardWrite(body);
     setNotice(result.ok ? "Sent." : `Not sent: ${result.error}`);
     return result;
+  };
+
+  // A Set on a key the loaded manage list does not claim takes control first; the set goes only after that
+  // succeeds. With the config unknown (not loaded or failed), the set goes alone and the daemon judges it.
+  const sendSet = async (body: string, key: string) => {
+    if (doc !== null && !isManaged(doc, key)) {
+      const take = takeControlBody(doc, expect, key);
+      if (take === null) {
+        setNotice(`Not sent: the config cannot take control of ${key}.`);
+        return;
+      }
+      const claimed = await sendBoardWrite(take);
+      if (!claimed.ok) {
+        if (isStaleRefusal(claimed.error)) {
+          config.reload();
+          setNotice("The config changed since it was read. It was reloaded and nothing was written.");
+        } else {
+          setNotice(`Not sent: ${claimed.error}`);
+        }
+        return;
+      }
+      config.reload();
+    }
+    await postWrite(body);
   };
 
   const open = (mode: DialogMode, row: ActuatorRow) => {
@@ -49,7 +80,7 @@ export function useBoardWrite(actuators: ActuatorRow[]) {
         type: "open",
         mode,
         key: row.key,
-        info: { now: row.now, stock: row.stock, range: row.range, min: row.min, max: row.max },
+        info: { now: row.now, stock: row.stock, range: row.range, min: row.min, max: row.max, managed: managedFlag(row.key) },
       }).state,
     );
   };
@@ -57,7 +88,9 @@ export function useBoardWrite(actuators: ActuatorRow[]) {
   const onEvent = (ev: DialogEvent) => {
     const r = reduce(dialog, ev);
     setDialog(r.state);
-    if (r.effect) void postWrite(r.effect.body);
+    if (!r.effect) return;
+    if (dialog.mode === "set") void sendSet(r.effect.body, dialog.key);
+    else void postWrite(r.effect.body);
   };
 
   return { dialog, notice, setNotice, open, onEvent, postWrite };

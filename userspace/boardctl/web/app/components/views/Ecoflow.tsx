@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo } from "react";
-import { Alert, Box, Chip, Grid, Stack, Typography } from "@mui/material";
+import { Box, Chip, Grid, Stack, Typography } from "@mui/material";
 import { PieChart } from "@mui/x-charts/PieChart";
 import { actuatorRows, type ActuatorRow } from "@/lib/board-model";
 import { ecoflowView } from "@/lib/ecoflow-model";
@@ -19,6 +19,7 @@ import { seriesOf, useHistory } from "@/components/kit/useHistory";
 import { usePoll } from "@/components/usePoll";
 import { useBoardWrite } from "@/components/useBoardWrite";
 import SetDialog from "@/components/SetDialog";
+import WriteNotice from "@/components/WriteNotice";
 
 const HISTORY_KEYS = ["ecoflow/soc_percent", "ecoflow/input_watts", "ecoflow/output_watts"];
 
@@ -28,7 +29,7 @@ export default function Ecoflow() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
   const rows = useMemo(() => actuatorRows(list.data, status.data), [list.data, status.data]);
-  const { dialog, notice, open, onEvent } = useBoardWrite(rows);
+  const { dialog, notice, setNotice, open, onEvent } = useBoardWrite(rows);
   const e = useMemo(() => ecoflowView(list.data, status.data), [list.data, status.data]);
   const { rows: history } = useHistory(HISTORY_KEYS, 3600);
   const stale = status.stale || list.stale;
@@ -44,7 +45,7 @@ export default function Ecoflow() {
   return (
     <Box>
       <SectionHeader variant="page" title="EcoFlow" icon={<BatteryIcon />} action={<StaleChip show={stale} />} />
-      {notice && <Alert severity={notice === "Sent." ? "success" : "error"} sx={{ mb: 2 }}>{notice}</Alert>}
+      <WriteNotice text={notice} ok={notice === "Sent."} onClose={() => setNotice(null)} />
       <Dim when={stale}>
         <Grid container spacing={2} sx={{ mb: 2 }}>
           <Grid size={{ xs: 12, sm: 6, lg: 3 }}>

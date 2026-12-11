@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import Link from "next/link";
-import { Alert, Box, Button, Chip, Divider, Grid, Stack, ToggleButton, ToggleButtonGroup, Typography } from "@mui/material";
+import { Box, Button, Chip, Divider, Grid, Stack, ToggleButton, ToggleButtonGroup, Typography } from "@mui/material";
 import { DataGrid, type GridColDef } from "@mui/x-data-grid";
 import { asObject, CPU_PACKAGE_TEMP, DASH, finiteNumber, overview, splitName, type ActuatorRow } from "@/lib/board-model";
 import { configOf, wholeOrDash } from "@/lib/pages-model";
@@ -20,6 +20,7 @@ import { FanIcon, GpuIcon, OverviewIcon, PowerIcon, ThermoIcon } from "@/compone
 import { SectionHeader } from "@/components/kit/SectionHeader";
 import { StaleChip } from "@/components/kit/states";
 import SetDialog from "./SetDialog";
+import WriteNotice from "./WriteNotice";
 import { Panel } from "./views/Panel";
 import { usePoll } from "./usePoll";
 import { useBoardWrite } from "./useBoardWrite";
@@ -53,7 +54,7 @@ export default function Overview() {
   const model = useMemo(() => overview(status.data, list.data), [status.data, list.data]);
   const fans = useMemo(() => fanViews(list.data, status.data), [list.data, status.data]);
   const { rows } = useHistory(HISTORY_KEYS, 900);
-  const { dialog, notice, open, onEvent } = useBoardWrite(model.actuators);
+  const { dialog, notice, setNotice, open, onEvent } = useBoardWrite(model.actuators);
   const [filter, setFilter] = useState<"claimed" | "all">("claimed");
   const shownActuators = filter === "claimed" ? model.actuators.filter((a) => a.source !== DASH) : model.actuators;
   const stale = list.stale; // a failed status poll shows its stale chip in the Frame
@@ -99,7 +100,7 @@ export default function Overview() {
   return (
     <Box>
       <SectionHeader variant="page" title="Overview" icon={<OverviewIcon />} action={<StaleChip show={stale} />} />
-      {notice && <Alert severity={notice === "Sent." ? "success" : "error"} sx={{ mb: 2 }}>{notice}</Alert>}
+      <WriteNotice text={notice} ok={notice === "Sent."} onClose={() => setNotice(null)} />
 
       <Grid container spacing={2} sx={{ mb: 2 }}>
         <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
