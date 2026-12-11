@@ -1,4 +1,5 @@
 """Tests for the boardctl terminal dashboard (tui.py). Never starts curses, never touches a live path."""
+import copy
 import json
 import os
 import random
@@ -10,12 +11,13 @@ import time
 import unittest
 from unittest import mock
 
-from userspace.boardctl import tui
+from userspace.boardctl import config, tui
 
 ENTER, ESC, TAB, SPACE, BACKSPACE, DOWN, UP = 10, 27, 9, 32, 127, 258, 259
 UI_KEYS = [TAB, ord("s"), ord("c"), ord("p"), ord("/"), ord("?"), ord("q"), ENTER, ESC, SPACE,
            BACKSPACE, UP, DOWN, ord("1"), ord("2"), ord("3"), ord("+"), ord("-"), ord("."), ord("x"), ord("a")]
-OPS = {"status", "list", "set", "clear", "plugin", "journal"}
+OPS = {"status", "list", "set", "clear", "plugin", "journal", "config_put"}
+BUDGET = tui.BUDGET
 FUZZ_SEEDS = 300
 FUZZ_STEPS = 400
 
@@ -88,6 +90,25 @@ class FakeClient:
         if op in self.replies and self.replies[op] is not None:
             return self.replies[op]
         return {"ok": True, "saved": True}
+
+
+class FakeStore:
+    """The methods of config.VaultStore over a fixed doc, never the vault. error is raised by both reads."""
+
+    def __init__(self, doc=None, error=None):
+        self.doc, self.error, self.calls = doc, error, 0
+
+    def signature(self):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return "sig0"
+
+    def read(self):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return self.doc
 
 
 def press(state, model, *keys):
@@ -336,7 +357,7 @@ class StateTableTests(unittest.TestCase):
 
     def test_row_20_successful_send_journals_ok_and_returns_to_browse(self):
         state, _ = press(tui.new_state(), fixture(), ord("c"), ENTER)
-        tui.send(FakeClient(), {"op": "clear", "key": "cpu-power/pl1_w", "persist": True}, state, "12:00:00")
+        tui.send(FakeClient(), {"op": "clear", "key": "cpu-power/pl1_w", "persist": True}, state, "12:00:00", FakeStore())
         self.assertEqual((state["mode"], state["journal"]),
                          (tui.BROWSE, ["12:00:00 clear cpu-power/pl1_w ok"]))
 
@@ -345,14 +366,14 @@ class StateTableTests(unittest.TestCase):
             def call(self, request):
                 return {"ok": True, "saved": False, "reason": "busy"}
         state, _ = press(tui.new_state(), fixture(), ord("c"), ENTER)
-        tui.send(Refusing(), {"op": "clear", "key": "cpu-power/pl1_w", "persist": True}, state, "12:00:00")
+        tui.send(Refusing(), {"op": "clear", "key": "cpu-power/pl1_w", "persist": True}, state, "12:00:00", FakeStore())
         self.assertEqual((state["mode"], state["journal"]),
                          (tui.BROWSE, ["12:00:00 clear cpu-power/pl1_w saved: false (busy)"]))
 
     def test_row_21_client_error_journals_and_enters_error_with_overlay(self):
         model = fixture()
         state, requests = press(tui.new_state(), model, ord("a"), ord("c"), ENTER)
-        tui.send(FakeClient(fail=("clear",)), requests[0], state, "12:00:00")
+        tui.send(FakeClient(fail=("clear",)), requests[0], state, "12:00:00", FakeStore())
         self.assertEqual(state["mode"], tui.ERROR)
         self.assertEqual(state["journal"], ["12:00:00 clear cpu-power/pl1_w boom"])
         lines = tui.render(dict(model, ui=state), 100, 30)
@@ -367,13 +388,13 @@ class StateTableTests(unittest.TestCase):
     def test_row_23_error_enter_or_esc_returns_to_browse_without_resending(self):
         for close_key in (ENTER, ESC):
             state, requests = press(tui.new_state(), fixture(), ord("c"), ENTER)
-            tui.send(FakeClient(fail=("clear",)), requests[0], state, "12:00:00")
+            tui.send(FakeClient(fail=("clear",)), requests[0], state, "12:00:00", FakeStore())
             state, resent = press(state, fixture(), close_key)
             self.assertEqual((state["mode"], state["error"], resent), (tui.BROWSE, None, []))
 
     def test_row_24_error_other_key_changes_nothing(self):
         state, requests = press(tui.new_state(), fixture(), ord("c"), ENTER)
-        tui.send(FakeClient(fail=("clear",)), requests[0], state, "12:00:00")
+        tui.send(FakeClient(fail=("clear",)), requests[0], state, "12:00:00", FakeStore())
         state, resent = press(state, fixture(), ord("x"))
         self.assertEqual((state["mode"], state["error"] is not None, resent), (tui.ERROR, True, []))
 
@@ -541,7 +562,7 @@ class ClientFailureTests(unittest.TestCase):
     def test_send_failure_is_journaled_not_raised(self):
         state = tui.new_state()
         tui.send(FakeClient(fail=("set",)), {"op": "set", "key": "ec/pwm2", "value": 120, "persist": True},
-                 state, "12:00:00")
+                 state, "12:00:00", FakeStore())
         self.assertEqual(state["journal"], ["12:00:00 set ec/pwm2 120 boom"])
 
     def test_saved_false_is_journaled_with_reason(self):
@@ -549,7 +570,7 @@ class ClientFailureTests(unittest.TestCase):
             def call(self, request):
                 return {"ok": True, "saved": False, "reason": "busy"}
         state = tui.new_state()
-        tui.send(Refusing(), {"op": "clear", "key": "ec/pwm2", "persist": True}, state, "12:00:00")
+        tui.send(Refusing(), {"op": "clear", "key": "ec/pwm2", "persist": True}, state, "12:00:00", FakeStore())
         self.assertEqual(state["journal"], ["12:00:00 clear ec/pwm2 saved: false (busy)"])
 
     def test_history_is_capped(self):
@@ -941,7 +962,7 @@ def _fuzz_seed(seed):
                 problems.append((step, "T3 op outside the allowed set"))
             if request.get("op") == "set" and type(request.get("value")) is not int:
                 problems.append((step, "set value is not an int"))
-            tui.send(client, request, state, "00:00:00")
+            tui.send(client, request, state, "00:00:00", FakeStore())
             if state["mode"] == tui.ERROR and client.sent[-1]["op"] not in client.fail:
                 problems.append((step, "(e) ERROR without a ClientError from the send"))
         # (c) Esc never returns a request.
@@ -999,7 +1020,7 @@ class SocketTests(unittest.TestCase):
             model = tui.new_model("test")
             tui.poll(client, model, 1000.0, 1000.0)
             tui.send(client, {"op": "set", "key": "ec/pwm2", "value": 120, "persist": True},
-                     state, "12:00:00")
+                     state, "12:00:00", FakeStore())
             worker.join(5)
         self.assertEqual(seen, ["status", "list", "journal", "set"])
         self.assertEqual(model["status"]["plugins"]["ec"]["state"], "running")
@@ -1102,12 +1123,12 @@ class ColorSpanTests(unittest.TestCase):
     def test_no_color_flag_turns_color_off(self):
         with mock.patch.object(tui.curses, "wrapper") as wrapper:
             tui.main(["--no-color"])
-        self.assertIs(wrapper.call_args[0][4], False)
+        self.assertIs(wrapper.call_args[0][5], False)
 
     def test_no_color_env_turns_color_off(self):
         with mock.patch.dict(os.environ, {"NO_COLOR": "1"}), mock.patch.object(tui.curses, "wrapper") as wrapper:
             tui.main([])
-        self.assertIs(wrapper.call_args[0][4], False)
+        self.assertIs(wrapper.call_args[0][5], False)
 
     def test_color_is_on_with_no_flag_and_no_color_unset_or_empty(self):
         env = {k: v for k, v in os.environ.items() if k != "NO_COLOR"}
@@ -1115,7 +1136,7 @@ class ColorSpanTests(unittest.TestCase):
             with mock.patch.dict(os.environ, dict(env, **extra), clear=True), \
                     mock.patch.object(tui.curses, "wrapper") as wrapper:
                 tui.main([])
-            self.assertIs(wrapper.call_args[0][4], True, extra)
+            self.assertIs(wrapper.call_args[0][5], True, extra)
 
 
 class _Screen:
@@ -1163,6 +1184,180 @@ class DrawColorTests(unittest.TestCase):
         screen = _Screen(12, 60)
         tui._draw(screen, fixture(), tui.new_state(), None)
         self.assertEqual(screen.chgat_calls, [])
+
+
+class ConfigRefusing(FakeClient):
+    """Refuses config_put with the given daemon error; every other op answers as FakeClient does."""
+
+    def __init__(self, text):
+        super().__init__()
+        self.text = text
+
+    def call(self, request):
+        if request.get("op") == "config_put":
+            self.sent.append(request)
+            raise tui.ClientError(self.text)
+        return super().call(request)
+
+
+class OrderStore(FakeStore):
+    """A FakeStore that records the order of its reads."""
+
+    def __init__(self, doc=None):
+        super().__init__(doc)
+        self.order = []
+
+    def signature(self):
+        self.order.append("signature")
+        return super().signature()
+
+    def read(self):
+        self.order.append("read")
+        return super().read()
+
+
+class KeyScreen(_Screen):
+    """A window that replays keys through getch and records every line it draws."""
+
+    def __init__(self, keys):
+        super().__init__(40, 120)
+        self.keys, self.drawn = list(keys), []
+
+    def timeout(self, ms):
+        pass
+
+    def getch(self):
+        return self.keys.pop(0) if self.keys else ord("q")
+
+    def addnstr(self, row, col, text, count):
+        self.drawn.append(text)
+
+
+class TakeControlTests(unittest.TestCase):
+    """Take control: the pure rule, the set path through config_put, and the dialog's takes-control line."""
+    SET = {"op": "set", "key": "ec/pwm2", "value": 5, "persist": True}
+
+    def run_set(self, doc, key="ec/pwm2", client=None, store=None):
+        client, store = client or FakeClient(), store or FakeStore(doc)
+        state = tui.new_state()
+        tui.send(client, dict(self.SET, key=key), state, "12:00:00", store)
+        return client, state, store
+
+    def ops(self, client):
+        return [request["op"] for request in client.sent]
+
+    def form(self, key, take):
+        return {"key": key, "value": "5", "persist": True, "reason": "", "focus": 0,
+                "lo": None, "hi": None, "range": "", "take": take}
+
+    def test_take_control_rules(self):
+        self.assertEqual(tui.take_control(None, "ec/pwm1"), [])
+        self.assertEqual(tui.take_control({"manage": "ec/pwm1"}, "ec/pwm1"), [])
+        self.assertEqual(tui.take_control({}, "ec/pwm1"), ["ec/pwm1"])
+        self.assertEqual(tui.take_control({"manage": ["ec/pwm1"]}, "ec/pwm1"), [])
+        self.assertEqual(tui.take_control({"manage": [BUDGET[0]]}, BUDGET[2]), list(BUDGET[1:]))
+
+    def test_row_1_managed_key_sends_only_the_set(self):
+        client, state, _ = self.run_set({"manage": ["ec/pwm2"]})
+        self.assertEqual(self.ops(client), ["set"])
+        self.assertEqual(state["journal"], ["12:00:00 set ec/pwm2 5 ok"])
+
+    def test_row_2_unmanaged_key_puts_config_then_sets(self):
+        client, state, _ = self.run_set({"manage": ["ec/pwm1"]})
+        self.assertEqual(self.ops(client), ["config_put", "set"])
+        put = client.sent[0]
+        self.assertEqual((put["doc"]["manage"], put["expect"]), (["ec/pwm1", "ec/pwm2"], "sig0"))
+        self.assertEqual(state["journal"], ["12:00:00 took control of ec/pwm2",
+                                            "12:00:00 set ec/pwm2 5 ok"])
+
+    def test_row_3_partial_budget_group_appends_missing_keys_in_budget_order(self):
+        client, _, _ = self.run_set({"manage": [BUDGET[0], BUDGET[2]]}, key=BUDGET[1])
+        self.assertEqual(self.ops(client), ["config_put", "set"])
+        self.assertEqual(client.sent[0]["doc"]["manage"], [BUDGET[0], BUDGET[2], BUDGET[1], BUDGET[3]])
+
+    def test_row_4_whole_budget_group_sends_only_the_set(self):
+        client, _, _ = self.run_set({"manage": list(BUDGET)}, key=BUDGET[1])
+        self.assertEqual(self.ops(client), ["set"])
+
+    def test_row_5_stale_config_put_sends_no_set_and_says_it_will_reread(self):
+        client = ConfigRefusing("the config entry changed since it was read; nothing was written, read it again")
+        _, state, _ = self.run_set({"manage": []}, client=client)
+        self.assertEqual(self.ops(client), ["config_put"])
+        self.assertEqual(state["mode"], tui.ERROR)
+        self.assertIn("the config changed since it was read", state["error"]["text"])
+        self.assertIn("it will be read again at the next Set", state["error"]["text"])
+        self.assertEqual(state["journal"], ["12:00:00 set ec/pwm2 5 " + state["error"]["text"]])
+
+    def test_row_6_other_config_put_error_sends_no_set(self):
+        client = ConfigRefusing("disk full")
+        _, state, _ = self.run_set({"manage": []}, client=client)
+        self.assertEqual(self.ops(client), ["config_put"])
+        self.assertEqual((state["mode"], state["error"]["text"]), (tui.ERROR, "not sent: disk full"))
+        self.assertEqual(state["journal"], ["12:00:00 set ec/pwm2 5 not sent: disk full"])
+
+    def test_row_7_unreadable_or_absent_store_sends_the_set_alone(self):
+        for store in (FakeStore(error=config.ConfigError("x")), FakeStore(error=OSError("x")), FakeStore(None)):
+            client, _, _ = self.run_set(None, store=store)
+            self.assertEqual(self.ops(client), ["set"])
+
+    def test_row_8_non_dict_doc_or_non_list_manage_sends_the_set_alone(self):
+        for doc in (["ec/pwm2"], {"manage": "ec/pwm2"}):
+            client, _, _ = self.run_set(doc)
+            self.assertEqual(self.ops(client), ["set"])
+
+    def test_row_9_clear_and_plugin_never_read_the_store(self):
+        for request in ({"op": "clear", "key": "ec/pwm2", "persist": True},
+                        {"op": "plugin", "name": "ec", "enabled": True}):
+            client, store = FakeClient(), FakeStore({"manage": []})
+            tui.send(client, request, tui.new_state(), "12:00:00", store)
+            self.assertEqual((store.calls, self.ops(client)), (0, [request["op"]]))
+
+    def test_row_10_dialog_on_unmanaged_budget_key_names_all_four(self):
+        self.assertEqual(tui._take_keys(FakeStore({"manage": []}), BUDGET[0]), list(BUDGET))
+        lines = tui._set_lines(self.form(BUDGET[0], list(BUDGET)), 200)
+        self.assertIn("this Set takes control: adds " + ", ".join(BUDGET) + " to manage", lines)
+        self.assertIn("this Set takes control: adds ec/pwm1 to manage",
+                      tui._set_lines(self.form("ec/pwm1", ["ec/pwm1"]), 200))
+
+    def test_row_11_managed_key_or_store_error_shows_no_takes_control_line(self):
+        for take in ([], None):
+            lines = tui._set_lines(self.form("ec/pwm1", take), 200)
+            self.assertFalse(any("takes control" in line for line in lines))
+        self.assertIsNone(tui._take_keys(FakeStore(error=config.ConfigError("x")), "ec/pwm1"))
+        self.assertEqual(tui._take_keys(FakeStore({"manage": ["ec/pwm1"]}), "ec/pwm1"), [])
+
+    def test_row_12_config_put_is_a_copy_and_the_store_doc_is_unchanged(self):
+        doc = {"manage": ["ec/pwm1"], "clients": {"ui": {"hide_fans": []}}}
+        before = copy.deepcopy(doc)
+        client, _, store = self.run_set(doc)
+        self.assertEqual(store.doc, before)
+        self.assertEqual(client.sent[0]["doc"]["manage"], ["ec/pwm1", "ec/pwm2"])
+
+    def test_ops_allow_config_put_and_the_set_path_sends_only_allowed_ops(self):
+        self.assertIn("config_put", tui.OPS)
+        client, _, _ = self.run_set({"manage": []})
+        self.assertLessEqual(set(self.ops(client)), tui.OPS)
+
+    def test_signature_is_read_before_the_doc_in_the_dialog_and_the_set_path(self):
+        store = OrderStore({"manage": []})
+        tui._take_keys(store, "ec/pwm2")
+        self.assertEqual(store.order, ["signature", "read"])
+        store = OrderStore({"manage": []})
+        tui.send(FakeClient(), dict(self.SET, key="ec/pwm2"), tui.new_state(), "12:00:00", store)
+        self.assertEqual(store.order, ["signature", "read"])
+
+    def test_run_reads_the_store_once_when_the_set_dialog_opens(self):
+        store, screen = FakeStore({"manage": []}), KeyScreen([ord("s"), ord("x"), ESC, ord("q")])
+        good = fixture()
+        with mock.patch.object(tui.curses, "curs_set"), mock.patch.object(tui.curses, "set_escdelay", create=True):
+            tui._run(screen, FakeClient(status=good["status"], listing=good["list"]), store, "ms02", 1.0)
+        self.assertEqual(store.calls, 2)  # one signature and one read, on the s that opened the dialog
+        self.assertTrue(any("this Set takes control: adds ec/pwm2 to manage" in line for line in screen.drawn))
+
+    def test_main_hands_run_a_vault_store(self):
+        with mock.patch.dict(os.environ, {}), mock.patch.object(tui.curses, "wrapper") as wrapper:
+            tui.main([])
+        self.assertIsInstance(wrapper.call_args[0][2], config.VaultStore)
 
 
 if __name__ == "__main__":

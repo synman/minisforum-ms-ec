@@ -1,11 +1,12 @@
 """boardctl terminal dashboard: a btop-class view of the daemon, run by hand.
 
-Class Feature. Its switch is run it or quit it. Nothing imports this module, and it imports nothing
-from boardctl: Client and ClientError are copied from history.py, not imported.
+Class Feature. Its switch is run it or quit it. Nothing imports this module. It imports from boardctl only
+config, to read the config entry read-only: Client and ClientError are copied from history.py, not imported.
 Run: python3 -m userspace.boardctl.tui [--socket PATH] [--period 1.0] [--no-color]
 
-It reads the daemon's Unix socket as the write-group user and never reads any vault. It sends only the
-ops status, list, set, clear and plugin, and a write is sent only after an Enter in CONFIRM.
+It reads the daemon's Unix socket as the write-group user. It sends only the ops status, list, set, clear,
+plugin, journal and config_put (config_put only ahead of a set that takes control of an unmanaged key), and a
+write is sent only after an Enter in CONFIRM.
 
 State model (one thread; the only timer is the curses input timeout of --period):
 - BROWSE: the default. s opens SET_EDIT on the selected actuator and c opens CONFIRM with a clear
@@ -29,7 +30,7 @@ State model (one thread; the only timer is the curses input timeout of --period)
 Invariants (pinned by test_tui.py):
 - T1 a write is produced only by an Enter in CONFIRM, one write per such Enter.
 - T2 the object sent equals the object shown in CONFIRM, and a set value is an int.
-- T3 only the status, list, set, clear and plugin ops are sent.
+- T3 only the status, list, set, clear, plugin, journal and config_put ops are sent.
 - T4 every actuator row and every set dialog shows the stock value (floor), or a dash.
 - T5 rendering never raises for any status or list shape, at 40x12 and 200x60.
 - T6 a socket failure never raises out of the loop; the last good data stays on screen.
@@ -37,6 +38,7 @@ Invariants (pinned by test_tui.py):
 The stock value is displayed and never used to refuse or clamp a value: the daemon owns range checks.
 """
 import argparse
+import copy
 import curses
 import fnmatch
 import json
@@ -45,6 +47,8 @@ import os
 import re
 import socket
 import time
+
+from userspace.boardctl import config
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 2.0
@@ -58,7 +62,10 @@ MAX_FILTER = 80
 TABS = ("main", "plugins", "journal")
 BROWSE, FILTER, SET_EDIT, CONFIRM, HELP = "BROWSE", "FILTER", "SET_EDIT", "CONFIRM", "HELP"
 SENDING, ERROR = "SENDING", "ERROR"
-OPS = frozenset({"status", "list", "set", "clear", "plugin", "journal"})
+OPS = frozenset({"status", "list", "set", "clear", "plugin", "journal", "config_put"})
+# A budget key is managed only with the whole group in manage: the daemon manages none of them while it is partial.
+BUDGET = ("nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl1_w", "cpu-power/pl2_w")
+STALE_CONFIG = "the config entry changed since it was read"
 JOURNAL_POLL = 50  # the daemon journal entries fetched on each poll
 TAB, ESC, SPACE, UP, DOWN = 9, 27, 32, 259, 258
 ENTER_KEYS = frozenset({10, 13, 343})
@@ -409,6 +416,34 @@ def _open_set(state, key, model):
     }
 
 
+def take_control(doc, key):
+    """The keys a Set on key must add to manage, or [] when none: a budget key takes the whole group."""
+    if not isinstance(doc, dict):
+        return []
+    manage = doc.get("manage", [])
+    if not isinstance(manage, list):
+        return []
+    if key in BUDGET:
+        return [name for name in BUDGET if name not in manage]
+    return [] if key in manage else [key]
+
+
+def _store_doc(store):
+    """(signature, doc) read from the config store, signature first; None when the store cannot be read."""
+    try:
+        sig = store.signature()
+        doc = store.read()
+    except (config.ConfigError, OSError):
+        return None
+    return sig, doc
+
+
+def _take_keys(store, key):
+    """The take-control keys for a Set dialog on key: [] when managed, None when the store cannot be read."""
+    loaded = _store_doc(store)
+    return None if loaded is None else take_control(loaded[1], key)
+
+
 def _open_plugin(state, model, name):
     entry = dict(_plugins(model)).get(name, {})
     enabled = entry.get("state") in ("off", "skipped")
@@ -561,10 +596,36 @@ def add_journal(state, line):
     del state["journal"][:-JOURNAL_LEN]
 
 
-def send(client, request, state, clock):
+def _take_control(client, request, state, clock, store, what):
+    """Before a set: put its take-control keys into manage through config_put. True when the set must not be sent."""
+    loaded = _store_doc(store)
+    keys = take_control(loaded[1], request["key"]) if loaded else []
+    if not keys:
+        return False
+    doc = loaded[1]
+    new = copy.deepcopy(doc)
+    new["manage"] = list(doc.get("manage", [])) + keys
+    try:
+        client.call({"op": "config_put", "doc": new, "expect": loaded[0]})
+    except ClientError as exc:
+        if STALE_CONFIG in str(exc):
+            text = "the config changed since it was read; nothing was sent; it will be read again at the next Set"
+        else:
+            text = f"not sent: {exc}"
+        add_journal(state, f"{clock} {what} {text}")
+        state["mode"] = ERROR
+        state["error"] = {"what": what, "text": text}
+        return True
+    add_journal(state, f"{clock} took control of {', '.join(keys)}")
+    return False
+
+
+def send(client, request, state, clock, store):
     """Send one request and log its outcome to the journal. Never raises ClientError."""
     what = describe(request)
     state["pending"] = None
+    if request.get("op") == "set" and _take_control(client, request, state, clock, store, what):
+        return
     try:
         reply = client.call(request)
     except ClientError as exc:
@@ -877,6 +938,10 @@ def _set_lines(form, width):
              f"{mark(0)} value  [{form.get('value', '')}_]",
              f"{mark(1)} [{'x' if form.get('persist') else ' '}] persist",
              f"{mark(2)} reason [{form.get('reason', '')}]"]
+    take = form.get("take")
+    if isinstance(take, list) and take:  # the keys this Set adds to manage before it is sent
+        text = f"this Set takes control: adds {', '.join(take)} to manage"
+        lines[1:1] = [text[i:i + max(width - 4, 1)] for i in range(0, len(text), max(width - 4, 1))]
     if form.get("error"):
         lines.append(f"! {form['error']}")
     number = parse_int(form.get("value", ""))
@@ -1122,7 +1187,7 @@ def _draw(stdscr, model, state, attrs=None):
     stdscr.refresh()
 
 
-def _run(stdscr, client, host, period, want_color=False):
+def _run(stdscr, client, store, host, period, want_color=False):
     try:
         curses.curs_set(0)
     except curses.error:
@@ -1157,9 +1222,12 @@ def _run(stdscr, client, host, period, want_color=False):
         if code == -1:
             continue
         state, request = handle_key(state, code, model)
+        form = state["form"]
+        if state["mode"] == SET_EDIT and form is not None and "take" not in form:
+            form["take"] = _take_keys(store, form["key"])  # read once when the Set dialog opens
         if request is not None:
             _draw(stdscr, model, state, attrs)  # the SENDING frame is on screen before the send blocks
-            send(client, request, state, model["clock"])
+            send(client, request, state, model["clock"], store)
 
 
 def main(argv=None):
@@ -1172,7 +1240,7 @@ def main(argv=None):
         parser.error("--period must be positive")
     host = socket.gethostname().split(".")[0]
     want_color = not args.no_color and not os.environ.get("NO_COLOR")
-    curses.wrapper(_run, Client(args.socket), host, args.period, want_color)
+    curses.wrapper(_run, Client(args.socket), config.VaultStore(), host, args.period, want_color)
     return 0
 
 
