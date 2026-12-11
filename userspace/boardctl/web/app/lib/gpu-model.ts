@@ -112,7 +112,7 @@ function b70(readings: Obj, rows: ActuatorRow[], fans: FanView[]): GpuView {
 export function gpuViews(list: unknown, status: unknown): GpuView[] {
   const readings = asObject(asObject(list).readings);
   const rows = actuatorRows(list, status);
-  const fans = fanViews(list, status);
+  const fans = fanViews(list, status, true);
   return [
     nvidia("blackwell", "Blackwell", "powerwatch/powerwatch.bw_util", readings, rows, fans),
     nvidia("ada", "Ada", "powerwatch/powerwatch.ada_util", readings, rows, fans),

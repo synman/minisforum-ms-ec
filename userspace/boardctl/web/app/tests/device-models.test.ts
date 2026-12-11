@@ -148,3 +148,11 @@ describe("B70 overclock order", () => {
     expect(vf[85].key).toBe("xe-b70-oc/vf85_mv");
   });
 });
+
+describe("GPU cards keep their own fan when the config hides it", () => {
+  it("gpuViews does not throw and keeps each card's fan with every GPU fan hidden", () => {
+    const status = { ...(SNAP_STATUS as object), clients: { ui: { hide_fans: ["nvml-fan/blackwell_fan", "nvml-fan/ada_fan", "xe-b70/fan"] } } };
+    const cards = gpuViews(SNAP_LIST, status);
+    expect(cards.map((c) => c.fan.dutyKey)).toEqual(["nvml-fan/blackwell_fan", "nvml-fan/ada_fan", "xe-b70/fan"]);
+  });
+});

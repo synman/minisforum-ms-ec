@@ -59,12 +59,13 @@ function rpmRangeText(min: number | null, max: number | null): string {
   return "";
 }
 
-/** One view per FAN_ROWS fan, in that order, minus the fans status.clients.ui hides. */
-export function fanViews(list: unknown, status: unknown): FanView[] {
+/** One view per FAN_ROWS fan, in that order, minus the fans status.clients.ui hides. keepHidden keeps them: a GPU
+ *  card always shows its own fan, so hiding a fan only takes it out of the fan lists. */
+export function fanViews(list: unknown, status: unknown, keepHidden = false): FanView[] {
   const readings = asObject(asObject(list).readings);
   const actuators = asObject(asObject(list).actuators);
   const { hidden, rpmRange } = fanUi(status);
-  return FAN_ROWS.filter((f) => !hidden.has(f.pwm)).map((f) => {
+  return FAN_ROWS.filter((f) => keepHidden || !hidden.has(f.pwm)).map((f) => {
     const a = asObject(actuators[f.pwm]);
     const dutyMax = (text(a.unit) ?? f.unit) === "pct" ? 100 : 255;
     const dutyRaw = finiteNumber(readings[f.pwm]) ?? finiteNumber(a.value);
