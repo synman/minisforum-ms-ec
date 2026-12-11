@@ -2,10 +2,10 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { Card, CardContent, Grid, Stack, ToggleButton, ToggleButtonGroup, Typography } from "@mui/material";
-import { asObject, finiteNumber } from "@/lib/board-model";
+import { asObject, finiteNumber, fanUi } from "@/lib/board-model";
 import { fmtW } from "@/lib/format";
 import { COLOR } from "@/lib/tokens";
-import { GROUPS, HISTORY_KEYS, WINDOWS, downsample, type Group } from "@/lib/history-model";
+import { GROUPS, HISTORY_KEYS, WINDOWS, downsample, visibleGroups, type Group } from "@/lib/history-model";
 import { usePoll } from "@/components/usePoll";
 import { Dim, LoadingBlock, StaleChip } from "@/components/kit/states";
 import { HistoryIcon } from "@/components/kit/icons";
@@ -52,6 +52,7 @@ export default function History() {
   const [hl, setHl] = useState<AxisItem[]>([]);
   const status = usePoll("/api/board/status");
   const budget = finiteNumber(asObject(status.data).budget_w);
+  const groups = useMemo(() => visibleGroups(GROUPS, fanUi(status.data).hidden), [status.data]);
 
   useEffect(() => {
     let alive = true;
@@ -123,7 +124,7 @@ export default function History() {
       />
       <Dim when={error !== null}>
         <Grid container spacing={2}>
-          {GROUPS.map((g) => (
+          {groups.map((g) => (
             <Grid key={g.title} size={{ xs: 12, xl: 6 }}>
               <Card sx={{ height: "100%" }}>
                 <CardContent>

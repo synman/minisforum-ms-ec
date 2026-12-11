@@ -18,8 +18,8 @@ describe("fanViews on the live snapshot", () => {
     expect(v["PCIE"].speedText).toBe("100%");
     expect(v["PCIE"].subText).toBe("no tachometer · duty 100%");
     expect(v["B70"].speedText).toBe("1,035 rpm");
-    expect(v["Blackwell"]).toMatchObject({ speedPct: 30, floorPct: 30, speedText: "30%", subText: "no tachometer · duty 30%" });
-    expect(v["Ada"]).toMatchObject({ speedPct: 38, floorPct: 38, speedText: "38%", subText: "no tachometer · duty 38%" });
+    expect(v["Blackwell"]).toMatchObject({ speedPct: 30, floorPct: 30, speedText: "30%", subText: "rpm not read · duty 30%" });
+    expect(v["Ada"]).toMatchObject({ speedPct: 38, floorPct: 38, speedText: "38%", subText: "rpm not read · duty 38%" });
   });
 
   it("gives each fan its driver label, in FAN_ROWS order", () => {
@@ -84,6 +84,39 @@ describe("fanViews subtext, empty data and colour", () => {
       "CPU Fan": ENTITY.cpu, "SYS Fan 1": ENTITY.sys1, "SYS Fan 2": ENTITY.sys2, PCIE: ENTITY.pcie,
       B70: ENTITY.b70, Blackwell: ENTITY.blackwell, Ada: ENTITY.ada,
     });
+  });
+});
+
+describe("fanViews rpm range, rpm reading and hidden fans", () => {
+  it("hides the fans the config lists and keeps the rest in order", () => {
+    const status = { clients: { ui: { hide_fans: ["ec/pwm4"] } } };
+    expect(fanViews(SNAP_LIST, status).map((f) => f.name)).toEqual(["CPU Fan", "SYS Fan 1", "SYS Fan 2", "B70", "Blackwell", "Ada"]);
+  });
+
+  it("shows a Blackwell rpm with its duty and the config range", () => {
+    const list = { readings: { "nvml-fan/blackwell_fan_rpm": 5123, "nvml-fan/blackwell_fan": 70 } };
+    const status = { clients: { ui: { fan_rpm: { "nvml-fan/blackwell_fan": { min: 3600, max: 7300 } } } } };
+    expect(byName(list, status).Blackwell).toMatchObject({ speedText: "5,123 rpm", subText: "70% duty · range 3,600–7,300 rpm" });
+  });
+
+  it("shows only the config max for Ada", () => {
+    const list = { readings: { "nvml-fan/ada_fan_rpm": 3000, "nvml-fan/ada_fan": 38 } };
+    const status = { clients: { ui: { fan_rpm: { "nvml-fan/ada_fan": { max: 8000 } } } } };
+    expect(byName(list, status).Ada.subText).toBe("38% duty · max 8,000 rpm");
+  });
+
+  it("shows only the dash, with no range suffix, when a fan has no duty and no rpm", () => {
+    const status = { clients: { ui: { fan_rpm: { "nvml-fan/ada_fan": { max: 8000 } } } } };
+    expect(byName({}, status).Ada.subText).toBe(DASH);
+  });
+
+  it("takes the B70 rpmMax from its hwmon reading when there is no config max", () => {
+    expect(byName({ readings: { "xe-b70/fan_rpm_max": 4980 } }, {}).B70.rpmMax).toBe(4980);
+  });
+
+  it("prefers the config max over the B70 reading", () => {
+    const status = { clients: { ui: { fan_rpm: { "xe-b70/fan": { max: 5000 } } } } };
+    expect(byName({ readings: { "xe-b70/fan_rpm_max": 4980 } }, status).B70.rpmMax).toBe(5000);
   });
 });
 
