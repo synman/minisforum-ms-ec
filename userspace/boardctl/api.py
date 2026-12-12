@@ -89,8 +89,8 @@ class Api:
             raise Refused(f"unknown op {op!r}")
         if not self.allowed(uid, gid):
             raise Refused("refused: this peer may not write (not uid 0 or in the write group)")
-        if "persist" in req and op not in ("set", "clear"):
-            raise Refused("refused: persist is only for set and clear")
+        if "persist" in req and op not in ("set", "clear", "plugin"):
+            raise Refused("refused: persist is only for set, clear and plugin")
         if op == "config_put" and "reason" in req:
             raise Refused("refused: config_put takes no reason")
         source = f"uid {uid}"
@@ -107,7 +107,7 @@ class Api:
         elif op == "config_put":
             core.config_put(req["doc"], req["expect"], source)
         else:
-            core.plugin_enable(req["name"], req["enabled"], source, client_reason=note)
+            reason = core.plugin_enable(req["name"], req["enabled"], source, persist=persist, client_reason=note)
         return {} if reason is None else {"saved": False, "reason": reason}
 
 

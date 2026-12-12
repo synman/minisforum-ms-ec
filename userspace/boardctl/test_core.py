@@ -3695,7 +3695,7 @@ class BootFallbackTests(unittest.TestCase):
             core.tick()
             if step == 0:  # the bad entry is in force as before: a set is in memory only, a plugin switch too
                 self.assertIn("not saved", core.set(B, 70, "test"))
-                core.plugin_enable("cpu-power", False, "test")
+                core.plugin_enable("cpu-power", False, "test", persist=False)
         self.assertEqual(len(reads), 1)  # read once; the same text is not read again on the due checks
         self.assertEqual(len(journal_rows(journal, "config")) - before_rows, 1)
         self.assertEqual(core.cfg["overrides"], {B: 70})  # rule 4: the set is the config in force, and nothing else moves
@@ -3808,6 +3808,138 @@ class StoreOverrideTests(unittest.TestCase):
         self.settle()
         self.assertNotIn("hold/hld", self.core.overrides)
         self.assertEqual(self.hw(), 40)
+
+
+class PluginPersistTests(unittest.TestCase):
+    """A plugin switch is stored in plugins.<name>.enabled the way a set is stored in targets; persist false is memory only.
+    Store mode on the hold plugin; the state table of the build brief, one test per row."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="boardctl-plugin-persist-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.pdir = os.path.join(self.tmp, "plugins")
+        install(self.pdir, HOLD)
+        self.journal = os.path.join(self.tmp, "journal.jsonl")
+        self.path = os.path.join(self.tmp, "config.json")
+        self.store = FakeStore()
+        self.store.edit(self.entry(None))
+        self.core = Core(self.path, root=self.tmp, store=self.store)
+        self.settle()
+
+    def entry(self, plugins):
+        return {"plugins_dir": self.pdir, "journal": self.journal, "socket": os.path.join(self.tmp, "b.sock"),
+                "tick_s": 0.05, "manage": ["hold/hld"], "targets": {},
+                "plugins": {"hold": {"enabled": True}} if plugins is None else plugins}
+
+    def tick(self):
+        advance_vault_check(self.core)
+        self.core.tick()
+
+    def settle(self, ticks=5):
+        for _ in range(ticks):
+            self.tick()
+
+    def plugin_rows(self):
+        return [r for r in json_lines(self.journal) if r["event"] == "plugin" and r.get("source") == "vault"]
+
+    def test_file_mode_switches_in_memory_and_writes_nothing(self):
+        rig = Rig(self.tmp)
+        rig.core.tick()
+        before = open(rig.path).read()
+        self.assertIsNone(rig.core.plugin_enable("gpu", False, "test"))
+        self.assertEqual(rig.core.state["gpu"], "off")
+        self.assertEqual(open(rig.path).read(), before)
+
+    def test_store_not_yet_read_refuses_and_changes_nothing(self):
+        self.core._store_read = False  # white-box: the vault has not been read in this run, the state the refusal guards
+        before_state, writes = self.core.state["hold"], len(self.store.writes)
+        with self.assertRaisesRegex(Refused, "not been read"):
+            self.core.plugin_enable("hold", False, "test")
+        self.assertEqual(self.core.state["hold"], before_state)
+        self.assertEqual(len(self.store.writes), writes)
+
+    def test_switch_is_stored_keeps_the_entry_fields_and_survives_a_reload(self):
+        self.store.edit(self.entry({"hold": {"enabled": True, "paths": {"x": "y"}}, "other": {"enabled": True, "lanes": [1]}}))
+        self.settle()
+        other, writes = copy.deepcopy(self.store.doc["plugins"]["other"]), len(self.store.writes)
+        self.assertIsNone(self.core.plugin_enable("hold", False, "test"))
+        self.assertEqual(self.core.state["hold"], "off")
+        self.assertEqual(len(self.store.writes), writes + 1)
+        self.assertEqual(self.store.doc["plugins"]["hold"], {"enabled": False, "paths": {"x": "y"}})
+        self.assertEqual(self.store.doc["plugins"]["other"], other)
+        self.assertEqual(self.core.unsaved, set())
+        self.assertEqual([(r["name"], r["new"]) for r in self.plugin_rows()], [("hold", False)])
+        self.store.edit(dict(self.store.doc, tick_s=0.06))  # a config change decides every switch again from the entry
+        self.settle()
+        self.assertEqual(self.core.state["hold"], "off")
+        self.assertIsNone(self.core.plugin_enable("hold", True, "test"))
+        self.assertEqual(self.store.doc["plugins"]["hold"]["enabled"], True)
+        self.assertEqual(self.core.state["hold"], "running")
+
+    def test_unreadable_signature_switches_in_memory_and_is_not_saved(self):
+        writes = len(self.store.writes)
+        with mock.patch.object(self.store, "signature", side_effect=config_mod.ConfigError("vault locked")):
+            reason = self.core.plugin_enable("hold", False, "test")
+        self.assertIn(f"not saved: the {config_mod.VAULT_ENTRY} vault entry last read as unreadable", reason)
+        self.assertIn("in memory only until a good entry loads", reason)
+        self.assertEqual(self.core.state["hold"], "off")
+        self.assertEqual(self.core.unsaved, {"plugins.hold"})
+        self.assertEqual(len(self.store.writes), writes)
+        self.assertEqual(self.store.doc["plugins"]["hold"], {"enabled": True})
+
+    def test_invalid_entry_switches_in_memory_and_is_not_saved(self):
+        self.store.edit({"tick_s": -1})  # the entry no longer checks: a check-fail state
+        self.settle()
+        writes = len(self.store.writes)
+        reason = self.core.plugin_enable("hold", False, "test")
+        self.assertIn("last read as invalid", reason)
+        self.assertEqual(self.core.state["hold"], "off")
+        self.assertEqual(self.core.unsaved, {"plugins.hold"})
+        self.assertEqual(len(self.store.writes), writes)
+
+    def test_refused_store_write_switches_nothing(self):
+        before_state = self.core.state["hold"]
+        with mock.patch.object(self.store, "write", side_effect=config_mod.ConfigError("disk full")):
+            with self.assertRaisesRegex(Refused, "not stored"):
+                self.core.plugin_enable("hold", False, "test")
+        self.assertEqual(self.core.state["hold"], before_state)
+        self.assertEqual(self.store.doc["plugins"]["hold"], {"enabled": True})
+        self.assertEqual(self.plugin_rows(), [])
+
+    def test_persist_false_switches_in_memory_only_and_a_reload_reverts_it(self):
+        writes, doc = len(self.store.writes), copy.deepcopy(self.store.doc)
+        self.assertIsNone(self.core.plugin_enable("hold", False, "test", persist=False))
+        self.assertEqual(self.core.state["hold"], "off")
+        self.assertEqual(len(self.store.writes), writes)
+        self.assertEqual(self.store.doc, doc)
+        self.store.edit(dict(self.store.doc, tick_s=0.06))  # today's behavior: the entry decides the switch again
+        self.settle()
+        self.assertEqual(self.core.state["hold"], "running")
+
+    def test_api_plugin_persist_options(self):
+        server = api_mod.serve(self.core, may_write=lambda uid, gid: True)
+        self.addCleanup(api_mod.close, server)
+
+        def ask(req):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                conn.connect(self.core.cfg["socket"])
+                conn.sendall((json.dumps(req) + "\n").encode())
+                with conn.makefile() as reply:
+                    return json.loads(reply.readline())
+
+        writes = len(self.store.writes)
+        self.assertTrue(ask({"op": "plugin", "name": "hold", "enabled": False, "persist": False})["ok"])
+        self.assertEqual(self.core.state["hold"], "off")
+        self.assertEqual(len(self.store.writes), writes)
+        bad = ask({"op": "plugin", "name": "hold", "enabled": True, "persist": "no"})
+        self.assertFalse(bad["ok"])
+        self.assertIn("persist must be true or false", bad["error"])
+        self.assertTrue(ask({"op": "plugin", "name": "hold", "enabled": True})["ok"])
+        self.assertEqual(self.store.doc["plugins"]["hold"], {"enabled": True})
+        self.assertEqual(self.core.state["hold"], "running")
+        refused = ask({"op": "config_put", "doc": {}, "expect": [], "persist": False})
+        self.assertFalse(refused["ok"])
+        self.assertIn("persist is only for set, clear and plugin", refused["error"])
 
 
 class TransientTests(unittest.TestCase):
@@ -3982,7 +4114,7 @@ class TransientTests(unittest.TestCase):
         self.assertFalse(bad["ok"])
         self.assertIn("persist must be true or false", bad["error"])
         self.assertNotIn("hold/hld", self.core.transient)
-        for req in ({"op": "plugin", "name": "hold", "enabled": True, "persist": False},
+        for req in ({"op": "plugin", "name": "hold", "enabled": True, "persist": "no"},
                     {"op": "config_put", "doc": {}, "expect": [], "reason": "x"}):
             with self.subTest(op=req["op"]):
                 self.assertFalse(ask(req)["ok"])
@@ -4854,7 +4986,7 @@ class EntryStateTests(unittest.TestCase):
     def test_a_runtime_plugin_switch_survives_a_return_to_the_loaded_text_with_nothing_unsaved(self):
         store, core = self.store_core()
         loaded = store.signature()
-        core.plugin_enable("cpu-power", False, "test")
+        core.plugin_enable("cpu-power", False, "test", persist=False)
         store.edit(self.bad_entry())
         advance_vault_check(core)
         core.tick()

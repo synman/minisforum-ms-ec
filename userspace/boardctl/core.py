@@ -622,13 +622,34 @@ class Core:
         if value is None and key not in table:
             return None  # a clear of a key the entry does not hold changes nothing, saved or not
         if unconfirmed or self._failure in ("check", "read"):
-            return self._unsaved_change(key, value, source)
+            return self._unsaved_change(key, self._staged(key, value), source)
         doc = self._staged(key, value)
         self._commit(doc, key=key)
         if value is None:
             self._journal("clear", key=key, reason=f"removed from {bucket} in the vault entry", source="vault")
         else:
             self._journal("set", key=key, new=value, reason=f"stored in {bucket} of the vault entry", source="vault")
+        return None
+
+    def _staged_plugin(self, name, on):
+        """The entry document with one plugin switch: plugins.<name>.enabled set, the entry's other fields kept."""
+        plugins = dict(self.doc.get("plugins", {}))
+        plugins[name] = {**plugins.get(name, {}), "enabled": on}
+        return dict(self.doc, plugins=plugins)
+
+    def _persist_plugin(self, name, on, source, unconfirmed=False):
+        """_persist for a plugin switch: the same refusal, file-mode and not-saved paths, and the same commit, with the
+        switch written to plugins.<name>.enabled. Returns None when stored (or in file mode), else the not-saved reason."""
+        key = f"plugins.{name}"
+        if self.store is not None and not self._store_read:
+            raise self._refuse(f"the {config.VAULT_ENTRY} vault entry has not been read yet (the vault is unreadable): "
+                               "nothing is written over it", source, key=key)
+        if self.store is None:
+            return None
+        if unconfirmed or self._failure in ("check", "read"):
+            return self._unsaved_change(key, self._staged_plugin(name, on), source)
+        self._commit(self._staged_plugin(name, on), name=name)
+        self._journal("plugin", name=name, new=on, reason="stored in plugins of the vault entry", source="vault")
         return None
 
     def _entry_in_force(self, key, source):
@@ -659,10 +680,10 @@ class Core:
         self._reload_vault(force=True)
         return self._failure == "signature" or (self._failure is None and self.sig != sig)  # the entry was not loaded
 
-    def _unsaved_change(self, key, value, source):
+    def _unsaved_change(self, key, doc, source):
         """Not saved (rule 4): the change goes through the document path a saved one takes, is checked, becomes the config in
-        force, and is written nowhere. The key joins unsaved until a good load or write ends that."""
-        doc = self._staged(key, value)
+        force, and is written nowhere. The key joins unsaved until a good load or write ends that. key labels the change: a
+        budget key, or plugins.<name> for a plugin switch; doc is the whole entry document with the change."""
         try:
             cfg = config.check(doc)
         except config.ConfigError as exc:
@@ -1549,12 +1570,19 @@ class Core:
             self._release_unasked(key)
             return reason
 
-    def plugin_enable(self, name, on, source, client_reason=None):
+    def plugin_enable(self, name, on, source, client_reason=None, persist=True):
+        """persist: the switch is stored in plugins.<name>.enabled of the vault entry first (_persist_plugin), so it survives
+        a config reload and a restart; a refused store write raises before anything switches. persist False is memory only.
+        Returns None when stored (or no store, or persist False), else why it was kept in memory only."""
         with self.lock:
             if not isinstance(on, bool):
                 raise self._refuse("enabled must be true or false", source, name=name)
             if name not in self.plugins:
                 raise self._refuse(f"no plugin named {name} is loaded", source, name=name)
+            reason = None
+            if persist:
+                unconfirmed = self._entry_in_force(f"plugins.{name}", source)  # before staging, as set does
+                reason = self._persist_plugin(name, on, source, unconfirmed)
             self.state[name] = "off"
             self.errors.pop(name, None)
             self._clear_waits(name=name)
@@ -1565,6 +1593,7 @@ class Core:
                 for key in sorted(k for k, owner in self.claims.items() if owner == name):
                     if key in self.claims:
                         self._release(key, "plugin off" if not on else "plugin faulted", force=True)  # operator command: acts now
+            return reason
 
     def status(self):
         with self.lock:
