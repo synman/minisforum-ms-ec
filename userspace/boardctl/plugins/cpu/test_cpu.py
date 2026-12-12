@@ -281,6 +281,9 @@ class CpuTests(unittest.TestCase):
         got = self.plugin.read()
         self.assertIsNone(got["util.total_pct"])
         self.assertIsNone(got["load.cpus"])
+        for key in ("util.cpu0_pct", "util.cpu1_pct"):  # each known cpuN key reads None, never vanishes
+            self.assertIn(key, got)
+            self.assertIsNone(got[key])
         self.set_stat(cpu_line("cpu", 200, 1000), cpu_line("cpu0", 100, 500), cpu_line("cpu1", 100, 500))
         got = self.plugin.read()  # a good read after the unreadable one: the stored samples were dropped
         self.assertIsNone(got["util.total_pct"])
