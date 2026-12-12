@@ -21,6 +21,8 @@ ALLOWED = (
     r"sys/devices/system/cpu/cpufreq/policy\d+/scaling_cur_freq",
     r"sys/devices/system/cpu/cpu\d+/thermal_throttle/(core|package)_throttle_count",
     r"sys/devices/system/cpu/intel_pstate/(max_perf_pct|min_perf_pct|no_turbo)",
+    r"proc/stat",
+    r"proc/loadavg",
 )
 FORBIDDEN_IMPORT = re.compile(r"^\s*(?:from\s+\.|from\s+\S*plugins\.|import\s+\S*plugins\.)", re.M)
 ANCHOR = "        self._throttle(out)\n"  # planted probes go in read(), right after this line
@@ -37,6 +39,10 @@ def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with REAL_OPEN(path, "w") as f:
         f.write(text)
+
+
+def cpu_line(label, busy, idle):  # busy goes in the user field, idle in the idle field
+    return f"{label} {busy} 0 0 {idle} 0 0 0 0"
 
 
 class CpuTests(unittest.TestCase):
@@ -61,9 +67,17 @@ class CpuTests(unittest.TestCase):
         write(os.path.join(pstate, "max_perf_pct"), "100\n")
         write(os.path.join(pstate, "min_perf_pct"), "20\n")
         write(os.path.join(pstate, "no_turbo"), "0\n")
+        self.set_stat(cpu_line("cpu", 100, 900), cpu_line("cpu0", 50, 450), cpu_line("cpu1", 50, 450))
+        self.set_loadavg("0.52 0.58 0.59 1/345 6789")
 
     def p(self, *parts):
         return os.path.join(self.root, *parts)
+
+    def set_stat(self, *lines):
+        write(self.p("proc/stat"), "".join(f"{line}\n" for line in lines))
+
+    def set_loadavg(self, text):
+        write(self.p("proc/loadavg"), f"{text}\n")
 
     def rapl(self, zone, name, energy, max_uj=1 << 40):
         base = self.p("sys/class/powercap", zone)
@@ -215,6 +229,91 @@ class CpuTests(unittest.TestCase):
         got = self.plugin.read()
         self.assertIsNone(got["rapl.package-0.power_w"])
         self.assertIsNotNone(got["rapl.package-0.energy_j"])
+
+    def test_U1_first_read_is_none(self):
+        got = self.plugin.read()
+        self.assertIn("util.total_pct", got)
+        self.assertIsNone(got["util.total_pct"])
+        self.assertIsNone(got["util.cpu0_pct"])
+
+    def test_U2_busy_percent_from_delta(self):
+        self.plugin.read()  # total 1000, idle 900
+        self.set_stat(cpu_line("cpu", 300, 1100), cpu_line("cpu0", 150, 550), cpu_line("cpu1", 150, 550))
+        got = self.plugin.read()  # total delta 400, idle delta 200, busy delta 200
+        self.assertEqual(got["util.total_pct"], 50.0)
+        self.assertEqual(got["util.cpu0_pct"], 50.0)
+
+    def test_U3_zero_total_delta_is_none_and_replaces(self):
+        self.plugin.read()  # total 1000, idle 900
+        self.assertIsNone(self.plugin.read()["util.total_pct"])  # identical sample: total delta 0
+        self.set_stat(cpu_line("cpu", 200, 1000), cpu_line("cpu0", 100, 500), cpu_line("cpu1", 100, 500))
+        self.assertEqual(self.plugin.read()["util.total_pct"], 50.0)  # measured from the replacing sample
+
+    def test_U4_busy_delta_out_of_range_is_none_and_replaces(self):
+        self.plugin.read()  # total 1000, idle 900
+        self.set_stat(cpu_line("cpu", 50, 1000), cpu_line("cpu0", 25, 500), cpu_line("cpu1", 25, 500))
+        self.assertIsNone(self.plugin.read()["util.total_pct"])  # busy delta -50
+        self.set_stat(cpu_line("cpu", 100, 800), cpu_line("cpu0", 50, 400), cpu_line("cpu1", 50, 400))
+        self.assertIsNone(self.plugin.read()["util.total_pct"])  # busy delta 50 over total delta -150
+        self.set_stat(cpu_line("cpu", 300, 800), cpu_line("cpu0", 150, 400), cpu_line("cpu1", 150, 400))
+        self.assertEqual(self.plugin.read()["util.total_pct"], 100.0)  # busy delta 200 over total delta 200
+
+    def test_U5_unreadable_or_malformed_stat_is_none_and_drops_sample(self):
+        self.plugin.read()  # stores total 1000, idle 900
+        os.remove(self.p("proc/stat"))
+        got = self.plugin.read()
+        self.assertIsNone(got["util.total_pct"])
+        self.assertIsNone(got["load.cpus"])
+        self.set_stat("cpu 100 0 0")  # malformed: fewer than 8 numeric fields
+        self.assertIsNone(self.plugin.read()["util.total_pct"])
+        self.set_stat(cpu_line("cpu", 200, 1000))  # the stored sample was dropped, so this is a first read
+        self.assertIsNone(self.plugin.read()["util.total_pct"])
+
+    def test_U6_gone_cpuN_line_has_no_key_and_drops_sample(self):
+        self.plugin.read()
+        self.set_stat(cpu_line("cpu", 200, 1000), cpu_line("cpu0", 100, 500))  # cpu1 is gone
+        got = self.plugin.read()
+        self.assertNotIn("util.cpu1_pct", got)
+        self.assertEqual(got["util.cpu0_pct"], 50.0)
+        self.set_stat(cpu_line("cpu", 300, 1100), cpu_line("cpu0", 150, 550), cpu_line("cpu1", 150, 550))
+        self.assertIsNone(self.plugin.read()["util.cpu1_pct"])  # back again, but its sample was dropped
+
+    def test_U7_new_cpuN_line_is_none_then_measured(self):
+        self.plugin.read()
+        self.set_stat(cpu_line("cpu", 200, 1000), cpu_line("cpu0", 100, 500), cpu_line("cpu1", 50, 450),
+                      cpu_line("cpu2", 10, 90))
+        got = self.plugin.read()
+        self.assertIsNone(got["util.cpu2_pct"])
+        self.set_stat(cpu_line("cpu", 300, 1100), cpu_line("cpu0", 150, 550), cpu_line("cpu1", 100, 500),
+                      cpu_line("cpu2", 30, 170))
+        got = self.plugin.read()
+        self.assertEqual(got["util.cpu2_pct"], 20.0)  # total delta 100, idle delta 80, busy delta 20
+        self.assertEqual(got["util.cpu1_pct"], 50.0)  # total delta 100, idle delta 50, busy delta 50
+
+    def test_loadavg_good(self):
+        got = self.plugin.read()
+        self.assertEqual(got["load.1m"], 0.52)
+        self.assertEqual(got["load.5m"], 0.58)
+        self.assertEqual(got["load.15m"], 0.59)
+
+    def test_loadavg_one_bad_field_is_none(self):
+        self.set_loadavg("0.52 abc 0.59 1/345 6789")
+        got = self.plugin.read()
+        self.assertIsNone(got["load.5m"])
+        self.assertEqual(got["load.1m"], 0.52)
+        self.assertEqual(got["load.15m"], 0.59)
+
+    def test_loadavg_missing_file_is_all_none(self):
+        os.remove(self.p("proc/loadavg"))
+        got = self.plugin.read()
+        self.assertIsNone(got["load.1m"])
+        self.assertIsNone(got["load.5m"])
+        self.assertIsNone(got["load.15m"])
+
+    def test_load_cpus_counts_cpuN_lines(self):
+        self.assertEqual(self.plugin.read()["load.cpus"], 2)  # the aggregate cpu line is not counted
+        os.remove(self.p("proc/stat"))
+        self.assertIsNone(self.plugin.read()["load.cpus"])
 
 
 if __name__ == "__main__":
