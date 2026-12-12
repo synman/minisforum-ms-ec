@@ -13,7 +13,7 @@ State model (one thread; the only timer is the curses input timeout of --period)
 - BROWSE: the default. s opens SET_EDIT on the selected actuator and c opens CONFIRM with a clear
   request. On the plugins tab (2), p opens CONFIRM with a toggle for the selected plugin. / opens FILTER,
   a toggles all keys (the actuators show only claimed keys by default), ? opens HELP, q quits. Tab cycles
-  the tabs, 1 2 3 pick one, up and down move the selection.
+  the tabs, 1 2 3 pick one, up and down move the selection, and + and - step the refresh time along PERIODS.
 - CURVE_VIEW: v on a selected actuator (BROWSE) opens it and reads the config store once. It shows the
   active policy profile's curve for that key, and "not driven" with the reason when the key has no request
   (not managed) or a request kind a curve cannot drive. e opens CURVE_EDIT when a profile exists and the
@@ -33,8 +33,8 @@ State model (one thread; the only timer is the curses input timeout of --period)
   socket call raises ClientError.
 - ERROR: the error overlay. Enter or Esc returns to BROWSE; nothing is resent.
 - HELP: any key returns to BROWSE.
-- Refresh: status and list are polled only when due(last_poll, now, period) holds, on the monotonic
-  clock. Any other key between polls only re-renders, so a dead socket never stalls a keystroke.
+- Refresh: status and list are polled only when due(last_poll, now, period) holds, with period the
+  current refresh time, on the monotonic clock. Any other key between polls only re-renders, so a dead socket never stalls a keystroke.
 
 Invariants (pinned by test_tui.py):
 - T1 a write is produced only by an Enter in CONFIRM, one write per such Enter.
@@ -62,6 +62,7 @@ from userspace.boardctl import config, tui_kit
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 10.0
+PERIODS = (0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0)
 REPLY_CAP = 1 << 20
 _INF = float("inf")
 
@@ -154,6 +155,7 @@ FOOTERS = {
 HELP_LINES = (
     "BROWSE    s set  c clear  v curve  p plugin (on tab 2)  / filter  a all keys  ? help  q quit",
     "          Tab or 1 2 3 pick a pane; up and down move the selection",
+    "          + - refresh time, slower or faster (0.5 to 30 s)",
     "SET_EDIT  Tab next field  Space toggles persist  Enter review  Esc cancel",
     "CURVE     e edits the active profile's curve; Enter in edit reviews the write; Esc backs out",
     "CONFIRM   Enter sends the request shown, once  Esc cancels",
@@ -389,7 +391,15 @@ def due(last_poll, now, period):
 
 def new_state():
     return {"mode": BROWSE, "tab": 0, "sel": None, "psel": None, "filter": "", "all_keys": False,
-            "form": None, "confirm": None, "curve": None, "pending": None, "error": None, "journal": [], "quit": False}
+            "form": None, "confirm": None, "curve": None, "pending": None, "error": None, "journal": [], "quit": False,
+            "period": 1.0}
+
+
+def _step_period(period, up):
+    """The next rung of PERIODS above (up) or below period; period itself at either end."""
+    if up:
+        return next((p for p in PERIODS if p > period), period)
+    return next((p for p in reversed(PERIODS) if p < period), period)
 
 
 def _code(key):
@@ -636,6 +646,10 @@ def _browse(state, code, model):
         _selected_key(state, model)
     elif code == ord("/"):
         state["mode"] = FILTER
+    elif code in (ord("+"), ord("=")):
+        state["period"] = _step_period(state["period"], up=True)
+    elif code == ord("-"):
+        state["period"] = _step_period(state["period"], up=False)
     elif code == ord("?"):
         state["mode"] = HELP
     elif code == ord("v"):
@@ -1509,7 +1523,9 @@ def _main_head(model, width):
     tick = status.get("tick_s")
     tick = NOT_REPORTED if tick is None else f"{_show(tick)}s"
     drift = "configured" if "drift" in _dict(status.get("clients")) else "absent"
-    left = f"╭ boardctl ─ {_show(model.get('host'))} ─ {commit} ─ tick {tick} "
+    period = _dict(model.get("ui")).get("period", 1.0)
+    refresh = f"{period:g}"
+    left = f"╭ boardctl ─ {_show(model.get('host'))} ─ {commit} ─ tick {tick} ─ refresh {refresh}s "
     right = f" {_show(model.get('clock'))} {_show(model.get('zone'))} ╮"
     fill = max(width - len(left) - len(right), 0)
     line = (f"{_live(model)}  plugins {running}/{len(plugins)}  budget {_show(status.get('budget_w'))} W "
@@ -1532,7 +1548,7 @@ def _head(model, ui):
     tabs = " ".join(f"[{i + 1} {name}]" if i == ui["tab"] else f" {i + 1} {name} "
                     for i, name in enumerate(TABS))
     return [
-        f"╭ boardctl ─ {_show(model.get('host'))} ─ {_show(model.get('clock'))} ╮",
+        f"╭ boardctl ─ {_show(model.get('host'))} ─ refresh {ui.get('period', 1.0):g}s ─ {_show(model.get('clock'))} ╮",
         f"│ {live}  plugins {running}/{len(plugins)}  budget {_show(budget.get('state'))}"
         f"  tripped {_show(status.get('tripped'))}",
         f"│ {tabs}",
@@ -1721,7 +1737,6 @@ def _run(stdscr, client, store, host, period, want_color=False):
         pass
     if hasattr(curses, "set_escdelay"):
         curses.set_escdelay(25)
-    stdscr.timeout(max(1, int(period * 1000)))
     attrs = None
     if want_color and curses.has_colors():
         curses.start_color()
@@ -1739,13 +1754,15 @@ def _run(stdscr, client, store, host, period, want_color=False):
         attrs["dim"] |= curses.A_DIM
         attrs["sel"] |= curses.A_BOLD
     state, model = new_state(), new_model(host)
+    state["period"] = period
     last_poll = None
     while not state["quit"]:
         now = time.monotonic()
-        if due(last_poll, now, period):
+        if due(last_poll, now, state["period"]):
             poll(client, model, now, time.time())
             last_poll = now
         _draw(stdscr, model, state, attrs)
+        stdscr.timeout(max(1, int(state["period"] * 1000)))
         code = stdscr.getch()
         if code == -1:
             continue

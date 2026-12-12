@@ -715,7 +715,7 @@ class MainScreenTests(unittest.TestCase):
         model["status"] = dict(model["status"], tick_s=1.0, budget_w=285,
                                commit="9f3c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6", clients={"drift": {}})
         top, line = tui.render(dict(model, zone="EST", ui=tui.new_state()), 160, 50)[:2]
-        left = "╭ boardctl ─ ms02 ─ 9f3c2ab ─ tick 1s "
+        left = "╭ boardctl ─ ms02 ─ 9f3c2ab ─ tick 1s ─ refresh 1s "
         right = " 12:00:00 EST ╮"
         self.assertEqual(top, left + "─" * (160 - len(left) - len(right)) + right)
         self.assertEqual(line, ("│● live  plugins 1/3  budget 285 W enforcing  policy off  drift configured  trip none")
@@ -723,7 +723,7 @@ class MainScreenTests(unittest.TestCase):
 
     def test_title_box_top_is_exact_with_dashes_for_unreported_fields(self):
         top = tui.render(dict(fixture(), zone="EST", ui=tui.new_state()), 160, 50)[0]
-        left = "╭ boardctl ─ ms02 ─ — ─ tick — "  # 32 columns
+        left = "╭ boardctl ─ ms02 ─ — ─ tick — ─ refresh 1s "  # the refresh time follows the tick (operator 2026-12-12)
         right = " 12:00:00 EST ╮"  # 15 columns
         self.assertEqual(top, left + "─" * (160 - len(left) - len(right)) + right)
 
@@ -1308,10 +1308,10 @@ class KeyScreen(_Screen):
 
     def __init__(self, keys):
         super().__init__(40, 120)
-        self.keys, self.drawn = list(keys), []
+        self.keys, self.drawn, self.timeouts = list(keys), [], []
 
     def timeout(self, ms):
-        pass
+        self.timeouts.append(ms)
 
     def getch(self):
         return self.keys.pop(0) if self.keys else ord("q")
@@ -1703,6 +1703,59 @@ def _roles(line):
         for i in range(start, min(end, len(line))):
             role[i] = r
     return role
+
+
+class RefreshKeyTests(unittest.TestCase):
+    """+ and - step the refresh time along PERIODS in BROWSE; the header shows it and _run polls at it."""
+    ROWS = ((1.0, "+", 2.0), (1.0, "=", 2.0), (1.0, "-", 0.5), (0.5, "-", 0.5),
+            (30.0, "+", 30.0), (1.5, "+", 2.0), (1.5, "-", 1.0))
+
+    def test_each_state_row_steps_the_period(self):
+        for before, key, after in self.ROWS:
+            with self.subTest(before=before, key=key):
+                state = tui.new_state()
+                state["period"] = before
+                state, requests = press(state, fixture(), ord(key))
+                self.assertEqual(requests, [])
+                self.assertEqual(state["period"], after)
+
+    def test_minus_in_set_edit_goes_into_the_value_field_and_keeps_the_period(self):
+        state = tui.new_state()
+        state, requests = press(state, fixture(), ord("a"), ord("s"), ord("-"))
+        self.assertEqual(requests, [])
+        self.assertEqual(state["mode"], tui.SET_EDIT)
+        self.assertEqual(state["period"], 1.0)
+        self.assertEqual(state["form"]["value"], "-")
+
+    def test_header_shows_the_refresh_time_and_every_line_keeps_the_width(self):
+        state, _ = press(tui.new_state(), fixture(), ord("+"))
+        for width in (160, 119):
+            lines = tui.render(dict(fixture(), ui=state), width, 50)
+            self.assertIn("refresh 2s", lines[0])
+            self.assertEqual({len(line) for line in lines}, {width})
+        state, _ = press(tui.new_state(), fixture(), ord("-"))
+        self.assertIn("refresh 0.5s", tui.render(dict(fixture(), ui=state), 160, 50)[0])
+
+    def test_tabs_header_shows_the_refresh_time(self):
+        state = tui.new_state()
+        state["tab"] = 1
+        self.assertIn("refresh 1s", tui.render(dict(fixture(), ui=state), 119, 50)[0])
+
+    def test_run_times_out_at_the_state_period(self):
+        screen = KeyScreen([ord("+"), ord("q")])
+        good = fixture()
+        with mock.patch.object(tui.curses, "curs_set"), mock.patch.object(tui.curses, "set_escdelay", create=True):
+            tui._run(screen, FakeClient(status=good["status"], listing=good["list"]), FakeStore({"manage": []}),
+                     "ms02", 1.0)
+        self.assertEqual(screen.timeouts, [1000, 2000])
+
+    def test_run_starts_at_the_period_flag(self):
+        screen = KeyScreen([ord("q")])
+        good = fixture()
+        with mock.patch.object(tui.curses, "curs_set"), mock.patch.object(tui.curses, "set_escdelay", create=True):
+            tui._run(screen, FakeClient(status=good["status"], listing=good["list"]), FakeStore({"manage": []}),
+                     "ms02", 3.0)
+        self.assertEqual(screen.timeouts, [3000])
 
 
 class BtopSpanTests(unittest.TestCase):
