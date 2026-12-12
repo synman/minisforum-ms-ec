@@ -1,7 +1,8 @@
 """boardctl terminal dashboard: a btop-class view of the daemon, run by hand.
 
 Class Feature. Its switch is run it or quit it. Nothing imports this module. It imports from boardctl only
-config, to read the config entry read-only: Client and ClientError are copied from history.py, not imported.
+config, to read the config entry read-only, and tui_kit, the pure drawing helpers: Client and ClientError are
+copied from history.py, not imported.
 Run: python3 -m userspace.boardctl.tui [--socket PATH] [--period 1.0] [--no-color]
 
 It reads the daemon's Unix socket as the write-group user. It sends only the ops status, list, set, clear,
@@ -57,14 +58,15 @@ import re
 import socket
 import time
 
-from userspace.boardctl import config
+from userspace.boardctl import config, tui_kit
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 2.0
 REPLY_CAP = 1 << 20
 _INF = float("inf")
 
-HISTORY_LEN = 60
+HISTORY_LEN = 600
+BTOP_MIN_W, BTOP_MIN_H = 120, 36  # the btop-style main screen needs at least this; smaller terminals draw the compact one
 JOURNAL_LEN = 500
 MAX_REASON = 200
 MAX_FILTER = 80
@@ -918,24 +920,44 @@ def _cpu_package_draw(readings):
     return sum(draws) if draws else None
 
 
-def _power_rows(readings):
-    rows, values = [], {}
+def _power_items(readings):
+    """Each POWER row as (name, limit, draw); a CPU row's draw is the package sum, taken once for both CPU rows."""
     cpu_draw = _cpu_package_draw(readings)
-    for name, limit_key, draw_key in POWER:
-        limit = _num(readings.get(limit_key))
-        draw = cpu_draw if CPU_PACKAGE_POWER.match(draw_key) else _num(readings.get(draw_key))
+    return [(name, _num(readings.get(limit_key)),
+             cpu_draw if CPU_PACKAGE_POWER.match(draw_key) else _num(readings.get(draw_key)))
+            for name, limit_key, draw_key in POWER]
+
+
+def _ratio(part, whole):
+    """part / whole, or None when either is missing or the whole is not positive."""
+    if part is None or whole is None or whole <= 0:
+        return None
+    return part / whole
+
+
+def _budget_totals(items):
+    """(draw, limit) summed over Blackwell, Ada and CPU PL2: the budget rule in budget.py is Blackwell + Ada + PL2 <= budget_w.
+    Either total is None when any of the three is missing."""
+    budget = [item for item in items if item[0] in ("Blackwell", "Ada", "CPU PL2")]
+    return _total([draw for _, _, draw in budget]), _total([limit for _, limit, _ in budget])
+
+
+def _sum_line(items, readings):
+    draw_total, limit_total = _budget_totals(items)
+    return (f"sum {_whole(draw_total)} of {_whole(limit_total)} W · EcoFlow in "
+            f"{_whole(readings.get('ecoflow/input_watts'))} W")
+
+
+def _power_rows(readings):
+    items = _power_items(readings)
+    rows = []
+    for name, limit, draw in items:
         filled = 0
         if limit is not None and limit > 0 and draw is not None:
             filled = min(BAR_W, max(0, round(BAR_W * draw / limit)))
         bar = "█" * filled + "░" * (BAR_W - filled)
         rows.append(f"{name:<10}{_whole(limit, ' W'):>6} {bar} {_whole(draw, ' W'):>6}")
-        values[name] = (limit, draw)
-    # The budget rule in budget.py is Blackwell + Ada + PL2 <= budget_w, so the limit sums those three.
-    # CPU PL1 and PL2 read the same package draw, so the draw takes it once.
-    limit_total = _total([values[name][0] for name in ("Blackwell", "Ada", "CPU PL2")])
-    draw_total = _total([values[name][1] for name in ("Blackwell", "Ada", "CPU PL2")])
-    rows.append(f"sum {_whole(draw_total)} of {_whole(limit_total)} W · EcoFlow in "
-                f"{_whole(readings.get('ecoflow/input_watts'))} W")
+    rows.append(_sum_line(items, readings))
     return rows
 
 
@@ -947,17 +969,27 @@ def _hidden_fans(status):
     return {key for key in keys if isinstance(key, str)}
 
 
+def _driven(duty_key, claims, curves, idle):
+    """Who drives a fan: a claimed fan reads policy when the active profile has a curve for its duty key, else boardctl;
+    an unclaimed fan reads its idle word."""
+    if duty_key not in claims:
+        return idle
+    return "policy" if _curve_input_ok((curves or {}).get(duty_key)) else "boardctl"
+
+
+def _series(history, key):
+    """One history series as a list; a missing or malformed series is empty."""
+    values = history.get(key)
+    return values if isinstance(values, list) else []
+
+
 def _fan_rows(readings, claims, history, hidden=(), curves=None):
-    """One row per fan not in hidden, then blank rows, so the pane keeps its height for every fan in FANS.
-    A claimed fan reads policy when the active profile has a curve for its duty key, else boardctl."""
+    """One row per fan not in hidden, then blank rows, so the pane keeps its height for every fan in FANS."""
     rows = []
     for name, rpm_key, duty_key, unit, idle in FANS:
         if duty_key in hidden:
             continue
-        if duty_key in claims:
-            driven = "policy" if _curve_input_ok((curves or {}).get(duty_key)) else "boardctl"
-        else:
-            driven = idle
+        driven = _driven(duty_key, claims, curves, idle)
         rpm = "—" if rpm_key is None else _whole(readings.get(rpm_key), " rpm")
         duty = _whole(readings.get(duty_key), "%" if unit == "pct" else "")
         spark = _spark(history.get(rpm_key or duty_key))
@@ -965,19 +997,31 @@ def _fan_rows(readings, claims, history, hidden=(), curves=None):
     return rows + [""] * (len(FANS) - len(rows))
 
 
+def _gpu_states(readings, differ_key):
+    differs = _num(readings.get(differ_key))
+    return "—" if differs is None else ("P0≠P2" if differs else "P0=P2")
+
+
+def _fan_percent(readings):
+    """The B70 fan duty as a whole percent, or a dash when it is missing."""
+    fan = _num(readings.get("xe-b70/fan"))
+    fan_pct = None if fan is None else _num(fan * 100 / 255)  # _num drops an overflow to inf
+    return "—" if fan_pct is None else f"{round(fan_pct)}%"
+
+
+def _states_covered(readings):
+    return f"offset states covered {_whole(readings.get('nvml-gpu/ada_offset_states_covered'))}/2"
+
+
 def _gpu_rows(readings):
     rows = []
     for name, gfx, mem, gfx_off, mem_off, differ in GPUS:
-        differs = _num(readings.get(differ))
-        states = "—" if differs is None else ("P0≠P2" if differs else "P0=P2")
         rows.append(f"{name:<10} gfx {_whole(readings.get(gfx)):>5} MHz  mem {_whole(readings.get(mem)):>5}"
-                    f"  off {_signed(readings.get(gfx_off))}/{_signed(readings.get(mem_off))}  {states}")
-    fan = _num(readings.get("xe-b70/fan"))
-    fan_pct = None if fan is None else _num(fan * 100 / 255)  # _num drops an overflow to inf
-    fan_cell = "—" if fan_pct is None else f"{round(fan_pct)}%"
+                    f"  off {_signed(readings.get(gfx_off))}/{_signed(readings.get(mem_off))}  "
+                    f"{_gpu_states(readings, differ)}")
     rows.append(f"{'B70':<10} gfx {_whole(readings.get('xe-b70-power/gt_act_mhz')):>5} MHz  cap "
-                f"{_whole(readings.get('xe-b70-power/power_cap_w'), ' W')}  fan {fan_cell}")
-    rows.append(f"offset states covered {_whole(readings.get('nvml-gpu/ada_offset_states_covered'))}/2")
+                f"{_whole(readings.get('xe-b70-power/power_cap_w'), ' W')}  fan {_fan_percent(readings)}")
+    rows.append(_states_covered(readings))
     return rows
 
 
@@ -1013,7 +1057,7 @@ def _journal_line(entry):
     return " ".join(part for part in parts if part)
 
 
-def _journal_block(model, width):
+def _journal_block(model, width, title="journal"):
     """The main screen's journal pane: the two newest daemon entries, newest first; the error when there are none."""
     entries = _journal_entries(model)
     if entries:
@@ -1022,7 +1066,7 @@ def _journal_block(model, width):
         lines = [f"journal: {model['journal_error']}"]
     else:
         lines = []
-    return [_rule("journal", width)] + [_frame_row(line, width) for line in lines]
+    return [_rule(title, width)] + [_frame_row(line, width) for line in lines]
 
 
 def _filter_title(ui):
@@ -1076,6 +1120,199 @@ def _main_body(model, ui, width, avail):
     journal = _journal_block(model, width)
     room = avail - len(panes) - len(table) - len(journal)
     return panes + table + [_frame_row(row, width) for row in _window(rows, anchor, room)] + journal
+
+
+CPU_CELL = 22  # one CPU cell: C<n>, busy percent, a 6-cell meter and GHz
+_CPU_UTIL = re.compile(r"cpu/util\.cpu(\d+)_pct\Z")
+_CPU_FREQ = re.compile(r"cpu/freq\.policy(\d+)\.cur_mhz\Z")
+_BOARD_KEYS = ("nvml-gpu/blackwell_power_draw_w", "nvml-gpu/ada_power_draw_w", "cpu/rapl.package-0.power_w")
+BTOP_SENSORS = THERMALS + (("NVMe1", "hwmon-ro/nvme.nvme1.temp1"), ("DIMM max", "hwmon-ro/spd5118.*.temp1"))
+GPU_CARDS = (  # name, utilization key, temperature key, the POWER row and the GPUS row it reads
+    ("Blackwell", "powerwatch/powerwatch.bw_util", "nvml-fan/blackwell_temp", POWER[0], GPUS[0]),
+    ("Ada", "powerwatch/powerwatch.ada_util", "nvml-fan/ada_temp", POWER[1], GPUS[1]),
+)
+
+
+def _braille_row(values, width, lo, hi):
+    """The first braille row of a one-row graph, or nothing when there is no room for one."""
+    rows = tui_kit.braille_graph(values, width, 1, lo, hi)
+    return rows[0] if rows else ""
+
+
+def _fit_cells(cells, width, sep="  "):
+    """The cells joined by sep, left to right, stopping before the first cell that would not fit whole in width."""
+    text = ""
+    for cell in cells:
+        candidate = cell if not text else text + sep + cell
+        if len(candidate) > width:
+            break
+        text = candidate
+    return text
+
+
+def _duty_percent(values, unit):
+    """A fan's duty history on the 0..100 percent scale: pwm duty is over 255, pct duty already is a percent."""
+    scale = 100 / 255 if unit == "pwm" else 1.0
+    return [n * scale for n in map(_num, values) if n is not None]
+
+
+def _hottest(readings, keys):
+    return max([n for n in (_num(readings.get(key)) for key in keys) if n is not None], default=None)
+
+
+def _cpu_numbers(readings):
+    """The sorted CPU numbers the readings name, from their utilization and frequency keys."""
+    found = set()
+    for key in readings:
+        match = _CPU_UTIL.match(key) or _CPU_FREQ.match(key)
+        if match:
+            found.add(int(match.group(1)))
+    return sorted(found)
+
+
+def _cpu_title(readings, room):
+    """The cpu rule's title: whole cells joined by ' ─ ', as many as fit in room characters."""
+    loads = " ".join("—" if n is None else f"{n:.2f}" for n in
+                     (_num(readings.get(key)) for key in ("cpu/load.1m", "cpu/load.5m", "cpu/load.15m")))
+    return _fit_cells(["cpu", _whole(readings.get("cpu/util.total_pct"), "%"), f"load {loads}",
+                       _whole(readings.get("hwmon-ro/thermal.x86_pkg_temp.thermal_zone4"), "°C"),
+                       _whole(_cpu_package_draw(readings), " W")], room, sep=" ─ ")
+
+
+def _cpu_cell(number, util, mhz):
+    pct = "   —" if util is None else f"{round(util):>3}%"
+    ghz = "—" if mhz is None else f"{mhz / 1000:.1f}G"
+    return _pad(f"C{number:<3} {pct} {tui_kit.meter(_ratio(util, 100), 6)} {ghz:>5}", CPU_CELL)
+
+
+def _cpu_grid(readings, numbers, cols):
+    """Six rows of cols cells, filled column by column. Past cols * 6 CPUs the last cell counts the CPUs it hides."""
+    slots = cols * 6
+    rows = []
+    for row in range(6):
+        cells = []
+        for col in range(cols):
+            index = col * 6 + row
+            if len(numbers) > slots and index == slots - 1:
+                text = f"+{len(numbers) - slots + 1} more"
+            elif index < len(numbers):
+                number = numbers[index]
+                text = _cpu_cell(number, _num(readings.get(f"cpu/util.cpu{number}_pct")),
+                                 _num(readings.get(f"cpu/freq.policy{number}.cur_mhz")))
+            else:
+                text = ""
+            cells.append(_pad(text, CPU_CELL))
+        rows.append("  ".join(cells))
+    return rows
+
+
+def _btop_cpu_rows(readings, history, width):
+    """The CPU pane: its rule, then six rows of a busy graph beside the per-CPU grid."""
+    cols = max(0, min(4, (width - 2 - 40) // 24))
+    grid = _cpu_grid(readings, _cpu_numbers(readings), cols) if cols else None
+    graph_w = width - 2 - (24 * cols - 2) - 1 if cols else width - 2
+    graph = tui_kit.braille_graph(_series(history, "cpu/util.total_pct"), graph_w, 6, 0, 100)
+    rows = [tui_kit.box_mid(_cpu_title(readings, width - 5), width, 1)]  # the rule's room: "─¹", the title, " "
+    for row in range(6):
+        rows.append(f"│{graph[row]}│{grid[row]}│" if cols else f"│{graph[row]}│")
+    return rows
+
+
+def _budget_board(history):
+    """The per-sample sum of the Blackwell, Ada and CPU package draws, aligned on their last samples."""
+    series = [[n for n in map(_num, _series(history, key)) if n is not None] for key in _BOARD_KEYS]
+    count = min(len(values) for values in series)
+    if count == 0:
+        return []
+    return [sum(column) for column in zip(*(values[-count:] for values in series))]
+
+
+def _btop_power_rows(readings, history, width):
+    """Five budget rows, then the sum line with the budget draw graph after it."""
+    items = _power_items(readings)
+    rows = [f"{name:<10}{_whole(limit, ' W'):>6} {tui_kit.meter(_ratio(draw, limit), 14)} {_whole(draw, ' W'):>6}"
+            for name, limit, draw in items]
+    line = _sum_line(items, readings)
+    rest = width - len(line) - 2
+    if rest >= 1:
+        board = _budget_board(history)
+        limit_total = _budget_totals(items)[1]
+        hi = max(board, default=0) if limit_total is None else limit_total
+        line += "  " + _braille_row(board, rest, 0, hi)
+    return rows + [line]
+
+
+def _btop_fan_rows(readings, status, history, width):
+    """One row per fan not hidden, each with a meter, the driver and a graph; blank rows keep the pane height."""
+    claims, hidden = _dict(status.get("claims")), _hidden_fans(status)
+    _, curves = _policy_profile(status)
+    rows = []
+    for name, rpm_key, duty_key, unit, idle in FANS:
+        if duty_key in hidden:
+            continue
+        rpm = "—" if rpm_key is None else _whole(readings.get(rpm_key), " rpm")
+        frac = _ratio(_num(readings.get(duty_key)), 100 if unit == "pct" else 255)
+        pct = "—" if frac is None else f"{round(frac * 100)}%"
+        prefix = f"{name:<10}{rpm:>9} {tui_kit.meter(frac, 10)} {pct:>4} " \
+                 f"{_driven(duty_key, claims, curves, idle):<8} "
+        graph = _braille_row(_duty_percent(_series(history, duty_key), unit), width - len(prefix), 0, 100)
+        rows.append(_pad(prefix + graph, width))
+    return rows + [""] * (len(FANS) - len(rows))
+
+
+def _btop_thermal_rows(readings, history, width):
+    """Eight sensors in two columns of four, each a name, a whole-degree value and a graph of its history."""
+    cw = (width - 2) // 2
+    cells = [_pad(f"{name:<10}{_whole(_sensor_value(readings, pattern), '°C'):>5} "
+                  + _braille_row(_sensor_series(history, pattern), cw - 16, 20, 100), cw)
+             for name, pattern in BTOP_SENSORS]
+    return [f"{cells[row]}  {cells[row + 4]}" for row in range(4)]
+
+
+def _btop_gpu_rows(readings, history, width):
+    """Blackwell, Ada and B70: a stats row and a utilization graph row for each card."""
+    rows = []
+    for name, util_key, temp_key, (_, limit_key, draw_key), (_, gfx_key, _, gfx_off, mem_off, differ) in GPU_CARDS:
+        util = _num(readings.get(util_key))
+        cells = [f"{name:<10}util {_whole(util, '%'):>4} {tui_kit.meter(_ratio(util, 100), 8)}",
+                 f"{_whole(readings.get(temp_key), '°C'):>5}",
+                 f"{_whole(readings.get(draw_key))}/{_whole(readings.get(limit_key))} W",
+                 f"gfx {_whole(readings.get(gfx_key)):>5} MHz",
+                 f"off {_signed(readings.get(gfx_off))}/{_signed(readings.get(mem_off))}",
+                 _gpu_states(readings, differ)]
+        rows += [_fit_cells(cells, width), _braille_row(_series(history, util_key), width, 0, 100)]
+    busy = _num(readings.get("xe-b70-power/busy_pct"))
+    cells = [f"{'B70':<10}busy {_whole(busy, '%'):>4} {tui_kit.meter(_ratio(busy, 100), 8)}",
+             f"{_whole(_hottest(readings, ('xe-b70/temp_pkg', 'xe-b70/temp_vram')), '°C'):>5}",
+             f"{_whole(readings.get('xe-b70-power/power_draw_w'))}/{_whole(readings.get('xe-b70-power/power_cap_w'))} W",
+             f"gfx {_whole(readings.get('xe-b70-power/gt_act_mhz')):>5} MHz",
+             f"fan {_fan_percent(readings)}"]
+    rows += [_fit_cells(cells, width), _braille_row(_series(history, "xe-b70-power/busy_pct"), width, 0, 100)]
+    return rows
+
+
+def _btop_body(model, ui, width, avail):
+    """The btop-style main body: CPU, power | GPUs, fans | thermals, then actuators and the journal.
+    The actuator rows take the room left, so the body is avail lines when the actuator list is short."""
+    readings = dict(_readings(model))
+    history, status = _dict(model.get("history")), _dict(model.get("status"))
+    left_w = (width - 3) // 2
+    right_w = width - left_w - 3
+    panes = (_btop_cpu_rows(readings, history, width)
+             + _two_col("²power", _btop_power_rows(readings, history, left_w),
+                        "³gpus ─ " + _states_covered(readings), _btop_gpu_rows(readings, history, right_w),
+                        width, left_w)
+             + _two_col("⁴fans", _btop_fan_rows(readings, status, history, left_w),
+                        "⁵thermals", _btop_thermal_rows(readings, history, right_w), width, left_w, mid="┼"))
+    cells = _actuator_cells(model, ui)
+    rows, anchor = _actuator_rows(cells, ui)
+    table = [_split_rule("⁶" + _filter_title(ui), "", width, "┴", left_w),
+             _frame_row("  " + _columns(ACT_HEADER, _act_cols(cells)), width)]
+    journal = _journal_block(model, width, "⁷journal")
+    room = avail - len(panes) - len(table) - len(journal)
+    shown = [_frame_row(row, width) for row in _window(rows, anchor, room)]
+    shown += [_frame_row("", width)] * max(room - len(shown), 0)
+    return panes + table + shown + journal
 
 
 def _plugin_body(model, ui, width, avail):
@@ -1237,8 +1474,8 @@ def _main_head(model, width):
     tick = status.get("tick_s")
     tick = NOT_REPORTED if tick is None else f"{_show(tick)}s"
     drift = "configured" if "drift" in _dict(status.get("clients")) else "absent"
-    left = f"┌ boardctl ─ {_show(model.get('host'))} ─ {commit} ─ tick {tick} "
-    right = f" {_show(model.get('clock'))} {_show(model.get('zone'))} ┐"
+    left = f"╭ boardctl ─ {_show(model.get('host'))} ─ {commit} ─ tick {tick} "
+    right = f" {_show(model.get('clock'))} {_show(model.get('zone'))} ╮"
     fill = max(width - len(left) - len(right), 0)
     line = (f"{_live(model)}  plugins {running}/{len(plugins)}  budget {_show(status.get('budget_w'))} W "
             f"{_show(budget.get('state'))}  policy {policy}  drift {drift}  "
@@ -1247,8 +1484,8 @@ def _main_head(model, width):
 
 
 def _key_bar(width):
-    text = f"└ {FOOTERS[BROWSE]} "
-    return _pad(text + "─" * max(width - len(text) - 1, 0) + "┘", width)
+    text = f"╰ {FOOTERS[BROWSE]} "
+    return _pad(text + "─" * max(width - len(text) - 1, 0) + "╯", width)
 
 
 def _head(model, ui):
@@ -1260,7 +1497,7 @@ def _head(model, ui):
     tabs = " ".join(f"[{i + 1} {name}]" if i == ui["tab"] else f" {i + 1} {name} "
                     for i, name in enumerate(TABS))
     return [
-        f"┌ boardctl ─ {_show(model.get('host'))} ─ {_show(model.get('clock'))} ┐",
+        f"╭ boardctl ─ {_show(model.get('host'))} ─ {_show(model.get('clock'))} ╮",
         f"│ {live}  plugins {running}/{len(plugins)}  budget {_show(budget.get('state'))}"
         f"  tripped {_show(status.get('tripped'))}",
         f"│ {tabs}",
@@ -1284,6 +1521,8 @@ def render(model, width, height):
         body = _plugin_body(model, ui, width, avail)
     elif ui["tab"] == 2:
         body = _journal_tab(model, ui, width, avail)
+    elif width >= BTOP_MIN_W and height >= BTOP_MIN_H:
+        body = _btop_body(model, ui, width, avail)
     else:
         body = _main_body(model, ui, width, avail)
     footer = _key_bar(width) if mode == BROWSE else FOOTERS[mode]
@@ -1293,7 +1532,7 @@ def render(model, width, height):
 
 # ---------------------------------------------------------------- color
 
-FRAME_CHARS = "┌┐└┘├┤│┬┴┼─"
+FRAME_CHARS = "┌┐└┘╭╮╰╯├┤│┬┴┼─"
 ROLES = ("frame", "ok", "warn", "bad", "dim", "sel")
 TEMP_WARN_C = 80
 TEMP_HOT_C = 90
@@ -1309,6 +1548,13 @@ _FAN = re.compile(r"pwm +\S+ +(policy|boardctl|bios|factory|service)")
 _TEMP = re.compile(r"(\d+)°C ([▁▂▃▄▅▆▇█]+)")
 _JOURNAL_TS = re.compile(r"│(\d\d:\d\d:\d\d)")
 _STALE = re.compile(r"● stale.*?(?=  |\Z)")
+
+
+def gradient_colors(ncolors):
+    """The color of each braille and meter gradient role: 256-color codes, or the basic roles on a smaller palette."""
+    if ncolors >= 256:
+        return {"g0": 46, "g1": 118, "g2": 190, "g3": 226, "g4": 208, "g5": 196}
+    return {"g0": "ok", "g1": "ok", "g2": "warn", "g3": "warn", "g4": "bad", "g5": "bad"}
 
 
 def _each(line, text, role):
@@ -1404,13 +1650,14 @@ def spans(line):
 def _draw(stdscr, model, state, attrs=None):
     height, width = stdscr.getmaxyx()
     frame = render(dict(model, ui=state), width, height)
+    graded = tui_kit.frame_spans(frame) if attrs else []
     stdscr.erase()
     for row, line in enumerate(frame):
         try:
             stdscr.addnstr(row, 0, line, max(width - 1, 0))
-            for start, end, role in (spans(line) if attrs else []):
+            for start, end, role in (spans(line) + graded[row] if attrs else []):
                 end = min(end, width - 1)
-                if start < end:
+                if start < end and role in attrs:
                     stdscr.chgat(row, start, end - start, attrs[role])
         except curses.error:
             pass
@@ -1438,6 +1685,14 @@ def _run(stdscr, client, store, host, period, want_color=False):
         for number, (role, fg) in enumerate(colors, start=1):
             curses.init_pair(number, fg, -1)
             attrs[role] = curses.color_pair(number)
+        number = len(colors)
+        for role, color in gradient_colors(curses.COLORS).items():
+            if isinstance(color, int):
+                number += 1
+                curses.init_pair(number, color, -1)
+                attrs[role] = curses.color_pair(number)
+            else:
+                attrs[role] = attrs[color]
         attrs["dim"] |= curses.A_DIM
         attrs["sel"] |= curses.A_BOLD
     state, model = new_state(), new_model(host)
