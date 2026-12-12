@@ -2238,6 +2238,19 @@ class ProcPaneTests(unittest.TestCase):
             self.assertEqual(split[index][1 + act_w], "│")
         self.assertEqual(len(tui._proc_row(model["procs"][0], proc_w - 41)), proc_w)
 
+    def test_selected_actuator_highlight_stops_at_the_process_cell(self):
+        model = self.proc_model()
+        ui = tui.new_state()
+        frame = tui.render(dict(model, ui=ui), 160, 50)
+        selected = [line for line in frame if "▶" in line]
+        self.assertEqual(len(selected), 1)
+        line = selected[0]
+        divider = line.index("│", line.index("▶"))
+        sel = [span for span in tui.spans(line) if span[2] == "sel"]
+        self.assertEqual(len(sel), 1)
+        self.assertLessEqual(sel[0][1], divider)
+        self.assertEqual(sel[0][1], len(line[:divider].rstrip(" ")))
+
     def test_pct_formats_one_decimal_below_ten_else_whole(self):
         self.assertEqual(tui._pct(2.345), "2.3")
         self.assertEqual(tui._pct(47.2), "47")

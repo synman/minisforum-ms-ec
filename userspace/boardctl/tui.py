@@ -1741,10 +1741,8 @@ def _selected_row(line, out):
     first = next((i for i, ch in enumerate(line) if ch not in FRAME_CHARS), None)
     if first is None or line[first] != "▶":
         return
-    text = line.rstrip(" ")
-    end = len(text)
-    if text.endswith("│") and len(text) - 1 > first:
-        end = len(text[:-1].rstrip(" "))
+    bar = line.find("│", first)  # the selection ends at its own cell's edge, never in the cell beside it
+    end = len((line[:bar] if bar >= 0 else line).rstrip(" "))
     if end > first:
         out.append((first, end, "sel"))
 
