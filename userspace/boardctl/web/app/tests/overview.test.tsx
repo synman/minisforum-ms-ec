@@ -423,3 +423,17 @@ describe("Overview", () => {
     expect(await screen.findByText("ec/pwm3")).toBeTruthy();
   });
 });
+
+describe("Overview CPU load card", () => {
+  it("shows the CPU load card with the percent and the caption", async () => {
+    overviewFetch(statusFixture, {
+      readings: { ...gpuOnlyReadings, "cpu/util.total_pct": 37.4, "cpu/load.1m": 1.21, "cpu/load.5m": 0.98, "cpu/load.15m": 0.8, "cpu/load.cpus": 24 },
+      actuators: {},
+    });
+    render(<Overview />);
+    await screen.findByText("input 312 W");
+    expect(valueOf("CPU load")).toBe("37%");
+    expect(captionOf("CPU load")).toBe("load 1.21 · 0.98 · 0.80 of 24 CPUs");
+    expect(gaugeOf("CPU load")?.getAttribute("data-value")).toBe("37");
+  });
+});

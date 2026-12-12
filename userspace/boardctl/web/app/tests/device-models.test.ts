@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { gpuViews } from "@/lib/gpu-model";
-import { cpuView } from "@/lib/cpu-model";
+import { cpuView, loadCaption } from "@/lib/cpu-model";
 import { ecoflowView } from "@/lib/ecoflow-model";
 import { SNAP_LIST, SNAP_STATUS } from "./fixtures/snap";
 
@@ -154,5 +154,40 @@ describe("GPU cards keep their own fan when the config hides it", () => {
     const status = { ...(SNAP_STATUS as object), clients: { ui: { hide_fans: ["nvml-fan/blackwell_fan", "nvml-fan/ada_fan", "xe-b70/fan"] } } };
     const cards = gpuViews(SNAP_LIST, status);
     expect(cards.map((c) => c.fan.dutyKey)).toEqual(["nvml-fan/blackwell_fan", "nvml-fan/ada_fan", "xe-b70/fan"]);
+  });
+});
+
+describe("CPU load readings", () => {
+  const LOAD_LIST = {
+    readings: {
+      "cpu/util.total_pct": 37.4,
+      "cpu/load.1m": 1.21, "cpu/load.5m": 0.98, "cpu/load.15m": 0.8, "cpu/load.cpus": 24,
+      "cpu/util.cpu10_pct": 12, "cpu/util.cpu2_pct": 50, "cpu/util.cpu3_pct": null,
+    },
+    actuators: {},
+  };
+
+  it("cpuView reads utilPct, load, cpus and coreUtil, sorted by cpu number with a null skipped", () => {
+    const c = cpuView(LOAD_LIST, {});
+    expect(c.utilPct).toBe(37.4);
+    expect(c.load).toEqual({ m1: 1.21, m5: 0.98, m15: 0.8 });
+    expect(c.cpus).toBe(24);
+    expect(c.coreUtil).toEqual([{ cpu: 2, pct: 50 }, { cpu: 10, pct: 12 }]);
+  });
+
+  it("cpuView: the load fields are null and coreUtil is empty when the keys are absent", () => {
+    const c = cpuView({ readings: {}, actuators: {} }, {});
+    expect(c.utilPct).toBeNull();
+    expect(c.load).toEqual({ m1: null, m5: null, m15: null });
+    expect(c.cpus).toBeNull();
+    expect(c.coreUtil).toEqual([]);
+  });
+
+  it("loadCaption: two decimals, a dash for a missing average, and the CPU count when known", () => {
+    expect(loadCaption(cpuView(LOAD_LIST, {}))).toBe("load 1.21 · 0.98 · 0.80 of 24 CPUs");
+    const partial = cpuView({ readings: { "cpu/load.1m": 1.2, "cpu/load.5m": null }, actuators: {} }, {});
+    expect(loadCaption(partial)).toBe("load 1.20 · — · —");
+    const noCount = cpuView({ readings: { "cpu/load.1m": 1.2, "cpu/load.5m": 0.5, "cpu/load.15m": 0.25 }, actuators: {} }, {});
+    expect(loadCaption(noCount)).toBe("load 1.20 · 0.50 · 0.25");
   });
 });
