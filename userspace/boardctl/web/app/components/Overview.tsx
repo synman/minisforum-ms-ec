@@ -55,7 +55,7 @@ export default function Overview() {
   const model = useMemo(() => overview(status.data, list.data), [status.data, list.data]);
   const fans = useMemo(() => fanViews(list.data, status.data), [list.data, status.data]);
   const { rows } = useHistory(HISTORY_KEYS, 900);
-  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, doc, expect, reloadConfig } = useBoardWrite(model.actuators);
+  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, doc, expect, reloadConfig, curveLabel } = useBoardWrite(model.actuators);
   const [filter, setFilter] = useState<"claimed" | "all">("claimed");
   // Claimed is the TUI's default list: the keys the status requests.
   const requested = new Set(Object.keys(asObject(asObject(status.data).requests)));
@@ -89,7 +89,7 @@ export default function Overview() {
       headerName: "Curve",
       sortable: false,
       filterable: false,
-      renderCell: (p) => <Button size="small" onClick={() => openCurve(p.row.key)}>Curve</Button>,
+      renderCell: (p) => <Button size="small" onClick={() => openCurve(p.row.key)}>{curveLabel(p.row.key)}</Button>,
     },
   ];
 
@@ -249,7 +249,7 @@ export default function Overview() {
       </Panel>
 
       <SetDialog state={dialog} onEvent={onEvent} />
-      <CurveDialog
+      <CurveDialog status={status.data}
         actuatorKey={curveKey} doc={doc} expect={expect} list={list.data} onClose={closeCurve}
         onResult={showNotice} reloadConfig={reloadConfig}
       />

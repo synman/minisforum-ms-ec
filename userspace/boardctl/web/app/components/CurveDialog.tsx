@@ -5,7 +5,8 @@ import { Button, Dialog, DialogActions, DialogContent, DialogTitle, TextField, T
 import { asObject, finiteNumber } from "@/lib/board-model";
 import { curveProblem, curveWriteBody, activeCurve, newCurve, type Curve } from "@/lib/curve-config";
 import type { Point } from "@/lib/curve";
-import { boundsOf, isStaleRefusal } from "@/lib/pages-model";
+import { boundsOf, isStaleRefusal, notDriven } from "@/lib/pages-model";
+import { NotDrivenChip } from "@/components/PageCurves";
 import CurveEditor from "@/components/CurveEditor";
 import PreviewConfirm from "@/components/PreviewConfirm";
 import { sendBoardWrite } from "@/components/useBoardWrite";
@@ -15,12 +16,13 @@ type Props = {
   doc: unknown;
   expect: unknown;
   list: unknown;
+  status: unknown;  // the status reply: its requests say whether the policy drives this key
   onClose: () => void;
   onResult: (text: string, ok: boolean) => void;
   reloadConfig: () => void;
 };
 
-type Draft = { input: string; hysteresis: string; points: Point[] };
+type Draft = { input: string; hysteresis: string; holdS: string; points: Point[] };
 
 const STALE = "The config changed since it was read. It was reloaded and nothing was written.";
 
@@ -31,16 +33,22 @@ export default function CurveDialog(props: Props) {
   return <CurveBody {...props} actuatorKey={props.actuatorKey} key={props.actuatorKey} />;
 }
 
-function CurveBody({ actuatorKey: key, doc, expect, list, onClose, onResult, reloadConfig }: Props & { actuatorKey: string }) {
+function CurveBody({ actuatorKey: key, doc, expect, list, status, onClose, onResult, reloadConfig }: Props & { actuatorKey: string }) {
   const { profile, curve } = activeCurve(doc, key);
   const bounds = boundsOf(list, key);
+  const inert = notDriven(status, key);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [body, setBody] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const beginEdit = (from: Curve) =>
-    setDraft({ input: from.input, hysteresis: from.hysteresis === undefined ? "" : String(from.hysteresis), points: from.points });
+    setDraft({
+      input: from.input,
+      hysteresis: from.hysteresis === undefined ? "" : String(from.hysteresis),
+      holdS: from.hold_s === undefined ? "" : String(from.hold_s),
+      points: from.points,
+    });
 
   // Any change drops an earlier preview and problem.
   const edit = (patch: Partial<Draft>) => {
@@ -51,7 +59,8 @@ function CurveBody({ actuatorKey: key, doc, expect, list, onClose, onResult, rel
 
   const candidateOf = (d: Draft): Curve => {
     const h = d.hysteresis.trim() === "" ? undefined : Number(d.hysteresis);
-    return { input: d.input, points: d.points, ...(h === undefined ? {} : { hysteresis: h }) };
+    const hold = d.holdS.trim() === "" ? undefined : Number(d.holdS);
+    return { input: d.input, points: d.points, ...(h === undefined ? {} : { hysteresis: h }), ...(hold === undefined ? {} : { hold_s: hold }) };
   };
 
   const preview = () => {
@@ -103,6 +112,12 @@ function CurveBody({ actuatorKey: key, doc, expect, list, onClose, onResult, rel
     <Dialog open fullWidth maxWidth="md" onClose={onClose}>
       <DialogTitle>{`Curve: ${key}`}</DialogTitle>
       <DialogContent>
+        {inert !== null && (
+          <Typography variant="body2" component="div" sx={{ mb: 1 }}>
+            <NotDrivenChip label={inert} />{" "}
+            {`A saved curve does nothing on ${key} until it is managed and its request is none, transient or hold.`}
+          </Typography>
+        )}
         {profile === null && <Typography variant="body2">The config has no active policy profile.</Typography>}
         {bounds === null && (
           <Typography variant="body2">{`${key} has no range in the list, so a curve cannot be checked.`}</Typography>
@@ -111,6 +126,7 @@ function CurveBody({ actuatorKey: key, doc, expect, list, onClose, onResult, rel
           <>
             <Typography variant="body2">{`Profile ${profile} · input ${curve.input}`}</Typography>
             {curve.hysteresis !== undefined && <Typography variant="body2">{`Hysteresis ${curve.hysteresis}`}</Typography>}
+            {curve.hold_s !== undefined && <Typography variant="body2">{`hold_s ${curve.hold_s}`}</Typography>}
             <Typography variant="body2">{`Points ${curve.points.map(([x, y]) => `${x} → ${y}`).join(", ")}`}</Typography>
           </>
         )}
@@ -130,6 +146,12 @@ function CurveBody({ actuatorKey: key, doc, expect, list, onClose, onResult, rel
               onChange={(e) => edit({ hysteresis: e.target.value })}
               helperText="Optional, a number of 0 or more"
               slotProps={{ htmlInput: { inputMode: "decimal", "aria-label": "Hysteresis" } }}
+            />
+            <TextField
+              label="hold_s" margin="normal" fullWidth value={draft.holdS}
+              onChange={(e) => edit({ holdS: e.target.value })}
+              helperText="Optional, seconds from 0 to 3600"
+              slotProps={{ htmlInput: { inputMode: "decimal", "aria-label": "hold_s" } }}
             />
             <CurveEditor
               label={`${key} curve`}

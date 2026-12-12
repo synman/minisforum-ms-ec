@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import Fans from "@/components/views/Fans";
 import CurveEditor from "@/components/CurveEditor";
-import { LIST, ROUTES, serve } from "./fixtures";
+import { LIST, ROUTES, serve, serveDaemon } from "./fixtures";
 import { SNAP_LIST, SNAP_STATUS } from "../fixtures/snap";
 import { pageCurves } from "@/lib/pages-model";
 
@@ -248,7 +248,7 @@ describe("Fan controls: Set, Clear and Curve on each visible fan duty row", () =
     render(<Fans />);
     await waitFor(() => expect(rowOf("ec/pwm1")).toBeTruthy());
     for (const key of ["ec/pwm1", "ec/pwm2", "ec/pwm3", "ec/pwm4", "xe-b70/fan", "nvml-fan/blackwell_fan", "nvml-fan/ada_fan"]) {
-      expect(within(rowOf(key) as HTMLElement).getAllByRole("button").map((b) => b.textContent)).toEqual(["Set", "Clear", "Curve"]);
+      expect(within(rowOf(key) as HTMLElement).getAllByRole("button").map((b) => b.textContent)).toEqual(["Set", "Clear", expect.stringMatching(/^(View|Edit) curve$/)]);
     }
   });
 
@@ -263,7 +263,7 @@ describe("Fan controls: Set, Clear and Curve on each visible fan duty row", () =
     serve(fanRoutes(SNAP_STATUS), []);
     render(<Fans />);
     await waitFor(() => expect(rowOf("ec/pwm1")).toBeTruthy());
-    fireEvent.click(within(rowOf("ec/pwm1") as HTMLElement).getByRole("button", { name: "Curve" }));
+    fireEvent.click(within(rowOf("ec/pwm1") as HTMLElement).getByRole("button", { name: /^(View|Edit) curve$/ }));
     expect(await screen.findByText("Curve: ec/pwm1")).toBeTruthy();
   });
 
@@ -273,7 +273,7 @@ describe("Fan controls: Set, Clear and Curve on each visible fan duty row", () =
     render(<Fans />);
     await waitFor(() => expect(rowOf("ec/pwm1")).toBeTruthy());
     const reads = () => fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
-    fireEvent.click(within(rowOf("ec/pwm1") as HTMLElement).getByRole("button", { name: "Curve" }));
+    fireEvent.click(within(rowOf("ec/pwm1") as HTMLElement).getByRole("button", { name: /^(View|Edit) curve$/ }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Input" }), { target: { value: "ec/fan_cpu" } });
@@ -282,6 +282,41 @@ describe("Fan controls: Set, Clear and Curve on each visible fan duty row", () =
     fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
     expect(await screen.findByText("ec/pwm1: curve saved.")).toBeTruthy();
     await waitFor(() => expect(reads()).toBeGreaterThanOrEqual(before + 2));
+  });
+
+  it("a Set that takes control reloads the page's config too, so the next curve save is not stale", async () => {
+    const writes: string[] = [];
+    const fn = serveDaemon(ROUTES, writes);
+    render(<Fans />);
+    await waitFor(() => expect(rowOf("ec/pwm1")).toBeTruthy());
+    const reads = () => fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
+    fireEvent.click(within(rowOf("ec/pwm1") as HTMLElement).getByRole("button", { name: "Set" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "Value" }), { target: { value: "100" } });
+    const before = reads();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText("Sent.")).toBeTruthy();
+    expect(JSON.parse(writes[0]).op).toBe("config_put");
+    // The hook's read and the page's read both run again after the take-control.
+    await waitFor(() => expect(reads()).toBeGreaterThanOrEqual(before + 2));
+    // The Set dialog closes with a transition; the rows are reachable again once it has gone.
+    const row = await waitFor(() => rowOf("ec/pwm1") as HTMLElement);
+    fireEvent.click(within(row).getByRole("button", { name: "Edit curve" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Input" }), { target: { value: "ec/fan_cpu" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Preview" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText("ec/pwm1: curve saved.")).toBeTruthy();
+    expect(JSON.parse(writes[writes.length - 1]).expect).toBe("sig-2");
+  });
+
+  it("the Curve button reads Edit curve for a key with an active curve and View curve for one without", async () => {
+    const list = { ...LIST, actuators: { ...LIST.actuators, "ec/pwm2": { ...LIST.actuators["ec/pwm1"] } } };
+    serve({ ...ROUTES, "/api/board/list": list }, []);
+    render(<Fans />);
+    await waitFor(() => expect(rowOf("ec/pwm2")).toBeTruthy());
+    await waitFor(() => expect(within(rowOf("ec/pwm1") as HTMLElement).getByRole("button", { name: "Edit curve" })).toBeTruthy());
+    expect(within(rowOf("ec/pwm2") as HTMLElement).getByRole("button", { name: "View curve" })).toBeTruthy();
   });
 
   it("All fan curves lists the inactive profiles too, with Edit only on the active one", async () => {

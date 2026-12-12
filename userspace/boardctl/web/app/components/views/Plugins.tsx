@@ -152,12 +152,12 @@ export default function Plugins() {
           )}
         </Panel>
         <Panel title="Other controls">
-          <ActuatorTable rows={otherRows} onOpen={board.open} onCurve={(r) => board.openCurve(r.key)} />
+          <ActuatorTable rows={otherRows} onOpen={board.open} onCurve={(r) => board.openCurve(r.key)} curveLabel={board.curveLabel} />
         </Panel>
         <PageCurves title="Other curves" rows={pageCurves(board.doc, status.data, keepPlugins)} onEdit={board.openCurve} />
       </Dim>
       <SetDialog state={board.dialog} onEvent={board.onEvent} />
-      <CurveDialog
+      <CurveDialog status={status.data}
         actuatorKey={board.curveKey} doc={board.doc} expect={board.expect} list={list.data} onClose={board.closeCurve}
         onResult={board.showNotice} reloadConfig={board.reloadConfig}
       />

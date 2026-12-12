@@ -314,7 +314,7 @@ describe("Overview", () => {
       if (!cell) throw new Error("no curve cell yet");
       return cell;
     });
-    fireEvent.click(within(curveCell).getByRole("button", { name: "Curve" }));
+    fireEvent.click(within(curveCell).getByRole("button", { name: "Edit curve" }));
     fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Input" }), { target: { value: "ec/fan_cpu" } });
     fireEvent.click(screen.getByRole("button", { name: "Preview" }));
@@ -358,7 +358,7 @@ describe("Overview", () => {
       const calls = stubBoard({ config: CURVE_CFG, write: { status: 200, body: { ok: true } } });
       render(<Overview />);
       await screen.findByText("ec/pwm1");
-      fireEvent.click(within(await cellOf("curve")).getByRole("button", { name: "Curve" }));
+      fireEvent.click(within(await cellOf("curve")).getByRole("button", { name: /^(View|Edit) curve$/ }));
       fireEvent.click(await screen.findByRole("button", { name: "Edit" }));
       fireEvent.change(screen.getByRole("textbox", { name: "Input" }), { target: { value: "ec/fan_cpu" } });
       fireEvent.click(screen.getByRole("button", { name: "Preview" }));
@@ -395,7 +395,7 @@ describe("Overview", () => {
       if (!cell) throw new Error("no curve cell yet");
       return cell;
     });
-    fireEvent.click(within(curveCell).getByRole("button", { name: "Curve" }));
+    fireEvent.click(within(curveCell).getByRole("button", { name: /^(View|Edit) curve$/ }));
     // The config has no policy profile, so the dialog says so and offers no Edit or Add.
     expect(await screen.findByText("Curve: ec/pwm1")).toBeTruthy();
     expect(screen.getByText("The config has no active policy profile.")).toBeTruthy();

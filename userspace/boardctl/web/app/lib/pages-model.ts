@@ -257,6 +257,16 @@ export function ownerOf(key: string): Owner {
 /** Request kinds under which a curve drives its key. Any other kind (override, target, budget) holds the key. */
 const DRIVEN_KINDS: readonly string[] = ["none", "transient", "hold"];
 
+/**
+ * Why the policy does not drive a curve on `key`, or null when it does. A key with no request is not managed, and
+ * policy.py skips it ("not managed; skipped"); any kind outside DRIVEN_KINDS holds the key.
+ */
+export function notDriven(status: unknown, key: string): string | null {
+  const kind = text(asObject(asObject(asObject(status).requests)[key]).kind);
+  if (kind === null) return "not driven: not managed";
+  return DRIVEN_KINDS.includes(kind) ? null : `not driven: ${kind}`;
+}
+
 export type PageCurve = {
   profile: string;
   active: boolean;
@@ -266,7 +276,7 @@ export type PageCurve = {
   hysteresis?: number;
   hold_s?: number;
   kind: string | null;
-  driven: boolean;
+  notDriven: string | null;
 };
 
 /**
@@ -294,7 +304,7 @@ export function pageCurves(doc: unknown, status: unknown, keep: (key: string) =>
         hysteresis: finiteNumber(curve.hysteresis) ?? undefined,
         hold_s: finiteNumber(curve.hold_s) ?? undefined,
         kind,
-        driven: kind === null || DRIVEN_KINDS.includes(kind),
+        notDriven: notDriven(status, key),
       };
     });
   });

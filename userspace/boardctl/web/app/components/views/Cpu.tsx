@@ -52,7 +52,7 @@ export default function Cpu() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
   const rows = useMemo(() => actuatorRows(list.data, status.data), [list.data, status.data]);
-  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, doc, expect, reloadConfig } = useBoardWrite(rows);
+  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, doc, expect, reloadConfig, curveLabel } = useBoardWrite(rows);
   const freqRows = useMemo(() => rows.filter((r) => r.key.startsWith(FREQ_PREFIX)), [rows]);
   const globalFreq = FREQ_GLOBAL.map((g) => freqRows.find((r) => r.key === `${FREQ_PREFIX}${g}`)).filter((r): r is ActuatorRow => r !== undefined);
   const c = useMemo(() => cpuView(list.data, status.data), [list.data, status.data]);
@@ -181,11 +181,11 @@ export default function Cpu() {
                 <Box sx={{ mt: 1 }}>
                   <GradientMeter label="PL2" value={c.packageW} max={c.pl2} valueText={fmtRatio(c.packageW, c.pl2, " W")} />
                 </Box>
-                <ActuatorTable rows={c.limits} onOpen={open} onCurve={(r) => openCurve(r.key)} />
+                <ActuatorTable rows={c.limits} onOpen={open} onCurve={(r) => openCurve(r.key)} curveLabel={curveLabel} />
                 {c.mmio.length > 0 && (
                   <>
                     <Typography variant="overline" component="div" sx={{ mt: 1 }}>MMIO limits</Typography>
-                    <ActuatorTable rows={c.mmio} onOpen={open} onCurve={(r) => openCurve(r.key)} />
+                    <ActuatorTable rows={c.mmio} onOpen={open} onCurve={(r) => openCurve(r.key)} curveLabel={curveLabel} />
                   </>
                 )}
               </Panel>
@@ -194,7 +194,7 @@ export default function Cpu() {
           <Grid size={12}>
             {waiting ? <LoadingBlock height={220} /> : (
               <Panel title="Frequency controls">
-                <ActuatorTable rows={globalFreq} onOpen={open} onCurve={(r) => openCurve(r.key)} />
+                <ActuatorTable rows={globalFreq} onOpen={open} onCurve={(r) => openCurve(r.key)} curveLabel={curveLabel} />
                 {FREQ_PATTERNS.map((pattern) => {
                   const keys = policyKeys(freqRows, pattern);
                   return (
@@ -203,7 +203,7 @@ export default function Cpu() {
                         <Typography variant="subtitle2">{`${pattern} · ${keys.length} keys`}</Typography>
                       </AccordionSummary>
                       <AccordionDetails>
-                        <ActuatorTable rows={keys} onOpen={open} onCurve={(r) => openCurve(r.key)} />
+                        <ActuatorTable rows={keys} onOpen={open} onCurve={(r) => openCurve(r.key)} curveLabel={curveLabel} />
                       </AccordionDetails>
                     </Accordion>
                   );
@@ -215,7 +215,7 @@ export default function Cpu() {
         <PageCurves title="CPU curves" rows={pageCurves(doc, status.data, (k) => ownerOf(k) === "cpu")} onEdit={openCurve} />
       </Dim>
       <SetDialog state={dialog} onEvent={onEvent} />
-      <CurveDialog
+      <CurveDialog status={status.data}
         actuatorKey={curveKey} doc={doc} expect={expect} list={list.data} onClose={closeCurve}
         onResult={showNotice} reloadConfig={reloadConfig}
       />

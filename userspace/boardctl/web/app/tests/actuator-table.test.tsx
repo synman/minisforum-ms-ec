@@ -17,21 +17,20 @@ const ROWS = [row("ec/pwm1"), row("ec/pwm2")];
 describe("ActuatorTable Curve action", () => {
   it.each([true, false])("with onCurve (compact=%s), every row has Set, Clear, Curve in that order and Curve calls onCurve with the row", (compact) => {
     const onCurve = vi.fn();
-    const { container } = render(<ActuatorTable rows={ROWS} onOpen={vi.fn()} onCurve={onCurve} compact={compact} />);
+    const { container } = render(<ActuatorTable rows={ROWS} onOpen={vi.fn()} onCurve={onCurve} curveLabel={(k) => (k === "ec/pwm1" ? "Edit curve" : "View curve")} compact={compact} />);
     const rows = compact
       ? Array.from(container.querySelectorAll("[data-actuator-row]")) as HTMLElement[]
       : screen.getAllByRole("row").slice(1);
     expect(rows).toHaveLength(2);
-    for (const r of rows) {
-      expect(within(r).getAllByRole("button").map((b) => b.textContent)).toEqual(["Set", "Clear", "Curve"]);
-    }
-    fireEvent.click(within(rows[1]).getByRole("button", { name: "Curve" }));
+    expect(within(rows[0]).getAllByRole("button").map((b) => b.textContent)).toEqual(["Set", "Clear", "Edit curve"]);
+    expect(within(rows[1]).getAllByRole("button").map((b) => b.textContent)).toEqual(["Set", "Clear", "View curve"]);
+    fireEvent.click(within(rows[1]).getByRole("button", { name: "View curve" }));
     expect(onCurve).toHaveBeenCalledWith(ROWS[1]);
   });
 
   it.each([true, false])("without onCurve (compact=%s), no row has a Curve button", (compact) => {
     render(<ActuatorTable rows={ROWS} onOpen={vi.fn()} compact={compact} />);
-    expect(screen.queryByRole("button", { name: "Curve" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^(View|Edit) curve$/ })).toBeNull();
     expect(screen.getAllByRole("button", { name: "Clear" })).toHaveLength(2);
   });
 });

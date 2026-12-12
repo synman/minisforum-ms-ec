@@ -154,7 +154,7 @@ describe("CPU and EcoFlow curve and control placement", () => {
     render(<Cpu />);
     for (const key of ["cpu-power/pl1_w", "cpu-power-mmio/mmio_pl1_w"]) {
       const row = (await screen.findByTitle(key)).closest("tr") as HTMLElement;
-      fireEvent.click(within(row).getByRole("button", { name: "Curve" }));
+      fireEvent.click(within(row).getByRole("button", { name: /^(View|Edit) curve$/ }));
       expect(await screen.findByText(`Curve: ${key}`)).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "Close" }));
       await waitFor(() => expect(screen.queryByText(`Curve: ${key}`)).toBeNull());
@@ -166,7 +166,7 @@ describe("CPU and EcoFlow curve and control placement", () => {
     render(<Cpu />);
     for (const g of ["max_perf_pct", "min_perf_pct", "no_turbo", "hwp_dynamic_boost"]) {
       const row = (await screen.findByTitle(`cpu-freq/${g}`)).closest("tr") as HTMLElement;
-      for (const name of ["Set", "Clear", "Curve"]) expect(within(row).getByRole("button", { name })).toBeTruthy();
+      for (const name of ["Set", "Clear", /^(View|Edit) curve$/]) expect(within(row).getByRole("button", { name })).toBeTruthy();
     }
   });
 
@@ -181,7 +181,7 @@ describe("CPU and EcoFlow curve and control placement", () => {
     expect(epp).toEqual(["cpu-freq/policy0_epp", "cpu-freq/policy1_epp"]);
     const row = screen.getByTitle("cpu-freq/policy1_epp").closest("tr") as HTMLElement;
     // The accordion is collapsed, so its controls are hidden to the accessibility tree; the Curve button is still mounted.
-    expect(Array.from(row.querySelectorAll("button")).map((b) => b.textContent)).toEqual(["Set", "Clear", "Curve"]);
+    expect(Array.from(row.querySelectorAll("button")).map((b) => b.textContent)).toEqual(["Set", "Clear", expect.stringMatching(/^(View|Edit) curve$/)]);
   });
 
   it("CPU frequency controls: a pattern's keys come in policy-number order, not list order", async () => {
@@ -209,7 +209,7 @@ describe("CPU and EcoFlow curve and control placement", () => {
     const fn = serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS, "/api/board/config": CPU_CONFIG }, []);
     render(<Cpu />);
     const row = (await screen.findByTitle("cpu-power/pl1_w")).closest("tr") as HTMLElement;
-    fireEvent.click(within(row).getByRole("button", { name: "Curve" }));
+    fireEvent.click(within(row).getByRole("button", { name: /^(View|Edit) curve$/ }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Preview" }));
@@ -231,7 +231,7 @@ describe("CPU and EcoFlow curve and control placement", () => {
     serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
     render(<Ecoflow />);
     const row = (await screen.findByTitle("ecoflow/xboost")).closest("tr") as HTMLElement;
-    fireEvent.click(within(row).getByRole("button", { name: "Curve" }));
+    fireEvent.click(within(row).getByRole("button", { name: /^(View|Edit) curve$/ }));
     expect(await screen.findByText("Curve: ecoflow/xboost")).toBeTruthy();
   });
 

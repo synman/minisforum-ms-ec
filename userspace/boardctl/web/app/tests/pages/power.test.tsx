@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import Power from "@/components/views/Power";
 import { BUDGET_GROUP, GPU_CARDS } from "@/lib/pages-model";
-import { LIST, ROUTES, STATUS, serve } from "./fixtures";
+import { LIST, ROUTES, STATUS, serve, serveDaemon } from "./fixtures";
 import { SNAP_LIST, SNAP_STATUS } from "../fixtures/snap";
 
 afterEach(() => {
@@ -185,7 +185,7 @@ describe("Budget controls: Set, Clear and Curve on each of the five budget rows"
         if (!found) throw new Error(`no budget row for ${key} yet`);
         return found;
       });
-      expect(within(row).getAllByRole("button").map((b) => b.textContent)).toEqual(["Set", "Clear", "Curve"]);
+      expect(within(row).getAllByRole("button").map((b) => b.textContent)).toEqual(["Set", "Clear", expect.stringMatching(/^(View|Edit) curve$/)]);
     }
   });
 
@@ -212,5 +212,41 @@ describe("Budget controls: Set, Clear and Curve on each of the five budget rows"
     fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     expect(await screen.findByText("Not sent: boom")).toBeTruthy();
     expect(writes.length).toBe(1);
+  });
+});
+
+describe("Budget controls: a Set that takes control, then a curve save", () => {
+  it("reloads the page's config after the take-control, so the curve save carries the new signature", async () => {
+    const writes: string[] = [];
+    const doc = { budget_w: 400, clients: { policy: { profile: "quiet", profiles: { quiet: {} } } } };
+    const fn = serveDaemon(
+      { ...ROUTES, "/api/board/status": SNAP_STATUS, "/api/board/list": SNAP_LIST, "/api/board/config": { doc, expect: "sig-1" } },
+      writes,
+    );
+    render(<Power />);
+    const rowOf = () => screen.getAllByRole("row").find((r) => within(r).queryAllByRole("button").length > 0 && r.textContent?.includes("xe-b70-power/power_cap_w"));
+    const row = await waitFor(() => {
+      const found = rowOf();
+      if (!found) throw new Error("no power_cap_w row yet");
+      return found;
+    });
+    const reads = () => fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
+    fireEvent.click(within(row).getByRole("button", { name: "Set" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "Value" }), { target: { value: "300" } });
+    const before = reads();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText("Sent.")).toBeTruthy();
+    // The take-control claims the key, then the hook's read and the page's read both run again.
+    expect(JSON.parse(writes[0]).doc.manage).toEqual(["xe-b70-power/power_cap_w"]);
+    await waitFor(() => expect(reads()).toBeGreaterThanOrEqual(before + 2));
+    const again = await waitFor(() => rowOf() as HTMLElement);
+    fireEvent.click(within(again).getByRole("button", { name: "View curve" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add" }));
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Input" }), { target: { value: "xe-b70-power/busy" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Preview" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText("xe-b70-power/power_cap_w: curve saved.")).toBeTruthy();
+    expect(JSON.parse(writes[writes.length - 1]).expect).toBe("sig-2");
   });
 });

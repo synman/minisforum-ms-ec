@@ -10,7 +10,7 @@ afterEach(() => {
 
 const row = (over: Partial<PageCurve>): PageCurve => ({
   profile: "quiet", active: true, key: "ec/pwm1", input: "ec/temp_cpu", points: [[30, 40], [90, 200]],
-  kind: null, driven: true, ...over,
+  kind: "none", notDriven: null, ...over,
 });
 
 describe("PageCurves: the curves a page owns", () => {
@@ -39,10 +39,15 @@ describe("PageCurves: the curves a page owns", () => {
   });
 
   it("shows the not-driven chip with its tooltip for a key held by a target request", async () => {
-    render(<PageCurves rows={[row({ kind: "target", driven: false })]} onEdit={vi.fn()} />);
+    render(<PageCurves rows={[row({ kind: "target", notDriven: "not driven: target" })]} onEdit={vi.fn()} />);
     expect(screen.getByText("not driven: target")).toBeTruthy();
     fireEvent.mouseOver(screen.getByText("not driven: target"));
-    expect(await screen.findByText("A curve drives a key only while its request is none, transient or hold.")).toBeTruthy();
+    expect(await screen.findByText("A curve drives a key only while it is managed and its request is none, transient or hold.")).toBeTruthy();
+  });
+
+  it("shows the not-managed chip for a key with no request", () => {
+    render(<PageCurves rows={[row({ kind: null, notDriven: "not driven: not managed" })]} onEdit={vi.fn()} />);
+    expect(screen.getByText("not driven: not managed")).toBeTruthy();
   });
 
   it("shows no not-driven chip for a driven curve", () => {

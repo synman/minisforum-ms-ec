@@ -5,7 +5,7 @@
 export type Point = [number, number];
 export type Bounds = { min: number; max: number };
 
-const CURVE_FIELDS = ["input", "points", "hysteresis"];
+const CURVE_FIELDS = ["input", "points", "hysteresis", "hold_s"];
 
 function isNum(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
@@ -30,6 +30,9 @@ export function curveFault(curve: unknown, bounds: Bounds | null): string | null
   if (xs.some((x, i) => i > 0 && x <= xs[i - 1])) return "x must strictly increase";
   if (c.hysteresis !== undefined && (!isNum(c.hysteresis) || c.hysteresis < 0)) {
     return "hysteresis must be a number >= 0";
+  }
+  if (c.hold_s !== undefined && (!isNum(c.hold_s) || c.hold_s < 0 || c.hold_s > 3600)) {
+    return "hold_s must be a number from 0 to 3600";
   }
   if (bounds !== null && (pts as Point[]).some((p) => p[1] < bounds.min || p[1] > bounds.max)) {
     return "y is outside the actuator's range";

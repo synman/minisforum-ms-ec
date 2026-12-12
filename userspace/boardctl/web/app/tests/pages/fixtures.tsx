@@ -40,3 +40,31 @@ export function serve(routes: Routes, writes: string[], writeReply: unknown = { 
 }
 
 export const ROUTES: Routes = { "/api/board/status": STATUS, "/api/board/list": LIST, "/api/board/config": CONFIG };
+
+const STALE_REPLY = { ok: false, error: "the config entry changed since it was read; nothing was written, read it again" };
+
+/**
+ * Like serve, but the config route answers like the daemon: a config_put whose expect matches replaces the doc and
+ * moves the signature to sig-2, sig-3 ...; one whose expect is stale is refused and changes nothing.
+ */
+export function serveDaemon(routes: Routes, writes: string[]) {
+  let config = routes["/api/board/config"] as { doc: unknown; expect: string };
+  let n = 1;
+  const fn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === "/api/board/write") {
+      writes.push(String(init?.body));
+      const body = JSON.parse(String(init?.body)) as { op?: string; doc?: unknown; expect?: string };
+      if (body.op === "config_put") {
+        if (body.expect !== config.expect) return new Response(JSON.stringify(STALE_REPLY), { status: 200 });
+        n += 1;
+        config = { doc: body.doc, expect: `sig-${n}` };
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    if (url === "/api/board/config") return new Response(JSON.stringify(config), { status: 200 });
+    return new Response(JSON.stringify(routes[url] ?? {}), { status: 200 });
+  });
+  vi.stubGlobal("fetch", fn);
+  return fn;
+}

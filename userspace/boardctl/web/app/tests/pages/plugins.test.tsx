@@ -53,7 +53,7 @@ describe("Other controls: the plugins' own actuators, with Set, Clear and Curve"
     render(<Plugins />);
     for (const key of ["thermal/fan_a", "igpu/gt_max", "amt/power"]) {
       const row = (await screen.findByTitle(key)).closest("tr") as HTMLElement;
-      for (const name of ["Set", "Clear", "Curve"]) expect(within(row).getByRole("button", { name })).toBeTruthy();
+      for (const name of ["Set", "Clear", /^(View|Edit) curve$/]) expect(within(row).getByRole("button", { name })).toBeTruthy();
     }
     expect(screen.queryByTitle("cpu-freq/policy0_epp")).toBeNull();
     expect(screen.queryByTitle("ecoflow/xboost")).toBeNull();

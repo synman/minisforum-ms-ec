@@ -32,7 +32,7 @@ export default function Ecoflow() {
   const status = usePoll("/api/board/status");
   const list = usePoll("/api/board/list");
   const rows = useMemo(() => actuatorRows(list.data, status.data), [list.data, status.data]);
-  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, doc, expect, reloadConfig } = useBoardWrite(rows);
+  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, doc, expect, reloadConfig, curveLabel } = useBoardWrite(rows);
   const e = useMemo(() => ecoflowView(list.data, status.data), [list.data, status.data]);
   const { rows: history } = useHistory(HISTORY_KEYS, 3600);
   const stale = status.stale || list.stale;
@@ -134,7 +134,7 @@ export default function Ecoflow() {
             {waiting ? <LoadingBlock height={220} /> : groups.map((group) => (
               <Panel key={group.title} title={group.title}>
                 <ActuatorTable
-                  rows={group.rows} onOpen={open} onCurve={(r) => openCurve(r.key)}
+                  rows={group.rows} onOpen={open} onCurve={(r) => openCurve(r.key)} curveLabel={curveLabel}
                   renderNow={group.title === "Switches" ? switchNow : undefined}
                 />
               </Panel>
@@ -144,7 +144,7 @@ export default function Ecoflow() {
         <PageCurves title="EcoFlow curves" rows={pageCurves(doc, status.data, (k) => ownerOf(k) === "ecoflow")} onEdit={openCurve} />
       </Dim>
       <SetDialog state={dialog} onEvent={onEvent} />
-      <CurveDialog
+      <CurveDialog status={status.data}
         actuatorKey={curveKey} doc={doc} expect={expect} list={list.data} onClose={closeCurve}
         onResult={showNotice} reloadConfig={reloadConfig}
       />

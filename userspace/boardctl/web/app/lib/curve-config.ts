@@ -8,8 +8,8 @@ export type Curve = { input: string; points: Point[]; hysteresis?: number; hold_
 
 type Obj = Record<string, unknown>;
 
-// The fields the curve dialog edits. Any other field of an existing entry (hold_s) is kept on a write.
-const EDITED = ["input", "points", "hysteresis"];
+// The fields the curve dialog edits. Any other field of an existing entry is kept on a write.
+const EDITED = ["input", "points", "hysteresis", "hold_s"];
 
 function isObject(v: unknown): v is Obj {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -39,7 +39,7 @@ export function activeCurve(doc: unknown, key: string): { profile: string | null
 
 /**
  * The whole-entry config_put that sets the active profile's entry for `key` to `curve`, on a copy of `doc`.
- * The entry is replaced whole, except that fields the dialog does not edit (hold_s) are kept. Null when the
+ * The entry is replaced whole, except that fields the dialog does not edit are kept. Null when the
  * doc is not an object or names no active profile.
  */
 export function curveWriteBody(doc: unknown, expect: unknown, key: string, curve: Curve): string | null {
@@ -54,6 +54,7 @@ export function curveWriteBody(doc: unknown, expect: unknown, key: string, curve
     input: curve.input,
     points: curve.points,
     ...(curve.hysteresis === undefined ? {} : { hysteresis: curve.hysteresis }),
+    ...(curve.hold_s === undefined ? {} : { hold_s: curve.hold_s }),
   };
   return canonicalJson({ op: "config_put", doc: next, expect });
 }
@@ -69,4 +70,9 @@ export function newCurve(bounds: Bounds): Curve {
  */
 export function curveProblem(curve: Curve, bounds: Bounds): string | null {
   return curveFault({ ...curve }, bounds);
+}
+
+/** The Curve button's label: Edit curve when the active profile has a curve for `key`, else View curve (spec §5). */
+export function curveButtonLabel(doc: unknown, key: string): string {
+  return activeCurve(doc, key).curve === null ? "View curve" : "Edit curve";
 }

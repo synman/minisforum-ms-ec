@@ -66,7 +66,7 @@ export default function Fans() {
   const preview = pv.base === baseline ? pv.map : {};
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const actuators = useMemo(() => actuatorRows(list.data, status.data), [list.data, status.data]);
-  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, reloadConfig } = useBoardWrite(actuators);
+  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, reloadConfig, curveLabel } = useBoardWrite(actuators, config.reload);
   // A saved curve changes the config the page shows and the one the Set dialog checks, so both reload.
   const reloadBoth = () => {
     config.reload();
@@ -212,7 +212,7 @@ export default function Fans() {
       <SectionHeader title="Fan controls" />
       <ActuatorTable
         rows={FAN_ROWS.filter((f) => !fanUi(status.data).hidden.has(f.pwm)).flatMap((f) => actuators.filter((a) => a.key === f.pwm))}
-        onOpen={open} onCurve={(r) => openCurve(r.key)}
+        onOpen={open} onCurve={(r) => openCurve(r.key)} curveLabel={curveLabel}
       />
 
       <SectionHeader title="Curves" subtitle={`profile ${profile}`} />
@@ -232,7 +232,7 @@ export default function Fans() {
       />
 
       <SetDialog state={dialog} onEvent={onEvent} />
-      <CurveDialog
+      <CurveDialog status={status.data}
         actuatorKey={curveKey} doc={doc} expect={expect} list={list.data} onClose={closeCurve}
         onResult={showNotice} reloadConfig={reloadBoth}
       />

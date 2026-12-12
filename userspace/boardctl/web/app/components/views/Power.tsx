@@ -44,7 +44,7 @@ export default function Power() {
   );
   const { rows: history } = useHistory(HISTORY_KEYS, 3600);
   const actuators = useMemo(() => actuatorRows(list.data, status.data), [list.data, status.data]);
-  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, reloadConfig } = useBoardWrite(actuators);
+  const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, reloadConfig, curveLabel } = useBoardWrite(actuators, config.reload);
   // A saved curve changes the config the page shows and the one the Set dialog checks, so both reload.
   const reloadBoth = () => {
     config.reload();
@@ -159,14 +159,14 @@ export default function Power() {
         />
       </Panel>
       <Panel title="Budget controls">
-        <ActuatorTable rows={budgetRows} onOpen={open} onCurve={(r) => openCurve(r.key)} />
+        <ActuatorTable rows={budgetRows} onOpen={open} onCurve={(r) => openCurve(r.key)} curveLabel={curveLabel} />
       </Panel>
       <PageCurves
         title="Power curves" rows={pageCurves(doc, status.data, (k) => POWER_KEYS.includes(k))} onEdit={openCurve}
       />
       </Dim>
       <SetDialog state={dialog} onEvent={onEvent} />
-      <CurveDialog
+      <CurveDialog status={status.data}
         actuatorKey={curveKey} doc={doc} expect={expect} list={list.data} onClose={closeCurve}
         onResult={showNotice} reloadConfig={reloadBoth}
       />

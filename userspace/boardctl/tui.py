@@ -14,9 +14,11 @@ State model (one thread; the only timer is the curses input timeout of --period)
   a toggles all keys (the actuators show only claimed keys by default), ? opens HELP, q quits. Tab cycles
   the tabs, 1 2 3 pick one, up and down move the selection.
 - CURVE_VIEW: v on a selected actuator (BROWSE) opens it and reads the config store once. It shows the
-  active policy profile's curve for that key. e opens CURVE_EDIT when a profile exists and the store was
-  read; Esc returns to BROWSE.
-- CURVE_EDIT: three fields, input, hysteresis (blank = none) and points (x:y pairs). Tab cycles the
+  active policy profile's curve for that key, and "not driven" with the reason when the key has no request
+  (not managed) or a request kind a curve cannot drive. e opens CURVE_EDIT when a profile exists and the
+  store was read; Esc returns to BROWSE.
+- CURVE_EDIT: four fields, input, hysteresis (blank = none), hold_s (blank = none, else 0 to 3600) and
+  points (x:y pairs). Tab cycles the
   field, Backspace and printable keys edit it. Enter validates; a pass opens CONFIRM with one config_put.
   Esc returns to CURVE_VIEW with nothing sent.
 - FILTER: edits the actuator key filter. Enter keeps it; Esc clears it. Both return to BROWSE.
@@ -70,7 +72,8 @@ TABS = ("main", "plugins", "journal")
 BROWSE, FILTER, SET_EDIT, CONFIRM, HELP = "BROWSE", "FILTER", "SET_EDIT", "CONFIRM", "HELP"
 CURVE_VIEW, CURVE_EDIT = "CURVE_VIEW", "CURVE_EDIT"
 SENDING, ERROR = "SENDING", "ERROR"
-CURVE_FIELDS = ("input", "hysteresis", "points")  # the curve fields the edit form owns; any other entry field is kept
+CURVE_FIELDS = ("input", "hysteresis", "hold_s", "points")  # the curve fields the edit form owns; any other entry field is kept
+DRIVEN_KINDS = ("none", "transient", "hold")  # policy.py: request kinds under which a curve drives its key
 CURVE_MAX_POINTS = 16
 STALE_CURVE = "the config changed since it was read; nothing was sent; press v to read it again"
 OPS = frozenset({"status", "list", "set", "clear", "plugin", "journal", "config_put"})
@@ -517,12 +520,13 @@ def _curve_form(curve):
     if entry is not None:
         raw = entry.get("points")
         pairs = [p for p in raw if isinstance(p, list) and len(p) == 2] if isinstance(raw, list) else []
-        hyst = entry.get("hysteresis")
+        hyst, hold = entry.get("hysteresis"), entry.get("hold_s")
         return {"input": entry["input"] if isinstance(entry.get("input"), str) else "",
                 "hysteresis": "" if _num(hyst) is None else _show(hyst),
+                "hold_s": "" if _num(hold) is None else _show(hold),
                 "points": " ".join(f"{_show(x)}:{_show(y)}" for x, y in pairs),
                 "focus": 0, "error": None}
-    return {"input": "", "hysteresis": "", "points": f"40:{_show(curve['lo'])} 80:{_show(curve['hi'])}",
+    return {"input": "", "hysteresis": "", "hold_s": "", "points": f"40:{_show(curve['lo'])} 80:{_show(curve['hi'])}",
             "focus": 0, "error": None}
 
 
@@ -532,7 +536,8 @@ def _curve_enter(state):
     form = curve["form"]
     text = form["input"].strip()
     hyst = form["hysteresis"].strip()
-    hysteresis, error, points = None, None, None
+    hold_text = form["hold_s"].strip()
+    hysteresis, hold_s, error, points = None, None, None, None
     if "/" not in text:
         error = "input must be plugin/reading"
     else:
@@ -541,6 +546,10 @@ def _curve_enter(state):
         hysteresis = _finite_number(hyst)
         if hysteresis is None or hysteresis < 0:
             error = "hysteresis must be a number >= 0, or blank"
+    if error is None and hold_text:
+        hold_s = _finite_number(hold_text)
+        if hold_s is None or not 0 <= hold_s <= 3600:
+            error = "hold_s must be a number from 0 to 3600, or blank"
     if error is not None:
         form["error"] = error
         return
@@ -552,6 +561,8 @@ def _curve_enter(state):
     entry.update({"input": text, "points": points})
     if hysteresis is not None:
         entry["hysteresis"] = hysteresis
+    if hold_s is not None:
+        entry["hold_s"] = hold_s
     new["clients"]["policy"]["profiles"][profile][key] = entry
     summary = f"will send config_put: profile {profile} key {key} = {json.dumps(entry, sort_keys=True)}"
     state["mode"] = CONFIRM
@@ -616,7 +627,8 @@ def _browse(state, code, model):
             row = dict(_actuator_items(model)).get(key, {})
             state["mode"] = CURVE_VIEW
             state["curve"] = {"key": key, "lo": _num(row.get("min")), "hi": _num(row.get("max")),
-                              "read": False, "loaded": None, "form": None}
+                              "read": False, "loaded": None, "form": None,
+                              "not_driven": _not_driven(_requests(model).get(key))}
     return state, None
 
 
@@ -1132,6 +1144,15 @@ def _confirm_lines(confirm, width):
     return lines
 
 
+def _not_driven(req):
+    """Why the policy does not drive a curve on a key with this request, or None when it does. No request means the
+    key is not managed (policy.py skips it); a kind outside DRIVEN_KINDS holds the key."""
+    if not isinstance(req, dict):
+        return "not driven: not managed"
+    kind = req.get("kind")
+    return None if kind in DRIVEN_KINDS else f"not driven: {kind}"
+
+
 def _curve_view_lines(curve):
     """The curve view: the profile and this key's curve, or why there is none. Never raises on a malformed entry."""
     if curve.get("loaded") is None:
@@ -1141,18 +1162,25 @@ def _curve_view_lines(curve):
         return ["no active policy profile"]
     entry = _curve_entry(table, curve["key"])
     if not _curve_input_ok(entry):
-        return [f"no curve for {curve['key']} in profile {profile}"]
+        return [f"no curve for {curve['key']} in profile {profile}"] + _inert_lines(curve)
     raw = entry.get("points")
     pairs = [p for p in raw if isinstance(p, list) and len(p) == 2] if isinstance(raw, list) else []
     points = " ".join(f"{_show(x)}:{_show(y)}" for x, y in pairs) or "—"
     hyst, hold = entry.get("hysteresis"), entry.get("hold_s")
     return [f"profile {profile}", f"input {entry['input']}",
             f"hysteresis {'none' if _num(hyst) is None else _show(hyst)}",
-            f"hold_s {'none' if _num(hold) is None else _show(hold)}", f"points {points}"]
+            f"hold_s {'none' if _num(hold) is None else _show(hold)}", f"points {points}"] + _inert_lines(curve)
+
+
+def _inert_lines(curve):
+    """The not-driven warning under a curve view: a saved curve does nothing while it holds."""
+    why = curve.get("not_driven")
+    return [] if why is None else [f"! {why}: a saved curve does nothing until the key is managed and its request is none, transient or hold"]
 
 
 def _curve_edit_lines(form):
-    labels = (("input", "input"), ("hysteresis", "hysteresis (blank = none)"), ("points", "points x:y ..."))
+    labels = (("input", "input"), ("hysteresis", "hysteresis (blank = none)"), ("hold_s", "hold_s (blank = none)"),
+              ("points", "points x:y ..."))
     focus = form.get("focus", 0)
     lines = [f"{'▶' if focus == index else ' '} {label} [{form.get(field, '')}]"
              for index, (field, label) in enumerate(labels)]

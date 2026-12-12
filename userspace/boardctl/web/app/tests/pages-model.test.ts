@@ -185,14 +185,15 @@ describe("pageCurves: every profile's curves for the keys a page keeps", () => {
         "k/budget": { kind: "budget" },
       },
     };
-    expect(pageCurves(doc, status, () => true).map((r) => [r.key, r.kind, r.driven])).toEqual([
-      ["k/absent", null, true],
-      ["k/budget", "budget", false],
-      ["k/hold", "hold", true],
-      ["k/none", "none", true],
-      ["k/override", "override", false],
-      ["k/target", "target", false],
-      ["k/transient", "transient", true],
+    // A key with no request is not managed: policy.py logs "not managed; skipped" and never drives it.
+    expect(pageCurves(doc, status, () => true).map((r) => [r.key, r.kind, r.notDriven])).toEqual([
+      ["k/absent", null, "not driven: not managed"],
+      ["k/budget", "budget", "not driven: budget"],
+      ["k/hold", "hold", null],
+      ["k/none", "none", null],
+      ["k/override", "override", "not driven: override"],
+      ["k/target", "target", "not driven: target"],
+      ["k/transient", "transient", null],
     ]);
   });
 

@@ -5,6 +5,7 @@ import type { ActuatorRow } from "@/lib/board-model";
 import { CLOSED_DIALOG, reduce, type DialogEvent, type DialogMode, type DialogState } from "@/lib/set-dialog";
 import { configOf, isManaged, isStaleRefusal, takeControlBody } from "@/lib/pages-model";
 import { usePoll } from "@/components/usePoll";
+import { curveButtonLabel } from "@/lib/curve-config";
 
 export type WriteResult = { ok: boolean; status: number; error: string | null };
 
@@ -25,8 +26,11 @@ export async function sendBoardWrite(body: string): Promise<WriteResult> {
   }
 }
 
-/** The Set and Clear dialog state, its notice, and the write it emits. Shared by every page with a Set. */
-export function useBoardWrite(actuators: ActuatorRow[]) {
+/**
+ * The Set and Clear dialog state, its notice, and the write it emits. Shared by every page with a Set.
+ * `onConfigChange` runs whenever this hook reloads its config, so a page that polls the config itself reloads too.
+ */
+export function useBoardWrite(actuators: ActuatorRow[], onConfigChange?: () => void) {
   const [dialog, setDialog] = useState<DialogState>(CLOSED_DIALOG);
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeOk, setNoticeOk] = useState(false);
@@ -39,6 +43,10 @@ export function useBoardWrite(actuators: ActuatorRow[]) {
   const config = usePoll("/api/board/config", null);
   const { doc, expect } = configOf(config.data);
   // Unknown (undefined) until the config has loaded, so the dialog does not claim a key is unmanaged on a guess.
+  const reload = () => {
+    config.reload();
+    onConfigChange?.();
+  };
   const managedFlag = (key: string): boolean | undefined => (doc === null ? undefined : isManaged(doc, key));
 
   // Keep an open dialog's "Now", stock, range and managed flag current. Refresh never writes.
@@ -67,14 +75,14 @@ export function useBoardWrite(actuators: ActuatorRow[]) {
       const claimed = await sendBoardWrite(take);
       if (!claimed.ok) {
         if (isStaleRefusal(claimed.error)) {
-          config.reload();
+          reload();
           showNotice("The config changed since it was read. It was reloaded and nothing was written.", false);
         } else {
           showNotice(`Not sent: ${claimed.error}`, false);
         }
         return;
       }
-      config.reload();
+      reload();
     }
     await postWrite(body);
   };
@@ -103,5 +111,6 @@ export function useBoardWrite(actuators: ActuatorRow[]) {
     dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, postWrite,
     curveKey, openCurve: (key: string) => setCurveKey(key), closeCurve: () => setCurveKey(null),
     doc, expect, reloadConfig: config.reload,
+    curveLabel: (key: string) => curveButtonLabel(doc, key),
   };
 }

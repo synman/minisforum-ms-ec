@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import CurveDialog from "@/components/CurveDialog";
 import { sendBoardWrite } from "@/components/useBoardWrite";
-import { activeCurve, curveProblem, curveWriteBody, newCurve } from "@/lib/curve-config";
+import { activeCurve, curveButtonLabel, curveProblem, curveWriteBody, newCurve } from "@/lib/curve-config";
 
 vi.mock("@/components/useBoardWrite", () => ({ sendBoardWrite: vi.fn() }));
 
@@ -33,6 +33,7 @@ function setup(over: Partial<Parameters<typeof CurveDialog>[0]> = {}) {
     doc: DOC as unknown,
     expect: "sig-1",
     list: LIST as unknown,
+    status: { requests: { "ec/pwm1": { kind: "none" }, "ec/pwm2": { kind: "transient" } } } as unknown,
     onClose: vi.fn(),
     onResult: vi.fn(),
     reloadConfig: vi.fn(),
@@ -111,7 +112,7 @@ describe("CurveDialog state table", () => {
     press("Edit");
     setInput("ec/fan_cpu");
     press("Preview");
-    const expected = curveWriteBody(DOC, "sig-1", "ec/pwm1", { input: "ec/fan_cpu", points: [[30, 0], [60, 121]] })!;
+    const expected = curveWriteBody(DOC, "sig-1", "ec/pwm1", { input: "ec/fan_cpu", points: [[30, 0], [60, 121]], hold_s: 5 })!;
     expect(screen.getByText("Confirm curve for ec/pwm1")).toBeTruthy();
     expect(screen.getByText(expected)).toBeTruthy();
   });
@@ -141,7 +142,7 @@ describe("CurveDialog state table", () => {
     finish({ ok: true, status: 200, error: null });
     await waitFor(() => expect(p.onClose).toHaveBeenCalledTimes(1));
     expect(sendBoardWrite).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(sendBoardWrite).mock.calls[0][0]).toBe(curveWriteBody(DOC, "sig-1", "ec/pwm1", { input: "ec/fan_cpu", points: [[30, 0], [60, 121]] }));
+    expect(vi.mocked(sendBoardWrite).mock.calls[0][0]).toBe(curveWriteBody(DOC, "sig-1", "ec/pwm1", { input: "ec/fan_cpu", points: [[30, 0], [60, 121]], hold_s: 5 }));
   });
 
   it("row 9: sending, ok closes, reports the save and reloads the config once", async () => {
@@ -221,12 +222,17 @@ describe("lib/curve-config", () => {
     expect(activeCurve({ clients: { policy: { profile: "q", profiles: { q: { "ec/pwm1": { points: [] } } } } } }, "ec/pwm1").curve).toBeNull();
   });
 
-  it("curveWriteBody replaces an existing entry, keeps hold_s, adds a missing one, and never mutates the doc", () => {
+  it("curveWriteBody replaces an existing entry with the edited fields, adds a missing one, and never mutates the doc", () => {
     const before = JSON.stringify(DOC);
     const replaced = JSON.parse(curveWriteBody(DOC, "sig-1", "ec/pwm1", { input: "ec/fan_cpu", points: [[10, 1], [20, 2]] })!);
     expect(replaced.op).toBe("config_put");
     expect(replaced.expect).toBe("sig-1");
-    expect(replaced.doc.clients.policy.profiles.quiet["ec/pwm1"]).toEqual({ input: "ec/fan_cpu", points: [[10, 1], [20, 2]], hold_s: 5 });
+    // hold_s is an edited field now: a curve without it removes it (the dialog prefills it, so blank means none).
+    expect(replaced.doc.clients.policy.profiles.quiet["ec/pwm1"]).toEqual({ input: "ec/fan_cpu", points: [[10, 1], [20, 2]] });
+    const held = JSON.parse(curveWriteBody(DOC, "sig-1", "ec/pwm1", { input: "ec/fan_cpu", points: [[10, 1], [20, 2]], hold_s: 30 })!);
+    expect(held.doc.clients.policy.profiles.quiet["ec/pwm1"]).toEqual({ input: "ec/fan_cpu", points: [[10, 1], [20, 2]], hold_s: 30 });
+    const kept = JSON.parse(curveWriteBody({ clients: { policy: { profile: "q", profiles: { q: { "a/b": { input: "c/d", points: [], extra: 1 } } } } } }, "s", "a/b", { input: "c/d", points: [[0, 0], [1, 1]] })!);
+    expect(kept.doc.clients.policy.profiles.q["a/b"]).toEqual({ input: "c/d", points: [[0, 0], [1, 1]], extra: 1 });
     const added = JSON.parse(curveWriteBody(DOC, "sig-1", "ec/pwm2", { input: "ec/fan_cpu", points: [[10, 1], [20, 2]] })!);
     expect(added.doc.clients.policy.profiles.quiet["ec/pwm2"]).toEqual({ input: "ec/fan_cpu", points: [[10, 1], [20, 2]] });
     expect(JSON.stringify(DOC)).toBe(before);
@@ -234,7 +240,13 @@ describe("lib/curve-config", () => {
 
   it("curveWriteBody writes an edited hysteresis into the entry", () => {
     const body = JSON.parse(curveWriteBody(DOC, "sig-1", "ec/pwm1", { input: "ec/fan_cpu", points: [[10, 1], [20, 2]], hysteresis: 3 })!);
-    expect(body.doc.clients.policy.profiles.quiet["ec/pwm1"]).toEqual({ input: "ec/fan_cpu", points: [[10, 1], [20, 2]], hysteresis: 3, hold_s: 5 });
+    expect(body.doc.clients.policy.profiles.quiet["ec/pwm1"]).toEqual({ input: "ec/fan_cpu", points: [[10, 1], [20, 2]], hysteresis: 3 });
+  });
+
+  it("curveButtonLabel: Edit curve when the active profile has the key's curve, View curve otherwise", () => {
+    expect(curveButtonLabel(DOC, "ec/pwm1")).toBe("Edit curve");
+    expect(curveButtonLabel(DOC, "ec/pwm2")).toBe("View curve");
+    expect(curveButtonLabel({}, "ec/pwm1")).toBe("View curve");
   });
 
   it("newCurve starts at the bounds: points run from the range minimum to the range maximum", () => {
@@ -254,5 +266,42 @@ describe("lib/curve-config", () => {
     expect(curveProblem({ input: "nosep", points: [[0, 0], [1, 300]] }, bounds)).not.toBe("y is outside the actuator's range");
     expect(curveProblem({ input: "a/b", points: [[0, 0], [1, 300]] }, bounds)).toBe("y is outside the actuator's range");
     expect(curveProblem({ input: "a/b", points: [[0, 0], [1, 1]] }, bounds)).toBeNull();
+    expect(curveProblem({ input: "a/b", points: [[0, 0], [1, 1]], hold_s: 3600 }, bounds)).toBeNull();
+    expect(curveProblem({ input: "a/b", points: [[0, 0], [1, 1]], hold_s: 3601 }, bounds)).toBe("hold_s must be a number from 0 to 3600");
+    expect(curveProblem({ input: "a/b", points: [[0, 0], [1, 1]], hold_s: -1 }, bounds)).toBe("hold_s must be a number from 0 to 3600");
+  });
+
+  it("hold_s: Edit prefills it, a changed value is written, blank removes it, and an out-of-range value is refused", async () => {
+    setup();
+    press("Edit");
+    // Read by aria-label: the preview dialog is modal and closes with a transition after Cancel.
+    const hold = () => document.querySelector('input[aria-label="hold_s"]') as HTMLInputElement;
+    expect(hold().value).toBe("5");
+    fireEvent.change(hold(), { target: { value: "30" } });
+    press("Preview");
+    expect(screen.getByText(curveWriteBody(DOC, "sig-1", "ec/pwm1", { input: "ec/temp_board2", points: [[30, 0], [60, 121]], hold_s: 30 })!)).toBeTruthy();
+    press("Cancel");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull());
+    fireEvent.change(hold(), { target: { value: "" } });
+    press("Preview");
+    expect(screen.getByText(curveWriteBody(DOC, "sig-1", "ec/pwm1", { input: "ec/temp_board2", points: [[30, 0], [60, 121]] })!)).toBeTruthy();
+    press("Cancel");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull());
+    fireEvent.change(hold(), { target: { value: "4000" } });
+    press("Preview");
+    expect(screen.getByText("hold_s must be a number from 0 to 3600")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
+  });
+
+  it("not driven: an unmanaged or held key shows why a saved curve does nothing; a driven key shows nothing", () => {
+    setup({ status: { requests: { "ec/pwm1": { kind: "target" } } } });
+    expect(screen.getByText("not driven: target")).toBeTruthy();
+    expect(screen.getByText(/A saved curve does nothing on ec\/pwm1/)).toBeTruthy();
+    cleanup();
+    setup({ status: { requests: {} } });
+    expect(screen.getByText("not driven: not managed")).toBeTruthy();
+    cleanup();
+    setup();
+    expect(screen.queryByText(/not driven/)).toBeNull();
   });
 });

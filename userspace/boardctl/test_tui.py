@@ -1416,11 +1416,12 @@ class CurveTests(unittest.TestCase):
     def test_row_3_view_lines_show_profile_input_hysteresis_hold_s_and_points(self):
         state = self.open_view(curve_doc(hold_s=30, hysteresis=2))
         self.assertEqual(tui._curve_view_lines(state["curve"]),
-                         ["profile daily", "input ec/temp_cpu", "hysteresis 2", "hold_s 30", "points 40:0 80:255"])
+                         ["profile daily", "input ec/temp_cpu", "hysteresis 2", "hold_s 30", "points 40:0 80:255",
+                          "! not driven: operator: a saved curve does nothing until the key is managed and its request is none, transient or hold"])
 
     def test_row_4_view_lines_name_the_missing_curve_profile_or_unreadable_store(self):
         no_curve = self.open_view(curve_doc(entry=False))
-        self.assertEqual(tui._curve_view_lines(no_curve["curve"]), ["no curve for ec/pwm2 in profile daily"])
+        self.assertEqual(tui._curve_view_lines(no_curve["curve"]), ["no curve for ec/pwm2 in profile daily", "! not driven: operator: a saved curve does nothing until the key is managed and its request is none, transient or hold"])
         no_profile = self.open_view({"clients": {"policy": {"profiles": {}}}})
         self.assertEqual(tui._curve_view_lines(no_profile["curve"]), ["no active policy profile"])
         unreadable = self.open_view(error=config.ConfigError("unreadable"))
@@ -1447,7 +1448,11 @@ class CurveTests(unittest.TestCase):
         form = state["curve"]["form"]
         self.assertEqual((form["focus"], form["hysteresis"], form["input"]), (1, "7", "ec/temp_cpu"))
         state, _ = press(state, fixture(), TAB, BACKSPACE, ord("9"))
-        self.assertEqual((state["curve"]["form"]["focus"], state["curve"]["form"]["points"]), (2, "40:0 80:259"))
+        self.assertEqual((state["curve"]["form"]["focus"], state["curve"]["form"]["hold_s"]), (2, "9"))
+        state, _ = press(state, fixture(), TAB, BACKSPACE, ord("9"))
+        self.assertEqual((state["curve"]["form"]["focus"], state["curve"]["form"]["points"]), (3, "40:0 80:259"))
+        state, _ = press(state, fixture(), TAB)
+        self.assertEqual(state["curve"]["form"]["focus"], 0)
 
     def test_row_8_enter_with_a_bad_field_stays_in_edit_with_the_message(self):
         cases = [("ec.temp", "40:0 80:255", "", "input must be plugin/reading"),
@@ -1463,6 +1468,13 @@ class CurveTests(unittest.TestCase):
             state, requests = press(state, fixture(), ENTER)
             self.assertEqual((state["mode"], state["curve"]["form"]["error"], requests),
                              (tui.CURVE_EDIT, message, []), message)
+        for hold in ("-1", "3601", "x"):
+            state = self.open_edit(curve_doc())
+            state["curve"]["form"].update(hold_s=hold)
+            state, requests = press(state, fixture(), ENTER)
+            message = "hold_s must be a number from 0 to 3600, or blank"
+            self.assertEqual((state["mode"], state["curve"]["form"]["error"], requests),
+                             (tui.CURVE_EDIT, message, []), hold)
 
     def test_row_9_enter_valid_confirms_exactly_one_config_put_and_keeps_hold_s(self):
         doc = curve_doc(hold_s=30, hysteresis=2)
@@ -1476,6 +1488,29 @@ class CurveTests(unittest.TestCase):
         self.assertEqual((request["op"], request["expect"]), ("config_put", "sig0"))
         self.assertEqual(doc, original)  # the store's doc is not mutated
         self.assertTrue(tui._confirm_lines(state["confirm"], 120)[0].startswith("will send config_put: profile daily"))
+
+    def test_row_9b_hold_s_is_prefilled_written_when_changed_and_removed_when_blank(self):
+        state = self.open_edit(curve_doc(hold_s=30))
+        self.assertEqual(state["curve"]["form"]["hold_s"], "30")
+        for hold, expected in (("3600", 3600), ("0", 0), ("", None)):
+            state = self.open_edit(curve_doc(hold_s=30))
+            state["curve"]["form"].update(hold_s=hold)
+            state, _ = press(state, fixture(), ENTER)
+            entry = state["confirm"]["request"]["doc"]["clients"]["policy"]["profiles"]["daily"]["ec/pwm2"]
+            self.assertEqual(entry.get("hold_s"), expected, hold)
+            self.assertEqual("hold_s" in entry, expected is not None, hold)
+
+    def test_row_3b_view_says_why_a_curve_is_not_driven_and_says_nothing_when_it_is(self):
+        driven = fixture()
+        driven["status"]["requests"]["ec/pwm2"]["kind"] = "transient"
+        state = self.open_view(curve_doc(), model=driven)
+        self.assertFalse(any("not driven" in line for line in tui._curve_view_lines(state["curve"])))
+        unmanaged = fixture()
+        unmanaged["status"]["requests"] = {}
+        state, _ = press(tui.new_state(), unmanaged, ord("a"), ord("v"))  # a: show unclaimed keys too
+        state["curve"].update(read=True, loaded=tui._store_doc(FakeStore(curve_doc())))
+        self.assertIn("! not driven: not managed: a saved curve does nothing until the key is managed and its request"
+                      " is none, transient or hold", tui._curve_view_lines(state["curve"]))
 
     def test_row_10_confirm_enter_sends_the_one_config_put_and_nothing_else(self):
         state = self.valid_edit(curve_doc())

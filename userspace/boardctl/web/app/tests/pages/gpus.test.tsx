@@ -228,7 +228,7 @@ describe("Curve on every GPU actuator row, and the GPU curves list", () => {
       const card = await screen.findByRole("group", { name });
       const rows = Array.from(card.querySelectorAll("[data-actuator-row]")) as HTMLElement[];
       expect(rows.length).toBeGreaterThan(0);
-      for (const r of rows) expect(within(r).getByRole("button", { name: "Curve" })).toBeTruthy();
+      for (const r of rows) expect(within(r).getByRole("button", { name: /^(View|Edit) curve$/ })).toBeTruthy();
     }
   });
 
@@ -244,7 +244,7 @@ describe("Curve on every GPU actuator row, and the GPU curves list", () => {
     render(<Gpus />);
     fireEvent.click(await screen.findByText("applied VRAM 2625 MHz · 88 keys"));
     const row = (await screen.findByTitle("xe-b70-oc/temp_limit_c")).closest("[data-actuator-row]") as HTMLElement;
-    fireEvent.click(within(row).getByRole("button", { name: "Curve" }));
+    fireEvent.click(within(row).getByRole("button", { name: /^(View|Edit) curve$/ }));
     expect(await screen.findByText("Curve: xe-b70-oc/temp_limit_c")).toBeTruthy();
   });
 
@@ -253,7 +253,7 @@ describe("Curve on every GPU actuator row, and the GPU curves list", () => {
     render(<Gpus />);
     fireEvent.click(await screen.findByText("applied VRAM 2625 MHz · 88 keys"));
     const row = (await screen.findByText("xe-b70-oc/vf0_mv")).closest('[role="row"]') as HTMLElement;
-    fireEvent.click(within(row).getByRole("button", { name: "Curve" }));
+    fireEvent.click(within(row).getByRole("button", { name: "View curve" }));
     expect(await screen.findByText("Curve: xe-b70-oc/vf0_mv")).toBeTruthy();
   });
 
@@ -264,7 +264,7 @@ describe("Curve on every GPU actuator row, and the GPU curves list", () => {
     const reads = () => fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
     expect(reads()).toBe(1);
     const gtRow = Array.from(b70.querySelectorAll("[data-actuator-row]")).find((r) => r.textContent?.includes("gt_min_mhz")) as HTMLElement;
-    fireEvent.click(within(gtRow).getByRole("button", { name: "Curve" }));
+    fireEvent.click(within(gtRow).getByRole("button", { name: "Edit curve" }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "Edit" }));
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Input" }), { target: { value: "ec/fan_cpu" } });
