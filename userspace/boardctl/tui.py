@@ -1564,10 +1564,11 @@ _DRIFT = re.compile(r"drift (configured|absent)")
 _BUDGET = re.compile(r"budget (\S+) W (\S+)")
 _BAR_RUN = re.compile(r"(?<![█░])[█░]+(?![█░])")
 _BAR_SHAPE = re.compile(r"█*░*")
-_FAN = re.compile(r"pwm +\S+ +(policy|boardctl|bios|factory|service)")
-_TEMP = re.compile(r"(\d+)°C ([▁▂▃▄▅▆▇█]+)")
+_FAN = re.compile(r"(?:pwm +\S+|\d+%) +(policy|boardctl|bios|factory|service)")
+_TEMP = re.compile(r"(\d+)°C(?: [▁▂▃▄▅▆▇█]+)?")
 _JOURNAL_TS = re.compile(r"│(\d\d:\d\d:\d\d)")
 _STALE = re.compile(r"● stale.*?(?=  |\Z)")
+_COVERED = re.compile(r"offset states covered \S+")
 
 
 def gradient_colors(ncolors):
@@ -1614,7 +1615,7 @@ def _bars(line, out):
 def _temps(line, out):
     for match in _TEMP.finditer(line):
         temp = float(match.group(1))
-        out.append((match.start(), match.end(2),
+        out.append((match.start(), match.end(),
                     "ok" if temp < TEMP_WARN_C else "warn" if temp < TEMP_HOT_C else "bad"))
 
 
@@ -1657,9 +1658,11 @@ def spans(line):
     _temps(line, out)
     if line.startswith("│sum "):
         _text_span(line, 1, out)
-    at = line.find("offset states covered")
-    if at >= 0:
-        _text_span(line, at, out)
+    covered = _COVERED.search(line)
+    if covered and "│" in line:
+        _text_span(line, covered.start(), out)
+    elif covered:                       # a rule title has no │ cell: dim the phrase only
+        out.append((covered.start(), covered.end(), "dim"))
     out += [(m.start(1), m.end(1), "dim") for m in _JOURNAL_TS.finditer(line)]
     _selected_row(line, out)
     return out

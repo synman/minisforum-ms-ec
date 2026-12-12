@@ -1614,6 +1614,63 @@ def btop_lines(width=160, height=50, model=None):
     return tui.render(dict(model, ui=tui.new_state()), width, height)
 
 
+def _roles(line):
+    """The role each column ends with, later spans winning, as _draw paints them."""
+    role = [None] * len(line)
+    for start, end, r in tui.spans(line):
+        for i in range(start, min(end, len(line))):
+            role[i] = r
+    return role
+
+
+class BtopSpanTests(unittest.TestCase):
+    def _hot_lines(self):
+        model = btop_fixture()
+        readings = dict(model["list"]["readings"], **{"hwmon-ro/thermal.x86_pkg_temp.thermal_zone4": 95.0,
+                                                       "nvml-fan/blackwell_temp": 92, "nvml-fan/ada_temp": 85})
+        model["list"] = dict(model["list"], readings=readings)
+        return btop_lines(model=model)
+
+    def test_btop_temperatures_take_their_band_in_every_pane(self):
+        lines = self._hot_lines()
+        for text, role, least in (("95°C", "bad", 2), ("92°C", "bad", 2), ("85°C", "warn", 2)):
+            seen = 0
+            for line in lines:
+                at = line.find(text)
+                while at >= 0:
+                    self.assertEqual(_roles(line)[at:at + len(text)], [role] * len(text), (text, line))
+                    seen += 1
+                    at = line.find(text, at + 1)
+            self.assertGreaterEqual(seen, least, text)   # cpu title + thermals, gpus + thermals
+
+    def test_btop_cool_temperature_is_ok(self):
+        title = next(line for line in btop_lines() if "¹cpu" in line)
+        at = title.index("61°C")
+        self.assertEqual(_roles(title)[at:at + 4], ["ok"] * 4)
+
+    def test_btop_fan_words_take_their_role(self):
+        lines = btop_lines()
+        top = next(i for i, line in enumerate(lines) if "⁴fans" in line)
+        end = next(i for i, line in enumerate(lines) if "⁶actuators" in line)
+        fan = [line for line in lines[top + 1:end] if line[1:20].strip()]
+        self.assertEqual(len(fan), 7)   # all seven fans: the fixture hides none
+        for line in fan:
+            word = next(w for w in ("policy", "boardctl", "bios", "factory", "service") if w in line)
+            at = line.index(word)
+            role = "frame" if word == "policy" else "dim"
+            self.assertEqual(_roles(line)[at:at + len(word)], [role] * len(word), line)
+
+    def test_gpus_rule_dims_only_the_covered_text(self):
+        rule = next(line for line in btop_lines() if "³gpus" in line)
+        at = rule.index("offset states covered")
+        end = rule.index(" ", at + len("offset states covered "))
+        roles = _roles(rule)
+        self.assertEqual(roles[at:end], ["dim"] * (end - at))
+        for i, ch in enumerate(rule):
+            if ch in tui.FRAME_CHARS:
+                self.assertEqual(roles[i], "frame", (i, ch))
+
+
 class BtopLayoutTests(unittest.TestCase):
     def test_160x50_render_is_50_lines_every_line_160_wide(self):
         lines = btop_lines()
