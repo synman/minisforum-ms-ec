@@ -1752,6 +1752,35 @@ class BtopLayoutTests(unittest.TestCase):
         self.assertTrue(rows[0].startswith("├─¹cpu ─ 37% ─ load 0.52 0.48 0.40 "), rows[0])
         self.assertNotIn("61", rows[0])
 
+    def test_cpu_grid_is_capped_at_four_columns_on_a_wide_screen(self):
+        model = btop_fixture()
+        readings = dict(model["list"]["readings"], **{f"cpu/util.cpu{n}_pct": 10.0 for n in range(40)})
+        model["list"] = dict(model["list"], readings=readings)
+        lines = btop_lines(220, 50, model)
+        self.assertEqual(len(re.findall(r"C\d+ ", lines[3])), 4, lines[3])
+
+    def test_pct_fan_duty_is_a_percent_not_over_255(self):
+        model = btop_fixture()
+        model["list"] = dict(model["list"], readings=dict(model["list"]["readings"], **{"nvml-fan/blackwell_fan": 30}))
+        left = next(line for line in btop_lines(model=model)
+                    if line.startswith("│Blackwell") and "%" in line[1:79])[1:79]
+        self.assertEqual(re.search(r"[■□]+", left).group(), "■■■□□□□□□□")
+        self.assertIn("■■■□□□□□□□  30%", left)
+
+    def test_thermal_graph_scale_is_fixed_20_to_100_c(self):
+        # one dot row is 1 of 4: 40 C is round((40-20)/80*4) = 1 dot row, 60 C is 2; a 0..100 scale gives 2 for 40 C
+        for temp, glyph in ((60.0, "⣤"), (40.0, "⣀")):
+            rows = tui._btop_thermal_rows({"nvml-fan/blackwell_temp": temp},
+                                          {"nvml-fan/blackwell_temp": [temp] * 80}, 79)
+            self.assertTrue(rows[1][:38].endswith(glyph * 22), rows[1])
+
+    def test_b70_row_shows_temp_vram_when_it_is_the_hotter(self):
+        model = btop_fixture()
+        model["list"] = dict(model["list"], readings=dict(model["list"]["readings"],
+                                                          **{"xe-b70/temp_pkg": 60.0, "xe-b70/temp_vram": 75.0}))
+        right = next(line for line in btop_lines(model=model) if "B70       busy" in line)[80:159]
+        self.assertIn(" 75°C", right)
+
     def test_history_len_is_600(self):
         self.assertEqual(tui.HISTORY_LEN, 600)
 
