@@ -2130,5 +2130,132 @@ class BtopLayoutTests(unittest.TestCase):
         self.assertEqual(tui.HISTORY_LEN, 600)
 
 
+class ProcPaneTests(unittest.TestCase):
+    """The btop screen's process list beside the actuators. Built on btop_fixture, the 160x50 main-screen model."""
+
+    def proc_model(self):
+        model = btop_fixture()
+        model["procs"] = [  # sorted by cpu, highest first, as procs.Sampler returns them
+            {"pid": 22, "name": "hotproc", "user": "shell", "rss": 512 * 1024 ** 2, "mem": 6.25, "cpu": 47.0,
+             "hist": [10.0, 47.0]},
+            {"pid": 33, "name": "midproc", "user": "shell", "rss": 4096, "mem": 0.01, "cpu": 12.5, "hist": [12.5]},
+            {"pid": 11, "name": "lowproc", "user": "root", "rss": 2 * 1024 ** 2, "mem": 1.5, "cpu": 2.0, "hist": [0.0, 2.0]},
+        ]
+        return model
+
+    def split(self, model, width=160):
+        cells = tui._actuator_cells(model, tui.new_state())
+        return tui._proc_split(model, cells, width, (width - 3) // 2)
+
+    def test_every_line_is_160_wide_and_the_screen_is_50_lines(self):
+        lines = btop_lines(model=self.proc_model())
+        self.assertEqual(len(lines), 50)
+        self.assertEqual({len(line) for line in lines}, {160})
+
+    def test_rule_titles_the_list_and_joins_both_panes(self):
+        act_w, _ = self.split(self.proc_model())
+        rule = next(line for line in btop_lines(model=self.proc_model()) if "⁸procs" in line)
+        self.assertIn("┬ ⁸procs ─ 3 ─ by cpu", rule)
+        self.assertEqual(rule[(160 - 3) // 2 + 1], "┴")
+        self.assertEqual(rule[act_w + 1], "┬")
+
+    def test_journal_rule_joins_the_actuator_cell(self):
+        act_w, _ = self.split(self.proc_model())
+        journal = next(line for line in btop_lines(model=self.proc_model()) if "⁷journal" in line)
+        self.assertEqual(journal[act_w + 1], "┴")
+
+    def test_header_and_rows_sit_in_the_right_cell_highest_cpu_first(self):
+        model = self.proc_model()
+        act_w, proc_w = self.split(model)
+        lines = btop_lines(model=model)
+        cells = [line[act_w + 2:160 - 1] for line in lines]
+        header = next(i for i, cell in enumerate(cells) if "Program" in cell)
+        hot, mid, low = (next(i for i, cell in enumerate(cells) if name in cell)
+                         for name in ("hotproc", "midproc", "lowproc"))
+        self.assertLess(header, hot)
+        self.assertLess(hot, mid)
+        self.assertLess(mid, low)
+        self.assertEqual(cells[hot].rstrip(), tui._proc_row(model["procs"][0], proc_w - 41).rstrip())
+
+    def test_none_renders_like_no_key(self):
+        self.assertEqual(btop_lines(model=dict(btop_fixture(), procs=None)), btop_lines(model=btop_fixture()))
+
+    def test_narrow_process_cell_renders_like_no_key(self):
+        # A 40-character actuator key makes the actuator cell at least 80 wide, so at 120 columns the list has under 50.
+        model = self.proc_model()
+        actuators = dict(model["list"]["actuators"], **{"x" * 40: {"value": 1, "floor": 0, "min": 0, "max": 9, "owner": "t"}})
+        model["list"] = dict(model["list"], actuators=actuators)
+        ui = tui.new_state()
+        ui["all_keys"] = True
+        self.assertIsNone(tui._proc_split(model, tui._actuator_cells(model, ui), 120, 58))
+        self.assertEqual(tui.render(dict(model, ui=ui), 120, 50),
+                         tui.render(dict(model, procs=None, ui=ui), 120, 50))
+
+    def test_short_actuator_keys_keep_both_joins_at_the_pane_edges(self):
+        # Two-character keys make 2 + sum of the actuator columns about 43, below left_w + 1 = 79: the floor must hold.
+        model = self.proc_model()
+        model["list"] = dict(model["list"], actuators={"a/b": {"value": 1, "floor": 0, "min": 0, "max": 9, "owner": "t"}})
+        ui = tui.new_state()
+        ui["all_keys"] = True
+        left_w = (160 - 3) // 2
+        self.assertEqual(tui._proc_split(model, tui._actuator_cells(model, ui), 160, left_w), (left_w + 1, 160 - (left_w + 1) - 3))
+        lines = tui.render(dict(model, ui=ui), 160, 50)
+        rule = next(line for line in lines if "⁸procs" in line)
+        journal = next(line for line in lines if "⁷journal" in line)
+        self.assertEqual(rule[left_w + 1], "┴")
+        self.assertEqual(rule[left_w + 2], "┬")
+        self.assertEqual(journal[left_w + 2], "┴")
+
+    def test_process_name_with_tab_and_frame_bar_is_drawn_safely(self):
+        self.assertEqual(tui._safe_name("tab\there│x\n"), "tab?here?x?")
+        model = self.proc_model()
+        model["procs"][0] = dict(model["procs"][0], name="tab\there│x")
+        lines = btop_lines(model=model)
+        self.assertEqual({len(line) for line in lines}, {160})
+        self.assertTrue(any("tab?here?x" in line for line in lines))
+
+    def test_pct_formats_one_decimal_below_ten_else_whole(self):
+        self.assertEqual(tui._pct(2.345), "2.3")
+        self.assertEqual(tui._pct(47.2), "47")
+
+    def test_mem_human_steps_and_rolls_over(self):
+        self.assertEqual(tui._mem_human(4096), "4.0K")
+        self.assertEqual(tui._mem_human(512 * 1024 ** 2), "512M")
+        self.assertEqual(tui._mem_human(int(1.25 * 1024 ** 3)), "1.2G")
+        self.assertEqual(tui._mem_human(int(1023.96 * 1024)), "1.0M")
+
+    def test_spans_color_mem_and_cpu_text_by_level(self):
+        model = self.proc_model()
+        line = next(line for line in btop_lines(model=model) if "hotproc" in line)
+        match = tui._PROC.search(line)
+        self.assertIsNotNone(match)
+        mem = (match.start(1), match.end(1))
+        cpu = (match.start(3), match.end(3))
+        self.assertEqual(line[mem[0]:mem[1]], tui._pct(6.25))
+        self.assertEqual(line[cpu[0]:cpu[1]], tui._pct(47.0))
+        spans = tui.spans(line)
+        self.assertIn((mem[0], mem[1], tui_kit.level_role(6.25 / 100)), spans)
+        self.assertIn((cpu[0], cpu[1], tui_kit.level_role(47.0 / 100)), spans)
+
+    def test_header_and_sum_line_give_no_process_spans(self):
+        lines = btop_lines(model=self.proc_model())
+        header = next(line for line in lines if "Program" in line)
+        self.assertIsNone(tui._PROC.search(header))
+        self.assertIsNone(tui._PROC.search(next(line for line in lines if line.startswith("│sum "))))
+
+    def test_run_stores_the_sampled_list_and_draws_it(self):
+        sampler = mock.Mock()
+        sampler.return_value.update.return_value = [
+            {"pid": 9, "name": "zzprog", "user": "root", "rss": 4096, "mem": 0.1, "cpu": 3.0, "hist": [3.0]}]
+        screen = KeyScreen([ord("q")])
+        screen.size = (50, 160)
+        good = fixture()
+        with mock.patch.object(tui.curses, "curs_set"), mock.patch.object(tui.curses, "set_escdelay", create=True), \
+                mock.patch.object(tui.procs, "Sampler", sampler):
+            tui._run(screen, FakeClient(status=good["status"], listing=good["list"]), FakeStore({"manage": []}),
+                     "ms02", 1.0)
+        self.assertTrue(any("zzprog" in line for line in screen.drawn))
+
+
 if __name__ == "__main__":
     unittest.main()

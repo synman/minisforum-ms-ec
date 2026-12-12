@@ -35,6 +35,7 @@ State model (one thread; the only timer is the curses input timeout of --period)
 - HELP: any key returns to BROWSE.
 - Refresh: status and list are polled only when due(last_poll, now, period) holds, with period the
   current refresh time, on the monotonic clock. Any other key between polls only re-renders, so a dead socket never stalls a keystroke.
+- Process list: the btop screen shows a process list beside the actuators when there is room, read from /proc on each refresh.
 
 Invariants (pinned by test_tui.py):
 - T1 a write is produced only by an Enter in CONFIRM, one write per such Enter.
@@ -58,7 +59,7 @@ import re
 import socket
 import time
 
-from userspace.boardctl import config, tui_kit
+from userspace.boardctl import config, procs, tui_kit
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 10.0
@@ -68,6 +69,7 @@ _INF = float("inf")
 
 HISTORY_LEN = 600
 BTOP_MIN_W, BTOP_MIN_H = 120, 36  # the btop-style main screen needs at least this; smaller terminals draw the compact one
+PROC_MIN_W = 50  # the btop screen's process list needs at least this many columns, else the actuators keep the whole row
 JOURNAL_LEN = 500
 MAX_REASON = 200
 MAX_FILTER = 80
@@ -1340,9 +1342,64 @@ def _btop_gpu_rows(readings, history, width):
     return rows
 
 
+def _pct(value):
+    """A percent for the process list: one decimal below 10, else whole."""
+    return f"{value:.1f}" if value < 10 else f"{value:.0f}"
+
+
+_MEM_UNITS = ("K", "M", "G", "T")
+
+
+def _mem_human(nbytes):
+    """Bytes as K, M, G or T in 1024 steps: one decimal below 10, else whole. A value that rounds to 1024 moves up a unit."""
+    value, unit = nbytes / 1024, 0
+    while True:
+        text = f"{value:.1f}" if value < 10 else f"{value:.0f}"
+        if float(text) < 1024 or unit == len(_MEM_UNITS) - 1:
+            return f"{text}{_MEM_UNITS[unit]}"
+        value, unit = value / 1024, unit + 1
+
+
+def _proc_header(prog_w):
+    return f"{'Pid':>7} {'Program':<{prog_w}} {'User':<8} {'MemB':>5} {'Mem%':>5} {'':5} {'Cpu%':>5}"
+
+
+def _safe_name(name):
+    """A kernel process name with every non-printable character and the frame's own │ replaced by ?, so it cannot break the frame or the color match."""
+    return "".join(ch if ch.isprintable() and ch != "│" else "?" for ch in name)
+
+
+def _proc_row(proc, prog_w):
+    graph = tui_kit.braille_graph(proc["hist"], 5, 1, 0, 100)[0]
+    name = _safe_name(proc["name"])
+    return (f"{proc['pid']:>7} {name[:prog_w]:<{prog_w}} {proc['user']:<8} {_mem_human(proc['rss']):>5} "
+            f"{_pct(proc['mem']):>5} {graph} {_pct(proc['cpu']):>5}")
+
+
+def _proc_split(model, cells, width, left_w):
+    """(act_w, proc_w) when the process list gets its own cell beside the actuators, else None (the layout stays as it was)."""
+    if not isinstance(model.get("procs"), list):
+        return None
+    act_w = max(2 + sum(_act_cols(cells)), left_w + 1)
+    proc_w = width - act_w - 3
+    return (act_w, proc_w) if proc_w >= PROC_MIN_W else None
+
+
+def _set_join(line, index, mark):
+    """The line with mark at index when a plain rule dash sits there, so a join lines up with the rule above or below."""
+    if 0 <= index < len(line) and line[index] == "─":
+        return line[:index] + mark + line[index + 1:]
+    return line
+
+
+def _cell_row(left, act_w, right, proc_w):
+    return "│" + _pad(left, act_w) + "│" + _pad(right, proc_w) + "│"
+
+
 def _btop_body(model, ui, width, avail):
     """The btop-style main body: CPU, power | GPUs, fans | thermals, then actuators and the journal.
-    The actuator rows take the room left, so the body is avail lines when the actuator list is short."""
+    The actuator rows take the room left, so the body is avail lines when the actuator list is short.
+    With a process list in the model and room beside the actuators, the list fills the right cell of the actuator rows."""
     readings = dict(_readings(model))
     history, status = _dict(model.get("history")), _dict(model.get("status"))
     left_w = (width - 3) // 2
@@ -1355,13 +1412,26 @@ def _btop_body(model, ui, width, avail):
                         "⁵thermals", _btop_thermal_rows(readings, history, right_w), width, left_w, mid="┼"))
     cells = _actuator_cells(model, ui)
     rows, anchor = _actuator_rows(cells, ui)
-    table = [_split_rule("⁶" + _filter_title(ui), "", width, "┴", left_w),
-             _frame_row("  " + _columns(ACT_HEADER, _act_cols(cells)), width)]
+    split = _proc_split(model, cells, width, left_w)
     journal = _journal_block(model, width, "⁷journal")
-    room = avail - len(panes) - len(table) - len(journal)
-    shown = [_frame_row(row, width) for row in _window(rows, anchor, room)]
-    shown += [_frame_row("", width)] * max(room - len(shown), 0)
-    return panes + table + shown + journal
+    room = avail - len(panes) - 2 - len(journal)
+    shown = _window(rows, anchor, room)
+    shown += [""] * max(room - len(shown), 0)
+    if split is None:
+        table = [_split_rule("⁶" + _filter_title(ui), "", width, "┴", left_w),
+                 _frame_row("  " + _columns(ACT_HEADER, _act_cols(cells)), width)]
+        return panes + table + [_frame_row(row, width) for row in shown] + journal
+    act_w, proc_w = split
+    procs_list = model["procs"]
+    prog_w = proc_w - 41
+    rule = _split_rule("⁶" + _filter_title(ui), f"⁸procs ─ {len(procs_list)} ─ by cpu", width, "┬", act_w)
+    table = [_set_join(rule, left_w + 1, "┴"),
+             _cell_row("  " + _columns(ACT_HEADER, _act_cols(cells)), act_w, _proc_header(prog_w), proc_w)]
+    journal[0] = _set_join(journal[0], act_w + 1, "┴")
+    proc_rows = [_proc_row(proc, prog_w) for proc in procs_list]
+    body = [_cell_row(row, act_w, proc_rows[index] if index < len(proc_rows) else "", proc_w)
+            for index, row in enumerate(shown)]
+    return panes + table + body + journal
 
 
 def _plugin_body(model, ui, width, avail):
@@ -1600,6 +1670,7 @@ _TEMP = re.compile(r"(\d+)°C(?: [▁▂▃▄▅▆▇█]+)?")
 _JOURNAL_TS = re.compile(r"│(\d\d:\d\d:\d\d)")
 _STALE = re.compile(r"● stale.*?(?=  |\Z)")
 _COVERED = re.compile(r"offset states covered \S+")
+_PROC = re.compile(r"(\d+(?:\.\d)?) ([⠀-⣿]{5}) +(\d+(?:\.\d)?)│$")  # a process row's Mem% and Cpu%, the last cell
 
 
 def gradient_colors(ncolors):
@@ -1708,6 +1779,10 @@ def spans(line):
         out.append((covered.start(), covered.end(), "dim"))
     out += [(m.start(1), m.end(1), "dim") for m in _JOURNAL_TS.finditer(line)]
     _selected_row(line, out)
+    proc = _PROC.search(line)
+    if proc:
+        out.append((proc.start(1), proc.end(1), tui_kit.level_role(float(proc.group(1)) / 100)))
+        out.append((proc.start(3), proc.end(3), tui_kit.level_role(float(proc.group(3)) / 100)))
     return out
 
 
@@ -1755,11 +1830,13 @@ def _run(stdscr, client, store, host, period, want_color=False):
         attrs["sel"] |= curses.A_BOLD
     state, model = new_state(), new_model(host)
     state["period"] = period
+    sampler = procs.Sampler()
     last_poll = None
     while not state["quit"]:
         now = time.monotonic()
         if due(last_poll, now, state["period"]):
             poll(client, model, now, time.time())
+            model["procs"] = sampler.update()
             last_poll = now
         _draw(stdscr, model, state, attrs)
         stdscr.timeout(max(1, int(state["period"] * 1000)))
