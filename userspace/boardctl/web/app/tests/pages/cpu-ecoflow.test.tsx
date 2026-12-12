@@ -107,8 +107,8 @@ describe("CPU and EcoFlow loading and stale states", () => {
   it("CPU: shows a loading block until the first list reply", () => {
     vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
     render(<Cpu />);
-    // Eight cards, plus the Frequency controls panel.
-    expect(screen.getAllByLabelText("loading")).toHaveLength(9);
+    // Five cards, and six panels: Per-CPU load, Frequency by core, Core temperatures, System temperatures, PL1 and PL2, Frequency controls.
+    expect(screen.getAllByLabelText("loading")).toHaveLength(11);
   });
 
   it("CPU: a failed status poll marks the page stale and dims the cards", async () => {
@@ -264,3 +264,38 @@ function stubStatusDown() {
     return new Response(JSON.stringify(url === "/api/board/list" ? SNAP_LIST : {}), { status: 200 });
   }));
 }
+
+/** The CPU page's list with the new load readings: four logical CPUs and a 24-CPU count. */
+const LOADED = {
+  ...SNAP_LIST,
+  readings: {
+    ...SNAP_LIST.readings,
+    "cpu/util.total_pct": 37.4, "cpu/load.1m": 1.21, "cpu/load.5m": 0.98, "cpu/load.15m": 0.8, "cpu/load.cpus": 24,
+    "cpu/util.cpu0_pct": 10, "cpu/util.cpu1_pct": 60, "cpu/util.cpu2_pct": 90, "cpu/util.cpu3_pct": 30,
+  },
+};
+
+describe("CPU load card and per-CPU panel", () => {
+  it("the CPU page shows CPU load with the percent and the caption", async () => {
+    serve({ ...ROUTES, "/api/board/list": LOADED, "/api/board/status": SNAP_STATUS }, []);
+    render(<Cpu />);
+    const load = within(await screen.findByRole("group", { name: "CPU load" }));
+    expect(load.getByTestId("stat-value").textContent).toBe("37%");
+    expect(load.getByTestId("stat-caption").textContent).toBe("load 1.21 · 0.98 · 0.80 of 24 CPUs");
+  });
+
+  it("the Per-CPU load panel shows one meter per CPU in the fixture", async () => {
+    serve({ ...ROUTES, "/api/board/list": LOADED, "/api/board/status": SNAP_STATUS }, []);
+    render(<Cpu />);
+    const panel = (await screen.findByRole("heading", { name: "Per-CPU load" })).closest(".MuiCard-root") as HTMLElement;
+    const meters = within(panel).getAllByRole("progressbar");
+    expect(meters.map((m) => m.getAttribute("aria-label"))).toEqual(["CPU 0", "CPU 1", "CPU 2", "CPU 3"]);
+    expect(within(panel).getByText("90%")).toBeTruthy();
+  });
+
+  it("the Per-CPU load panel says so when no util.cpu key is reported", async () => {
+    serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
+    render(<Cpu />);
+    expect(await screen.findByText("No per-CPU load reported")).toBeTruthy();
+  });
+});

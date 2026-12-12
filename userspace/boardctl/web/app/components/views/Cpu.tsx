@@ -4,9 +4,9 @@ import { useMemo } from "react";
 import { Accordion, AccordionDetails, AccordionSummary, Box, Grid, Stack, Typography } from "@mui/material";
 import { BarChart } from "@mui/x-charts/BarChart";
 import { actuatorRows, CPU_PACKAGE_TEMP, type ActuatorRow } from "@/lib/board-model";
-import { cpuView } from "@/lib/cpu-model";
+import { cpuView, loadCaption } from "@/lib/cpu-model";
 import { ownerOf, pageCurves } from "@/lib/pages-model";
-import { fmtC, fmtInt, fmtMhz, fmtRatio, fmtW } from "@/lib/format";
+import { fmtC, fmtInt, fmtMhz, fmtPct, fmtRatio, fmtW } from "@/lib/format";
 import { COLOR, ENTITY, loadBand, tempBand, tint } from "@/lib/tokens";
 import { ActuatorTable } from "./ActuatorTable";
 import { Panel } from "./Panel";
@@ -24,7 +24,7 @@ import CurveDialog from "@/components/CurveDialog";
 import PageCurves from "@/components/PageCurves";
 import WriteNotice from "@/components/WriteNotice";
 
-const HISTORY_KEYS = [CPU_PACKAGE_TEMP, "cpu/rapl.package-0.power_w"];
+const HISTORY_KEYS = [CPU_PACKAGE_TEMP, "cpu/rapl.package-0.power_w", "cpu/util.total_pct"];
 const IDLE_MHZ = 800;
 const FREQ_PREFIX = "cpu-freq/";
 const FREQ_GLOBAL = ["max_perf_pct", "min_perf_pct", "no_turbo", "hwp_dynamic_boost"];
@@ -72,7 +72,17 @@ export default function Cpu() {
       <WriteNotice text={notice} ok={noticeOk} onClose={() => setNotice(null)} />
       <Dim when={stale}>
         <Grid container spacing={2} sx={{ mb: 2 }}>
-          <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+          <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
+            {waiting ? <LoadingBlock height={150} /> : (
+              <StatCard
+                label="CPU load" value={fmtPct(c.utilPct)}
+                caption={loadCaption(c)} accent={ENTITY.cpu}
+                gauge={c.utilPct === null ? null : { value: Math.round(c.utilPct), max: 100, gradient: loadBand(c.utilPct / 100).gradient }}
+                spark={seriesOf(history, "cpu/util.total_pct")}
+              />
+            )}
+          </Grid>
+          <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
             {waiting ? <LoadingBlock height={150} /> : (
               <StatCard
                 label="Package temperature" value={fmtC(c.packageC)}
@@ -82,7 +92,7 @@ export default function Cpu() {
               />
             )}
           </Grid>
-          <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+          <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
             {waiting ? <LoadingBlock height={150} /> : (
               <StatCard
                 label="Package power" value={fmtW(c.packageW)}
@@ -91,7 +101,7 @@ export default function Cpu() {
               />
             )}
           </Grid>
-          <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+          <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
             {waiting ? <LoadingBlock height={150} /> : (
               <StatCard
                 label="Peak frequency" value={fmtMhz(c.freqMaxMhz)}
@@ -99,7 +109,7 @@ export default function Cpu() {
               />
             )}
           </Grid>
-          <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+          <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
             {waiting ? <LoadingBlock height={150} /> : (
               <StatCard
                 label="Throttle events" value={fmtInt(c.throttle.pkg)}
@@ -110,6 +120,21 @@ export default function Cpu() {
         </Grid>
 
         <Grid container spacing={2}>
+          <Grid size={12}>
+            {waiting ? <LoadingBlock height={220} /> : (
+              <Panel title="Per-CPU load" subtitle="% busy">
+                {c.coreUtil.length === 0 ? (
+                  <EmptyState text="No per-CPU load reported" />
+                ) : (
+                  <Box sx={{ display: "grid", gridTemplateColumns: { xs: "repeat(2, 1fr)", md: "repeat(4, 1fr)" }, gap: 1.5 }}>
+                    {c.coreUtil.map((u) => (
+                      <GradientMeter key={u.cpu} dense label={`CPU ${u.cpu}`} value={u.pct} max={100} valueText={`${Math.round(u.pct)}%`} />
+                    ))}
+                  </Box>
+                )}
+              </Panel>
+            )}
+          </Grid>
           <Grid size={{ xs: 12, lg: 7 }}>
             {waiting ? <LoadingBlock height={220} /> : (
               <Panel title="Frequency by core" subtitle="MHz">

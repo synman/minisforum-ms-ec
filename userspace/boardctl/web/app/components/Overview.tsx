@@ -6,6 +6,7 @@ import { Box, Button, Chip, Divider, Grid, Stack, ToggleButton, ToggleButtonGrou
 import { DataGrid, type GridColDef } from "@mui/x-data-grid";
 import { asObject, CPU_PACKAGE_TEMP, DASH, finiteNumber, overview, splitName, type ActuatorRow } from "@/lib/board-model";
 import { configOf, wholeOrDash } from "@/lib/pages-model";
+import { cpuView, loadCaption } from "@/lib/cpu-model";
 import { fanViews } from "@/lib/fan-model";
 import { fmtC, fmtMhz, fmtPct, fmtRatio, fmtW } from "@/lib/format";
 import { COLOR, ENTITY, MONO, loadBand, tempBand } from "@/lib/tokens";
@@ -27,7 +28,7 @@ import { usePoll } from "./usePoll";
 import { useBoardWrite } from "./useBoardWrite";
 
 const HISTORY_KEYS = [
-  "nvml-gpu/blackwell_power_draw_w", "nvml-gpu/ada_power_draw_w", "cpu/rapl.package-0.power_w", CPU_PACKAGE_TEMP,
+  "nvml-gpu/blackwell_power_draw_w", "nvml-gpu/ada_power_draw_w", "cpu/rapl.package-0.power_w", CPU_PACKAGE_TEMP, "cpu/util.total_pct",
   "nvml-fan/blackwell_temp", "nvml-fan/ada_temp", "xe-b70/temp_pkg", "hwmon-ro/nvme.nvme0.temp1", "ec/temp_board2", "ecoflow/soc_percent",
 ];
 const BOARD_DRAW_KEYS = ["nvml-gpu/blackwell_power_draw_w", "nvml-gpu/ada_power_draw_w", "cpu/rapl.package-0.power_w"];
@@ -54,6 +55,7 @@ export default function Overview() {
   const config = usePoll("/api/board/config", null);
   const model = useMemo(() => overview(status.data, list.data), [status.data, list.data]);
   const fans = useMemo(() => fanViews(list.data, status.data), [list.data, status.data]);
+  const cpu = useMemo(() => cpuView(list.data, status.data), [list.data, status.data]);
   const { rows } = useHistory(HISTORY_KEYS, 900);
   const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, doc, expect, reloadConfig, curveLabel } = useBoardWrite(model.actuators);
   const [filter, setFilter] = useState<"claimed" | "all">("claimed");
@@ -113,20 +115,27 @@ export default function Overview() {
       <WriteNotice text={notice} ok={noticeOk} onClose={() => setNotice(null)} />
 
       <Grid container spacing={2} sx={{ mb: 2 }}>
-        <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+        <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
           <StatCard
             label="Board draw" value={fmtW(boardDraw)} caption={`of ${budget === null ? DASH : fmtW(budget)} budget`}
             accent={COLOR.cyan} gauge={load} spark={sumSeries(rows, BOARD_DRAW_KEYS)}
           />
         </Grid>
-        <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+        <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
           <StatCard
             label="CPU package" value={fmtC(cpuC)} caption={hottestCore === null ? "package sensor" : `hottest core ${fmtC(hottestCore)}`}
             accent={cpuC === null ? COLOR.cyan : tempBand(cpuC).color}
             gauge={cpuC === null ? null : { value: Math.round(cpuC), max: 100, gradient: "heat" }} spark={seriesOf(rows, CPU_PACKAGE_TEMP)}
           />
         </Grid>
-        <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+        <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
+          <StatCard
+            label="CPU load" value={fmtPct(cpu.utilPct)} caption={loadCaption(cpu)} accent={ENTITY.cpu}
+            gauge={cpu.utilPct === null ? null : { value: Math.round(cpu.utilPct), max: 100, gradient: loadBand(cpu.utilPct / 100).gradient }}
+            spark={seriesOf(rows, "cpu/util.total_pct")}
+          />
+        </Grid>
+        <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
           <StatCard
             label="Hottest GPU" value={fmtC(hottest?.c ?? null)} caption={hottest?.name ?? DASH}
             accent={hottestCard?.color ?? COLOR.cyan}
@@ -134,7 +143,7 @@ export default function Overview() {
             spark={hottestCard ? seriesOf(rows, hottestCard.temp) : undefined}
           />
         </Grid>
-        <Grid size={{ xs: 12, sm: 6, lg: 3 }}>
+        <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
           <StatCard
             label="EcoFlow" value={fmtPct(soc)} caption={`input ${fmtW(model.ecoflowInputW)}`}
             accent={ENTITY.ecoflow}
