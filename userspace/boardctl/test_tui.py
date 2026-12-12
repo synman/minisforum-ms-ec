@@ -1726,6 +1726,32 @@ class BtopLayoutTests(unittest.TestCase):
         covering = [attr for r, start, count, attr in screen.chgat_calls if r == row and start <= col < start + count]
         self.assertTrue(any(100 <= attr <= 105 for attr in covering), covering)
 
+    def test_fan_graph_is_duty_percent_on_a_fixed_scale_for_tach_and_no_tach_fans(self):
+        model = btop_fixture()
+        model["list"] = dict(model["list"], readings=dict(model["list"]["readings"], **{"ec/pwm1": 51, "ec/pwm4": 51}))
+        model["history"] = dict(model["history"], **{"ec/pwm1": [51.0] * 300, "ec/pwm4": [51.0] * 300})
+        lines = btop_lines(model=model)
+        for marker in ("│CPU Fan", "│PCIE"):
+            left = next(line for line in lines if line.startswith(marker))[1:79]
+            # 51 of 255 is 20 percent: one dot row of four, so each cell is the bottom pair, not a full block
+            self.assertTrue(left.endswith("⣀" * 33), left)
+            self.assertNotIn("⣿", left)
+
+    def test_blackwell_row_at_160_ends_whole_or_not_at_all(self):
+        lines = btop_lines(160, 50)
+        right = next(line for line in lines if "Blackwell util" in line)[80:159]
+        self.assertTrue(right.rstrip().endswith("P0=P2") or "P0" not in right, right)
+
+    def test_b70_row_at_120_has_no_cut_fan_cell(self):
+        lines = btop_lines(120, 50)
+        right = next(line for line in lines if "B70       busy" in line)[60:119]
+        self.assertNotIn("fan", right, right)
+
+    def test_cpu_title_keeps_whole_cells_within_a_narrow_rule(self):
+        rows = tui._btop_cpu_rows(btop_fixture()["list"]["readings"], {}, 40)
+        self.assertTrue(rows[0].startswith("├─¹cpu ─ 37% ─ load 0.52 0.48 0.40 "), rows[0])
+        self.assertNotIn("61", rows[0])
+
     def test_history_len_is_600(self):
         self.assertEqual(tui.HISTORY_LEN, 600)
 

@@ -1139,10 +1139,21 @@ def _braille_row(values, width, lo, hi):
     return rows[0] if rows else ""
 
 
-def _graph_top(values):
-    """The graph top for a series: its max, or 1 when the max is below 1."""
-    top = max([n for n in map(_num, values) if n is not None], default=0)
-    return top if top >= 1 else 1
+def _fit_cells(cells, width, sep="  "):
+    """The cells joined by sep, left to right, stopping before the first cell that would not fit whole in width."""
+    text = ""
+    for cell in cells:
+        candidate = cell if not text else text + sep + cell
+        if len(candidate) > width:
+            break
+        text = candidate
+    return text
+
+
+def _duty_percent(values, unit):
+    """A fan's duty history on the 0..100 percent scale: pwm duty is over 255, pct duty already is a percent."""
+    scale = 100 / 255 if unit == "pwm" else 1.0
+    return [n * scale for n in map(_num, values) if n is not None]
 
 
 def _hottest(readings, keys):
@@ -1159,12 +1170,13 @@ def _cpu_numbers(readings):
     return sorted(found)
 
 
-def _cpu_title(readings):
+def _cpu_title(readings, room):
+    """The cpu rule's title: whole cells joined by ' ─ ', as many as fit in room characters."""
     loads = " ".join("—" if n is None else f"{n:.2f}" for n in
                      (_num(readings.get(key)) for key in ("cpu/load.1m", "cpu/load.5m", "cpu/load.15m")))
-    return (f"cpu ─ {_whole(readings.get('cpu/util.total_pct'), '%')} ─ load {loads} ─ "
-            f"{_whole(readings.get('hwmon-ro/thermal.x86_pkg_temp.thermal_zone4'), '°C')} ─ "
-            f"{_whole(_cpu_package_draw(readings), ' W')}")
+    return _fit_cells(["cpu", _whole(readings.get("cpu/util.total_pct"), "%"), f"load {loads}",
+                       _whole(readings.get("hwmon-ro/thermal.x86_pkg_temp.thermal_zone4"), "°C"),
+                       _whole(_cpu_package_draw(readings), " W")], room, sep=" ─ ")
 
 
 def _cpu_cell(number, util, mhz):
@@ -1200,7 +1212,7 @@ def _btop_cpu_rows(readings, history, width):
     grid = _cpu_grid(readings, _cpu_numbers(readings), cols) if cols else None
     graph_w = width - 2 - (24 * cols - 2) - 1 if cols else width - 2
     graph = tui_kit.braille_graph(_series(history, "cpu/util.total_pct"), graph_w, 6, 0, 100)
-    rows = [tui_kit.box_mid(_cpu_title(readings), width, 1)]
+    rows = [tui_kit.box_mid(_cpu_title(readings, width - 5), width, 1)]  # the rule's room: "─¹", the title, " "
     for row in range(6):
         rows.append(f"│{graph[row]}│{grid[row]}│" if cols else f"│{graph[row]}│")
     return rows
@@ -1241,10 +1253,10 @@ def _btop_fan_rows(readings, status, history, width):
         rpm = "—" if rpm_key is None else _whole(readings.get(rpm_key), " rpm")
         frac = _ratio(_num(readings.get(duty_key)), 100 if unit == "pct" else 255)
         pct = "—" if frac is None else f"{round(frac * 100)}%"
-        series = _series(history, rpm_key or duty_key)
         prefix = f"{name:<10}{rpm:>9} {tui_kit.meter(frac, 10)} {pct:>4} " \
                  f"{_driven(duty_key, claims, curves, idle):<8} "
-        rows.append(_pad(prefix + _braille_row(series, width - len(prefix), 0, _graph_top(series)), width))
+        graph = _braille_row(_duty_percent(_series(history, duty_key), unit), width - len(prefix), 0, 100)
+        rows.append(_pad(prefix + graph, width))
     return rows + [""] * (len(FANS) - len(rows))
 
 
@@ -1262,19 +1274,20 @@ def _btop_gpu_rows(readings, history, width):
     rows = []
     for name, util_key, temp_key, (_, limit_key, draw_key), (_, gfx_key, _, gfx_off, mem_off, differ) in GPU_CARDS:
         util = _num(readings.get(util_key))
-        stats = (f"{name:<10}util {_whole(util, '%'):>4} {tui_kit.meter(_ratio(util, 100), 8)}  "
-                 f"{_whole(readings.get(temp_key), '°C'):>5}  {_whole(readings.get(draw_key))}/"
-                 f"{_whole(readings.get(limit_key))} W  gfx {_whole(readings.get(gfx_key)):>5} MHz  "
-                 f"off {_signed(readings.get(gfx_off))}/{_signed(readings.get(mem_off))}  "
-                 f"{_gpu_states(readings, differ)}")
-        rows += [_pad(stats, width), _braille_row(_series(history, util_key), width, 0, 100)]
+        cells = [f"{name:<10}util {_whole(util, '%'):>4} {tui_kit.meter(_ratio(util, 100), 8)}",
+                 f"{_whole(readings.get(temp_key), '°C'):>5}",
+                 f"{_whole(readings.get(draw_key))}/{_whole(readings.get(limit_key))} W",
+                 f"gfx {_whole(readings.get(gfx_key)):>5} MHz",
+                 f"off {_signed(readings.get(gfx_off))}/{_signed(readings.get(mem_off))}",
+                 _gpu_states(readings, differ)]
+        rows += [_fit_cells(cells, width), _braille_row(_series(history, util_key), width, 0, 100)]
     busy = _num(readings.get("xe-b70-power/busy_pct"))
-    stats = (f"{'B70':<10}busy {_whole(busy, '%'):>4} {tui_kit.meter(_ratio(busy, 100), 8)}  "
-             f"{_whole(_hottest(readings, ('xe-b70/temp_pkg', 'xe-b70/temp_vram')), '°C'):>5}  "
-             f"{_whole(readings.get('xe-b70-power/power_draw_w'))}/"
-             f"{_whole(readings.get('xe-b70-power/power_cap_w'))} W  "
-             f"gfx {_whole(readings.get('xe-b70-power/gt_act_mhz')):>5} MHz  fan {_fan_percent(readings)}")
-    rows += [_pad(stats, width), _braille_row(_series(history, "xe-b70-power/busy_pct"), width, 0, 100)]
+    cells = [f"{'B70':<10}busy {_whole(busy, '%'):>4} {tui_kit.meter(_ratio(busy, 100), 8)}",
+             f"{_whole(_hottest(readings, ('xe-b70/temp_pkg', 'xe-b70/temp_vram')), '°C'):>5}",
+             f"{_whole(readings.get('xe-b70-power/power_draw_w'))}/{_whole(readings.get('xe-b70-power/power_cap_w'))} W",
+             f"gfx {_whole(readings.get('xe-b70-power/gt_act_mhz')):>5} MHz",
+             f"fan {_fan_percent(readings)}"]
+    rows += [_fit_cells(cells, width), _braille_row(_series(history, "xe-b70-power/busy_pct"), width, 0, 100)]
     return rows
 
 
