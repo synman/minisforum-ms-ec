@@ -45,6 +45,10 @@ def cpu_line(label, busy, idle):  # busy goes in the user field, idle in the idl
     return f"{label} {busy} 0 0 {idle} 0 0 0 0"
 
 
+def cpu_fields(label, *fields):  # user, nice, system, idle, iowait, irq, softirq, steal
+    return " ".join([label, *map(str, fields)])
+
+
 class CpuTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -243,6 +247,19 @@ class CpuTests(unittest.TestCase):
         self.assertEqual(got["util.total_pct"], 50.0)
         self.assertEqual(got["util.cpu0_pct"], 50.0)
 
+    def test_U2_iowait_counts_as_idle_and_steal_counts_as_total(self):
+        self.set_stat(cpu_fields("cpu", 100, 0, 0, 800, 100, 0, 0, 0))  # total 1000, idle 900
+        self.plugin.read()
+        self.set_stat(cpu_fields("cpu", 200, 0, 0, 900, 200, 0, 0, 100))  # total 1400, idle 1100
+        # total delta 400, idle delta 200 (iowait included), busy delta 200
+        self.assertEqual(self.plugin.read()["util.total_pct"], 50.0)
+
+    def test_U2_percent_is_rounded_to_one_decimal(self):
+        self.plugin.read()  # total 1000, idle 900
+        self.set_stat(cpu_line("cpu", 200, 1100), cpu_line("cpu0", 150, 550), cpu_line("cpu1", 150, 550))
+        # total delta 300, idle delta 200, busy delta 100: 100 / 300 = 33.33 -> 33.3
+        self.assertEqual(self.plugin.read()["util.total_pct"], 33.3)
+
     def test_U3_zero_total_delta_is_none_and_replaces(self):
         self.plugin.read()  # total 1000, idle 900
         self.assertIsNone(self.plugin.read()["util.total_pct"])  # identical sample: total delta 0
@@ -252,22 +269,33 @@ class CpuTests(unittest.TestCase):
     def test_U4_busy_delta_out_of_range_is_none_and_replaces(self):
         self.plugin.read()  # total 1000, idle 900
         self.set_stat(cpu_line("cpu", 50, 1000), cpu_line("cpu0", 25, 500), cpu_line("cpu1", 25, 500))
-        self.assertIsNone(self.plugin.read()["util.total_pct"])  # busy delta -50
-        self.set_stat(cpu_line("cpu", 100, 800), cpu_line("cpu0", 50, 400), cpu_line("cpu1", 50, 400))
-        self.assertIsNone(self.plugin.read()["util.total_pct"])  # busy delta 50 over total delta -150
-        self.set_stat(cpu_line("cpu", 300, 800), cpu_line("cpu0", 150, 400), cpu_line("cpu1", 150, 400))
-        self.assertEqual(self.plugin.read()["util.total_pct"], 100.0)  # busy delta 200 over total delta 200
+        self.assertIsNone(self.plugin.read()["util.total_pct"])  # busy delta -50 (total delta 50)
+        self.set_stat(cpu_line("cpu", 200, 900), cpu_line("cpu0", 100, 450), cpu_line("cpu1", 100, 450))
+        self.assertIsNone(self.plugin.read()["util.total_pct"])  # busy delta 150 over total delta 50: idle fell
+        self.set_stat(cpu_line("cpu", 300, 900), cpu_line("cpu0", 150, 450), cpu_line("cpu1", 150, 450))
+        self.assertEqual(self.plugin.read()["util.total_pct"], 100.0)  # busy delta 100 over total delta 100
 
     def test_U5_unreadable_or_malformed_stat_is_none_and_drops_sample(self):
-        self.plugin.read()  # stores total 1000, idle 900
+        self.plugin.read()  # stores cpu (1000, 900), cpu0 (500, 450), cpu1 (500, 450)
         os.remove(self.p("proc/stat"))
         got = self.plugin.read()
         self.assertIsNone(got["util.total_pct"])
         self.assertIsNone(got["load.cpus"])
-        self.set_stat("cpu 100 0 0")  # malformed: fewer than 8 numeric fields
+        self.set_stat(cpu_line("cpu", 200, 1000), cpu_line("cpu0", 100, 500), cpu_line("cpu1", 100, 500))
+        got = self.plugin.read()  # a good read after the unreadable one: the stored samples were dropped
+        self.assertIsNone(got["util.total_pct"])
+        self.assertIsNone(got["util.cpu0_pct"])
+        self.assertIsNone(got["util.cpu1_pct"])
+        # stores cpu0 (600, 500) above; a malformed cpu0 line must drop that sample
+        self.set_stat(cpu_line("cpu", 300, 1100), "cpu0 100 0 0", cpu_line("cpu1", 200, 600))
+        self.assertIsNone(self.plugin.read()["util.cpu0_pct"])  # fewer than 8 numeric fields
+        self.set_stat(cpu_line("cpu", 400, 1200), cpu_line("cpu0", 100, 600), cpu_line("cpu1", 300, 700))
+        self.assertIsNone(self.plugin.read()["util.cpu0_pct"])  # the malformed read dropped cpu0's sample
+        # the good read above stored cpu (1600, 1200); a missing total line must drop it
+        self.set_stat(cpu_line("cpu0", 100, 600), cpu_line("cpu1", 300, 700))
         self.assertIsNone(self.plugin.read()["util.total_pct"])
-        self.set_stat(cpu_line("cpu", 200, 1000))  # the stored sample was dropped, so this is a first read
-        self.assertIsNone(self.plugin.read()["util.total_pct"])
+        self.set_stat(cpu_line("cpu", 500, 1300), cpu_line("cpu0", 100, 600), cpu_line("cpu1", 300, 700))
+        self.assertIsNone(self.plugin.read()["util.total_pct"])  # the missing read dropped the total's sample
 
     def test_U6_gone_cpuN_line_has_no_key_and_drops_sample(self):
         self.plugin.read()
@@ -302,6 +330,13 @@ class CpuTests(unittest.TestCase):
         self.assertIsNone(got["load.5m"])
         self.assertEqual(got["load.1m"], 0.52)
         self.assertEqual(got["load.15m"], 0.59)
+
+    def test_loadavg_inf_or_nan_field_is_none(self):
+        self.set_loadavg("0.52 inf nan 1/345 6789")
+        got = self.plugin.read()
+        self.assertIsNone(got["load.5m"])
+        self.assertIsNone(got["load.15m"])
+        self.assertEqual(got["load.1m"], 0.52)
 
     def test_loadavg_missing_file_is_all_none(self):
         os.remove(self.p("proc/loadavg"))

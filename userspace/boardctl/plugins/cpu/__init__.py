@@ -5,7 +5,11 @@ scaling_cur_freq, the two thermal_throttle counters, the three intel_pstate knob
 Keys that are None by design: every rapl.<domain>.power_w on the first read after start, on a
 non-positive time step, while the energy file is unreadable, above 1000 W, and when a counter reset
 would read as a wrap (a delta over half the zone's max_energy_range_uj). Such keys must never be used
-as a trips or inputs key.
+as a trips or inputs key. The util.* keys are None by design on the first read, on a counter reset (a total
+delta of 0 or less, or a busy delta outside 0 to the total delta), and while /proc/stat is unreadable or its
+line is malformed or missing; a util.cpuN key is absent while its line is gone. load.cpus is None while
+/proc/stat is unreadable. Each load.* key is None when its /proc/loadavg field is missing, not a number, or
+not finite.
 """
 import math
 import os
