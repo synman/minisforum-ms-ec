@@ -1771,6 +1771,37 @@ class BtopLayoutTests(unittest.TestCase):
                            if r == row and start <= col < start + count and 100 <= attr <= 105]
         self.assertEqual(got, {"│CPU Fan": [105], "│SYS Fan 2": [101]})
 
+    def test_power_graph_with_no_budget_limits_scales_to_its_own_peak(self):
+        model = btop_fixture()
+        readings = {k: v for k, v in model["list"]["readings"].items()
+                    if k not in ("nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl2_w")}
+        model["list"] = dict(model["list"], readings=readings)
+        model["history"] = dict(model["history"], **{key: [20.0] * 300 for key in tui._BOARD_KEYS})
+        line = next(line for line in btop_lines(model=model) if line.startswith("│sum "))
+        graph = line[1:79].rstrip(" ").split("  ")[-1]
+        # a flat 60 W board with no limit total reads full on its own scale, not 60 percent of 100
+        self.assertTrue(graph and set(graph) == {"⣿"}, line)
+
+    def test_pwm_254_fan_reads_100_percent_of_255(self):
+        model = btop_fixture()
+        model["list"] = dict(model["list"], readings=dict(model["list"]["readings"], **{"ec/pwm1": 254}))
+        row = next(line for line in btop_lines(model=model) if line.startswith("│CPU Fan"))
+        self.assertIn(" 100% ", row)
+
+    def test_draw_lets_a_gradient_span_win_over_the_line_span_on_the_same_cell(self):
+        attrs = {role: index for index, role in enumerate(tui.ROLES, start=1)}
+        attrs.update({f"g{i}": 100 + i for i in range(6)})
+        screen = _Screen(50, 160)
+        model = btop_fixture()
+        tui._draw(screen, model, tui.new_state(), attrs)
+        frame = tui.render(dict(model, ui=tui.new_state()), 160, 50)
+        row = next(i for i, line in enumerate(frame) if line.startswith("│sum "))
+        col = next(c for c in range(78, 0, -1) if 0x2800 < ord(frame[row][c]) <= 0x28FF)
+        covering = [attr for r, start, count, attr in screen.chgat_calls if r == row and start <= col < start + count]
+        # the sum line's text span is dim over its graph too; the gradient is drawn after it, so it wins
+        self.assertIn(attrs["dim"], covering)
+        self.assertTrue(100 <= covering[-1] <= 105, covering)
+
     def test_fan_graph_is_duty_percent_on_a_fixed_scale_for_tach_and_no_tach_fans(self):
         model = btop_fixture()
         model["list"] = dict(model["list"], readings=dict(model["list"]["readings"], **{"ec/pwm1": 51, "ec/pwm4": 51}))
