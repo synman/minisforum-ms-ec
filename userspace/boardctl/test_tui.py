@@ -3,6 +3,7 @@ import copy
 import json
 import os
 import random
+import re
 import socket
 import string
 import tempfile
@@ -439,7 +440,7 @@ class StateTableTests(unittest.TestCase):
     def test_key_bar_in_browse_is_the_wireframe_text(self):
         lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
         self.assertTrue(lines[-1].startswith(
-            "└ s set  c clear  p plugin  / filter  a all keys  ↑↓ select  tab panes  ? help  q quit ─"), lines[-1])
+            "╰ s set  c clear  p plugin  / filter  a all keys  ↑↓ select  tab panes  ? help  q quit ─"), lines[-1])
 
     def test_power_sum_counts_the_cpu_package_once_and_sums_limits(self):
         readings = {"nvml-gpu/blackwell_power_limit_w": 110, "nvml-gpu/blackwell_power_draw_w": 96,
@@ -470,8 +471,8 @@ class StateTableTests(unittest.TestCase):
 
     def test_160x50_render_has_the_b70_power_row_every_line_160_wide(self):
         model = fixture()
-        lines = tui.render(dict(model, ui=tui.new_state()), 160, 50)
-        self.assertEqual({len(line) for line in lines}, {160})
+        lines = tui.render(dict(model, ui=tui.new_state()), 119, 50)
+        self.assertEqual({len(line) for line in lines}, {119})
         self.assertTrue(any("B70        275 W ███████░░░░░░░  140 W" in line for line in lines))
 
 
@@ -576,10 +577,11 @@ class ClientFailureTests(unittest.TestCase):
 
     def test_history_is_capped(self):
         history = {}
-        for value in range(100):
+        for value in range(tui.HISTORY_LEN + 40):
             tui.record_history(history, {"ec/temp_cpu": float(value)})
         self.assertEqual(len(history["ec/temp_cpu"]), tui.HISTORY_LEN)
-        self.assertEqual(history["ec/temp_cpu"][-1], 99.0)
+        self.assertEqual(history["ec/temp_cpu"][0], 40.0)
+        self.assertEqual(history["ec/temp_cpu"][-1], float(tui.HISTORY_LEN + 39))
 
     def test_parse_int_takes_whole_numbers_only(self):
         self.assertEqual(tui.parse_int("+5"), 5)
@@ -627,24 +629,24 @@ class ReworkTests(unittest.TestCase):
 
 class MainScreenTests(unittest.TestCase):
     def test_160x50_has_six_panes_every_line_160_wide_and_straight_joins(self):
-        lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
-        self.assertEqual({len(line) for line in lines}, {160})
-        self.assertTrue(lines[0].startswith("┌ boardctl ─ ms02 ─ — ─ tick — ") and lines[0].endswith(" ┐"))
-        self.assertTrue(lines[-1].startswith("└ s set") and lines[-1].endswith("─┘"))
+        lines = tui.render(dict(fixture(), ui=tui.new_state()), 119, 50)
+        self.assertEqual({len(line) for line in lines}, {119})
+        self.assertTrue(lines[0].startswith("╭ boardctl ─ ms02 ─ — ─ tick — ") and lines[0].endswith(" ╮"))
+        self.assertTrue(lines[-1].startswith("╰ s set") and lines[-1].endswith("─╯"))
         rules = [line for line in lines if line.startswith("├")]
         self.assertEqual([line[:line.index("─")] for line in rules],
                          ["├ power budget ", "├ fans ", "├ actuators (filter: all · claimed) ", "├ journal "])
         readings = dict(tui._readings(fixture()))
         left_rows = tui._power_rows(readings) + tui._fan_rows(readings, fixture()["status"]["claims"], {})
-        join = 1 + tui._pane_left(left_rows, 160)  # the left column is only as wide as its longest row
+        join = 1 + tui._pane_left(left_rows, 119)  # the left column is only as wide as its longest row
         self.assertEqual(rules[0].index("┬"), join)
-        self.assertEqual(rules[0][join:], "┬" + " thermals ".ljust(160 - join - 2, "─") + "┤")
+        self.assertEqual(rules[0][join:], "┬" + " thermals ".ljust(119 - join - 2, "─") + "┤")
         self.assertEqual(rules[1][join], "┼")  # the fans rule continues the join above it
         self.assertEqual(rules[2][join], "┴")  # the actuators rule closes the join above it
-        self.assertEqual(rules[3][1:], " journal ".ljust(158, "─") + "┤")
+        self.assertEqual(rules[3][1:], " journal ".ljust(117, "─") + "┤")
         for line in lines:
             if "░" in line[1:join]:  # a power row: the pane join runs straight through
-                self.assertEqual((line[0], line[join], line[159]), ("│", "│", "│"))
+                self.assertEqual((line[0], line[join], line[118]), ("│", "│", "│"))
 
     def test_sensor_names_values_and_sparklines_start_at_fixed_columns(self):
         readings = {"hwmon-ro/thermal.x86_pkg_temp.thermal_zone4": 61.0, "nvml-fan/blackwell_temp": 52.0,
@@ -654,7 +656,7 @@ class MainScreenTests(unittest.TestCase):
         model = dict(fixture(), ui=tui.new_state())
         model["list"] = dict(model["list"], readings=readings)
         model["history"] = history
-        lines = tui.render(model, 160, 50)
+        lines = tui.render(model, 119, 50)
         join = next(line for line in lines if line.startswith("├ power budget")).index("┬")
         rows = [line[join + 1:] for line in lines if "°C" in line[join + 1:]]  # the thermals pane, right of the join
         self.assertEqual(len(rows), 3)
@@ -713,16 +715,16 @@ class MainScreenTests(unittest.TestCase):
         model["status"] = dict(model["status"], tick_s=1.0, budget_w=285,
                                commit="9f3c2ab0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6", clients={"drift": {}})
         top, line = tui.render(dict(model, zone="EST", ui=tui.new_state()), 160, 50)[:2]
-        left = "┌ boardctl ─ ms02 ─ 9f3c2ab ─ tick 1s "
-        right = " 12:00:00 EST ┐"
+        left = "╭ boardctl ─ ms02 ─ 9f3c2ab ─ tick 1s "
+        right = " 12:00:00 EST ╮"
         self.assertEqual(top, left + "─" * (160 - len(left) - len(right)) + right)
         self.assertEqual(line, ("│● live  plugins 1/3  budget 285 W enforcing  policy off  drift configured  trip none")
                          .ljust(159) + "│")
 
     def test_title_box_top_is_exact_with_dashes_for_unreported_fields(self):
         top = tui.render(dict(fixture(), zone="EST", ui=tui.new_state()), 160, 50)[0]
-        left = "┌ boardctl ─ ms02 ─ — ─ tick — "  # 32 columns
-        right = " 12:00:00 EST ┐"  # 15 columns
+        left = "╭ boardctl ─ ms02 ─ — ─ tick — "  # 32 columns
+        right = " 12:00:00 EST ╮"  # 15 columns
         self.assertEqual(top, left + "─" * (160 - len(left) - len(right)) + right)
 
     def test_actuator_key_column_fits_the_longest_visible_key_capped_at_44(self):
@@ -784,7 +786,7 @@ class MainScreenTests(unittest.TestCase):
                                             "hwmon-ro/xe.0000:89:00.0.temp2": 40.0}, glob), 44.0)
 
     def test_missing_key_prints_a_dash_and_does_not_raise(self):
-        lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)  # the fixture has no thermal keys
+        lines = tui.render(dict(fixture(), ui=tui.new_state()), 119, 50)  # the fixture has no thermal keys
         join = next(line for line in lines if line.startswith("├ power budget")).index("┬")
         cpu = next(line for line in lines if "CPU pkg" in line)
         self.assertEqual(cpu[join + 1:join + 29], "CPU pkg".ljust(10) + "    —" + " " + " " * 12)
@@ -916,8 +918,8 @@ class JournalAndLayoutTests(unittest.TestCase):
         self.assertEqual(tui._pane_left([], 160), 1)
 
     def test_160x50_join_sits_at_the_left_width_for_power_and_fans(self):
-        lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
-        self.assertEqual({len(line) for line in lines}, {160})
+        lines = tui.render(dict(fixture(), ui=tui.new_state()), 119, 50)
+        self.assertEqual({len(line) for line in lines}, {119})
         self.assertTrue(any("B70        275 W ███████░░░░░░░  140 W" in line for line in lines))
         readings = dict(tui._readings(fixture()))
         left = tui._power_rows(readings) + tui._fan_rows(readings, fixture()["status"]["claims"], {})
@@ -1070,7 +1072,7 @@ class ColorSpanTests(unittest.TestCase):
         self.assertIn((9, 15, "frame"), tui.spans("x pwm 0  policy y"))  # wherever it sits in the line
 
     def test_fan_word_colored_on_a_live_frame(self):
-        lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
+        lines = tui.render(dict(fixture(), ui=tui.new_state()), 119, 50)
         fan = [line for line in lines if "pwm " in line]
         self.assertEqual(len(fan), 7)
         for line in fan:
@@ -1561,6 +1563,171 @@ class CurveTests(unittest.TestCase):
                          {"cpu": "boardctl", "b70": "boardctl", "blackwell": "boardctl", "ada": "boardctl"})
         self.assertEqual(fan_words(claims, {"ec/pwm1": curve, "xe-b70/fan": curve}),
                          {"cpu": "policy", "b70": "policy", "blackwell": "boardctl", "ada": "boardctl"})
+
+
+BRAILLE = frozenset(chr(code) for code in range(0x2800, 0x2900))
+BTOP_NAMES = ("CPU pkg", "Blackwell", "NVMe0", "Ada", "B70", "EC sys2", "NVMe1", "DIMM max")
+
+
+def btop_fixture():
+    """A 160x50 main-screen fixture with every key the btop layout reads: 24 CPUs, the load and package power,
+    the GPU and B70 readings, both NVMe and two spd5118 DIMM temps, and rising histories."""
+    model = fixture()
+    readings = dict(model["list"]["readings"])
+    readings.update({
+        "cpu/util.total_pct": 37.4, "cpu/load.1m": 0.52, "cpu/load.5m": 0.48, "cpu/load.15m": 0.40,
+        "cpu/load.cpus": 24, "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4": 61.2,
+        "cpu/rapl.package-0.power_w": 48.2, "cpu-power/pl1_w": 65,
+        "nvml-gpu/blackwell_power_limit_w": 100, "nvml-gpu/blackwell_power_draw_w": 50,
+        "nvml-gpu/ada_power_limit_w": 100, "nvml-gpu/ada_power_draw_w": 40,
+        "nvml-gpu/blackwell_gfx_clock_mhz": 1800, "nvml-gpu/blackwell_mem_clock_mhz": 9000,
+        "nvml-gpu/blackwell_gfx_offset_mhz": 180, "nvml-gpu/blackwell_mem_offset_mhz": -300,
+        "nvml-gpu/blackwell_offset_states_differ": 1,
+        "nvml-gpu/ada_gfx_clock_mhz": 2400, "nvml-gpu/ada_mem_clock_mhz": 10000,
+        "nvml-gpu/ada_gfx_offset_mhz": 0, "nvml-gpu/ada_mem_offset_mhz": 0,
+        "nvml-gpu/ada_offset_states_differ": 0, "nvml-gpu/ada_offset_states_covered": 2,
+        "nvml-fan/blackwell_temp": 61, "nvml-fan/ada_temp": 55,
+        "nvml-fan/blackwell_fan_rpm": 1500, "nvml-fan/blackwell_fan": 40,
+        "nvml-fan/ada_fan_rpm": 900, "nvml-fan/ada_fan": 30,
+        "powerwatch/powerwatch.bw_util": 37.0, "powerwatch/powerwatch.ada_util": 20.0,
+        "xe-b70-power/busy_pct": 50.0, "xe-b70-power/gt_act_mhz": 1200,
+        "xe-b70/temp_pkg": 70.0, "xe-b70/temp_vram": 66.0, "xe-b70/fan": 128, "xe-b70/fan_rpm": 800,
+        "ec/fan_sys1": 1200, "ec/pwm1": 90, "ec/pwm3": 60, "ec/pwm4": 30,
+        "ec/temp_board2": 41.0, "hwmon-ro/nvme.nvme0.temp1": 39.0, "hwmon-ro/nvme.nvme1.temp1": 37.0,
+        "hwmon-ro/spd5118.a.temp1": 38.0, "hwmon-ro/spd5118.b.temp1": 44.0,
+    })
+    for n in range(24):
+        readings[f"cpu/util.cpu{n}_pct"] = float(n * 4)
+        readings[f"cpu/freq.policy{n}.cur_mhz"] = 2400
+    rising = [float(i) for i in range(80)]
+    model["list"] = dict(model["list"], readings=readings)
+    model["history"] = {"cpu/util.total_pct": rising, "powerwatch/powerwatch.bw_util": rising,
+                        "powerwatch/powerwatch.ada_util": rising, "xe-b70-power/busy_pct": rising,
+                        "cpu/rapl.package-0.power_w": [40.0] * 80,
+                        "nvml-gpu/blackwell_power_draw_w": [50.0] * 80,
+                        "nvml-gpu/ada_power_draw_w": [40.0] * 80}
+    return model
+
+
+def btop_lines(width=160, height=50, model=None):
+    model = btop_fixture() if model is None else model
+    return tui.render(dict(model, ui=tui.new_state()), width, height)
+
+
+class BtopLayoutTests(unittest.TestCase):
+    def test_160x50_render_is_50_lines_every_line_160_wide(self):
+        lines = btop_lines()
+        self.assertEqual(len(lines), 50)
+        self.assertEqual({len(line) for line in lines}, {160})
+
+    def test_rule_titles_appear_in_order(self):
+        text = "\n".join(btop_lines())
+        positions = [text.index(mark) for mark in ("¹cpu", "²power", "⁴fans", "⁶actuators", "⁷journal")]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(len(set(positions)), 5)
+
+    def test_cpu_title_is_exact_with_values(self):
+        self.assertTrue(btop_lines()[2].startswith("├─¹cpu ─ 37% ─ load 0.52 0.48 0.40 ─ 61°C ─ 48 W "))
+
+    def test_cpu_title_shows_dashes_without_units_when_missing(self):
+        model = fixture()
+        model["list"] = dict(model["list"], readings={})
+        line = btop_lines(model=model)[2]
+        self.assertTrue(line.startswith("├─¹cpu ─ — ─ load — — — ─ — ─ — "), line)
+
+    def test_grid_columns_at_160_120_and_130(self):
+        readings = btop_fixture()["list"]["readings"]
+        for width, cols in ((160, 4), (120, 3), (130, 3)):
+            row = tui._btop_cpu_rows(readings, {}, width)[1]
+            self.assertEqual(len(row), width)
+            self.assertEqual(len(re.findall(r"C\d+ ", row)), cols, width)
+
+    def test_cpu_cell_text_with_pct_and_clock_is_exact(self):
+        row = tui._btop_cpu_rows({"cpu/util.cpu3_pct": 42.0, "cpu/freq.policy3.cur_mhz": 2400}, {}, 160)[1]
+        cell = "C3  " + " " + " 42%" + " " + "■■■□□□" + " " + " 2.4G"
+        self.assertEqual(len(cell), 22)
+        self.assertEqual(row[65:87], cell)
+
+    def test_cpu_cell_text_with_both_values_missing_is_exact(self):
+        row = tui._btop_cpu_rows({"cpu/util.cpu5_pct": None, "cpu/freq.policy5.cur_mhz": None}, {}, 160)[1]
+        cell = "C5  " + " " + "   —" + " " + "□" * 6 + " " + "    —"
+        self.assertEqual(row[65:87], cell)
+
+    def test_thirty_cpus_at_130_end_in_a_more_cell(self):
+        readings = {f"cpu/util.cpu{n}_pct": 10.0 for n in range(30)}
+        rows = tui._btop_cpu_rows(readings, {}, 130)
+        self.assertTrue(rows[6][59:-1].endswith("+13 more".ljust(22)), rows[6])
+        self.assertEqual(sum(len(re.findall(r"C\d+ ", row)) for row in rows[1:]), 17)
+
+    def test_grid_fills_column_by_column(self):
+        readings = {f"cpu/util.cpu{n}_pct": 1.0 for n in range(24)}
+        rows = tui._btop_cpu_rows(readings, {}, 160)
+        firsts = [re.findall(r"C(\d+)", row[65:-1]) for row in rows[1:]]
+        self.assertEqual(firsts[0], ["0", "6", "12", "18"])
+        self.assertEqual(firsts[1], ["1", "7", "13", "19"])
+
+    def test_cpu_graph_is_63_wide_at_160(self):
+        row = tui._btop_cpu_rows({}, {"cpu/util.total_pct": [1.0, 2.0]}, 160)[1]
+        self.assertEqual(row.index("│", 1) - 1, 63)
+
+    def test_power_row_meter_is_14_cells_of_squares_and_blocks(self):
+        row = next(line for line in btop_lines() if line.startswith("│Blackwell"))
+        self.assertEqual(re.search(r"[■□]+", row[1:79]).group(), "■" * 7 + "□" * 7)
+
+    def test_gpu_stats_rows_start_exactly_and_graph_rows_are_braille(self):
+        lines = btop_lines()
+        right = lambda line: line[80:159]
+        expected = {"Blackwell util": "Blackwell util  37% ■■■□□□□□   61°C",
+                    "Ada       util": "Ada       util  20% ■■□□□□□□   55°C",
+                    "B70       busy": "B70       busy  50% ■■■■□□□□   70°C"}
+        for marker, start in expected.items():
+            index = next(i for i, line in enumerate(lines) if marker in right(line))
+            self.assertTrue(right(lines[index]).startswith(start), right(lines[index]))
+            self.assertTrue(set(right(lines[index + 1])) <= BRAILLE)
+
+    def test_fan_row_meter_is_10_cells_with_percent(self):
+        left = next(line for line in btop_lines() if line.startswith("│SYS Fan 1"))[1:79]
+        self.assertEqual(re.search(r"[■□]+", left).group(), "■" * 5 + "□" * 5)
+        self.assertIn("■■■■■□□□□□  47%", left)
+
+    def test_thermals_show_eight_sensors_and_dimm_max_is_the_hottest_match(self):
+        readings = btop_fixture()["list"]["readings"]
+        rows = tui._btop_thermal_rows(readings, btop_fixture()["history"], 79)
+        text = "\n".join(rows)
+        for name in BTOP_NAMES:
+            self.assertEqual(text.count(name), 1, name)
+        dimm = next(row for row in rows if "DIMM max" in row)
+        self.assertLess(dimm.index("DIMM max"), dimm.index("44°C"))
+
+    def test_119x50_and_160x35_draw_the_compact_layout(self):
+        for width, height in ((119, 50), (160, 35)):
+            lines = btop_lines(width, height)
+            self.assertLessEqual(len(lines), height)
+            self.assertEqual({len(line) for line in lines}, {width})
+            text = "\n".join(lines)
+            self.assertIn("├ power budget", text, (width, height))
+            self.assertNotIn("¹cpu", text, (width, height))
+
+    def test_gradient_colors_at_256_and_8(self):
+        self.assertEqual(tui.gradient_colors(256),
+                         {"g0": 46, "g1": 118, "g2": 190, "g3": 226, "g4": 208, "g5": 196})
+        self.assertEqual(tui.gradient_colors(8),
+                         {"g0": "ok", "g1": "ok", "g2": "warn", "g3": "warn", "g4": "bad", "g5": "bad"})
+
+    def test_draw_with_attrs_applies_a_gradient_role_to_a_braille_cell(self):
+        attrs = {role: index for index, role in enumerate(tui.ROLES, start=1)}
+        attrs.update({f"g{i}": 100 + i for i in range(6)})
+        screen = _Screen(50, 160)
+        model = btop_fixture()
+        tui._draw(screen, model, tui.new_state(), attrs)
+        frame = tui.render(dict(model, ui=tui.new_state()), 160, 50)
+        row, col = next((r, c) for r, line in enumerate(frame) for c, ch in enumerate(line)
+                        if ch in BRAILLE and ch != chr(0x2800))
+        covering = [attr for r, start, count, attr in screen.chgat_calls if r == row and start <= col < start + count]
+        self.assertTrue(any(100 <= attr <= 105 for attr in covering), covering)
+
+    def test_history_len_is_600(self):
+        self.assertEqual(tui.HISTORY_LEN, 600)
 
 
 if __name__ == "__main__":
