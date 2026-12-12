@@ -251,8 +251,8 @@ class DriftTest(unittest.TestCase):
                         [self.check("c1", path, ["cpu", "amt"])])
         self.feature.step()
         self.assertEqual(self.daemon.ops("plugin"), [
-            {"op": "plugin", "name": "cpu", "enabled": False, "reason": "drift: c1 read 550.1, recorded 550.54"},
-            {"op": "plugin", "name": "amt", "enabled": False, "reason": "drift: c1 read 550.1, recorded 550.54"},
+            {"op": "plugin", "name": "cpu", "enabled": False, "persist": False, "reason": "drift: c1 read 550.1, recorded 550.54"},
+            {"op": "plugin", "name": "amt", "enabled": False, "persist": False, "reason": "drift: c1 read 550.1, recorded 550.54"},
         ])
 
     def test_d2_already_off_plugin_is_left_alone(self):

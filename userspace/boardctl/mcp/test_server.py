@@ -78,6 +78,7 @@ class ToolsListTest(Base):
         self.assertEqual(tools["boardctl_get"]["inputSchema"]["required"], ["key"])
         self.assertIs(tools["boardctl_set"]["inputSchema"]["properties"]["persist"]["default"], True)
         self.assertIs(tools["boardctl_clear"]["inputSchema"]["properties"]["persist"]["default"], True)
+        self.assertIs(tools["boardctl_plugin"]["inputSchema"]["properties"]["persist"]["default"], True)
         self.assertIs(tools["boardctl_set"]["inputSchema"]["properties"]["confirmed"]["default"], False)
 
     def test_config_put_not_exposed(self):
@@ -95,7 +96,9 @@ class WritePreviewTest(Base):
         ("boardctl_clear", {"key": "fan/cpu"},
          {"op": "clear", "key": "fan/cpu", "persist": True}),
         ("boardctl_plugin", {"name": "ecoflow", "enabled": False},
-         {"op": "plugin", "name": "ecoflow", "enabled": False}),
+         {"op": "plugin", "name": "ecoflow", "enabled": False, "persist": True}),
+        ("boardctl_plugin", {"name": "ecoflow", "enabled": True, "persist": False},
+         {"op": "plugin", "name": "ecoflow", "enabled": True, "persist": False}),
     ]
 
     def test_without_confirmed_sends_nothing(self):

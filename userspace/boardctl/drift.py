@@ -204,7 +204,7 @@ class Feature:
                 continue
             reason = f"drift: {check['name']} read {value}, recorded {check['expect']}"[:REASON_CAP]
             try:
-                self.client.call({"op": "plugin", "name": name, "enabled": False, "reason": reason})  # D1
+                self.client.call({"op": "plugin", "name": name, "enabled": False, "persist": False, "reason": reason})  # D1: memory only, a trip never rewrites the config
                 self.logged.pop(("refused", name), None)  # D4: a success re-arms this plugin's refusal log
             except Refused as exc:  # D4: this one op; the other plugins and checks still run, logged once per refusal
                 self.log_once(("refused", name), f"drift: plugin {name} off refused: {exc}")

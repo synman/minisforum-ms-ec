@@ -78,8 +78,8 @@ TOOLS = {
     },
     "boardctl_plugin": {
         "title": "Enable or disable a plugin", "description": "Turn one board plugin on or off.", "op": "plugin",
-        "write": True, "fields": {"name": "string", "enabled": "boolean", "reason": "string"},
-        "required": ["name", "enabled"], "defaults": {},
+        "write": True, "fields": {"name": "string", "enabled": "boolean", "persist": "boolean", "reason": "string"},
+        "required": ["name", "enabled"], "defaults": {"persist": True},
     },
 }
 
