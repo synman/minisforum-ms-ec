@@ -469,7 +469,7 @@ class StateTableTests(unittest.TestCase):
         self.assertEqual(rows[-1], tui._power_rows(base)[-1])
         self.assertEqual(rows[-1], "sum 198 of 360 W · EcoFlow in — W")
 
-    def test_160x50_render_has_the_b70_power_row_every_line_160_wide(self):
+    def test_compact_119x50_render_has_the_b70_power_row_every_line_119_wide(self):
         model = fixture()
         lines = tui.render(dict(model, ui=tui.new_state()), 119, 50)
         self.assertEqual({len(line) for line in lines}, {119})
@@ -628,7 +628,7 @@ class ReworkTests(unittest.TestCase):
 
 
 class MainScreenTests(unittest.TestCase):
-    def test_160x50_has_six_panes_every_line_160_wide_and_straight_joins(self):
+    def test_compact_119x50_has_six_panes_every_line_119_wide_and_straight_joins(self):
         lines = tui.render(dict(fixture(), ui=tui.new_state()), 119, 50)
         self.assertEqual({len(line) for line in lines}, {119})
         self.assertTrue(lines[0].startswith("╭ boardctl ─ ms02 ─ — ─ tick — ") and lines[0].endswith(" ╮"))
@@ -917,7 +917,7 @@ class JournalAndLayoutTests(unittest.TestCase):
         self.assertEqual(tui._pane_left(["x" * 100], 160), 79)
         self.assertEqual(tui._pane_left([], 160), 1)
 
-    def test_160x50_join_sits_at_the_left_width_for_power_and_fans(self):
+    def test_compact_119x50_join_sits_at_the_left_width_for_power_and_fans(self):
         lines = tui.render(dict(fixture(), ui=tui.new_state()), 119, 50)
         self.assertEqual({len(line) for line in lines}, {119})
         self.assertTrue(any("B70        275 W ███████░░░░░░░  140 W" in line for line in lines))
@@ -1669,6 +1669,77 @@ class BtopSpanTests(unittest.TestCase):
         for i, ch in enumerate(rule):
             if ch in tui.FRAME_CHARS:
                 self.assertEqual(roles[i], "frame", (i, ch))
+
+
+class BtopSourceTests(unittest.TestCase):
+    """Each btop pane reads its own key and draws on its own fixed scale."""
+
+    def test_nvme1_cell_reads_the_nvme1_sensor(self):
+        model = btop_fixture()
+        model["list"] = dict(model["list"], readings=dict(model["list"]["readings"], **{"hwmon-ro/nvme.nvme1.temp1": 57.0}))
+        self.assertTrue(any(re.search(r"NVMe1 +57°C", line) for line in btop_lines(model=model)))
+
+    def test_b70_row_shows_draw_over_cap(self):
+        readings = dict(btop_fixture()["list"]["readings"],
+                        **{"xe-b70-power/power_draw_w": 12.0, "xe-b70-power/power_cap_w": 275.0})
+        rows = tui._btop_gpu_rows(readings, {}, 79)
+        self.assertIn("12/275 W", rows[4])
+
+    def test_gpu_graphs_read_their_own_series_on_0_to_100(self):
+        history = {"powerwatch/powerwatch.bw_util": [float(i) for i in range(80)],
+                   "powerwatch/powerwatch.ada_util": [float(80 - i) for i in range(80)],
+                   "xe-b70-power/busy_pct": [float((i * 7) % 100) for i in range(80)]}
+        rows = tui._btop_gpu_rows(btop_fixture()["list"]["readings"], history, 79)
+        for row, key in ((1, "powerwatch/powerwatch.bw_util"), (3, "powerwatch/powerwatch.ada_util"),
+                         (5, "xe-b70-power/busy_pct")):
+            self.assertEqual(rows[row], tui_kit.braille_graph(history[key], 79, 1, 0, 100)[0], key)
+
+    def test_cpu_graph_is_busy_percent_on_0_to_100(self):
+        history = {"cpu/util.total_pct": [float(i) for i in range(80)]}
+        readings = btop_fixture()["list"]["readings"]
+        graph_w = tui._cpu_graph_width(158)
+        want = tui_kit.braille_graph(history["cpu/util.total_pct"], graph_w, 6, 0, 100)
+        rows = tui._btop_cpu_rows(readings, history, 158)
+        self.assertEqual([row[1:1 + graph_w] for row in rows[1:7]], want)
+
+    def test_board_graph_sums_three_draws_on_the_budget_limit(self):
+        readings = dict(btop_fixture()["list"]["readings"], **{"cpu-power/pl2_w": 170})
+        history = {"nvml-gpu/blackwell_power_draw_w": [50.0] * 80, "nvml-gpu/ada_power_draw_w": [40.0] * 80,
+                   "cpu/rapl.package-0.power_w": [float(i) for i in range(80)]}
+        board = [90.0 + i for i in range(80)]
+        limit = tui._budget_totals(tui._power_items(readings))[1]
+        self.assertIsNotNone(limit)
+        self.assertGreater(limit, max(board))   # a self-scaled graph would read full at its peak
+        line = tui._btop_power_rows(readings, history, 79)[-1]
+        graph = line[line.rindex("  ") + 2:]   # the sum line, two spaces, then the graph
+        self.assertGreater(len(graph), 10)
+        self.assertEqual(graph, tui_kit.braille_graph(board, len(graph), 1, 0, limit)[0])
+
+
+class GradientAttrTests(unittest.TestCase):
+    BASE = {"frame": 1 << 8, "ok": 2 << 8, "warn": 3 << 8, "bad": 4 << 8, "dim": 5 << 8, "sel": 6 << 8}
+
+    def test_256_colors_give_each_gradient_role_its_own_pair(self):
+        pairs = []
+        attrs = tui.gradient_attrs(dict(self.BASE), 256, lambda n, fg, bg: pairs.append((n, fg, bg)), lambda n: n << 8, 6)
+        self.assertEqual(pairs, [(7, 46, -1), (8, 118, -1), (9, 190, -1), (10, 226, -1), (11, 208, -1), (12, 196, -1)])
+        self.assertEqual([attrs[f"g{i}"] for i in range(6)], [n << 8 for n in range(7, 13)])
+
+    def test_8_colors_reuse_the_basic_role_attrs_and_add_no_pair(self):
+        pairs = []
+        attrs = tui.gradient_attrs(dict(self.BASE), 8, lambda *a: pairs.append(a), lambda n: n << 8, 6)
+        self.assertEqual(pairs, [])
+        self.assertEqual([attrs[f"g{i}"] for i in range(6)],
+                         [self.BASE[r] for r in ("ok", "ok", "warn", "warn", "bad", "bad")])
+
+
+class BtopSumLineTests(unittest.TestCase):
+    def test_btop_sum_line_carries_the_budget_sum_and_ecoflow_input(self):
+        model = btop_fixture()
+        model["list"] = dict(model["list"], readings=dict(model["list"]["readings"],
+                                                          **{"cpu-power/pl2_w": 170, "ecoflow/input_watts": 96.0}))
+        line = next(line for line in btop_lines(model=model) if line.startswith("│sum "))
+        self.assertTrue(line.startswith("│sum 138 of 370 W · EcoFlow in 96 W  "), line)
 
 
 class BtopLayoutTests(unittest.TestCase):

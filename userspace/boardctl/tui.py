@@ -1578,6 +1578,18 @@ def gradient_colors(ncolors):
     return {"g0": "ok", "g1": "ok", "g2": "warn", "g3": "warn", "g4": "bad", "g5": "bad"}
 
 
+def gradient_attrs(attrs, ncolors, init_pair, color_pair, number):
+    """Give each gradient role an attr: its own color pair after pair `number` at 256 colors, else the basic role's."""
+    for role, color in gradient_colors(ncolors).items():
+        if isinstance(color, int):
+            number += 1
+            init_pair(number, color, -1)
+            attrs[role] = color_pair(number)
+        else:
+            attrs[role] = attrs[color]
+    return attrs
+
+
 def _each(line, text, role):
     """A span for every place text occurs in line."""
     found = []
@@ -1708,14 +1720,7 @@ def _run(stdscr, client, store, host, period, want_color=False):
         for number, (role, fg) in enumerate(colors, start=1):
             curses.init_pair(number, fg, -1)
             attrs[role] = curses.color_pair(number)
-        number = len(colors)
-        for role, color in gradient_colors(curses.COLORS).items():
-            if isinstance(color, int):
-                number += 1
-                curses.init_pair(number, color, -1)
-                attrs[role] = curses.color_pair(number)
-            else:
-                attrs[role] = attrs[color]
+        gradient_attrs(attrs, curses.COLORS, curses.init_pair, curses.color_pair, len(colors))
         attrs["dim"] |= curses.A_DIM
         attrs["sel"] |= curses.A_BOLD
     state, model = new_state(), new_model(host)
