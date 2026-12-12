@@ -67,7 +67,7 @@ export default function Fans() {
   const [confirmKey, setConfirmKey] = useState<string | null>(null);
   const actuators = useMemo(() => actuatorRows(list.data, status.data), [list.data, status.data]);
   const { dialog, notice, setNotice, noticeOk, showNotice, open, onEvent, curveKey, openCurve, closeCurve, reloadConfig, curveLabel } = useBoardWrite(actuators, config.reload);
-  // A saved curve changes the config the page shows and the one the Set dialog checks, so both reload.
+  // Any config change the page makes moves the signature the page and the Set dialog both hold, so both reload.
   const reloadBoth = () => {
     config.reload();
     reloadConfig();
@@ -101,10 +101,10 @@ export default function Fans() {
     const r = await sendBoardWrite(p.body);
     if (r.ok) {
       showNotice(`${key}: saved.`, true);
-      config.reload();
+      reloadBoth();
     } else if (isStaleRefusal(r.error)) {
       showNotice("The config changed since it was read. It was reloaded and nothing was written.", false);
-      config.reload();
+      reloadBoth();
     } else {
       showNotice(`${key}: not saved, ${r.error}`, false);
     }
@@ -197,7 +197,7 @@ export default function Fans() {
         <Chip size="small" color="primary" label={`profile ${profile}`} />
         {period !== null && <Chip size="small" label={`period ${Math.round(period)} s`} />}
         {dwell !== null && <Chip size="small" label={`dwell ${Math.round(dwell)} s`} />}
-        <Button size="small" onClick={config.reload}>Reload config</Button>
+        <Button size="small" onClick={reloadBoth}>Reload config</Button>
       </Stack>
 
       <SectionHeader title="Fans" />

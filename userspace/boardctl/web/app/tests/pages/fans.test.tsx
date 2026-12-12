@@ -80,9 +80,20 @@ describe("P4: a stale expect reloads and never resends", () => {
     const before = reads();
     fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
     await screen.findByText(/The config changed since it was read/);
-    expect(reads()).toBeGreaterThan(before);
+    // Both reads reload: the page's and the Set dialog's, so neither keeps the stale signature.
+    await waitFor(() => expect(reads()).toBeGreaterThanOrEqual(before + 2));
     await new Promise((r) => setTimeout(r, 2300));
     expect(writes.length).toBe(1);
+  });
+
+  it("Reload config reloads the page's read and the Set dialog's read", async () => {
+    const fn = serve(ROUTES, []);
+    render(<Fans />);
+    await screen.findByText(/CPU Fan curve/);
+    const reads = () => fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
+    await waitFor(() => expect(reads()).toBe(2));
+    fireEvent.click(screen.getByRole("button", { name: "Reload config" }));
+    await waitFor(() => expect(reads()).toBe(4));
   });
 });
 
@@ -308,6 +319,28 @@ describe("Fan controls: Set, Clear and Curve on each visible fan duty row", () =
     fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
     expect(await screen.findByText("ec/pwm1: curve saved.")).toBeTruthy();
     expect(JSON.parse(writes[writes.length - 1]).expect).toBe("sig-2");
+  });
+
+  it("an inline curve save reloads the Set dialog's config too, so the next take-control is not stale", async () => {
+    const writes: string[] = [];
+    serveDaemon(ROUTES, writes);
+    render(<Fans />);
+    await screen.findByText(/CPU Fan curve/);
+    fireEvent.keyDown(screen.getByRole("slider", { name: "point 1" }), { key: "ArrowUp" });
+    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Save curve" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText("ec/pwm1: saved.")).toBeTruthy();
+    expect(JSON.parse(writes[0]).expect).toBe("sig-1");
+    // The hook's config must read sig-2 before the Set, or its take-control would carry sig-1 and be refused.
+    const row = await waitFor(() => rowOf("ec/pwm1") as HTMLElement);
+    await waitFor(() => expect(within(row).getByRole("button", { name: "Edit curve" })).toBeTruthy());
+    await new Promise((r) => setTimeout(r, 50));
+    fireEvent.click(within(rowOf("ec/pwm1") as HTMLElement).getByRole("button", { name: "Set" }));
+    fireEvent.change(await screen.findByRole("textbox", { name: "Value" }), { target: { value: "100" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+    expect(await screen.findByText("Sent.")).toBeTruthy();
+    expect(JSON.parse(writes[1]).expect).toBe("sig-2");
   });
 
   it("the Curve button reads Edit curve for a key with an active curve and View curve for one without", async () => {
