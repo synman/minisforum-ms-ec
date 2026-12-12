@@ -4,7 +4,21 @@ import unittest
 from userspace.boardctl import tui_kit as k
 
 
+def _dot_count(grid):
+    return sum(bin(ord(ch) - 0x2800).count("1") for line in grid for ch in line)
+
+
 class BrailleGraphTests(unittest.TestCase):
+    def test_value_above_hi_draws_exactly_h_dots(self):
+        # rows=2 gives H=8. 20 is above hi=8, so it must draw the same 8 dots as hi.
+        self.assertEqual(_dot_count(k.braille_graph([20], 1, 2, 0, 8)), 8)
+        self.assertEqual(k.braille_graph([20], 1, 2, 0, 8), k.braille_graph([8], 1, 2, 0, 8))
+
+    def test_value_below_lo_draws_one_dot(self):
+        # rows=2 gives H=8. -20 is below lo=0, so it must draw exactly 1 dot.
+        self.assertEqual(_dot_count(k.braille_graph([-20], 1, 2, 0, 8)), 1)
+
+
     def test_full_column_at_top_of_height(self):
         # rows=2 gives H=8; value 8 fills all eight dots of the right column.
         self.assertEqual(k.braille_graph([8], 1, 2, 0, 8), ["⢸", "⢸"])
@@ -67,6 +81,10 @@ class MeterTests(unittest.TestCase):
 
     def test_one(self):
         self.assertEqual(k.meter(1, 4), "■■■■")
+
+    def test_rounds_to_nearest_cell_not_down(self):
+        # 0.7 * 4 = 2.8: round gives 3 filled cells; int() would give 2.
+        self.assertEqual(k.meter(0.7, 4), "■■■□")
 
     def test_over_one_clamps(self):
         self.assertEqual(k.meter(2, 4), "■■■■")
@@ -132,6 +150,11 @@ class FrameSpansTests(unittest.TestCase):
     def test_one_line_cell_with_two_dot_rows_gives_g3(self):
         # 0x2803 sets left dot rows 0 and 1: count 2 of 4 -> g3.
         self.assertEqual(k.frame_spans(["⠃"]), [[(0, 1, "g3")]])
+
+    def test_one_line_cell_with_dots_only_in_right_column_gives_g3(self):
+        # 0x2800 + 0x20 + 0x80: right column rows 2 and 3 only. Counting only the
+        # left column would read 0 dot rows (g0), so this pins the either-column rule.
+        self.assertEqual(k.frame_spans(["⢠"]), [[(0, 1, "g3")]])
 
     def test_blank_braille_is_dim(self):
         self.assertEqual(k.frame_spans(["⠀"]), [[(0, 1, "dim")]])
