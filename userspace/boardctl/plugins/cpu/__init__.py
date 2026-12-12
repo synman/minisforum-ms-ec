@@ -1,12 +1,17 @@
 """boardctl cpu plugin: RAPL energy and power, cpufreq, throttle counters and intel_pstate limits.
 
 Read-only. It opens only the RAPL name, energy_uj and max_energy_range_uj files, cpufreq
-scaling_cur_freq, the two thermal_throttle counters and the three intel_pstate knobs, and writes nothing.
+scaling_cur_freq, the two thermal_throttle counters, the three intel_pstate knobs, proc/stat and proc/loadavg, and writes nothing.
 Keys that are None by design: every rapl.<domain>.power_w on the first read after start, on a
 non-positive time step, while the energy file is unreadable, above 1000 W, and when a counter reset
 would read as a wrap (a delta over half the zone's max_energy_range_uj). Such keys must never be used
-as a trips or inputs key.
+as a trips or inputs key. The util.* keys are None by design on the first read, on a counter reset (a total
+delta of 0 or less, or a busy delta outside 0 to the total delta), and while /proc/stat is unreadable or its
+line is malformed or missing; a util.cpuN key is absent while its line is gone. load.cpus is None while
+/proc/stat is unreadable. Each load.* key is None when its /proc/loadavg field is missing, not a number, or
+not finite.
 """
+import math
 import os
 import re
 import time
@@ -22,6 +27,10 @@ POLICY = re.compile(r"^policy\d+$")
 CPU_DIR = re.compile(r"^cpu\d+$")
 PSTATE_KEYS = ("max_perf_pct", "min_perf_pct", "no_turbo")
 MAX_POWER_W = 1000.0  # above this, a delta is a counter reset or a bad sample, not a power
+STAT = "proc/stat"
+LOADAVG = "proc/loadavg"
+STAT_CPU = re.compile(r"^cpu\d*$")  # the aggregate "cpu" line and each "cpuN" line
+LOAD_KEYS = ("1m", "5m", "15m")
 
 
 # Read helpers are copied from hwmon_ro, not shared: a shared module would couple plugins that must turn off alone.
@@ -47,6 +56,37 @@ def _entries(path):
         return []
 
 
+def _finite(token):
+    try:
+        value = float(token)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _jiffies(fields):
+    """(total, idle) from the first 8 fields of a cpu line, idle counting iowait; None when malformed."""
+    nums = fields[:8]
+    if len(nums) < 8 or not all(f.isdigit() for f in nums):
+        return None
+    user, nice, system, idle, iowait, irq, softirq, steal = (int(f) for f in nums)
+    total = user + nice + system + idle + iowait + irq + softirq + steal
+    return total, idle + iowait
+
+
+def _stat_lines(path):
+    """{label: (total, idle) or None} for each cpu line of /proc/stat; None when the file is unreadable."""
+    text = _text(path)
+    if text is None:
+        return None
+    lines = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if parts and STAT_CPU.match(parts[0]):
+            lines[parts[0]] = _jiffies(parts[1:])
+    return lines
+
+
 class CpuPlugin(Plugin):
     name = "cpu"
     default_enabled = True
@@ -55,6 +95,7 @@ class CpuPlugin(Plugin):
         self.root = root
         self.clock = clock
         self.last = {}  # domain label -> (energy_uj, clock seconds) of the previous read
+        self.last_stat = {}  # /proc/stat line label -> (total, idle) jiffies of the previous read
 
     def _p(self, rel):
         return os.path.join(self.root, rel)
@@ -64,6 +105,8 @@ class CpuPlugin(Plugin):
         self._rapl(out)
         self._freq(out)
         self._throttle(out)
+        self._cpu_stat(out)
+        self._loadavg(out)
         for key in PSTATE_KEYS:
             out[f"pstate.{key}"] = _int(os.path.join(self._p(PSTATE), key))
         return out
@@ -119,6 +162,44 @@ class CpuPlugin(Plugin):
         counts = [_int(os.path.join(base, c, "thermal_throttle", "core_throttle_count")) for c in cpus]
         out["throttle.core_count"] = sum(counts) if counts and None not in counts else None
         out["throttle.package_count"] = _int(os.path.join(base, "cpu0", "thermal_throttle", "package_throttle_count"))
+
+    def _cpu_stat(self, out):
+        stat = _stat_lines(self._p(STAT))
+        if stat is None:  # unreadable: every known key reads None and its sample is dropped
+            out["util.total_pct"] = None
+            out["load.cpus"] = None
+            for label in sorted(self.last_stat):
+                del self.last_stat[label]
+                if label != "cpu":
+                    out[f"util.{label}_pct"] = None
+            return
+        out["load.cpus"] = sum(1 for label in stat if label != "cpu")
+        for label in sorted(set(stat) | set(self.last_stat) | {"cpu"}):
+            key = "util.total_pct" if label == "cpu" else f"util.{label}_pct"
+            if label not in stat:  # line gone: the sample is dropped; a cpuN key is absent this read
+                self.last_stat.pop(label, None)
+                if label == "cpu":
+                    out[key] = None
+                continue
+            out[key] = self._busy_pct(label, stat[label])
+
+    def _busy_pct(self, label, sample):
+        prev = self.last_stat.pop(label, None)
+        if sample is None:  # malformed line: None, and no sample kept
+            return None
+        self.last_stat[label] = sample
+        if prev is None:
+            return None
+        total_d = sample[0] - prev[0]
+        busy_d = (sample[0] - sample[1]) - (prev[0] - prev[1])
+        if total_d <= 0 or busy_d < 0 or busy_d > total_d:
+            return None
+        return round(100 * busy_d / total_d, 1)
+
+    def _loadavg(self, out):
+        parts = (_text(self._p(LOADAVG)) or "").split()
+        for i, key in enumerate(LOAD_KEYS):
+            out[f"load.{key}"] = _finite(parts[i]) if i < len(parts) else None
 
 
 PLUGIN = CpuPlugin()
