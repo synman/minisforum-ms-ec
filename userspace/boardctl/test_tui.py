@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest import mock
 
-from userspace.boardctl import config, tui
+from userspace.boardctl import config, tui, tui_kit
 
 ENTER, ESC, TAB, SPACE, BACKSPACE, DOWN, UP = 10, 27, 9, 32, 127, 258, 259
 UI_KEYS = [TAB, ord("s"), ord("c"), ord("p"), ord("/"), ord("?"), ord("q"), ENTER, ESC, SPACE,
@@ -1725,6 +1725,51 @@ class BtopLayoutTests(unittest.TestCase):
                         if ch in BRAILLE and ch != chr(0x2800))
         covering = [attr for r, start, count, attr in screen.chgat_calls if r == row and start <= col < start + count]
         self.assertTrue(any(100 <= attr <= 105 for attr in covering), covering)
+
+    def test_graph_blocks_name_only_the_cpu_graph_on_the_btop_screen(self):
+        state = tui.new_state()
+        frame = btop_lines()
+        blocks = tui.graph_blocks(state, 160, 50)
+        self.assertEqual(blocks, [(3, 8, 1, 1 + tui._cpu_graph_width(160))])
+        top, bottom, left, right = blocks[0]
+        for row in range(top, bottom + 1):  # every cell of the block is braille, and the cell after it is the separator
+            self.assertTrue(all(0x2800 <= ord(ch) <= 0x28FF for ch in frame[row][left:right]), row)
+            self.assertEqual(frame[row][right], "│")
+        self.assertNotIn(chr(0x2800), frame[top - 1][left:right])  # the rule above is not part of the graph
+        self.assertEqual(tui.graph_blocks(state, 119, 50), [])
+        self.assertEqual(tui.graph_blocks(state, 160, 35), [])
+        self.assertEqual(tui.graph_blocks(dict(state, tab=1), 160, 50), [])
+        self.assertEqual(tui.graph_blocks(dict(state, mode=tui.HELP), 160, 50), [])
+
+    def test_stacked_fan_graphs_take_the_color_of_their_own_level(self):
+        model = btop_fixture()
+        model["list"] = dict(model["list"], readings=dict(model["list"]["readings"], **{"ec/pwm1": 255, "ec/pwm3": 0}))
+        model["history"] = dict(model["history"], **{"ec/pwm1": [255.0] * 300, "ec/pwm3": [0.0] * 300})
+        frame = btop_lines(model=model)
+        spans = tui_kit.frame_spans(frame, tui.graph_blocks(tui.new_state(), 160, 50))
+        roles = {}
+        for marker in ("│CPU Fan", "│SYS Fan 2"):
+            row = next(i for i, line in enumerate(frame) if line.startswith(marker))
+            col = next(c for c in range(78, 0, -1) if 0x2800 < ord(frame[row][c]) <= 0x28FF)
+            roles[marker] = next(role for start, end, role in spans[row] if start == col)
+        self.assertEqual(roles, {"│CPU Fan": "g5", "│SYS Fan 2": "g1"})
+
+    def test_draw_colors_stacked_fan_graphs_by_their_own_level(self):
+        attrs = {role: index for index, role in enumerate(tui.ROLES, start=1)}
+        attrs.update({f"g{i}": 100 + i for i in range(6)})
+        model = btop_fixture()
+        model["list"] = dict(model["list"], readings=dict(model["list"]["readings"], **{"ec/pwm1": 255, "ec/pwm3": 0}))
+        model["history"] = dict(model["history"], **{"ec/pwm1": [255.0] * 300, "ec/pwm3": [0.0] * 300})
+        screen = _Screen(50, 160)
+        tui._draw(screen, model, tui.new_state(), attrs)
+        frame = tui.render(dict(model, ui=tui.new_state()), 160, 50)
+        got = {}
+        for marker in ("│CPU Fan", "│SYS Fan 2"):
+            row = next(i for i, line in enumerate(frame) if line.startswith(marker))
+            col = next(c for c in range(78, 0, -1) if 0x2800 < ord(frame[row][c]) <= 0x28FF)
+            got[marker] = [attr for r, start, count, attr in screen.chgat_calls
+                           if r == row and start <= col < start + count and 100 <= attr <= 105]
+        self.assertEqual(got, {"│CPU Fan": [105], "│SYS Fan 2": [101]})
 
     def test_fan_graph_is_duty_percent_on_a_fixed_scale_for_tach_and_no_tach_fans(self):
         model = btop_fixture()

@@ -144,8 +144,20 @@ class LevelRoleTests(unittest.TestCase):
 
 class FrameSpansTests(unittest.TestCase):
     def test_three_line_graph_top_middle_bottom(self):
-        spans = k.frame_spans(["⣿", "⣿", "⣿"])
+        spans = k.frame_spans(["⣿", "⣿", "⣿"], [(0, 2, 0, 1)])
         self.assertEqual(spans, [[(0, 1, "g5")], [(0, 1, "g3")], [(0, 1, "g0")]])
+
+    def test_stacked_one_row_graphs_outside_a_block_take_their_own_dots(self):
+        # Two one-row graphs in one column, as the fans and thermals panes stack them: each cell
+        # is colored by its own height, never by its row in the column.
+        self.assertEqual(k.frame_spans(["⣀", "⣿", "⣀"]), [[(0, 1, "g1")], [(0, 1, "g5")], [(0, 1, "g1")]])
+
+    def test_block_bounds_are_rows_inclusive_and_columns_half_open(self):
+        spans = k.frame_spans(["⣿⣿", "⣿⣿", "⣿⣿"], [(0, 1, 0, 1)])
+        self.assertEqual(spans, [[(0, 1, "g5"), (1, 2, "g5")], [(0, 1, "g0"), (1, 2, "g5")], [(0, 1, "g5"), (1, 2, "g5")]])
+
+    def test_one_row_block_reads_its_own_dots(self):
+        self.assertEqual(k.frame_spans(["⣀"], [(0, 0, 0, 1)]), [[(0, 1, "g1")]])
 
     def test_one_line_cell_with_two_dot_rows_gives_g3(self):
         # 0x2803 sets left dot rows 0 and 1: count 2 of 4 -> g3.
@@ -166,7 +178,7 @@ class FrameSpansTests(unittest.TestCase):
         )
 
     def test_lines_of_different_lengths(self):
-        spans = k.frame_spans(["⣿⣿", "⣿"])
+        spans = k.frame_spans(["⣿⣿", "⣿"], [(0, 1, 0, 2)])
         self.assertEqual(spans, [[(0, 1, "g5"), (1, 2, "g5")], [(0, 1, "g0")]])
 
 

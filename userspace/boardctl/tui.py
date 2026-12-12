@@ -1206,11 +1206,31 @@ def _cpu_grid(readings, numbers, cols):
     return rows
 
 
+def _cpu_cols(width):
+    """The per-CPU grid's column count at this terminal width."""
+    return max(0, min(4, (width - 2 - 40) // 24))
+
+
+def _cpu_graph_width(width):
+    """The CPU busy graph's width: the pane less the grid and its separator."""
+    cols = _cpu_cols(width)
+    return width - 2 - (24 * cols - 2) - 1 if cols else width - 2
+
+
+def graph_blocks(ui, width, height):
+    """The multi-row graphs on the frame render() draws, as (top, bottom, left, right) blocks for tui_kit.frame_spans.
+    Only the btop main screen has one: the CPU busy graph, six rows under the two header lines and the cpu rule."""
+    overlay = ui["mode"] in (SET_EDIT, CONFIRM, HELP, SENDING, ERROR, CURVE_VIEW, CURVE_EDIT)
+    if ui["tab"] != 0 or overlay or width < BTOP_MIN_W or height < BTOP_MIN_H:
+        return []
+    return [(3, 8, 1, 1 + _cpu_graph_width(width))]
+
+
 def _btop_cpu_rows(readings, history, width):
     """The CPU pane: its rule, then six rows of a busy graph beside the per-CPU grid."""
-    cols = max(0, min(4, (width - 2 - 40) // 24))
+    cols = _cpu_cols(width)
     grid = _cpu_grid(readings, _cpu_numbers(readings), cols) if cols else None
-    graph_w = width - 2 - (24 * cols - 2) - 1 if cols else width - 2
+    graph_w = _cpu_graph_width(width)
     graph = tui_kit.braille_graph(_series(history, "cpu/util.total_pct"), graph_w, 6, 0, 100)
     rows = [tui_kit.box_mid(_cpu_title(readings, width - 5), width, 1)]  # the rule's room: "─¹", the title, " "
     for row in range(6):
@@ -1650,7 +1670,7 @@ def spans(line):
 def _draw(stdscr, model, state, attrs=None):
     height, width = stdscr.getmaxyx()
     frame = render(dict(model, ui=state), width, height)
-    graded = tui_kit.frame_spans(frame) if attrs else []
+    graded = tui_kit.frame_spans(frame, graph_blocks(state, width, height)) if attrs else []
     stdscr.erase()
     for row, line in enumerate(frame):
         try:

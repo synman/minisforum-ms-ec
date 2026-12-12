@@ -93,37 +93,34 @@ def level_role(frac):
     return GRADIENT[min(5, int(_unit(frac) * 6))]
 
 
-def _is_braille(lines, i, c):
-    if not 0 <= i < len(lines) or not 0 <= c < len(lines[i]):
-        return False
-    return _BRAILLE_LO <= ord(lines[i][c]) <= _BRAILLE_HI
+def _dot_rows(ch):
+    """Dot rows set in a braille cell, either column counting."""
+    bits = ord(ch) - _BRAILLE_LO
+    return sum(1 for k in range(4) if bits & (_LEFT_BITS[k] | _RIGHT_BITS[k]))
 
 
-def _braille_role(lines, r, c):
-    ch = lines[r][c]
+def _braille_role(r, c, ch, graphs):
+    """dim for an empty cell; inside a multi-row graph block, the level of its row; else the level of its own dots."""
     if ch == chr(_BRAILLE_LO):
         return "dim"
-    top = r
-    while _is_braille(lines, top - 1, c):
-        top -= 1
-    bottom = r
-    while _is_braille(lines, bottom + 1, c):
-        bottom += 1
-    if bottom > top:
-        return level_role((bottom - r) / (bottom - top))
-    bits = ord(ch) - _BRAILLE_LO
-    count = sum(1 for k in range(4) if bits & (_LEFT_BITS[k] | _RIGHT_BITS[k]))
-    return level_role(count / 4)
+    for top, bottom, left, right in graphs:
+        if top <= r <= bottom and left <= c < right and bottom > top:
+            return level_role((bottom - r) / (bottom - top))
+    return level_role(_dot_rows(ch) / 4)
 
 
-def frame_spans(lines):
-    """Per line, (start, end, role) spans for braille and meter characters."""
+def frame_spans(lines, graphs=()):
+    """Per line, (start, end, role) spans for braille and meter characters.
+
+    graphs names the multi-row graphs as (top, bottom, left, right) blocks: rows top..bottom, columns left..right-1.
+    A braille cell in a block takes the level of its row, top g5 and bottom g0. Any other braille cell is a one-row
+    graph and takes the level of its own dots, so one-row graphs stacked in a pane never read as one tall graph."""
     result = []
     for r, line in enumerate(lines):
         roles = {}
         for c, ch in enumerate(line):
             if _BRAILLE_LO <= ord(ch) <= _BRAILLE_HI:
-                roles[c] = _braille_role(lines, r, c)
+                roles[c] = _braille_role(r, c, ch, graphs)
         i = 0
         while i < len(line):
             if line[i] not in (_METER_FILLED, _METER_EMPTY):
