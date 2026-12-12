@@ -2214,6 +2214,30 @@ class ProcPaneTests(unittest.TestCase):
         self.assertEqual({len(line) for line in lines}, {160})
         self.assertTrue(any("tab?here?x" in line for line in lines))
 
+    def test_actuator_text_stays_whole_in_the_left_cell_with_a_process_list(self):
+        # Rows as wide as the live Ultra's: the drawn text is about 86 characters, wider than 2 + the column sum.
+        model = self.proc_model()
+        actuators = {
+            "nvml-gpu/blackwell_power_limit_w": {"value": 400, "floor": 300, "min": 100, "max": 600, "owner": "boardctl"},
+            "cpu-power/pl1_w": {"value": 65, "floor": 45, "min": 15, "max": 90, "owner": "boardctl"},
+            "ec/pwm1": {"value": 90, "floor": 0, "min": 0, "max": 255, "owner": "bios"},
+        }
+        model["list"] = dict(model["list"], actuators=actuators)
+        model["status"] = dict(model["status"], requests={
+            "nvml-gpu/blackwell_power_limit_w": {"kind": "transient", "value": 450},
+            "ec/pwm1": {"kind": "hold", "value": 120}})
+        ui = tui.new_state()
+        ui["all_keys"] = True
+        act_w, proc_w = tui._proc_split(model, tui._actuator_cells(model, ui), 160, (160 - 3) // 2)
+        plain = tui.render(dict(model, procs=None, ui=ui), 160, 50)
+        split = tui.render(dict(model, ui=ui), 160, 50)
+        rows = [i for i, line in enumerate(plain) if "SOURCE" in line or any(key in line for key in actuators)]
+        self.assertEqual(len(rows), 4)  # the header and the three actuator rows
+        for index in rows:
+            self.assertEqual(split[index][1:1 + act_w].rstrip(), plain[index][1:-1].rstrip())
+            self.assertEqual(split[index][1 + act_w], "│")
+        self.assertEqual(len(tui._proc_row(model["procs"][0], proc_w - 41)), proc_w)
+
     def test_pct_formats_one_decimal_below_ten_else_whole(self):
         self.assertEqual(tui._pct(2.345), "2.3")
         self.assertEqual(tui._pct(47.2), "47")

@@ -1372,15 +1372,19 @@ def _safe_name(name):
 def _proc_row(proc, prog_w):
     graph = tui_kit.braille_graph(proc["hist"], 5, 1, 0, 100)[0]
     name = _safe_name(proc["name"])
-    return (f"{proc['pid']:>7} {name[:prog_w]:<{prog_w}} {proc['user']:<8} {_mem_human(proc['rss']):>5} "
+    user = _safe_name(proc["user"])
+    return (f"{proc['pid']:>7} {name[:prog_w]:<{prog_w}} {user:<8} {_mem_human(proc['rss']):>5} "
             f"{_pct(proc['mem']):>5} {graph} {_pct(proc['cpu']):>5}")
 
 
 def _proc_split(model, cells, width, left_w):
-    """(act_w, proc_w) when the process list gets its own cell beside the actuators, else None (the layout stays as it was)."""
+    """(act_w, proc_w) when the process list gets its own cell beside the actuators, else None (the layout stays as it was).
+    The actuator cell is as wide as the longest text the full-width table draws in it: the header or a row, rstripped."""
     if not isinstance(model.get("procs"), list):
         return None
-    act_w = max(2 + sum(_act_cols(cells)), left_w + 1)
+    cols = _act_cols(cells)
+    drawn = ["  " + _columns(ACT_HEADER, cols)] + ["  " + _columns(cell, cols) for cell in cells]
+    act_w = max([left_w + 1] + [len(text.rstrip()) for text in drawn])
     proc_w = width - act_w - 3
     return (act_w, proc_w) if proc_w >= PROC_MIN_W else None
 
