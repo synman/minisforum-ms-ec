@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import Cpu from "@/components/views/Cpu";
 import Ecoflow from "@/components/views/Ecoflow";
 import { SNAP_LIST, SNAP_STATUS } from "../fixtures/snap";
-import { COLOR, tempBand, tint } from "@/lib/tokens";
+import { COLOR, GRADIENT, tempBand, tint } from "@/lib/tokens";
 import { ROUTES, serve } from "./fixtures";
 
 afterEach(() => {
@@ -297,5 +297,45 @@ describe("CPU load card and per-CPU panel", () => {
     serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
     render(<Cpu />);
     expect(await screen.findByText("No per-CPU load reported")).toBeTruthy();
+  });
+});
+
+/** Serves the routes, and /api/history with rows holding only the keys the page asked for. */
+function serveWithHistory(routes: Record<string, unknown>, series: Record<string, number[]>) {
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === "/api/history") {
+      const keys = (JSON.parse(String(init?.body)) as { keys: string[] }).keys;
+      const n = Math.max(...Object.values(series).map((v) => v.length));
+      const rows = Array.from({ length: n }, (_, i) => ({
+        t: i + 1, r: Object.fromEntries(keys.filter((k) => k in series).map((k) => [k, series[k][i]])),
+      }));
+      return new Response(JSON.stringify({ ok: true, rows }), { status: 200 });
+    }
+    return new Response(JSON.stringify(routes[url] ?? {}), { status: 200 });
+  }));
+}
+
+describe("CPU page load card and meters, drawn", () => {
+  it("the CPU load card draws its gauge and plots the busy-percent history", async () => {
+    serveWithHistory({ ...ROUTES, "/api/board/list": LOADED, "/api/board/status": SNAP_STATUS },
+      { "cpu/util.total_pct": [20, 30, 40] });
+    render(<Cpu />);
+    const load = within(await screen.findByRole("group", { name: "CPU load" }));
+    expect(load.getByTestId("gauge").getAttribute("data-value")).toBe("37");
+    expect([...load.getByTestId("gauge").querySelectorAll("stop")].map((s) => [s.getAttribute("offset"), s.getAttribute("stop-color")]))
+      .toEqual(GRADIENT.load.map(([o, c]) => [`${o}%`, c]));   // heat shares the colors, not the offsets
+    await waitFor(() => {
+      const spark = screen.getByRole("img", { name: "CPU load history" }).querySelector('[data-testid="spark"]');
+      expect(spark?.getAttribute("data-values")).toBe("[20,30,40]");
+    });
+  });
+
+  it("each per-CPU meter fills to that CPU's busy percent", async () => {
+    serve({ ...ROUTES, "/api/board/list": LOADED, "/api/board/status": SNAP_STATUS }, []);
+    render(<Cpu />);
+    const panel = (await screen.findByRole("heading", { name: "Per-CPU load" })).closest(".MuiCard-root") as HTMLElement;
+    const now = within(panel).getAllByRole("progressbar").map((m) => m.getAttribute("aria-valuenow"));
+    expect(now).toEqual(["10", "60", "90", "30"]);
   });
 });

@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import Frame from "@/components/Frame";
 import Overview from "@/components/Overview";
 import { SNAP_LIST, SNAP_STATUS } from "./fixtures/snap";
+import { GRADIENT } from "@/lib/tokens";
 
 const nav = vi.hoisted(() => ({ replace: vi.fn() }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: nav.replace }) }));
@@ -435,5 +436,30 @@ describe("Overview CPU load card", () => {
     expect(valueOf("CPU load")).toBe("37%");
     expect(captionOf("CPU load")).toBe("load 1.21 · 0.98 · 0.80 of 24 CPUs");
     expect(gaugeOf("CPU load")?.getAttribute("data-value")).toBe("37");
+  });
+});
+
+describe("Overview CPU load card, drawn", () => {
+  it("draws the load gradient and plots only the busy-percent series it asked for", async () => {
+    const readings = { ...gpuOnlyReadings, "cpu/util.total_pct": 37.4, "cpu/load.1m": 1.21, "cpu/load.5m": 0.98, "cpu/load.15m": 0.8, "cpu/load.cpus": 24 };
+    const series: Record<string, number[]> = { "cpu/util.total_pct": [20, 30, 40] };
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "/api/history") {
+        const keys = (JSON.parse(String(init?.body)) as { keys: string[] }).keys;
+        const rows = [0, 1, 2].map((i) => ({ t: i + 1, r: Object.fromEntries(keys.filter((k) => k in series).map((k) => [k, series[k][i]])) }));
+        return new Response(JSON.stringify({ ok: true, rows }), { status: 200 });
+      }
+      if (url.includes("/status")) return new Response(JSON.stringify(statusFixture), { status: 200 });
+      if (url.includes("/config")) return new Response(JSON.stringify(CONFIG), { status: 200 });
+      return new Response(JSON.stringify({ readings, actuators: {} }), { status: 200 });
+    }));
+    render(<Overview />);
+    await screen.findByText("input 312 W");
+    expect([...(gaugeOf("CPU load")?.querySelectorAll("stop") ?? [])].map((s) => [s.getAttribute("offset"), s.getAttribute("stop-color")]))
+      .toEqual(GRADIENT.load.map(([o, c]) => [`${o}%`, c]));   // heat shares the colors, not the offsets
+    await vi.waitFor(() => {
+      const spark = screen.getByRole("img", { name: "CPU load history" }).querySelector('[data-testid="spark"]');
+      expect(spark?.getAttribute("data-values")).toBe("[20,30,40]");
+    });
   });
 });

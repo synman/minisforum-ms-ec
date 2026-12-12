@@ -5,9 +5,11 @@ type S = { label?: string; data?: unknown[] };
 const pick = (series: S[] | undefined) => JSON.stringify((series ?? []).map((s) => ({ label: s.label, data: s.data })));
 
 vi.mock("@mui/x-charts/Gauge", () => ({
-  Gauge: (p: { value?: number | null; valueMin?: number; valueMax?: number; text?: unknown; "aria-label"?: string }) => (
+  Gauge: (p: { value?: number | null; valueMin?: number; valueMax?: number; text?: unknown; "aria-label"?: string; children?: ReactNode }) => (
     <div data-testid="gauge" aria-label={p["aria-label"]} data-value={p.value ?? ""} data-min={p.valueMin} data-max={p.valueMax}
-      data-text={typeof p.text === "function" ? String(p.text({ value: p.value, valueMin: p.valueMin, valueMax: p.valueMax })) : String(p.text ?? "")} />
+      data-text={typeof p.text === "function" ? String(p.text({ value: p.value, valueMin: p.valueMin, valueMax: p.valueMax })) : String(p.text ?? "")}>
+      {p.children}
+    </div>
   ),
 }));
 vi.mock("@mui/x-charts/LineChart", () => ({
