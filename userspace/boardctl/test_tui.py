@@ -1788,6 +1788,12 @@ class BtopLayoutTests(unittest.TestCase):
         row = next(line for line in btop_lines(model=model) if line.startswith("│CPU Fan"))
         self.assertIn(" 100% ", row)
 
+    def test_draw_skips_a_role_the_attrs_do_not_carry(self):
+        screen = _Screen(50, 160)
+        tui._draw(screen, btop_fixture(), tui.new_state(), {"frame": 7})
+        self.assertTrue(screen.chgat_calls)
+        self.assertEqual({attr for _, _, _, attr in screen.chgat_calls}, {7})
+
     def test_draw_lets_a_gradient_span_win_over_the_line_span_on_the_same_cell(self):
         attrs = {role: index for index, role in enumerate(tui.ROLES, start=1)}
         attrs.update({f"g{i}": 100 + i for i in range(6)})
