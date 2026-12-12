@@ -1361,7 +1361,19 @@ def _mem_human(nbytes):
 
 
 def _proc_header(prog_w):
-    return f"{'Pid':>7} {'Program':<{prog_w}} {'User':<8} {'MemB':>5} {'Mem%':>5} {'':5} {'Cpu%':>5}"
+    return f"{'Pid':>7} {'Program':<{prog_w}} {'Thr':>4} {'User':<8} {'MemB':>5} {'':5} {'Cpu%':>5}"
+
+
+def _thr_text(threads):
+    """The thread count, or thousands with a K past 9999."""
+    return str(threads) if threads <= 9999 else f"{threads // 1000}K"
+
+
+def _proc_graph(hist):
+    """The five-cell mini graph; a process that has used no cpu over its history shows a blank graph."""
+    if all(value < 0.1 for value in hist):
+        return "     "
+    return tui_kit.braille_graph(hist, 5, 1, 0, 100)[0]
 
 
 def _safe_name(name):
@@ -1370,11 +1382,10 @@ def _safe_name(name):
 
 
 def _proc_row(proc, prog_w):
-    graph = tui_kit.braille_graph(proc["hist"], 5, 1, 0, 100)[0]
     name = _safe_name(proc["name"])
     user = _safe_name(proc["user"])
-    return (f"{proc['pid']:>7} {name[:prog_w]:<{prog_w}} {user:<8} {_mem_human(proc['rss']):>5} "
-            f"{_pct(proc['mem']):>5} {graph} {_pct(proc['cpu']):>5}")
+    return (f"{proc['pid']:>7} {name[:prog_w]:<{prog_w}} {_thr_text(proc['threads']):>4} {user:<8} "
+            f"{_mem_human(proc['rss']):>5} {_proc_graph(proc['hist'])} {_pct(proc['cpu']):>5}")
 
 
 def _proc_split(model, cells, width, left_w):
@@ -1427,7 +1438,7 @@ def _btop_body(model, ui, width, avail):
         return panes + table + [_frame_row(row, width) for row in shown] + journal
     act_w, proc_w = split
     procs_list = model["procs"]
-    prog_w = proc_w - 41
+    prog_w = proc_w - 40
     rule = _split_rule("⁶" + _filter_title(ui), f"⁸procs ─ {len(procs_list)} ─ by cpu", width, "┬", act_w)
     table = [_set_join(rule, left_w + 1, "┴"),
              _cell_row("  " + _columns(ACT_HEADER, _act_cols(cells)), act_w, _proc_header(prog_w), proc_w)]
@@ -1674,14 +1685,18 @@ _TEMP = re.compile(r"(\d+)°C(?: [▁▂▃▄▅▆▇█]+)?")
 _JOURNAL_TS = re.compile(r"│(\d\d:\d\d:\d\d)")
 _STALE = re.compile(r"● stale.*?(?=  |\Z)")
 _COVERED = re.compile(r"offset states covered \S+")
-_PROC = re.compile(r"(\d+(?:\.\d)?) ([⠀-⣿]{5}) +(\d+(?:\.\d)?)│$")  # a process row's Mem% and Cpu%, the last cell
+_PROC_HEAD = f"{'Pid':>7} Program"  # the process list's header text, drawn inside its cell
 
 
 def gradient_colors(ncolors):
-    """The color of each braille and meter gradient role: 256-color codes, or the basic roles on a smaller palette."""
+    """The color of each braille, meter and process gradient role: 256-color codes, or the basic roles on a smaller palette."""
     if ncolors >= 256:
-        return {"g0": 46, "g1": 118, "g2": 190, "g3": 226, "g4": 208, "g5": 196}
-    return {"g0": "ok", "g1": "ok", "g2": "warn", "g3": "warn", "g4": "bad", "g5": "bad"}
+        return {"g0": 46, "g1": 118, "g2": 190, "g3": 226, "g4": 208, "g5": 196,
+                "f0": 237, "f1": 239, "f2": 241, "f3": 243, "f4": 65, "f5": 71,
+                "n0": 252, "n1": 250, "n2": 248, "n3": 246, "n4": 244, "n5": 242}
+    return {"g0": "ok", "g1": "ok", "g2": "warn", "g3": "warn", "g4": "bad", "g5": "bad",
+            "f0": "dim", "f1": "dim", "f2": "dim", "f3": "dim", "f4": "ok", "f5": "ok",
+            "n0": "dim", "n1": "dim", "n2": "dim", "n3": "dim", "n4": "dim", "n5": "dim"}
 
 
 def gradient_attrs(attrs, ncolors, init_pair, color_pair, number):
@@ -1781,10 +1796,68 @@ def spans(line):
         out.append((covered.start(), covered.end(), "dim"))
     out += [(m.start(1), m.end(1), "dim") for m in _JOURNAL_TS.finditer(line)]
     _selected_row(line, out)
-    proc = _PROC.search(line)
-    if proc:
-        out.append((proc.start(1), proc.end(1), tui_kit.level_role(float(proc.group(1)) / 100)))
-        out.append((proc.start(3), proc.end(3), tui_kit.level_role(float(proc.group(3)) / 100)))
+    return out
+
+
+def _fade(index, count):
+    """How far down the process list row index sits: 0 at the top, up to 99 at the bottom."""
+    return index * 100 // count
+
+
+def _heat_role(value, fade):
+    """btop's heat color for a 0..100 value on a row: the hot gradient when the value outruns the row's fade,
+    else the dark fade gradient f0..f5."""
+    val = min(value, 100) + 100 - fade
+    if val >= 100:
+        return tui_kit.level_role((val - 100) / 100)
+    return f"f{min(5, val * 6 // 100)}"
+
+
+def _plain_role(fade):
+    """The pid and user shade: bright at the top of the list, dark at the bottom."""
+    return f"n{min(5, fade * 6 // 100)}"
+
+
+def _proc_spans(line, c0, prog_w, proc, fade):
+    """The colored spans of one process row, whose cell starts at column c0 (the Pid column). Trailing and leading pad excluded."""
+    thr_at = 9 + prog_w  # the Thr field's start; the layout is 8 + prog_w + 1 + 4 + 1 + 8 + 1 + 5 + 1 + 5 + 1 + 5
+    user_at = thr_at + 5
+    memb_at = user_at + 9
+    graph_at = memb_at + 6
+    cpu_at = graph_at + 6
+    cpu = _heat_role(round(proc["cpu"]), fade)
+    fields = ((0, 7, _plain_role(fade)), (8, prog_w, cpu),
+              (thr_at, 4, _heat_role(proc["threads"] // 3, fade)),
+              (user_at, 8, _plain_role(fade)), (memb_at, 5, _heat_role(round(proc["mem"]), fade)),
+              (graph_at, 5, cpu), (cpu_at, 5, cpu))
+    out = []
+    for offset, width, role in fields:
+        text = line[c0 + offset:c0 + offset + width]
+        stripped = text.strip(" ")
+        if stripped:
+            begin = c0 + offset + len(text) - len(text.lstrip(" "))
+            out.append((begin, begin + len(stripped), role))
+    return out
+
+
+def proc_spans(frame, procs):
+    """One list of (start, end, role) spans per frame line, for the process rows the btop screen draws.
+    The header row is found by its text; the rows below it are read in order, one per procs entry, while the cell
+    still holds a process row. An empty procs, or a frame with no process header, gives an empty list per line."""
+    out = [[] for _ in frame]
+    head = next((i for i, line in enumerate(frame) if _PROC_HEAD in line), None)
+    if head is None or not procs:
+        return out
+    c0 = frame[head].index(_PROC_HEAD)
+    prog_w = frame[head].index("Thr", c0) - c0 - 10
+    drawn = []  # (row, proc) for each process row the pane draws, in order
+    for index, proc in enumerate(procs):
+        row = head + 1 + index
+        if row >= len(frame) or not frame[row][c0:c0 + 7].strip().isdigit():
+            break
+        drawn.append((row, proc))
+    for index, (row, proc) in enumerate(drawn):
+        out[row] = _proc_spans(frame[row], c0, prog_w, proc, _fade(index, len(drawn)))
     return out
 
 
@@ -1794,11 +1867,12 @@ def _draw(stdscr, model, state, attrs=None):
     height, width = stdscr.getmaxyx()
     frame = render(dict(model, ui=state), width, height)
     graded = tui_kit.frame_spans(frame, graph_blocks(state, width, height)) if attrs else []
+    procs_graded = proc_spans(frame, model.get("procs") or []) if attrs else []
     stdscr.erase()
     for row, line in enumerate(frame):
         try:
             stdscr.addnstr(row, 0, line, max(width - 1, 0))
-            for start, end, role in (spans(line) + graded[row] if attrs else []):
+            for start, end, role in (spans(line) + graded[row] + procs_graded[row] if attrs else []):
                 end = min(end, width - 1)
                 if start < end and role in attrs:
                     stdscr.chgat(row, start, end - start, attrs[role])

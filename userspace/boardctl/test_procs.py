@@ -10,9 +10,9 @@ from userspace.boardctl import procs
 PAGE = 4096
 
 
-def stat_line(pid, name, utime=0, stime=0, start=0, rss=0):
+def stat_line(pid, name, utime=0, stime=0, start=0, rss=0, threads=1):
     """A /proc/<pid>/stat line: stat field N is the Nth token after the comm's closing paren, counted from 3."""
-    fields = {3: "S", 14: utime, 15: stime, 22: start, 24: rss}
+    fields = {3: "S", 14: utime, 15: stime, 20: threads, 22: start, 24: rss}
     rest = [str(fields.get(number, 0)) for number in range(3, 25)]
     return f"{pid} ({name}) " + " ".join(rest)
 
@@ -33,9 +33,9 @@ class FakeProc:
     def set_mem(self, kb):
         self._write("meminfo", f"MemTotal:       {kb} kB\nMemFree:  1 kB\n")
 
-    def set_pid(self, pid, name, utime=0, stime=0, start=0, rss=0):
+    def set_pid(self, pid, name, utime=0, stime=0, start=0, rss=0, threads=1):
         os.makedirs(f"{self.root}/{pid}", exist_ok=True)
-        self._write(f"{pid}/stat", stat_line(pid, name, utime, stime, start, rss))
+        self._write(f"{pid}/stat", stat_line(pid, name, utime, stime, start, rss, threads))
 
     def remove_pid(self, pid):
         os.remove(f"{self.root}/{pid}/stat")
@@ -115,6 +115,10 @@ class SamplerTests(unittest.TestCase):
             rows = self.sampler.update()
         self.assertEqual(len(rows[0]["hist"]), 10)
         self.assertEqual(rows[0]["hist"], [1.0] * 10)
+
+    def test_threads_is_stat_field_20(self):
+        self.fake.set_pid(5, "alpha", threads=37)
+        self.assertEqual(self.sampler.update()[0]["threads"], 37)
 
     def test_name_keeps_parens_inside_the_comm(self):
         self.fake.set_pid(5, "my (odd) prog")

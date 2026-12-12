@@ -47,7 +47,8 @@ class Sampler:
             hist = (hist + [cpu])[-HIST_LEN:]
             state[pid] = (info["start"], info["ticks"], hist)
             rows.append({"pid": pid, "name": info["name"], "user": self._user(info["uid"]), "rss": info["rss"],
-                         "mem": info["rss"] / mem_bytes * 100 if mem_bytes else 0.0, "cpu": cpu, "hist": hist})
+                         "mem": info["rss"] / mem_bytes * 100 if mem_bytes else 0.0, "cpu": cpu, "hist": hist,
+                         "threads": info["threads"]})
         self._prev, self._prev_total = state, total
         rows.sort(key=lambda row: (-row["cpu"], -row["rss"], row["pid"]))
         return rows
@@ -77,6 +78,7 @@ class Sampler:
         fields = text[close_at + 1:].split()
         return {"name": text[open_at + 1:close_at], "start": int(fields[19]),
                 "ticks": int(fields[11]) + int(fields[12]), "rss": int(fields[21]) * self.page,
+                "threads": int(fields[17]),
                 "uid": os.stat(base).st_uid}
 
     def _cpu(self, proc_delta, total):

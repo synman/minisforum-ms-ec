@@ -1857,8 +1857,12 @@ class GradientAttrTests(unittest.TestCase):
     def test_256_colors_give_each_gradient_role_its_own_pair(self):
         pairs = []
         attrs = tui.gradient_attrs(dict(self.BASE), 256, lambda n, fg, bg: pairs.append((n, fg, bg)), lambda n: n << 8, 6)
-        self.assertEqual(pairs, [(7, 46, -1), (8, 118, -1), (9, 190, -1), (10, 226, -1), (11, 208, -1), (12, 196, -1)])
+        self.assertEqual(pairs, [(7, 46, -1), (8, 118, -1), (9, 190, -1), (10, 226, -1), (11, 208, -1), (12, 196, -1),
+                                 (13, 237, -1), (14, 239, -1), (15, 241, -1), (16, 243, -1), (17, 65, -1), (18, 71, -1),
+                                 (19, 252, -1), (20, 250, -1), (21, 248, -1), (22, 246, -1), (23, 244, -1), (24, 242, -1)])
         self.assertEqual([attrs[f"g{i}"] for i in range(6)], [n << 8 for n in range(7, 13)])
+        self.assertEqual([attrs[f"f{i}"] for i in range(6)], [n << 8 for n in range(13, 19)])
+        self.assertEqual([attrs[f"n{i}"] for i in range(6)], [n << 8 for n in range(19, 25)])
 
     def test_8_colors_reuse_the_basic_role_attrs_and_add_no_pair(self):
         pairs = []
@@ -1973,9 +1977,13 @@ class BtopLayoutTests(unittest.TestCase):
 
     def test_gradient_colors_at_256_and_8(self):
         self.assertEqual(tui.gradient_colors(256),
-                         {"g0": 46, "g1": 118, "g2": 190, "g3": 226, "g4": 208, "g5": 196})
+                         {"g0": 46, "g1": 118, "g2": 190, "g3": 226, "g4": 208, "g5": 196,
+                          "f0": 237, "f1": 239, "f2": 241, "f3": 243, "f4": 65, "f5": 71,
+                          "n0": 252, "n1": 250, "n2": 248, "n3": 246, "n4": 244, "n5": 242})
         self.assertEqual(tui.gradient_colors(8),
-                         {"g0": "ok", "g1": "ok", "g2": "warn", "g3": "warn", "g4": "bad", "g5": "bad"})
+                         {"g0": "ok", "g1": "ok", "g2": "warn", "g3": "warn", "g4": "bad", "g5": "bad",
+                          "f0": "dim", "f1": "dim", "f2": "dim", "f3": "dim", "f4": "ok", "f5": "ok",
+                          "n0": "dim", "n1": "dim", "n2": "dim", "n3": "dim", "n4": "dim", "n5": "dim"})
 
     def test_draw_with_attrs_applies_a_gradient_role_to_a_braille_cell(self):
         attrs = {role: index for index, role in enumerate(tui.ROLES, start=1)}
@@ -2137,9 +2145,9 @@ class ProcPaneTests(unittest.TestCase):
         model = btop_fixture()
         model["procs"] = [  # sorted by cpu, highest first, as procs.Sampler returns them
             {"pid": 22, "name": "hotproc", "user": "shell", "rss": 512 * 1024 ** 2, "mem": 6.25, "cpu": 47.0,
-             "hist": [10.0, 47.0]},
-            {"pid": 33, "name": "midproc", "user": "shell", "rss": 4096, "mem": 0.01, "cpu": 12.5, "hist": [12.5]},
-            {"pid": 11, "name": "lowproc", "user": "root", "rss": 2 * 1024 ** 2, "mem": 1.5, "cpu": 2.0, "hist": [0.0, 2.0]},
+             "hist": [10.0, 47.0], "threads": 52},
+            {"pid": 33, "name": "midproc", "user": "shell", "rss": 4096, "mem": 0.01, "cpu": 12.5, "hist": [12.5], "threads": 4},
+            {"pid": 11, "name": "lowproc", "user": "root", "rss": 2 * 1024 ** 2, "mem": 1.5, "cpu": 2.0, "hist": [0.0, 2.0], "threads": 1},
         ]
         return model
 
@@ -2175,7 +2183,7 @@ class ProcPaneTests(unittest.TestCase):
         self.assertLess(header, hot)
         self.assertLess(hot, mid)
         self.assertLess(mid, low)
-        self.assertEqual(cells[hot].rstrip(), tui._proc_row(model["procs"][0], proc_w - 41).rstrip())
+        self.assertEqual(cells[hot].rstrip(), tui._proc_row(model["procs"][0], proc_w - 40).rstrip())
 
     def test_none_renders_like_no_key(self):
         self.assertEqual(btop_lines(model=dict(btop_fixture(), procs=None)), btop_lines(model=btop_fixture()))
@@ -2236,7 +2244,7 @@ class ProcPaneTests(unittest.TestCase):
         for index in rows:
             self.assertEqual(split[index][1:1 + act_w].rstrip(), plain[index][1:-1].rstrip())
             self.assertEqual(split[index][1 + act_w], "│")
-        self.assertEqual(len(tui._proc_row(model["procs"][0], proc_w - 41)), proc_w)
+        self.assertEqual(len(tui._proc_row(model["procs"][0], proc_w - 40)), proc_w)
 
     def test_selected_actuator_highlight_stops_at_the_process_cell(self):
         model = self.proc_model()
@@ -2261,29 +2269,82 @@ class ProcPaneTests(unittest.TestCase):
         self.assertEqual(tui._mem_human(int(1.25 * 1024 ** 3)), "1.2G")
         self.assertEqual(tui._mem_human(int(1023.96 * 1024)), "1.0M")
 
-    def test_spans_color_mem_and_cpu_text_by_level(self):
+    def test_proc_spans_color_each_field_by_its_heat(self):
+        # hotproc is row 0 of 3 (fade 0): cpu 47 -> g2, mem 6 -> g0, threads 52 // 3 = 17 -> g1; pid and user shade n0.
         model = self.proc_model()
-        line = next(line for line in btop_lines(model=model) if "hotproc" in line)
-        match = tui._PROC.search(line)
-        self.assertIsNotNone(match)
-        mem = (match.start(1), match.end(1))
-        cpu = (match.start(3), match.end(3))
-        self.assertEqual(line[mem[0]:mem[1]], tui._pct(6.25))
-        self.assertEqual(line[cpu[0]:cpu[1]], tui._pct(47.0))
-        spans = tui.spans(line)
-        self.assertIn((mem[0], mem[1], tui_kit.level_role(6.25 / 100)), spans)
-        self.assertIn((cpu[0], cpu[1], tui_kit.level_role(47.0 / 100)), spans)
+        lines = btop_lines(model=model)
+        row = next(i for i, line in enumerate(lines) if "hotproc" in line)
+        got = {lines[row][s:e]: role for s, e, role in tui.proc_spans(lines, model["procs"])[row]}
+        self.assertEqual(got, {"22": "n0", "hotproc": "g2", "52": "g1", "shell": "n0",
+                               "512M": "g0", "47": "g2", tui._proc_graph([10.0, 47.0]): "g2"})
 
-    def test_header_and_sum_line_give_no_process_spans(self):
-        lines = btop_lines(model=self.proc_model())
-        header = next(line for line in lines if "Program" in line)
-        self.assertIsNone(tui._PROC.search(header))
-        self.assertIsNone(tui._PROC.search(next(line for line in lines if line.startswith("│sum "))))
+    def test_proc_spans_stop_at_the_last_process_row_and_skip_the_header(self):
+        model = self.proc_model()
+        lines = btop_lines(model=model)
+        spans = tui.proc_spans(lines, model["procs"])
+        header = next(i for i, line in enumerate(lines) if "Program" in line)
+        self.assertEqual(spans[header], [])
+        last = next(i for i, line in enumerate(lines) if "lowproc" in line)
+        self.assertTrue(spans[last])
+        self.assertEqual(spans[last + 1], [])
+
+    def test_fade_counts_the_rows_drawn_so_the_bottom_row_darkens(self):
+        # 60 processes read, far more than the pane shows: the fade must span the drawn rows, not all 60.
+        model = self.proc_model()
+        model["procs"] = [{"pid": 1000 + i, "name": f"idle{i:02d}", "user": "root", "rss": 4096, "mem": 0.0,
+                           "cpu": 0.0, "hist": [0.0], "threads": 1} for i in range(60)]
+        lines = btop_lines(model=model)
+        drawn = [i for i, line in enumerate(lines) if "idle" in line]
+        self.assertLess(len(drawn), 60)
+        last = drawn[-1]
+        last_index = len(drawn) - 1
+        got = {lines[last][s:e]: role for s, e, role in tui.proc_spans(lines, model["procs"])[last]}
+        self.assertEqual(got[str(1000 + last_index)], "n5")
+        self.assertIn(got[f"idle{last_index:02d}"], ("f0", "f1"))
+
+    def test_proc_spans_are_empty_without_procs_or_without_the_pane(self):
+        model = self.proc_model()
+        lines = btop_lines(model=model)
+        self.assertEqual(tui.proc_spans(lines, []), [[] for _ in lines])
+        plain = tui.render(dict(model, procs=None, ui=tui.new_state()), 160, 50)
+        self.assertEqual(tui.proc_spans(plain, model["procs"]), [[] for _ in plain])
+
+    def test_heat_role_follows_the_btop_table(self):
+        cases = [((0, 0), "g0"), ((0, 100), "g5"), ((50, 0), "f3"), ((50, 60), "g0"),
+                 ((90, 0), "f0"), ((90, 100), "g0"), ((0, 250), "g5"), ((90, 250), "g0")]
+        for (fade, value), role in cases:
+            self.assertEqual(tui._heat_role(value, fade), role, (fade, value))
+
+    def test_fade_and_plain_shade_follow_the_row(self):
+        self.assertEqual([tui._fade(i, 10) for i in (0, 5, 9)], [0, 50, 90])
+        self.assertEqual([tui._plain_role(tui._fade(i, 10)) for i in (0, 5, 9)], ["n0", "n3", "n5"])
+
+    def test_graph_is_blank_below_a_tenth_and_light_use_draws_as_five(self):
+        self.assertEqual(tui._proc_graph([0.0, 0.05]), "     ")
+        self.assertEqual(tui._proc_graph([0.0, 2.0]), tui_kit.braille_graph([0.0, 2.0], 5, 1, 0, 100)[0])
+        self.assertEqual(tui._proc_graph([40.0]), tui_kit.braille_graph([40], 5, 1, 0, 100)[0])
+
+    def test_threads_text_turns_to_thousands_past_9999(self):
+        self.assertEqual(tui._thr_text(9999), "9999")
+        self.assertEqual(tui._thr_text(10000), "10K")
+
+    def test_draw_paints_the_process_row_with_its_heat_over_the_braille(self):
+        model = self.proc_model()
+        attrs = {role: index for index, role in enumerate(tui.ROLES, start=1)}
+        tui.gradient_attrs(attrs, 256, lambda number, fg, bg: None, lambda number: 1000 + number, 100)
+        lines = btop_lines(model=model)
+        row = next(i for i, line in enumerate(lines) if "hotproc" in line)
+        screen = _Screen(50, 160)
+        tui._draw(screen, model, tui.new_state(), attrs)
+        for text in ("hotproc", tui._proc_graph([10.0, 47.0])):
+            col = lines[row].index(text)
+            covering = [attr for r, start, count, attr in screen.chgat_calls if r == row and start <= col < start + count]
+            self.assertEqual(covering[-1], attrs["g2"], text)
 
     def test_run_stores_the_sampled_list_and_draws_it(self):
         sampler = mock.Mock()
         sampler.return_value.update.return_value = [
-            {"pid": 9, "name": "zzprog", "user": "root", "rss": 4096, "mem": 0.1, "cpu": 3.0, "hist": [3.0]}]
+            {"pid": 9, "name": "zzprog", "user": "root", "rss": 4096, "mem": 0.1, "cpu": 3.0, "hist": [3.0], "threads": 2}]
         screen = KeyScreen([ord("q")])
         screen.size = (50, 160)
         good = fixture()
