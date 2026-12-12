@@ -61,7 +61,7 @@ import time
 from userspace.boardctl import config, tui_kit
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
-TIMEOUT_S = 2.0
+TIMEOUT_S = 10.0
 REPLY_CAP = 1 << 20
 _INF = float("inf")
 
@@ -187,10 +187,25 @@ class Client:
 
     def call(self, req):
         """Raises ClientError on a socket failure, a malformed reply, or ok false."""
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-                sock.settimeout(TIMEOUT_S)
+        deadline = time.monotonic() + TIMEOUT_S
+        while True:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(max(deadline - time.monotonic(), 0.001))
                 sock.connect(self.path)
+                break
+            except BlockingIOError as exc:
+                sock.close()
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise ClientError(f"socket {self.path} unreachable: {exc}") from exc
+                time.sleep(min(0.05, left))
+            except OSError as exc:
+                sock.close()
+                raise ClientError(f"socket {self.path} unreachable: {exc}") from exc
+        try:
+            with sock:
+                sock.settimeout(max(deadline - time.monotonic(), 0.001))
                 sock.sendall((json.dumps(req) + "\n").encode())
                 with sock.makefile("rb") as stream:
                     line = stream.readline(REPLY_CAP + 2)

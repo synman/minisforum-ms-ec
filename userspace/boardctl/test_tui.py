@@ -1030,6 +1030,88 @@ class SocketTests(unittest.TestCase):
         self.assertEqual(model["status"]["plugins"]["ec"]["state"], "running")
         self.assertEqual(state["journal"], ["12:00:00 set ec/pwm2 120 ok"])
 
+    @staticmethod
+    def _counting_factory(fails, calls):
+        """A socket factory whose first `fails` connects raise BlockingIOError, the rest reach the real socket."""
+        real = socket.socket
+
+        class Flaky(real):
+            def connect(self, address):
+                calls.append(address)
+                if len(calls) <= fails:
+                    raise BlockingIOError(11, "Resource temporarily unavailable")
+                return super().connect(address)
+
+        return lambda *args, **kwargs: Flaky(*args, **kwargs)
+
+    def _serve(self, path, delay=0.0):
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(server.close)
+        server.bind(path)
+        server.listen(3)
+
+        def serve():
+            conn, _ = server.accept()
+            with conn:
+                conn.makefile("rb").readline()
+                time.sleep(delay)
+                try:
+                    conn.sendall(b'{"ok": true}\n')
+                except OSError:
+                    pass  # the client gave up first
+
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 5)
+
+    def test_connect_retries_a_full_backlog_then_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "b.sock")
+            self._serve(path)
+            calls = []
+            with mock.patch.object(tui.socket, "socket", self._counting_factory(2, calls)):
+                reply = tui.Client(path).call({"op": "status"})
+        self.assertEqual(reply, {"ok": True})
+        self.assertEqual(len(calls), 3)
+
+    def test_connect_gives_up_at_the_deadline(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(tui, "TIMEOUT_S", 0.3), \
+                mock.patch.object(tui.socket, "socket", self._counting_factory(10 ** 6, calls)):
+            start = time.monotonic()
+            with self.assertRaises(tui.ClientError) as ctx:
+                tui.Client(os.path.join(tmp, "b.sock")).call({"op": "status"})
+            elapsed = time.monotonic() - start
+        self.assertIn("unreachable", str(ctx.exception))
+        self.assertLess(elapsed, 2.0)
+
+    def test_missing_socket_fails_at_once(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(tui.socket, "socket", self._counting_factory(0, calls)):
+            start = time.monotonic()
+            with self.assertRaises(tui.ClientError):
+                tui.Client(os.path.join(tmp, "missing.sock")).call({"op": "status"})
+            elapsed = time.monotonic() - start
+        self.assertEqual(len(calls), 1)
+        self.assertLess(elapsed, 0.5)
+
+    def test_a_slow_reply_inside_the_deadline_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "b.sock")
+            self._serve(path, delay=2.5)
+            reply = tui.Client(path).call({"op": "status"})
+        self.assertEqual(reply, {"ok": True})
+
+    def test_a_reply_slower_than_the_deadline_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "b.sock")
+            self._serve(path, delay=1.0)
+            with mock.patch.object(tui, "TIMEOUT_S", 0.3):
+                with self.assertRaises(tui.ClientError):
+                    tui.Client(path).call({"op": "status"})
+
 
 class ColorSpanTests(unittest.TestCase):
     def test_row_1_box_chars_are_frame(self):
