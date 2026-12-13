@@ -27,8 +27,9 @@ class FakeProc:
     def close(self):
         self.dir.cleanup()
 
-    def set_total(self, total):
-        self._write("stat", f"cpu  {total} 0 0 0 0 0 0 0 0 0\ncpu0 1 0 0 0 0 0 0 0 0\n")
+    def set_total(self, total, cores=1):
+        lines = "".join(f"cpu{n} 1 0 0 0 0 0 0 0 0\n" for n in range(cores))
+        self._write("stat", f"cpu  {total} 0 0 0 0 0 0 0 0 0\n{lines}intr 1 2\n")
 
     def set_mem(self, kb):
         self._write("meminfo", f"MemTotal:       {kb} kB\nMemFree:  1 kB\n")
@@ -105,6 +106,23 @@ class SamplerTests(unittest.TestCase):
         self.fake.set_total(1100)
         rows = self.sampler.update()
         self.assertEqual(rows[0]["cpu"], 100.0)
+
+    def test_cpu_is_per_core_like_btop(self):
+        """One busy core of four reads 100, as btop's proc_per_core shows it, not 25."""
+        self.fake.set_total(1000, cores=4)
+        self.fake.set_pid(5, "alpha", utime=100, start=7)
+        self.sampler.update()
+        self.fake.set_pid(5, "alpha", utime=125, start=7)
+        self.fake.set_total(1100, cores=4)
+        self.assertEqual(self.sampler.update()[0]["cpu"], 100.0)
+
+    def test_per_core_cpu_clamps_to_all_cores(self):
+        self.fake.set_total(1000, cores=4)
+        self.fake.set_pid(5, "alpha", utime=100, start=7)
+        self.sampler.update()
+        self.fake.set_pid(5, "alpha", utime=2000, start=7)
+        self.fake.set_total(1100, cores=4)
+        self.assertEqual(self.sampler.update()[0]["cpu"], 400.0)
 
     def test_history_keeps_the_last_ten_values(self):
         self.fake.set_pid(5, "alpha", utime=0, start=7)

@@ -12,23 +12,25 @@ CPU_FIELDS = 8  # the first /proc/stat line: user nice system idle iowait irq so
 
 
 class Sampler:
-    """Process rows whose cpu is the share of the whole machine since the previous update."""
+    """Process rows whose cpu is per core since the previous update, as btop's proc_per_core: 100 is one core busy."""
 
     def __init__(self, root="/proc", page=None):
         self.root = root
         self.page = os.sysconf("SC_PAGE_SIZE") if page is None else page
         self._prev = {}  # pid -> (starttime, ticks, hist) from the newest read
         self._prev_total = None  # total jiffies of the newest read
+        self._cores = 1  # cpuN lines in the newest /proc/stat
         self._users = {}  # uid -> user name, cut to USER_LEN
 
     def update(self):
         """The processes as dicts, sorted by cpu, then rss, then pid. [] when /proc/stat or /proc/meminfo cannot be read."""
         try:
-            total = self._total_jiffies()
+            total, cores = self._total_jiffies()
             mem_bytes = self._mem_total_kb() * 1024
             names = os.listdir(self.root)
         except (OSError, ValueError, IndexError):
             return []
+        self._cores = cores
         rows, state = [], {}
         for name in names:
             if not name.isdigit():
@@ -54,11 +56,14 @@ class Sampler:
         return rows
 
     def _total_jiffies(self):
+        """(total jiffies of the cpu line, count of cpuN lines, at least 1)."""
         with open(f"{self.root}/stat", encoding="utf-8") as handle:
-            first = handle.readline().split()
+            lines = handle.read().splitlines()
+        first = lines[0].split() if lines else []
         if not first or first[0] != "cpu":
             raise ValueError("no cpu line in stat")
-        return sum(int(value) for value in first[1:1 + CPU_FIELDS])
+        cores = sum(1 for line in lines if line.startswith("cpu") and line[3:4].isdigit())
+        return sum(int(value) for value in first[1:1 + CPU_FIELDS]), max(cores, 1)
 
     def _mem_total_kb(self):
         with open(f"{self.root}/meminfo", encoding="utf-8") as handle:
@@ -82,11 +87,11 @@ class Sampler:
                 "uid": os.stat(base).st_uid}
 
     def _cpu(self, proc_delta, total):
-        """Process jiffies over total jiffies since the previous read, as a percent of the whole machine, clamped to 0..100."""
+        """Process jiffies over total jiffies since the previous read, times the core count, clamped to 0..100 per core."""
         total_delta = total - self._prev_total
         if total_delta <= 0:
             return 0.0
-        return min(max(100.0 * proc_delta / total_delta, 0.0), 100.0)
+        return min(max(100.0 * self._cores * proc_delta / total_delta, 0.0), 100.0 * self._cores)
 
     def _user(self, uid):
         if uid not in self._users:
