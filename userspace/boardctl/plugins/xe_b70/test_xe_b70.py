@@ -109,10 +109,16 @@ class XeB70Tests(unittest.TestCase):
         self.assertEqual(last["fan_rpm_zero_reads"], 2)
 
     def test_a_read_older_than_the_window_drops_out(self):
-        reads = self.read_fan_series([(0, 5019), (5, 55), (5.5, 0)])
+        edge = xe_mod.FAN_PEAK_S
+        reads = self.read_fan_series([(0, 5019), (edge, 55), (edge + 0.5, 0)])
         self.assertEqual(reads[1]["fan_rpm"], 5019)  # exactly FAN_PEAK_S old is still in the window
         self.assertEqual(reads[2]["fan_rpm"], 55)
         self.assertEqual(reads[2]["fan_rpm_zero_reads"], 1)
+
+    def test_the_window_spans_several_six_second_polls(self):
+        """The Ultra polls about every 6 s: a peak four polls back still counts."""
+        last = self.read_fan_series([(0, 3390), (6, 0), (12, 30), (18, 0), (24, 55)])[-1]
+        self.assertEqual(last["fan_rpm"], 3390)
 
     def test_all_zero_reads_give_zero_rpm(self):
         last = self.read_fan_series([(0, 0), (1, 0), (2, 0)])[-1]

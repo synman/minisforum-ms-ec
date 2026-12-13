@@ -27,7 +27,9 @@ FACTORY = ((35, 38), (50, 51), (64, 77), (69, 128), (74, 204), (78, 255), (84, 2
 # (2026-12-12 23:03 EST, pwm 255: 0, 56, 216, 1419, 4964, 4964, 5019, 1903, 55; fan1_max 4980). The peak over the last
 # FAN_PEAK_S seconds matches the fan; an average undercounts. One read per poll: the patched xe caches fan1_input for
 # 1 s, so a burst of reads would repeat one value, and on stock xe each read steals the pulses from every other reader.
-FAN_PEAK_S = 5.0
+# The daemon polls this plugin about every 6 s on the Ultra (2026-12-12), and about half of one-second reads come back
+# 0 or near it, so the window spans about five polls: a 5 s window held one read and still showed 0.
+FAN_PEAK_S = 30.0
 
 
 def _interp(table, temp):
