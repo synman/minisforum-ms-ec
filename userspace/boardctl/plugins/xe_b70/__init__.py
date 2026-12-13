@@ -23,9 +23,11 @@ RESTORE_TIMEOUT_S = 5  # fanapply.sh is ten sysfs writes and a log line; past th
 # Factory table captured 2026-11-29 (temp C : pwm). Interpolation is linear and rounded up, so
 # it sits at or above the firmware's own step-held curve.
 FACTORY = ((35, 38), (50, 51), (64, 77), (69, 128), (74, 204), (78, 255), (84, 255), (90, 255), (94, 255), (95, 255))
-# The tach drops out at low duty (measured at pwm 51: 0, 682, 0, 953, 938, 1072, 78 rpm, one read per 0.25 s), so fan_rpm takes several samples.
-FAN_SAMPLES = 4
-FAN_SAMPLE_GAP_S = 0.05
+# The tach counter updates in bursts and misses pulses: at a held duty, one-second reads swing from 0 to the true speed
+# (2026-12-12 23:03 EST, pwm 255: 0, 56, 216, 1419, 4964, 4964, 5019, 1903, 55; fan1_max 4980). The peak over the last
+# FAN_PEAK_S seconds matches the fan; an average undercounts. One read per poll: the patched xe caches fan1_input for
+# 1 s, so a burst of reads would repeat one value, and on stock xe each read steals the pulses from every other reader.
+FAN_PEAK_S = 5.0
 
 
 def _interp(table, temp):
@@ -52,18 +54,6 @@ def _num(path):
         return int(_read(path))
     except (TypeError, ValueError):
         return None
-
-
-def _fan_reads(dev):
-    """The numeric fan1_input reads of FAN_SAMPLES samples, FAN_SAMPLE_GAP_S apart (unreadable samples are dropped)."""
-    reads = []
-    for i in range(FAN_SAMPLES):
-        if i:
-            time.sleep(FAN_SAMPLE_GAP_S)
-        v = _num(os.path.join(dev, "fan1_input"))
-        if v is not None:
-            reads.append(v)
-    return reads
 
 
 def _run_in_group(argv, timeout):
@@ -95,9 +85,20 @@ class XeB70Plugin(Plugin):
     name = "xe-b70"
     default_enabled = True
 
-    def __init__(self, root="/", run=None):
+    def __init__(self, root="/", run=None, clock=None):
         self.root = root
         self._run = run or (lambda argv: _run_in_group(argv, RESTORE_TIMEOUT_S))
+        self._clock = clock or time.monotonic
+        self._fan = []  # (clock seconds, rpm) of the numeric fan1_input reads in the last FAN_PEAK_S seconds
+
+    def _fan_window(self, dev):
+        """One fan1_input read, then the numeric reads of the last FAN_PEAK_S seconds (an unreadable read adds nothing)."""
+        now = self._clock()
+        v = _num(os.path.join(dev, "fan1_input"))
+        if v is not None:
+            self._fan.append((now, v))
+        self._fan = [(t, r) for t, r in self._fan if now - t <= FAN_PEAK_S]
+        return [r for _, r in self._fan]
 
     def _attr(self, name):
         dev = _hwmon(self.root)
@@ -113,6 +114,7 @@ class XeB70Plugin(Plugin):
     def read(self):
         dev = _hwmon(self.root)
         if dev is None:
+            self._fan = []
             return {k: None for k in ("temp_pkg", "temp_vram", "fan_rpm", "fan_rpm_zero_reads", "fan_rpm_max", "pwm1_enable",
                                       "pwm1", "fan")}
 
@@ -121,7 +123,7 @@ class XeB70Plugin(Plugin):
             return None if v is None else v / 1000
 
         pwm = _num(os.path.join(dev, "pwm1"))
-        reads = _fan_reads(dev)
+        reads = self._fan_window(dev)
         # "fan" is the actuator's own reading, so status and list show its value.
         return {"temp_pkg": milli("temp2_input"), "temp_vram": milli("temp3_input"),
                 "fan_rpm": max(reads) if reads else None,
