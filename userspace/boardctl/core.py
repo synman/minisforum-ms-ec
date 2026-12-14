@@ -93,6 +93,7 @@ class Core:
         self.transient = set()  # keys whose override is in memory only (T1), never in the entry; a new Core has none (T7)
         self.holds = {}  # hold-mode actuators: the reading taken at claim time, the request until a target or override
         self.readings = {}
+        self.quiet_writes = 0  # unchanged re-assert writes, landed but not journaled
         self._since_read = {}    # budget key -> the value it was written or restored to since this tick's read
         self.tripped, self.clear_ticks, self.stop = False, 0, False
         self.clock = time.monotonic  # injectable for tests
@@ -1369,8 +1370,14 @@ class Core:
             return False
         self._wait.pop(key, None)  # a write that landed or faulted ends the run of waits
         ok = res is not _FAIL
-        self._journal("write", key=key, old=old, new=value, source=source,
-                      reason="ok" if ok else f"failed: {self.errors[name]}")
+        # A re-assert of the value already written changes nothing and is counted, not journaled (2026-12-13). A budget
+        # key whose reading drifted more than 1 W off it is a put-back of an outside change, so it is journaled.
+        reading = self.readings.get(key) if key in GROUP else None
+        if ok and value == old and (reading is None or abs(reading - value) <= 1):
+            self.quiet_writes += 1
+        else:
+            self._journal("write", key=key, old=old, new=value, source=source,
+                          reason="ok" if ok else f"failed: {self.errors[name]}")
         if ok:
             self.written[key] = (value, self.clock())
             if key in GROUP:
@@ -1543,6 +1550,7 @@ class Core:
                     raise self._refuse("the packet power budget is not in force: the config does not manage all four keys",
                                        source, key=key)
                 self._budget_check(key, value, source)
+            resend = not persist and key in self.transient and self.overrides.get(key, (None,))[0] == value
             reason = self._persist(key, value, source, unconfirmed) if persist else None
             self._clear_waits(key=key)  # an operator command acts now
             self.overrides[key] = (value, source)
@@ -1550,8 +1558,9 @@ class Core:
                 self.transient.discard(key)  # T3: a stored set is the operator's word and wins over a transient one
             else:
                 self.transient.add(key)
-            self._journal("set", key=key, new=value, source=source, **self._client(client_reason),
-                          reason=reason or ("accepted" if persist else "transient: in memory only"))
+            if not resend:  # a transient set repeating the transient value in force changes nothing: not journaled
+                self._journal("set", key=key, new=value, source=source, **self._client(client_reason),
+                              reason=reason or ("accepted" if persist else "transient: in memory only"))
             return reason  # None when stored (or no store), else why it was kept in memory only
 
     def clear(self, key, source, persist=True, client_reason=None):

@@ -1062,8 +1062,9 @@ class BoardctlTests(unittest.TestCase):
             pos = _journal_delta(journal, pos, counts)
             writes = sum(p.attempts.get("write", 0) for p in core.plugins.values())
             releases = sum(p.attempts.get("release", 0) for p in core.plugins.values())
-            if counts["write"] != writes or counts["release"] != releases:
-                problems.append(f"step {step} I6 journal {counts} vs attempts write={writes} release={releases}")
+            if counts["write"] + core.quiet_writes != writes or counts["release"] != releases:
+                problems.append(f"step {step} I6 journal {counts} + quiet {core.quiet_writes} vs attempts write={writes} "
+                                f"release={releases}")
             if problems:
                 break
         return problems, step + 1
@@ -3983,6 +3984,26 @@ class TransientTests(unittest.TestCase):
         self.assertEqual(self.hw(), 60)
         self.assertEqual(self.store.doc, before)
         self.assertEqual(len(self.store.writes), writes)
+
+    def test_a_repeated_transient_set_and_an_unchanged_rewrite_are_not_journaled(self):
+        def events(kind):
+            return [e for e in json_lines(self.journal) if e.get("event") == kind and e.get("key") == "hold/hld"]
+        self.core.set("hold/hld", 60, "test", persist=False)
+        self.settle()
+        sets, writes = len(events("set")), len(events("write"))
+        self.assertEqual(sets, 1)
+        self.assertGreaterEqual(writes, 1)
+        self.assertEqual(self.hw(), 60)
+        for _ in range(5):  # the policy re-sends its value every tick
+            self.core.set("hold/hld", 60, "test", persist=False)
+            self.tick()
+        self.assertEqual(len(events("set")), sets)
+        self.assertEqual(len(events("write")), writes)
+        self.core.set("hold/hld", 70, "test", persist=False)  # a new value is journaled, and so is its write
+        self.settle()
+        self.assertEqual(len(events("set")), sets + 1)
+        self.assertEqual(events("write")[-1]["new"], 70)
+        self.assertEqual(self.hw(), 70)
 
     def test_t2_a_budget_key_is_refused_for_a_transient_set_and_a_transient_clear(self):
         key = core_mod.GROUP[0]
