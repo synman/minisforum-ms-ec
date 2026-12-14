@@ -58,6 +58,7 @@ import os
 import re
 import socket
 import time
+import unicodedata
 
 from userspace.boardctl import config, procs, tui_kit
 
@@ -1376,9 +1377,16 @@ def _proc_graph(hist):
     return tui_kit.braille_graph(hist, 5, 1, 0, 100)[0]
 
 
+def _safe_cell(ch):
+    """True when ch draws as exactly one terminal cell and is not the frame's own │."""
+    return (ch.isprintable() and ch != "│" and unicodedata.east_asian_width(ch) not in ("W", "F")
+            and not unicodedata.combining(ch))  # a zero-width format character is already not printable
+
+
 def _safe_name(name):
-    """A kernel process name with every non-printable character and the frame's own │ replaced by ?, so it cannot break the frame or the color match."""
-    return "".join(ch if ch.isprintable() and ch != "│" else "?" for ch in name)
+    """A process or user name with every character that does not draw as one cell (non-printable, wide, combining or
+    zero-width) and the frame's own │ replaced by ?, so it cannot shift or break the frame or the color match."""
+    return "".join(ch if _safe_cell(ch) else "?" for ch in name)
 
 
 def _proc_row(proc, prog_w):

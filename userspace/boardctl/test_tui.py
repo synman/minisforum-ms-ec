@@ -2222,6 +2222,17 @@ class ProcPaneTests(unittest.TestCase):
         self.assertEqual({len(line) for line in lines}, {160})
         self.assertTrue(any("tab?here?x" in line for line in lines))
 
+    def test_wide_combining_and_zero_width_names_draw_one_cell_each(self):
+        self.assertEqual(tui._safe_name("进程a\u0301b\u200b"), "??a?b?")
+        model = self.proc_model()
+        model["procs"][0] = dict(model["procs"][0], name="进程名", user="ro│t\x1b")
+        model["procs"][1] = dict(model["procs"][1], name="a\u0301b")
+        lines = btop_lines(model=model)
+        self.assertEqual({len(line) for line in lines}, {160})
+        rows = [line for line in lines if "???" in line or "a?b" in line]
+        self.assertTrue(any("???" in line and "ro?t?" in line for line in rows))
+        self.assertTrue(any("a?b" in line for line in rows))
+
     def test_actuator_text_stays_whole_in_the_left_cell_with_a_process_list(self):
         # Rows as wide as the live Ultra's: the drawn text is about 86 characters, wider than 2 + the column sum.
         model = self.proc_model()
