@@ -462,7 +462,7 @@ Run it from the repo root: `python3 -m userspace.boardctl.core --config /etc/boa
 
 **Web config: board control.** One tab holds what boardctl drives: the managed keys with their stored targets, the power budget and its shares, the over-temperature trips, the daemon's timings, and its paths. `socket` and `write_group` can be edited; the page says they apply when the daemon next starts and shows the value still in use until then.
 
-**Web config: policy profiles.** Described when its packet lands.
+**Web config: policy profiles.** One tab manages the policy: its loop timings, which profile is active, and every profile's curves. Profiles can be added, copied, renamed and deleted; the active one cannot be deleted. A curve is drawn with the same editor as the dashboards and can be set for any profile, not only the active one.
 
 **Web config: modules.** Described when its packet lands.
 
