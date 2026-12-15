@@ -182,6 +182,19 @@ class VersionTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.dir, name)).st_mode), 0o600)
         self.assertFalse([n for n in os.listdir(self.dir) if n.endswith(".tmp")])
 
+    def test_failed_write_leaves_no_tmp_file(self):
+        real = os.fdopen
+
+        def full_disk(fd, *args, **kwargs):
+            handle = real(fd, *args, **kwargs)
+            handle.write = mock.Mock(side_effect=OSError(28, "No space left on device"))
+            return handle
+
+        with mock.patch.object(versions.os, "fdopen", full_disk):
+            with self.assertRaises(OSError):
+                versions.record(self.dir, {"n": 1}, "a" * 64, "daemon", False, 1_700_000_000)
+        self.assertEqual(os.listdir(self.dir), [])
+
     def test_file_mode_answers_empty(self):
         path = os.path.join(self.tmp, "config.json")
         put(path, json.dumps(dict(self.base)))

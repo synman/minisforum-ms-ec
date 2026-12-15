@@ -41,9 +41,16 @@ def record(directory, doc, sig, source, outside, now):
     final = os.path.join(directory, version_id + ".json")
     tmp = final + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as handle:
-        handle.write(text)
-    os.replace(tmp, final)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        os.replace(tmp, final)
+    except OSError:
+        try:  # a partial .tmp is never listed or pruned, so it would stay and eat the space the next write needs
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     for name in _files(directory)[:-VERSIONS_MAX]:
         os.remove(os.path.join(directory, name))
     return version_id

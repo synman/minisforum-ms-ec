@@ -3,13 +3,15 @@
 Class Feature. Its switch is run it or quit it. Nothing imports this module. It imports from boardctl only
 config, to read the config entry read-only, and tui_kit, the pure drawing helpers: Client and ClientError are
 copied from history.py, not imported.
-Run: python3 -m userspace.boardctl.tui [--socket PATH] [--period 1.0] [--no-color]
+Run: python3 -m userspace.boardctl.tui [--socket PATH] [--period SECONDS] [--no-color]
+--period overrides the starting refresh time; without it the first status reply's clients.ui.tui_period_s sets it
+(1.0 until then, and when that setting is absent or malformed).
 
 It reads the daemon's Unix socket as the write-group user. It sends only the ops status, list, set, clear,
 plugin, journal and config_put (config_put only ahead of a set that takes control of an unmanaged key), and a
 write is sent only after an Enter in CONFIRM.
 
-State model (one thread; the only timer is the curses input timeout of --period):
+State model (one thread; the only timer is the curses input timeout of the refresh time):
 - BROWSE: the default. s opens SET_EDIT on the selected actuator and c opens CONFIRM with a clear
   request. On the plugins tab (2), p opens CONFIRM with a toggle for the selected plugin. / opens FILTER,
   a toggles all keys (the actuators show only claimed keys by default), ? opens HELP, q quits. Tab cycles
@@ -1264,7 +1266,8 @@ def display(status):
     field by field. Never raises."""
     ui = _dict(_dict(_dict(status).get("clients")).get("ui"))
     return {
-        "tui_period_s": _pick(ui, "tui_period_s", 1.0, lambda v: v if _number(v) and v > 0 else None),
+        # capped at the longest step of PERIODS: a huge value would overflow the curses timeout
+        "tui_period_s": _pick(ui, "tui_period_s", 1.0, lambda v: min(v, PERIODS[-1]) if _number(v) and v > 0 else None),
         "tui_temp_warn_c": _pick(ui, "tui_temp_warn_c", TEMP_WARN_C, lambda v: v if _number(v) else None),
         "tui_temp_hot_c": _pick(ui, "tui_temp_hot_c", TEMP_HOT_C, lambda v: v if _number(v) else None),
         "tui_bar_warn": _pick(ui, "tui_bar_warn", BAR_WARN, lambda v: v if _number(v) else None),
@@ -2063,7 +2066,7 @@ def _run(stdscr, client, store, host, period, want_color=False):
                 state["period"] = start_period(None, model["status"])
                 from_status = False
         _draw(stdscr, model, state, attrs)
-        stdscr.timeout(max(1, int(state["period"] * 1000)))
+        stdscr.timeout(max(1, int(min(state["period"], PERIODS[-1]) * 1000)))  # --period has no upper bound
         code = stdscr.getch()
         if code == -1:
             continue

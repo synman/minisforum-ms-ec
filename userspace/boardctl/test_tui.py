@@ -2576,6 +2576,16 @@ class DisplayConfigTests(unittest.TestCase):
                      "ms02", None)
         self.assertEqual(screen.timeouts, [2000])
 
+    def test_huge_period_is_capped_at_the_longest_step(self):
+        for value in (1e308, 1e7):
+            self.assertEqual(tui.start_period(None, {"clients": {"ui": {"tui_period_s": value}}}), tui.PERIODS[-1])
+        screen = KeyScreen([ord("q")])
+        good = fixture()
+        with mock.patch.object(tui.curses, "curs_set"), mock.patch.object(tui.curses, "set_escdelay", create=True):
+            tui._run(screen, FakeClient(status=good["status"], listing=good["list"]), FakeStore({"manage": []}),
+                     "ms02", 1e308)
+        self.assertEqual(screen.timeouts, [int(tui.PERIODS[-1] * 1000)])
+
     def test_draw_colours_temperatures_by_the_display_settings(self):
         model = self.model_with({"tui_thermals": [{"label": "ZZ temp", "reading": "ec/temp_cpu"}],
                                  "tui_temp_warn_c": 10, "tui_temp_hot_c": 20})
