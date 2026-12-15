@@ -466,7 +466,7 @@ Run it from the repo root: `python3 -m userspace.boardctl.core --config /etc/boa
 
 **Web config: modules.** One tab holds the settings of everything beside the core: alerts, firmware drift checks, the display settings of both UIs, and each plugin's switch and own settings. A section with no schema file is edited as JSON. The Signal bearer and the EcoFlow login stay in the vault and are never shown.
 
-**Web config: versions and defaults.** Described when its packet lands.
+**Web config: versions and defaults.** One tab lists the past configs the daemon kept, compares any of them with the stored config, and restores one. It resets a section, a group or the whole config to the system default, and exports or imports the config as a JSON file. Restore, reset and import only load your changes; nothing is stored until `Confirm`.
 
 **Vault reads.** The daemon keeps the last good config in RAM and checks the vault data file's stat each tick. It decrypts and reloads the entry only when that stat changes or `vault_check_s` has passed since the last full check, and then only if the entry's digest differs from the loaded one. The entry is checked in full on the first tick after start. The daemon's own writes do not trigger a re-read: after one, the written file's stat is the one recorded. The store refuses every vault call when its named vault config is missing or unreadable, names no `vault_path` or `master_key_file`, names a `vault_path` whose file does not exist (`~` expanded), or when `NVAULT_VAULT_PATH` or `NVAULT_MASTER_KEY_FILE` overrides it; such a call raises a config error before the vault library is imported, the daemon treats it as an unreadable vault, and at boot it starts from the last good config.
 
