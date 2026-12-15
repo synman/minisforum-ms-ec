@@ -1,28 +1,39 @@
 "use client";
 
-import GenericSection from "@/components/config/GenericSection";
+import { Typography } from "@mui/material";
+import { Panel } from "@/components/views/Panel";
+import Field from "@/components/config/Field";
+import AlertsForm from "@/components/config/modules/AlertsForm";
+import DriftChecks from "@/components/config/modules/DriftChecks";
+import DisplayForm from "@/components/config/modules/DisplayForm";
+import PluginSettings from "@/components/config/modules/PluginSettings";
 import type { ConfigDraft } from "@/components/config/useConfigDraft";
-import type { Path } from "@/lib/config-schema";
 
-const FIXED: Path[] = [["clients", "alerts"], ["clients", "drift"], ["clients", "ui"]];
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-/** The Modules tab: the three fixed client sections, each plugin entry in the document, and any other client section. */
+/** The Modules tab (spec §8.7): alerts, drift checks, display, plugin settings, and any client section no schema describes. */
 export default function Modules({ draft }: { draft: ConfigDraft }) {
   const doc = isObj(draft.doc) ? draft.doc : {};
-  const plugins = isObj(doc.plugins) ? Object.keys(doc.plugins) : [];
   const clients = isObj(doc.clients) ? Object.keys(doc.clients) : [];
-  const paths: Path[] = [
-    ...FIXED,
-    ...plugins.map((name): Path => ["plugins", name]),
-    ...clients.filter((name) => name !== "policy" && !FIXED.some((p) => p[1] === name)).map((name): Path => ["clients", name]),
-  ];
+  const unschematic = clients.filter(
+    (name) => !draft.schema?.sections.some((s) => s.section[0] === "clients" && s.section[1] === name),
+  );
   return (
     <>
-      {paths.map((path) => {
-        const title = draft.schema?.sections.find((s) => s.section[0] === path[0] && s.section[1] === path[1])?.title;
-        return <GenericSection key={JSON.stringify(path)} host={draft} path={path} title={title ?? String(path[1])} />;
-      })}
+      <AlertsForm draft={draft} />
+      <DriftChecks draft={draft} />
+      <DisplayForm draft={draft} />
+      <PluginSettings draft={draft} />
+      {unschematic.length > 0 && (
+        <Panel title="Other sections">
+          {unschematic.map((name) => (
+            <div key={name}>
+              <Typography variant="body2">No schema is installed for this section.</Typography>
+              <Field host={draft} path={["clients", name]} node={{ type: "json" }} label={name} />
+            </div>
+          ))}
+        </Panel>
+      )}
     </>
   );
 }

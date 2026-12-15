@@ -464,7 +464,7 @@ Run it from the repo root: `python3 -m userspace.boardctl.core --config /etc/boa
 
 **Web config: policy profiles.** One tab manages the policy: its loop timings, which profile is active, and every profile's curves. Profiles can be added, copied, renamed and deleted; the active one cannot be deleted. A curve is drawn with the same editor as the dashboards and can be set for any profile, not only the active one.
 
-**Web config: modules.** Described when its packet lands.
+**Web config: modules.** One tab holds the settings of everything beside the core: alerts, firmware drift checks, the display settings of both UIs, and each plugin's switch and own settings. A section with no schema file is edited as JSON. The Signal bearer and the EcoFlow login stay in the vault and are never shown.
 
 **Web config: versions and defaults.** Described when its packet lands.
 
