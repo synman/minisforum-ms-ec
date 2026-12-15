@@ -1,27 +1,34 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import Alerts from "@/components/views/Alerts";
 import Config from "@/components/views/Config";
 import { ROUTES, serve } from "./fixtures";
 import { SNAP_STATUS } from "../fixtures/snap";
+import fixture from "../fixtures/config-fixture.json";
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
 
-describe("config is read once, then only on Reload", () => {
-  it("Config fetches on mount and again only when Reload is pressed", async () => {
-    const fn = serve(ROUTES, []);
+/** The Config page's routes: the stored live document, the schema, the defaults and a clean check. */
+const CFG = {
+  ...ROUTES,
+  "/api/board/config": { ok: true, doc: fixture.live, expect: "sig-1" },
+  "/api/board/config/schema": { ok: true, ...fixture.schema },
+  "/api/board/config/defaults": { ok: true, doc: fixture.defaults },
+  "/api/board/config/check": { ok: true, faults: [], blocking: [] },
+};
+
+describe("config is read once, on mount", () => {
+  it("Config fetches the stored config once on mount", async () => {
+    const fn = serve(CFG, []);
     render(<Config />);
-    await waitFor(() => expect(screen.getByLabelText("budget_w")).toBeTruthy());
-    expect(screen.getByLabelText("budget_w").textContent).toBe("400");
-    await new Promise((r) => setTimeout(r, 2300));
-    const reads = () => fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
-    expect(reads()).toBe(1);
-    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
-    await waitFor(() => expect(reads()).toBe(2));
+    await screen.findByRole("tab", { name: "Board control" });
+    await new Promise((r) => setTimeout(r, 30));
+    const reads = fn.mock.calls.filter((c) => String(c[0]) === "/api/board/config").length;
+    expect(reads).toBe(1);
   });
 });
 
@@ -47,23 +54,25 @@ describe("page table: one test per row", () => {
     expect(screen.queryByText(/ec\/pwm2/)).toBeNull();
   });
 
-  it("page 8 Config: one section per top-level key, whole document in the page", async () => {
-    serve(ROUTES, []);
-    const { container } = render(<Config />);
-    expect(await screen.findByRole("button", { name: /budget_w/ })).toBeTruthy();
-    expect(screen.getByRole("button", { name: /clients/ })).toBeTruthy();
-    expect(screen.getByLabelText("budget_w").textContent).toBe("400");
-    expect(container.textContent).toContain('"profile": "quiet"');
-    expect(screen.getByText("Read-only. Edited only through the CLI.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
+  it("page 8 Config: four tabs, and the stored tick in its field", async () => {
+    serve(CFG, []);
+    render(<Config />);
+    await screen.findByRole("tab", { name: "Board control" });
+    for (const name of ["Board control", "Policy profiles", "Modules", "Versions and defaults"]) {
+      expect(screen.getByRole("tab", { name })).toBeTruthy();
+    }
+    const tick = document.querySelector("[data-config-path='[\"tick_s\"]']") as HTMLElement;
+    expect((within(tick).getByRole("textbox") as HTMLInputElement).value).toBe("5");
   });
 });
 
 describe("P6 Config and Alerts", () => {
-  it("Config: no entry reads no config entry", async () => {
-    serve({ ...ROUTES, "/api/board/config": { doc: null, expect: null } }, []);
+  it("Config: no entry edits from the defaults", async () => {
+    serve({ ...CFG, "/api/board/config": { ok: true, doc: null, expect: null } }, []);
     render(<Config />);
-    expect(await screen.findByText("no config entry")).toBeTruthy();
+    await screen.findByRole("tab", { name: "Board control" });
+    const tick = document.querySelector("[data-config-path='[\"tick_s\"]']") as HTMLElement;
+    expect(within(tick).getByText("default")).toBeTruthy();
   });
 
   it("Alerts on the live snapshot clients lists min_gap_s with 300 and period_s with 15", async () => {
@@ -90,17 +99,10 @@ describe("P6 Config and Alerts", () => {
     expect(getComputedStyle(dot).backgroundColor).toMatch(/var\(--bc-red\)/);
   });
 
-  it("Config: a loading block before the first reply, and colours the JSON tokens", async () => {
-    serve(ROUTES, []);
-    const { unmount } = render(<Config />);
-    expect(screen.getByLabelText("loading")).toBeTruthy();
-    unmount();
-    serve(ROUTES, []);
+  it("Config: a loading block before the first reply", async () => {
+    serve(CFG, []);
     render(<Config />);
-    await screen.findByRole("button", { name: /budget_w/ });
-    expect(getComputedStyle(screen.getByLabelText("budget_w").firstElementChild as HTMLElement).color).toMatch(/var\(--bc-amber\)/);
-    expect(getComputedStyle(within(screen.getByRole("button", { name: /budget_w/ })).getByText("400")).color).toMatch(/var\(--bc-amber\)/);
-    expect(getComputedStyle(screen.getByLabelText("policy").firstElementChild as HTMLElement).color).toMatch(/var\(--bc-cyan\)/);
+    expect(screen.getByLabelText("loading")).toBeTruthy();
   });
 
   it("colours a faulted plugin's dot amber", async () => {
@@ -110,27 +112,9 @@ describe("P6 Config and Alerts", () => {
     expect(getComputedStyle(dot).backgroundColor).toMatch(/var\(--bc-amber\)/);
   });
 
-  it("Config: a key opens by default only when its value is not an object, and clients shows its key count", async () => {
-    serve(ROUTES, []);
+  it("Config: a non-object document edits from the defaults", async () => {
+    serve({ ...CFG, "/api/board/config": { doc: [1, 2], expect: "e" } }, []);
     render(<Config />);
-    const budget = await screen.findByRole("button", { name: /budget_w/ });
-    expect(budget.getAttribute("aria-expanded")).toBe("true");
-    const clients = screen.getByRole("button", { name: /clients/ });
-    expect(clients.textContent).toContain("2 keys");
-    expect(clients.getAttribute("aria-expanded")).toBe("false");
-  });
-
-  it("Config: a non-object document is one JSON block", async () => {
-    serve({ ...ROUTES, "/api/board/config": { doc: [1, 2], expect: "e" } }, []);
-    render(<Config />);
-    expect(await screen.findByLabelText("config")).toBeTruthy();
-    expect(screen.getByLabelText("config").textContent).toBe("[\n  1,\n  2\n]");
-  });
-
-  it("JSON strings are green and literals violet", async () => {
-    serve({ ...ROUTES, "/api/board/config": { doc: { s: "x", b: true }, expect: "e" } }, []);
-    render(<Config />);
-    expect(getComputedStyle(within(await screen.findByLabelText("s")).getByText('"x"')).color).toMatch(/var\(--bc-green\)/);
-    expect(getComputedStyle(within(screen.getByLabelText("b")).getByText("true")).color).toMatch(/var\(--bc-violet\)/);
+    expect(await screen.findByRole("tab", { name: "Board control" })).toBeTruthy();
   });
 });
