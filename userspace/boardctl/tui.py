@@ -4,8 +4,8 @@ Class Feature. Its switch is run it or quit it. Nothing imports this module. It 
 config, to read the config entry read-only, and tui_kit, the pure drawing helpers: Client and ClientError are
 copied from history.py, not imported.
 Run: python3 -m userspace.boardctl.tui [--socket PATH] [--period SECONDS] [--no-color]
---period overrides the starting refresh time; without it the first status reply's clients.ui.tui_period_s sets it
-(1.0 until then, and when that setting is absent or malformed).
+--period (at most 86400 s) overrides the starting refresh time; without it the first status reply's
+clients.ui.tui_period_s sets it, capped at 30 s (1.0 until then, and when that setting is absent or malformed).
 
 It reads the daemon's Unix socket as the write-group user. It sends only the ops status, list, set, clear,
 plugin, journal and config_put (config_put only ahead of a set that takes control of an unmanaged key), and a
@@ -67,6 +67,7 @@ from userspace.boardctl import config, procs, tui_kit
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 10.0
 PERIODS = (0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0)
+PERIOD_MAX_S = 86400  # the longest --period; a longer one overflows the curses input timeout
 REPLY_CAP = 1 << 20
 _INF = float("inf")
 
@@ -2066,7 +2067,7 @@ def _run(stdscr, client, store, host, period, want_color=False):
                 state["period"] = start_period(None, model["status"])
                 from_status = False
         _draw(stdscr, model, state, attrs)
-        stdscr.timeout(max(1, int(min(state["period"], PERIODS[-1]) * 1000)))  # --period has no upper bound
+        stdscr.timeout(max(1, int(state["period"] * 1000)))
         code = stdscr.getch()
         if code == -1:
             continue
@@ -2091,6 +2092,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.period is not None and args.period <= 0:
         parser.error("--period must be positive")
+    if args.period is not None and args.period > PERIOD_MAX_S:
+        parser.error(f"--period must be at most {PERIOD_MAX_S} seconds")  # past it the curses timeout overflows
     host = socket.gethostname().split(".")[0]
     want_color = not args.no_color and not os.environ.get("NO_COLOR")
     curses.wrapper(_run, Client(args.socket), config.VaultStore(), host, args.period, want_color)

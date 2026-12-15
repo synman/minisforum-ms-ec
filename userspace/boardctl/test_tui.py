@@ -2583,8 +2583,15 @@ class DisplayConfigTests(unittest.TestCase):
         good = fixture()
         with mock.patch.object(tui.curses, "curs_set"), mock.patch.object(tui.curses, "set_escdelay", create=True):
             tui._run(screen, FakeClient(status=good["status"], listing=good["list"]), FakeStore({"manage": []}),
-                     "ms02", 1e308)
-        self.assertEqual(screen.timeouts, [int(tui.PERIODS[-1] * 1000)])
+                     "ms02", 60.0)
+        self.assertEqual(screen.timeouts, [60000])  # an explicit --period is not capped at the longest step
+        with mock.patch.object(tui.curses, "wrapper") as wrapper, contextlib.redirect_stderr(io.StringIO()):
+            tui.main(["--period", str(tui.PERIOD_MAX_S)])
+            self.assertEqual(wrapper.call_args[0][4], float(tui.PERIOD_MAX_S))
+            wrapper.reset_mock()
+            with self.assertRaises(SystemExit):
+                tui.main(["--period", "1e308"])
+            wrapper.assert_not_called()
 
     def test_draw_colours_temperatures_by_the_display_settings(self):
         model = self.model_with({"tui_thermals": [{"label": "ZZ temp", "reading": "ec/temp_cpu"}],
