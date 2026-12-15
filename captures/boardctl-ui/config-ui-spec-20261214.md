@@ -68,7 +68,7 @@ Every key, its section tab, control, unit, default kind, default and owning pack
 | `pl2_min_w` | CPU short-term floor (PL2 min) | PL2 never goes under this, even when the budget does not fit. | number, `xmin` 0 | W | device | 90 | same | same |
 | `pl2_max_w` | CPU short-term ceiling (PL2 max) | PL2 never goes over this. | number, `xmin` 0 | W | device | 110 | same | same |
 | `split_w` | GPU share of the budget | Watts for each RTX card. Not set: the shares are read from `/etc/rtx-power.conf` and `/etc/rtx-power-ada.conf`. | `null_ok` object, exactly the two keys `nvml-gpu/blackwell_power_limit_w` and `nvml-gpu/ada_power_limit_w`, each number `xmin` 0 | W | device | `null` | same | same |
-| `trips` | Over-temperature trips | A reading at or over its limit trips the board: every managed fan goes to full and the power budget is handed back. | map string → number | °C | device | `{}` | Board control · Thermal trips | same |
+| `trips` | Over-temperature trips | A reading at or over its limit trips the board: every managed cooling key goes to full and the power budget is handed back. | map string → number | °C | device | `{}` | Board control · Thermal trips | same |
 | `trip_hysteresis` | Trip clears this far below | A trip clears only after the reading falls this many degrees under its limit. | number, `min` 0 | °C | device | 5 | same | same |
 | `trip_clear_ticks` | Ticks below before a trip clears | The reading must stay below for this many ticks in a row. | integer, `min` 1 | ticks | device | 3 | same | same |
 | `inputs` | Readings a key depends on | For each managed key, the readings that must be readable. If one is missing the key goes to its safe state. | map string → list of string | — | device | `{}` | same | same |
@@ -83,6 +83,8 @@ Every key, its section tab, control, unit, default kind, default and owning pack
 | `write_group` | Write group | Members of this group may change the board. The membership check applies at once; the socket file's group applies when the daemon next starts. | string, `restart: true` | group | daemon | `boardctl` | same | same |
 | `plugins` | Plugins | One entry per plugin: on or off, plus that plugin's own settings. | map string → object (`extra: keep`) | — | device | `{}` | Modules · Plugin settings (on and off stays on the Plugins page too) | Web module settings |
 | `clients` | Client sections | Settings of the programs that run beside the daemon. The daemon never reads inside them. | map string → object (`extra: keep`), `max_json_chars` 65536 | — | per section | see §1.2 | Policy profiles; Modules | Web policy profiles; Web module settings |
+
+As built at `ee07009`: the six map keys (`targets`, `overrides`, `trips`, `inputs`, `plugins`, `clients`) also carry `"keys": {"type": "string"}`, restating the old `_all` check that keys are strings; `clients` carries `kind` `device`; and the `trips` help says "cooling key", since the core may name no plugin (`test_core_names_no_plugin`).
 
 Cross-key rules (`config.py:131-137`), stated as object rules on the core node: `tick_s` ≤ `tick_cap_s`; `pl2_min_w` ≤ `pl2_max_w`; `budget_min_w` ≤ `budget_w`.
 
@@ -172,6 +174,8 @@ Codes and templates (`schema.FAULT_TEXT`, a dict; `{x}` is filled from the node)
 | `unknown_key` | `is not a config key` | a top-level key outside `DEFAULTS` |
 | `secret_name` | `is named like a secret; secrets stay in the vault` | `config.secret_names` lists the path |
 | `not_object` | `the config must be a JSON object` | the document is not an object (empty path) |
+
+Fill values, exact (both checkers): `{b}` of `le` is the value of field `b` in the object (`tick_s: must not be more than 5`); `{map}` of `key_of` is the keys of the named map, sorted, joined with `, `; `{value}` of `unique` is the repeated value; every other placeholder is the node field of the same name. As built in `B/schema.py` at `ee07009`.
 
 Evaluation order inside one node: `null_ok`, then type (a type fault ends that node), then the node's own bounds in the table order above, then children in document order, then `rules`. Every fault is collected; nothing stops at the first. A map key that fails `keys` reports at path + [key].
 
