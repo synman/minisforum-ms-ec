@@ -460,7 +460,7 @@ Run it from the repo root: `python3 -m userspace.boardctl.core --config /etc/boa
 
 **Web config page.** The Config page edits the whole stored config. Nothing is sent while you edit. `Review changes` lists every change as before and after, with what it will release or stop; `Confirm` sends one `config_put`. If the config changed since it was read, the page reloads it and keeps your changes for another review.
 
-**Web config: board control.** Described when its packet lands.
+**Web config: board control.** One tab holds what boardctl drives: the managed keys with their stored targets, the power budget and its shares, the over-temperature trips, the daemon's timings, and its paths. `socket` and `write_group` can be edited; the page says they apply when the daemon next starts and shows the value still in use until then.
 
 **Web config: policy profiles.** Described when its packet lands.
 
