@@ -226,6 +226,21 @@ def faults(raw, sections=None):
     return out
 
 
+def blocking(old_raw, new_raw, sections):
+    """The faults of new_raw that old_raw does not already have: a write may not add a fault (R3). old_raw None counts as {}."""
+    old = {(tuple(f["path"]), f["code"]) for f in faults({} if old_raw is None else old_raw, sections)}
+    return [f for f in faults(new_raw, sections) if (tuple(f["path"]), f["code"]) not in old]
+
+
+def default_document(sections):
+    """The system default document: defaults(), with each found section's non-null default at its path (R7, §5.3)."""
+    doc = defaults()
+    for (seg0, seg1), data in sorted(sections.items()):
+        if data.get("default") is not None:
+            doc.setdefault(seg0, {})[seg1] = copy.deepcopy(data["default"])
+    return doc
+
+
 SECTION_FIELDS = ("section", "title", "default", "schema")
 SECTION_ROOTS = ("clients", "plugins")
 

@@ -80,6 +80,10 @@ class Api:
             return core.listing()
         if op == "config_schema":
             return core.config_schema()
+        if op == "config_check":
+            return core.config_check(req["doc"])
+        if op == "config_defaults":
+            return core.config_defaults()
         if op == "get":
             return core.get(req["key"])
         if op == "journal":

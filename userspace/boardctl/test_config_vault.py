@@ -391,6 +391,31 @@ class ConfigCliTests(unittest.TestCase):
         self.assertIn("tick_s", err)
         self.assertEqual(self.store.writes, [])
 
+    def test_cli_check_file_lists_faults(self):
+        path = os.path.join(self.tmp, "faulty.json")
+        with open(path, "w") as handle:
+            json.dump({"tick_s": "x"}, handle)
+        code, out, _ = self.run_cli(["config", "check", path])
+        self.assertEqual(code, 1)
+        self.assertIn("tick_s: must be a number", out)
+
+    def test_cli_check_file_clean(self):
+        path = os.path.join(self.tmp, "clean.json")
+        with open(path, "w") as handle:
+            json.dump({}, handle)
+        code, out, _ = self.run_cli(["config", "check", path])
+        self.assertEqual(code, 0)
+        self.assertIn("boardctl: no faults", out)
+
+    def test_direct_write_refuses_a_new_section_fault(self):
+        path = os.path.join(self.tmp, "bad-section.json")
+        with open(path, "w") as handle:
+            json.dump({"clients": {"policy": {"profile": "gone", "profiles": {"default": {}}}}}, handle)
+        code, _, err = self.run_cli(["config", "import", path])
+        self.assertEqual(code, 1)
+        self.assertTrue(err.startswith("boardctl: refused: the config has 1 new fault(s)"))
+        self.assertEqual(self.store.writes, [])
+
 
 class DaemonRouteTests(unittest.TestCase):
     """The daemon runs in this process on its real socket: a CLI write goes through its config_put op."""

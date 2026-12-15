@@ -744,6 +744,14 @@ class Core:
                 expect = tuple(expect)
             if self.store.signature() != expect:
                 raise self._refuse("the config entry changed since it was read; nothing was written, read it again", source)
+            try:
+                config.check(doc)
+            except Exception:
+                bad = []  # a core fault keeps today's refusal text, which _commit raises below (R2)
+            else:
+                bad = config.blocking(self.doc, doc, config.sections(self.cfg["plugins_dir"])[0])
+            if bad:
+                raise self._refuse(f"the config has {len(bad)} new fault(s): {bad[0]['message']}", source)
             cfg = self._commit(doc)
             self._apply(cfg)
             self._adopt_overrides(cfg)
@@ -1615,6 +1623,17 @@ class Core:
             return {"core": config.SCHEMA, "plugin_entry": config.PLUGIN_ENTRY,
                     "sections": [{k: v for k, v in f.items() if k != "cases"} for f in listed], "skipped": skipped,
                     "fault_text": schema.FAULT_TEXT, "defaults": config.defaults()}
+
+    def config_check(self, doc):
+        """Every fault of a candidate document, and the ones a write would add to the stored config. Stores nothing."""
+        with self.lock:
+            found = config.sections(self.cfg["plugins_dir"])[0]
+            return {"faults": config.faults(doc, found), "blocking": config.blocking(self.doc, doc, found)}
+
+    def config_defaults(self):
+        """The system default document (§5.3), with each section's own default."""
+        with self.lock:
+            return {"doc": config.default_document(config.sections(self.cfg["plugins_dir"])[0])}
 
     def status(self):
         with self.lock:

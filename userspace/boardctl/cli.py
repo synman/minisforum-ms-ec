@@ -116,6 +116,14 @@ def _write(new, store, sig, socket_path):
     try:
         if store.signature() != sig:
             raise config_mod.ConfigError("the config entry changed since it was read; nothing was written, read it again")
+        try:
+            old = store.read() or {}
+        except config_mod.ConfigError:
+            old = {}  # an unreadable entry keeps no fault: every fault of the new document counts as new
+        bad = config_mod.blocking(old, new, config_mod.sections(config_mod.check(new)["plugins_dir"])[0])
+        if bad:
+            print(f"boardctl: refused: the config has {len(bad)} new fault(s): {bad[0]['message']}", file=sys.stderr)
+            return 1
         store.write(new)
     except config_mod.ConfigError as exc:
         print(f"boardctl: refused: {exc}", file=sys.stderr)
@@ -125,8 +133,32 @@ def _write(new, store, sig, socket_path):
 
 
 def config_main(args, store, runner, socket_path):
-    """boardctl config show | edit | set | import. Show reads the entry. A write goes through the running daemon when
+    """boardctl config show | edit | set | import | check. Show reads the entry. A write goes through the running daemon when
     there is one, and to the entry directly when there is not; either way a changed entry is refused."""
+    if args.csub == "check":
+        try:
+            if args.file == "-":
+                text = sys.stdin.read()
+            else:
+                with open(args.file) as handle:
+                    text = handle.read()
+        except OSError as exc:
+            print(f"boardctl: refused: cannot read {args.file}: {exc.strerror}", file=sys.stderr)
+            return 1
+        try:
+            doc = json.loads(text)
+        except ValueError as exc:
+            print(f"boardctl: not JSON: {exc}", file=sys.stderr)
+            return 1
+        plugins_dir = doc["plugins_dir"] if isinstance(doc, dict) and isinstance(doc.get("plugins_dir"), str) \
+            else config_mod.defaults()["plugins_dir"]
+        problems = config_mod.faults(doc, config_mod.sections(plugins_dir)[0])
+        for fault in problems:
+            print(fault["message"])
+        if problems:
+            return 1
+        print("boardctl: no faults")
+        return 0
     raw = None  # the entry's raw text when it is not JSON: show prints it, edit opens it, import replaces it
     try:
         sig = store.signature() if args.csub != "show" else None
@@ -216,6 +248,7 @@ def main(argv=None, store=None, runner=None):
     config_set.add_argument("value")
     config_import = csub.add_parser("import")
     config_import.add_argument("file")
+    csub.add_parser("check").add_argument("file")
     plugin_p = sub.add_parser("plugin")
     plugin_p.add_argument("name")
     plugin_p.add_argument("state", choices=["on", "off"])

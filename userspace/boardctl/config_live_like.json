@@ -1,0 +1,665 @@
+{
+ "budget_w": 400,
+ "clients": {
+  "alerts": {
+   "account_id": "00000000-0000-4000-8000-000000000000",
+   "group_id": "0000000000000000",
+   "min_gap_s": 300,
+   "period_s": 15,
+   "session": "infra@example-host"
+  },
+  "drift": {
+   "checks": [
+    {
+     "expect": "615.71.10",
+     "name": "nvidia-driver",
+     "path": "/sys/module/nvidia/version",
+     "plugins": [
+      "nvml-gpu",
+      "nvml-fan"
+     ],
+     "regex": "^(\\S+)"
+    },
+    {
+     "expect": "98.03.aa.00.02",
+     "name": "blackwell-vbios",
+     "path": "/proc/driver/nvidia/gpus/0000:02:00.0/information",
+     "plugins": [
+      "nvml-gpu",
+      "nvml-fan"
+     ],
+     "regex": "Video BIOS:\\s+(\\S+)"
+    },
+    {
+     "expect": "95.04.53.00.05",
+     "name": "ada-vbios",
+     "path": "/proc/driver/nvidia/gpus/0000:03:00.0/information",
+     "plugins": [
+      "nvml-gpu",
+      "nvml-fan"
+     ],
+     "regex": "Video BIOS:\\s+(\\S+)"
+    },
+    {
+     "expect": "0c9e1a4",
+     "name": "boardctl-commit",
+     "path": "/opt/boardctl/INSTALLED_COMMIT",
+     "plugins": [],
+     "regex": "^([0-9a-f]{7})"
+    }
+   ],
+   "period_s": 60
+  },
+  "policy": {
+   "dwell_s": 10,
+   "period_s": 2,
+   "profile": "balanced",
+   "profiles": {
+    "balanced": {
+     "ec/pwm1": {
+      "hysteresis": 4,
+      "input": "ec/temp_cpu",
+      "points": [
+       [
+        45,
+        77
+       ],
+       [
+        60,
+        128
+       ],
+       [
+        72,
+        191
+       ],
+       [
+        82,
+        255
+       ]
+      ]
+     },
+     "ec/pwm2": {
+      "hysteresis": 4,
+      "input": "nvml-fan/ada_temp",
+      "points": [
+       [
+        70,
+        79
+       ],
+       [
+        76,
+        150
+       ],
+       [
+        80,
+        210
+       ],
+       [
+        84,
+        255
+       ]
+      ]
+     },
+     "ec/pwm3": {
+      "hysteresis": 4,
+      "input": "nvml-fan/ada_temp",
+      "points": [
+       [
+        70,
+        79
+       ],
+       [
+        76,
+        150
+       ],
+       [
+        80,
+        210
+       ],
+       [
+        84,
+        255
+       ]
+      ]
+     },
+     "nvml-fan/ada_fan": {
+      "hysteresis": 0,
+      "input": "nvml-fan/ada_temp",
+      "points": [
+       [
+        40,
+        30
+       ],
+       [
+        50,
+        48
+       ],
+       [
+        60,
+        65
+       ],
+       [
+        65,
+        74
+       ],
+       [
+        70,
+        85
+       ],
+       [
+        75,
+        100
+       ]
+      ]
+     },
+     "nvml-fan/blackwell_fan": {
+      "hysteresis": 0,
+      "input": "nvml-fan/blackwell_temp",
+      "points": [
+       [
+        40,
+        30
+       ],
+       [
+        50,
+        40
+       ],
+       [
+        60,
+        55
+       ],
+       [
+        65,
+        70
+       ],
+       [
+        70,
+        85
+       ],
+       [
+        75,
+        100
+       ]
+      ]
+     },
+     "xe-b70-power/gt_min_mhz": {
+      "hold_s": 30,
+      "input": "xe-b70-power/busy",
+      "points": [
+       [
+        0,
+        400
+       ],
+       [
+        1,
+        2800
+       ]
+      ]
+     },
+     "xe-b70/fan": {
+      "hysteresis": 0,
+      "input": "xe-b70/temp_pkg",
+      "points": [
+       [
+        35,
+        37
+       ],
+       [
+        48,
+        86
+       ],
+       [
+        52,
+        102
+       ],
+       [
+        55,
+        153
+       ],
+       [
+        58,
+        204
+       ],
+       [
+        61,
+        240
+       ],
+       [
+        62,
+        255
+       ]
+      ]
+     }
+    },
+    "max": {
+     "ec/pwm1": {
+      "hysteresis": 0,
+      "input": "ec/temp_cpu",
+      "points": [
+       [
+        0,
+        255
+       ],
+       [
+        1,
+        255
+       ]
+      ]
+     },
+     "ec/pwm2": {
+      "hysteresis": 3,
+      "input": "nvml-fan/ada_temp",
+      "points": [
+       [
+        88,
+        44
+       ],
+       [
+        90,
+        255
+       ]
+      ]
+     },
+     "ec/pwm3": {
+      "hysteresis": 0,
+      "input": "nvml-fan/ada_temp",
+      "points": [
+       [
+        0,
+        255
+       ],
+       [
+        1,
+        255
+       ]
+      ]
+     },
+     "nvml-fan/ada_fan": {
+      "hysteresis": 0,
+      "input": "nvml-fan/ada_temp",
+      "points": [
+       [
+        40,
+        30
+       ],
+       [
+        50,
+        48
+       ],
+       [
+        60,
+        65
+       ],
+       [
+        65,
+        74
+       ],
+       [
+        70,
+        85
+       ],
+       [
+        75,
+        100
+       ]
+      ]
+     },
+     "nvml-fan/blackwell_fan": {
+      "hysteresis": 0,
+      "input": "nvml-fan/blackwell_temp",
+      "points": [
+       [
+        40,
+        30
+       ],
+       [
+        50,
+        40
+       ],
+       [
+        60,
+        55
+       ],
+       [
+        65,
+        70
+       ],
+       [
+        70,
+        85
+       ],
+       [
+        75,
+        100
+       ]
+      ]
+     },
+     "xe-b70-power/gt_min_mhz": {
+      "hold_s": 30,
+      "input": "xe-b70-power/busy",
+      "points": [
+       [
+        0,
+        400
+       ],
+       [
+        1,
+        2800
+       ]
+      ]
+     },
+     "xe-b70/fan": {
+      "hysteresis": 0,
+      "input": "xe-b70/temp_pkg",
+      "points": [
+       [
+        35,
+        51
+       ],
+       [
+        48,
+        64
+       ],
+       [
+        52,
+        102
+       ],
+       [
+        55,
+        153
+       ],
+       [
+        58,
+        204
+       ],
+       [
+        61,
+        240
+       ],
+       [
+        62,
+        255
+       ]
+      ]
+     }
+    },
+    "quiet": {
+     "ec/pwm1": {
+      "hysteresis": 4,
+      "input": "ec/temp_cpu",
+      "points": [
+       [
+        50,
+        51
+       ],
+       [
+        70,
+        102
+       ],
+       [
+        85,
+        179
+       ],
+       [
+        95,
+        255
+       ]
+      ]
+     },
+     "nvml-fan/ada_fan": {
+      "hysteresis": 0,
+      "input": "nvml-fan/ada_temp",
+      "points": [
+       [
+        40,
+        30
+       ],
+       [
+        50,
+        48
+       ],
+       [
+        60,
+        65
+       ],
+       [
+        65,
+        74
+       ],
+       [
+        70,
+        85
+       ],
+       [
+        75,
+        100
+       ]
+      ]
+     },
+     "nvml-fan/blackwell_fan": {
+      "hysteresis": 0,
+      "input": "nvml-fan/blackwell_temp",
+      "points": [
+       [
+        40,
+        30
+       ],
+       [
+        50,
+        40
+       ],
+       [
+        60,
+        55
+       ],
+       [
+        65,
+        70
+       ],
+       [
+        70,
+        85
+       ],
+       [
+        75,
+        100
+       ]
+      ]
+     },
+     "xe-b70-power/gt_min_mhz": {
+      "hold_s": 30,
+      "input": "xe-b70-power/busy",
+      "points": [
+       [
+        0,
+        400
+       ],
+       [
+        1,
+        2800
+       ]
+      ]
+     },
+     "xe-b70/fan": {
+      "hysteresis": 0,
+      "input": "xe-b70/temp_pkg",
+      "points": [
+       [
+        35,
+        51
+       ],
+       [
+        48,
+        64
+       ],
+       [
+        52,
+        102
+       ],
+       [
+        55,
+        153
+       ],
+       [
+        58,
+        204
+       ],
+       [
+        61,
+        240
+       ],
+       [
+        62,
+        255
+       ]
+      ]
+     }
+    }
+   }
+  },
+  "ui": {
+   "fan_rpm": {
+    "nvml-fan/ada_fan": {
+     "max": 8000
+    },
+    "nvml-fan/blackwell_fan": {
+     "max": 7600,
+     "min": 3600
+    }
+   },
+   "hide_fans": [
+    "ec/pwm4"
+   ]
+  }
+ },
+ "inputs": {
+  "ec/pwm2": [
+   "nvml-fan/ada_temp"
+  ],
+  "ec/pwm3": [
+   "nvml-fan/ada_temp"
+  ]
+ },
+ "manage": [
+  "cpu-power/pl1_w",
+  "cpu-power/pl2_w",
+  "nvml-gpu/ada_power_limit_w",
+  "nvml-gpu/blackwell_power_limit_w",
+  "ec/pwm1",
+  "ec/pwm2",
+  "ec/pwm3",
+  "nvbios/ada_vbios_image",
+  "nvml-gpu/blackwell_gfx_offset_mhz",
+  "nvml-gpu/blackwell_mem_offset_mhz",
+  "nvml-gpu/ada_gfx_offset_mhz",
+  "nvml-gpu/ada_mem_offset_mhz",
+  "cpu-power-mmio/mmio_pl4_w",
+  "xe-b70-power/power_cap_w",
+  "xe-b70-power/gt_min_mhz",
+  "xe-b70/fan",
+  "nvml-fan/blackwell_fan",
+  "nvml-fan/ada_fan",
+  "nvbios/blackwell_vbios_image"
+ ],
+ "pl1_w": 100,
+ "pl2_max_w": 170,
+ "plugins": {
+  "amt": {
+   "enabled": true
+  },
+  "cpu": {
+   "enabled": true
+  },
+  "cpu-freq": {
+   "enabled": true
+  },
+  "cpu-power": {
+   "enabled": true
+  },
+  "cpu-power-mmio": {
+   "enabled": true
+  },
+  "ec": {
+   "enabled": true
+  },
+  "ecoflow": {
+   "enabled": true
+  },
+  "hwmon-ro": {
+   "enabled": true
+  },
+  "igpu": {
+   "enabled": true
+  },
+  "lanes": {
+   "enabled": true,
+   "lanes": {
+    "qwen4-35b-ada": {
+     "auth_file": "/data/llm/secrets/api-keys",
+     "host": "172.30.88.21",
+     "port": 8080
+    },
+    "qwen4-35b-rtx": {
+     "auth_file": "/data/llm/secrets/api-keys",
+     "host": "172.30.88.20",
+     "port": 8080
+    }
+   }
+  },
+  "nic": {
+   "enabled": true
+  },
+  "nvbios": {
+   "enabled": true,
+   "paths": {
+    "swap_script": "/opt/rtx-power/scripts/swap-live.sh"
+   }
+  },
+  "nvml-fan": {
+   "enabled": true
+  },
+  "nvml-gpu": {
+   "enabled": true
+  },
+  "powerwatch": {
+   "enabled": true
+  },
+  "storage": {
+   "enabled": true
+  },
+  "thermal": {
+   "enabled": true
+  },
+  "watchdog": {
+   "enabled": true
+  },
+  "xe-b70": {
+   "enabled": true
+  },
+  "xe-b70-oc": {
+   "enabled": true
+  },
+  "xe-b70-power": {
+   "enabled": true
+  }
+ },
+ "split_w": {
+  "nvml-gpu/ada_power_limit_w": 80,
+  "nvml-gpu/blackwell_power_limit_w": 110
+ },
+ "targets": {
+  "cpu-power-mmio/mmio_pl4_w": 266,
+  "nvbios/ada_vbios_image": 10,
+  "nvbios/blackwell_vbios_image": 9,
+  "nvml-gpu/ada_gfx_offset_mhz": 200,
+  "nvml-gpu/ada_mem_offset_mhz": 3000,
+  "nvml-gpu/blackwell_gfx_offset_mhz": 180,
+  "nvml-gpu/blackwell_mem_offset_mhz": 4199,
+  "xe-b70-power/power_cap_w": 275
+ },
+ "tick_s": 5,
+ "trip_hysteresis": 8,
+ "trips": {
+  "ec/temp_cpu": 86
+ }
+}

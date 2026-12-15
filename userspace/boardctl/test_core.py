@@ -5401,7 +5401,7 @@ class ClientsConfigTests(unittest.TestCase):
                     config_mod.check({"clients": bad})
 
     def test_k1_a_good_clients_survives_a_config_put_and_a_refused_one_keeps_the_last_good(self):
-        good = {"policy": {"mode": "on"}}
+        good = {"mystery": {"mode": "on"}}
         self.put(clients=good)
         self.assertEqual(self.core.cfg["clients"], good)
         self.put(tick_s=0.06)  # another config_put keeps the clients object
@@ -5413,11 +5413,11 @@ class ClientsConfigTests(unittest.TestCase):
                 self.assertEqual((self.store.doc["clients"], self.core.cfg["clients"]), (good, good))
 
     def test_k2_status_echoes_the_clients_as_a_copy(self):
-        self.put(clients={"policy": {"mode": "on"}})
+        self.put(clients={"mystery": {"mode": "on"}})
         echoed = self.core.status()["clients"]
-        self.assertEqual(echoed, {"policy": {"mode": "on"}})
-        echoed["policy"]["mode"] = "off"
-        self.assertEqual(self.core.cfg["clients"], {"policy": {"mode": "on"}})
+        self.assertEqual(echoed, {"mystery": {"mode": "on"}})
+        echoed["mystery"]["mode"] = "off"
+        self.assertEqual(self.core.cfg["clients"], {"mystery": {"mode": "on"}})
 
     def test_k3_target_kind_when_only_the_entry_targets_the_key(self):
         self.assertEqual(self.core.status()["requests"], {"hold/hld": {"kind": "target", "value": 30}})
