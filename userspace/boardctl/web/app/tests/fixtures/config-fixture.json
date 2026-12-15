@@ -1,0 +1,2011 @@
+{
+ "defaults": {
+  "budget_min_w": 180,
+  "budget_w": 285,
+  "clients": {
+   "drift": {
+    "checks": [],
+    "period_s": 60
+   },
+   "policy": {
+    "dwell_s": 10,
+    "period_s": 2,
+    "profile": "default",
+    "profiles": {
+     "default": {}
+    }
+   },
+   "ui": {
+    "fan_rpm": {},
+    "hide_fans": []
+   }
+  },
+  "inputs": {},
+  "journal": "/var/lib/boardctl/journal.jsonl",
+  "journal_max_bytes": 10485760,
+  "manage": [],
+  "overrides": {},
+  "pl1_w": 90,
+  "pl2_max_w": 110,
+  "pl2_min_w": 90,
+  "plugins": {},
+  "plugins_dir": "/opt/boardctl/userspace/boardctl/plugins",
+  "refresh_s": 5.0,
+  "socket": "/run/boardctl/boardctl.sock",
+  "split_w": null,
+  "targets": {},
+  "tick_cap_s": 5.0,
+  "tick_s": 1.0,
+  "trip_clear_ticks": 3,
+  "trip_hysteresis": 5,
+  "trips": {},
+  "vault_check_s": 60.0,
+  "write_group": "boardctl"
+ },
+ "live": {
+  "budget_w": 400,
+  "clients": {
+   "alerts": {
+    "account_id": "00000000-0000-4000-8000-000000000000",
+    "group_id": "0000000000000000",
+    "min_gap_s": 300,
+    "period_s": 15,
+    "session": "infra@example-host"
+   },
+   "drift": {
+    "checks": [
+     {
+      "expect": "615.71.10",
+      "name": "nvidia-driver",
+      "path": "/sys/module/nvidia/version",
+      "plugins": [
+       "nvml-gpu",
+       "nvml-fan"
+      ],
+      "regex": "^(\\S+)"
+     },
+     {
+      "expect": "98.03.aa.00.02",
+      "name": "blackwell-vbios",
+      "path": "/proc/driver/nvidia/gpus/0000:02:00.0/information",
+      "plugins": [
+       "nvml-gpu",
+       "nvml-fan"
+      ],
+      "regex": "Video BIOS:\\s+(\\S+)"
+     },
+     {
+      "expect": "95.04.53.00.05",
+      "name": "ada-vbios",
+      "path": "/proc/driver/nvidia/gpus/0000:03:00.0/information",
+      "plugins": [
+       "nvml-gpu",
+       "nvml-fan"
+      ],
+      "regex": "Video BIOS:\\s+(\\S+)"
+     },
+     {
+      "expect": "0c9e1a4",
+      "name": "boardctl-commit",
+      "path": "/opt/boardctl/INSTALLED_COMMIT",
+      "plugins": [],
+      "regex": "^([0-9a-f]{7})"
+     }
+    ],
+    "period_s": 60
+   },
+   "policy": {
+    "dwell_s": 10,
+    "period_s": 2,
+    "profile": "balanced",
+    "profiles": {
+     "balanced": {
+      "ec/pwm1": {
+       "hysteresis": 4,
+       "input": "ec/temp_cpu",
+       "points": [
+        [
+         45,
+         77
+        ],
+        [
+         60,
+         128
+        ],
+        [
+         72,
+         191
+        ],
+        [
+         82,
+         255
+        ]
+       ]
+      },
+      "ec/pwm2": {
+       "hysteresis": 4,
+       "input": "nvml-fan/ada_temp",
+       "points": [
+        [
+         70,
+         79
+        ],
+        [
+         76,
+         150
+        ],
+        [
+         80,
+         210
+        ],
+        [
+         84,
+         255
+        ]
+       ]
+      },
+      "ec/pwm3": {
+       "hysteresis": 4,
+       "input": "nvml-fan/ada_temp",
+       "points": [
+        [
+         70,
+         79
+        ],
+        [
+         76,
+         150
+        ],
+        [
+         80,
+         210
+        ],
+        [
+         84,
+         255
+        ]
+       ]
+      },
+      "nvml-fan/ada_fan": {
+       "hysteresis": 0,
+       "input": "nvml-fan/ada_temp",
+       "points": [
+        [
+         40,
+         30
+        ],
+        [
+         50,
+         48
+        ],
+        [
+         60,
+         65
+        ],
+        [
+         65,
+         74
+        ],
+        [
+         70,
+         85
+        ],
+        [
+         75,
+         100
+        ]
+       ]
+      },
+      "nvml-fan/blackwell_fan": {
+       "hysteresis": 0,
+       "input": "nvml-fan/blackwell_temp",
+       "points": [
+        [
+         40,
+         30
+        ],
+        [
+         50,
+         40
+        ],
+        [
+         60,
+         55
+        ],
+        [
+         65,
+         70
+        ],
+        [
+         70,
+         85
+        ],
+        [
+         75,
+         100
+        ]
+       ]
+      },
+      "xe-b70-power/gt_min_mhz": {
+       "hold_s": 30,
+       "input": "xe-b70-power/busy",
+       "points": [
+        [
+         0,
+         400
+        ],
+        [
+         1,
+         2800
+        ]
+       ]
+      },
+      "xe-b70/fan": {
+       "hysteresis": 0,
+       "input": "xe-b70/temp_pkg",
+       "points": [
+        [
+         35,
+         37
+        ],
+        [
+         48,
+         86
+        ],
+        [
+         52,
+         102
+        ],
+        [
+         55,
+         153
+        ],
+        [
+         58,
+         204
+        ],
+        [
+         61,
+         240
+        ],
+        [
+         62,
+         255
+        ]
+       ]
+      }
+     },
+     "max": {
+      "ec/pwm1": {
+       "hysteresis": 0,
+       "input": "ec/temp_cpu",
+       "points": [
+        [
+         0,
+         255
+        ],
+        [
+         1,
+         255
+        ]
+       ]
+      },
+      "ec/pwm2": {
+       "hysteresis": 3,
+       "input": "nvml-fan/ada_temp",
+       "points": [
+        [
+         88,
+         44
+        ],
+        [
+         90,
+         255
+        ]
+       ]
+      },
+      "ec/pwm3": {
+       "hysteresis": 0,
+       "input": "nvml-fan/ada_temp",
+       "points": [
+        [
+         0,
+         255
+        ],
+        [
+         1,
+         255
+        ]
+       ]
+      },
+      "nvml-fan/ada_fan": {
+       "hysteresis": 0,
+       "input": "nvml-fan/ada_temp",
+       "points": [
+        [
+         40,
+         30
+        ],
+        [
+         50,
+         48
+        ],
+        [
+         60,
+         65
+        ],
+        [
+         65,
+         74
+        ],
+        [
+         70,
+         85
+        ],
+        [
+         75,
+         100
+        ]
+       ]
+      },
+      "nvml-fan/blackwell_fan": {
+       "hysteresis": 0,
+       "input": "nvml-fan/blackwell_temp",
+       "points": [
+        [
+         40,
+         30
+        ],
+        [
+         50,
+         40
+        ],
+        [
+         60,
+         55
+        ],
+        [
+         65,
+         70
+        ],
+        [
+         70,
+         85
+        ],
+        [
+         75,
+         100
+        ]
+       ]
+      },
+      "xe-b70-power/gt_min_mhz": {
+       "hold_s": 30,
+       "input": "xe-b70-power/busy",
+       "points": [
+        [
+         0,
+         400
+        ],
+        [
+         1,
+         2800
+        ]
+       ]
+      },
+      "xe-b70/fan": {
+       "hysteresis": 0,
+       "input": "xe-b70/temp_pkg",
+       "points": [
+        [
+         35,
+         51
+        ],
+        [
+         48,
+         64
+        ],
+        [
+         52,
+         102
+        ],
+        [
+         55,
+         153
+        ],
+        [
+         58,
+         204
+        ],
+        [
+         61,
+         240
+        ],
+        [
+         62,
+         255
+        ]
+       ]
+      }
+     },
+     "quiet": {
+      "ec/pwm1": {
+       "hysteresis": 4,
+       "input": "ec/temp_cpu",
+       "points": [
+        [
+         50,
+         51
+        ],
+        [
+         70,
+         102
+        ],
+        [
+         85,
+         179
+        ],
+        [
+         95,
+         255
+        ]
+       ]
+      },
+      "nvml-fan/ada_fan": {
+       "hysteresis": 0,
+       "input": "nvml-fan/ada_temp",
+       "points": [
+        [
+         40,
+         30
+        ],
+        [
+         50,
+         48
+        ],
+        [
+         60,
+         65
+        ],
+        [
+         65,
+         74
+        ],
+        [
+         70,
+         85
+        ],
+        [
+         75,
+         100
+        ]
+       ]
+      },
+      "nvml-fan/blackwell_fan": {
+       "hysteresis": 0,
+       "input": "nvml-fan/blackwell_temp",
+       "points": [
+        [
+         40,
+         30
+        ],
+        [
+         50,
+         40
+        ],
+        [
+         60,
+         55
+        ],
+        [
+         65,
+         70
+        ],
+        [
+         70,
+         85
+        ],
+        [
+         75,
+         100
+        ]
+       ]
+      },
+      "xe-b70-power/gt_min_mhz": {
+       "hold_s": 30,
+       "input": "xe-b70-power/busy",
+       "points": [
+        [
+         0,
+         400
+        ],
+        [
+         1,
+         2800
+        ]
+       ]
+      },
+      "xe-b70/fan": {
+       "hysteresis": 0,
+       "input": "xe-b70/temp_pkg",
+       "points": [
+        [
+         35,
+         51
+        ],
+        [
+         48,
+         64
+        ],
+        [
+         52,
+         102
+        ],
+        [
+         55,
+         153
+        ],
+        [
+         58,
+         204
+        ],
+        [
+         61,
+         240
+        ],
+        [
+         62,
+         255
+        ]
+       ]
+      }
+     }
+    }
+   },
+   "ui": {
+    "fan_rpm": {
+     "nvml-fan/ada_fan": {
+      "max": 8000
+     },
+     "nvml-fan/blackwell_fan": {
+      "max": 7600,
+      "min": 3600
+     }
+    },
+    "hide_fans": [
+     "ec/pwm4"
+    ]
+   }
+  },
+  "inputs": {
+   "ec/pwm2": [
+    "nvml-fan/ada_temp"
+   ],
+   "ec/pwm3": [
+    "nvml-fan/ada_temp"
+   ]
+  },
+  "manage": [
+   "cpu-power/pl1_w",
+   "cpu-power/pl2_w",
+   "nvml-gpu/ada_power_limit_w",
+   "nvml-gpu/blackwell_power_limit_w",
+   "ec/pwm1",
+   "ec/pwm2",
+   "ec/pwm3",
+   "nvbios/ada_vbios_image",
+   "nvml-gpu/blackwell_gfx_offset_mhz",
+   "nvml-gpu/blackwell_mem_offset_mhz",
+   "nvml-gpu/ada_gfx_offset_mhz",
+   "nvml-gpu/ada_mem_offset_mhz",
+   "cpu-power-mmio/mmio_pl4_w",
+   "xe-b70-power/power_cap_w",
+   "xe-b70-power/gt_min_mhz",
+   "xe-b70/fan",
+   "nvml-fan/blackwell_fan",
+   "nvml-fan/ada_fan",
+   "nvbios/blackwell_vbios_image"
+  ],
+  "pl1_w": 100,
+  "pl2_max_w": 170,
+  "plugins": {
+   "amt": {
+    "enabled": true
+   },
+   "cpu": {
+    "enabled": true
+   },
+   "cpu-freq": {
+    "enabled": true
+   },
+   "cpu-power": {
+    "enabled": true
+   },
+   "cpu-power-mmio": {
+    "enabled": true
+   },
+   "ec": {
+    "enabled": true
+   },
+   "ecoflow": {
+    "enabled": true
+   },
+   "hwmon-ro": {
+    "enabled": true
+   },
+   "igpu": {
+    "enabled": true
+   },
+   "lanes": {
+    "enabled": true,
+    "lanes": {
+     "qwen4-35b-ada": {
+      "auth_file": "/data/llm/secrets/api-keys",
+      "host": "172.30.88.21",
+      "port": 8080
+     },
+     "qwen4-35b-rtx": {
+      "auth_file": "/data/llm/secrets/api-keys",
+      "host": "172.30.88.20",
+      "port": 8080
+     }
+    }
+   },
+   "nic": {
+    "enabled": true
+   },
+   "nvbios": {
+    "enabled": true,
+    "paths": {
+     "swap_script": "/opt/rtx-power/scripts/swap-live.sh"
+    }
+   },
+   "nvml-fan": {
+    "enabled": true
+   },
+   "nvml-gpu": {
+    "enabled": true
+   },
+   "powerwatch": {
+    "enabled": true
+   },
+   "storage": {
+    "enabled": true
+   },
+   "thermal": {
+    "enabled": true
+   },
+   "watchdog": {
+    "enabled": true
+   },
+   "xe-b70": {
+    "enabled": true
+   },
+   "xe-b70-oc": {
+    "enabled": true
+   },
+   "xe-b70-power": {
+    "enabled": true
+   }
+  },
+  "split_w": {
+   "nvml-gpu/ada_power_limit_w": 80,
+   "nvml-gpu/blackwell_power_limit_w": 110
+  },
+  "targets": {
+   "cpu-power-mmio/mmio_pl4_w": 266,
+   "nvbios/ada_vbios_image": 10,
+   "nvbios/blackwell_vbios_image": 9,
+   "nvml-gpu/ada_gfx_offset_mhz": 200,
+   "nvml-gpu/ada_mem_offset_mhz": 3000,
+   "nvml-gpu/blackwell_gfx_offset_mhz": 180,
+   "nvml-gpu/blackwell_mem_offset_mhz": 4199,
+   "xe-b70-power/power_cap_w": 275
+  },
+  "tick_s": 5,
+  "trip_hysteresis": 8,
+  "trips": {
+   "ec/temp_cpu": 86
+  }
+ },
+ "schema": {
+  "core": {
+   "extra": "refuse",
+   "fields": {
+    "budget_min_w": {
+     "default": 180,
+     "group": "budget",
+     "help": "The power budget cannot be set under this.",
+     "kind": "device",
+     "label": "Lowest allowed budget",
+     "type": "number",
+     "unit": "W",
+     "xmin": 0
+    },
+    "budget_w": {
+     "default": 285,
+     "group": "budget",
+     "help": "The most the two RTX cards and the CPU may draw together: Blackwell + Ada + PL2.",
+     "kind": "device",
+     "label": "Power budget",
+     "type": "number",
+     "unit": "W",
+     "xmin": 0
+    },
+    "clients": {
+     "default": {},
+     "group": "clients",
+     "help": "Settings of the programs that run beside the daemon. The daemon never reads inside them.",
+     "keys": {
+      "type": "string"
+     },
+     "kind": "device",
+     "label": "Client sections",
+     "max_json_chars": 65536,
+     "type": "map",
+     "values": {
+      "extra": "keep",
+      "type": "object"
+     }
+    },
+    "inputs": {
+     "default": {},
+     "group": "trips",
+     "help": "For each managed key, the readings that must be readable. If one is missing the key goes to its safe state.",
+     "keys": {
+      "type": "string"
+     },
+     "kind": "device",
+     "label": "Readings a key depends on",
+     "type": "map",
+     "values": {
+      "items": {
+       "type": "string"
+      },
+      "type": "list"
+     }
+    },
+    "journal": {
+     "default": "/var/lib/boardctl/journal.jsonl",
+     "group": "paths",
+     "help": "Where the daemon appends its journal. Applies at once.",
+     "kind": "daemon",
+     "label": "Journal file",
+     "type": "string",
+     "unit": "path"
+    },
+    "journal_max_bytes": {
+     "default": 10485760,
+     "group": "daemon",
+     "help": "The journal rolls over to `journal.1` at this size.",
+     "kind": "daemon",
+     "label": "Journal size",
+     "type": "integer",
+     "unit": "bytes",
+     "xmin": 0
+    },
+    "manage": {
+     "default": [],
+     "group": "managed",
+     "help": "Keys boardctl may drive. A key not listed here stays with its BIOS, firmware or driver. The four power budget keys count only when all four are listed.",
+     "items": {
+      "format": "key",
+      "type": "string"
+     },
+     "kind": "device",
+     "label": "Managed keys",
+     "type": "list"
+    },
+    "overrides": {
+     "default": {},
+     "group": "managed",
+     "help": "A stored Set on a power budget key. Kept apart from targets because the budget split is the request for those keys.",
+     "keys": {
+      "type": "string"
+     },
+     "kind": "device",
+     "label": "Budget overrides",
+     "type": "map",
+     "unit": "W",
+     "values": {
+      "type": "integer"
+     }
+    },
+    "pl1_w": {
+     "default": 90,
+     "group": "budget",
+     "help": "The CPU's sustained power limit. Held at or under PL2.",
+     "kind": "device",
+     "label": "CPU long-term limit (PL1)",
+     "type": "number",
+     "unit": "W",
+     "xmin": 0
+    },
+    "pl2_max_w": {
+     "default": 110,
+     "group": "budget",
+     "help": "PL2 never goes over this.",
+     "kind": "device",
+     "label": "CPU short-term ceiling (PL2 max)",
+     "type": "number",
+     "unit": "W",
+     "xmin": 0
+    },
+    "pl2_min_w": {
+     "default": 90,
+     "group": "budget",
+     "help": "PL2 never goes under this, even when the budget does not fit.",
+     "kind": "device",
+     "label": "CPU short-term floor (PL2 min)",
+     "type": "number",
+     "unit": "W",
+     "xmin": 0
+    },
+    "plugins": {
+     "default": {},
+     "group": "plugins",
+     "help": "One entry per plugin: on or off, plus that plugin's own settings.",
+     "keys": {
+      "type": "string"
+     },
+     "kind": "device",
+     "label": "Plugins",
+     "type": "map",
+     "values": {
+      "extra": "keep",
+      "type": "object"
+     }
+    },
+    "plugins_dir": {
+     "group": "paths",
+     "help": "The folder plugins are discovered in. Changing it releases every key and loads the plugins found there.",
+     "kind": "daemon",
+     "label": "Plugins folder",
+     "type": "string",
+     "unit": "path"
+    },
+    "refresh_s": {
+     "default": 5.0,
+     "group": "daemon",
+     "help": "How often a plugin's actuator table is read again.",
+     "kind": "daemon",
+     "label": "Actuator table refresh",
+     "min": 0,
+     "type": "number",
+     "unit": "s"
+    },
+    "socket": {
+     "default": "/run/boardctl/boardctl.sock",
+     "group": "paths",
+     "help": "The Unix socket every client talks to. Applies when the daemon next starts. Every client must then use the new path.",
+     "kind": "daemon",
+     "label": "Socket path",
+     "restart": true,
+     "type": "string",
+     "unit": "path"
+    },
+    "split_w": {
+     "default": null,
+     "extra": "refuse",
+     "fields": {
+      "nvml-gpu/ada_power_limit_w": {
+       "type": "number",
+       "xmin": 0
+      },
+      "nvml-gpu/blackwell_power_limit_w": {
+       "type": "number",
+       "xmin": 0
+      }
+     },
+     "group": "budget",
+     "help": "Watts for each RTX card. Not set: the shares are read from `/etc/rtx-power.conf` and `/etc/rtx-power-ada.conf`.",
+     "kind": "device",
+     "label": "GPU share of the budget",
+     "null_label": "Read the shares from the rtx-power files",
+     "null_ok": true,
+     "required": [
+      "nvml-gpu/blackwell_power_limit_w",
+      "nvml-gpu/ada_power_limit_w"
+     ],
+     "type": "object",
+     "unit": "W"
+    },
+    "targets": {
+     "default": {},
+     "group": "managed",
+     "help": "The value boardctl holds each managed key at. A managed key with no target follows its curve, floor or firmware.",
+     "keys": {
+      "type": "string"
+     },
+     "kind": "device",
+     "label": "Stored targets",
+     "type": "map",
+     "unit": "per key",
+     "values": {
+      "type": "integer"
+     }
+    },
+    "tick_cap_s": {
+     "default": 5.0,
+     "group": "daemon",
+     "help": "The tick cannot be set over this. A budget key is put back within one tick.",
+     "kind": "daemon",
+     "label": "Longest allowed tick",
+     "type": "number",
+     "unit": "s",
+     "xmin": 0
+    },
+    "tick_s": {
+     "default": 1.0,
+     "group": "daemon",
+     "help": "How often the daemon reads and drives the board.",
+     "kind": "daemon",
+     "label": "Tick",
+     "min": 0.01,
+     "type": "number",
+     "unit": "s"
+    },
+    "trip_clear_ticks": {
+     "default": 3,
+     "group": "trips",
+     "help": "The reading must stay below for this many ticks in a row.",
+     "kind": "device",
+     "label": "Ticks below before a trip clears",
+     "min": 1,
+     "type": "integer",
+     "unit": "ticks"
+    },
+    "trip_hysteresis": {
+     "default": 5,
+     "group": "trips",
+     "help": "A trip clears only after the reading falls this many degrees under its limit.",
+     "kind": "device",
+     "label": "Trip clears this far below",
+     "min": 0,
+     "type": "number",
+     "unit": "\u00b0C"
+    },
+    "trips": {
+     "default": {},
+     "group": "trips",
+     "help": "A reading at or over its limit trips the board: every managed cooling key goes to full and the power budget is handed back.",
+     "keys": {
+      "type": "string"
+     },
+     "kind": "device",
+     "label": "Over-temperature trips",
+     "type": "map",
+     "unit": "\u00b0C",
+     "values": {
+      "type": "number"
+     }
+    },
+    "vault_check_s": {
+     "default": 60.0,
+     "group": "daemon",
+     "help": "The stored config is decrypted and compared at most this often when its file has not changed.",
+     "kind": "daemon",
+     "label": "Full config check",
+     "type": "number",
+     "unit": "s",
+     "xmin": 0
+    },
+    "write_group": {
+     "default": "boardctl",
+     "group": "paths",
+     "help": "Members of this group may change the board. The membership check applies at once; the socket file's group applies when the daemon next starts.",
+     "kind": "daemon",
+     "label": "Write group",
+     "restart": true,
+     "type": "string",
+     "unit": "group"
+    }
+   },
+   "rules": [
+    {
+     "a": "tick_s",
+     "b": "tick_cap_s",
+     "rule": "le"
+    },
+    {
+     "a": "pl2_min_w",
+     "b": "pl2_max_w",
+     "rule": "le"
+    },
+    {
+     "a": "budget_min_w",
+     "b": "budget_w",
+     "rule": "le"
+    }
+   ],
+   "type": "object"
+  },
+  "defaults": {
+   "budget_min_w": 180,
+   "budget_w": 285,
+   "clients": {},
+   "inputs": {},
+   "journal": "/var/lib/boardctl/journal.jsonl",
+   "journal_max_bytes": 10485760,
+   "manage": [],
+   "overrides": {},
+   "pl1_w": 90,
+   "pl2_max_w": 110,
+   "pl2_min_w": 90,
+   "plugins": {},
+   "plugins_dir": "/opt/boardctl/userspace/boardctl/plugins",
+   "refresh_s": 5.0,
+   "socket": "/run/boardctl/boardctl.sock",
+   "split_w": null,
+   "targets": {},
+   "tick_cap_s": 5.0,
+   "tick_s": 1.0,
+   "trip_clear_ticks": 3,
+   "trip_hysteresis": 5,
+   "trips": {},
+   "vault_check_s": 60.0,
+   "write_group": "boardctl"
+  },
+  "fault_text": {
+   "extra": "is not a setting of this section",
+   "finite": "must be a finite number",
+   "format:abs_path": "must be an absolute path",
+   "format:key": "must be a key like plugin/name",
+   "format:lane_host": "must be localhost or an address in 127.0.0.0/8 or 172.16.0.0/12",
+   "format:regex_one_group": "must be a regular expression with exactly one group",
+   "key_of": "must name one of {map}",
+   "le": "must not be more than {b}",
+   "max": "must be at most {max}",
+   "max_items": "takes at most {max_items} entries",
+   "min": "must be at least {min}",
+   "min_items": "needs at least {min_items} entries",
+   "min_len": "must not be empty",
+   "no_option": "matches none of the allowed forms",
+   "not_object": "the config must be a JSON object",
+   "pattern": "does not have the form {pattern}",
+   "required": "is required",
+   "rising": "must be higher than the entry before it",
+   "secret_name": "is named like a secret; secrets stay in the vault",
+   "too_long": "is longer than {max_json_chars} characters",
+   "type": "must be {type}",
+   "unique": "repeats the {unique_by} \"{value}\"",
+   "unknown_key": "is not a config key",
+   "xmin": "must be more than {xmin}"
+  },
+  "plugin_entry": {
+   "extra": "keep",
+   "fields": {
+    "enabled": {
+     "label": "On",
+     "type": "boolean"
+    }
+   },
+   "type": "object"
+  },
+  "sections": [
+   {
+    "default": null,
+    "owner": "alerts.py",
+    "schema": {
+     "extra": "refuse",
+     "fields": {
+      "account_id": {
+       "help": "The Signal account the alerts are sent from, as node-signal-mcp names it.",
+       "kind": "daemon",
+       "label": "Signal account id",
+       "min_len": 1,
+       "type": "string"
+      },
+      "group_id": {
+       "help": "The Signal group that receives the alerts.",
+       "kind": "daemon",
+       "label": "Signal group id",
+       "min_len": 1,
+       "type": "string"
+      },
+      "min_gap_s": {
+       "default": 300,
+       "help": "Alerts raised inside this gap wait and go out together.",
+       "kind": "daemon",
+       "label": "Shortest gap between sends",
+       "min": 0,
+       "type": "integer",
+       "unit": "s"
+      },
+      "period_s": {
+       "default": 15,
+       "help": "How often the sender reads the board's status.",
+       "kind": "daemon",
+       "label": "Alert loop period",
+       "max": 86400,
+       "min": 5,
+       "type": "integer",
+       "unit": "s"
+      },
+      "session": {
+       "help": "The session name sent with each alert, as name@host.",
+       "kind": "daemon",
+       "label": "Sender session",
+       "pattern": "[A-Za-z0-9._-]+@[A-Za-z0-9._-]+",
+       "type": "string"
+      }
+     },
+     "required": [
+      "account_id",
+      "group_id",
+      "session"
+     ],
+     "type": "object"
+    },
+    "section": [
+     "clients",
+     "alerts"
+    ],
+    "title": "Alerts"
+   },
+   {
+    "default": {
+     "checks": [],
+     "period_s": 60
+    },
+    "owner": "drift.py",
+    "schema": {
+     "extra": "refuse",
+     "fields": {
+      "checks": {
+       "help": "Each check reads a version string from a file. If it differs from the recorded value, the listed plugins are turned off.",
+       "items": {
+        "extra": "refuse",
+        "fields": {
+         "expect": {
+          "help": "The version this board was verified with.",
+          "label": "Recorded value",
+          "type": "string"
+         },
+         "name": {
+          "label": "Name",
+          "type": "string"
+         },
+         "path": {
+          "help": "The file the version is read from.",
+          "label": "File",
+          "type": "string"
+         },
+         "plugins": {
+          "help": "Turned off when the file reads another version. Leave empty to only report.",
+          "items": {
+           "type": "string"
+          },
+          "label": "Plugins to turn off",
+          "suggest": "plugins",
+          "type": "list"
+         },
+         "regex": {
+          "format": "regex_one_group",
+          "help": "A regular expression with one group. The group is the version.",
+          "label": "Pattern",
+          "type": "string"
+         }
+        },
+        "required": [
+         "name",
+         "path",
+         "regex",
+         "expect",
+         "plugins"
+        ],
+        "type": "object"
+       },
+       "kind": "device",
+       "label": "Checks",
+       "type": "list",
+       "unique_by": "name"
+      },
+      "period_s": {
+       "default": 60,
+       "help": "How often each check reads its file.",
+       "kind": "daemon",
+       "label": "Drift check period",
+       "max": 86400,
+       "min": 10,
+       "type": "integer",
+       "unit": "s"
+      }
+     },
+     "required": [
+      "checks"
+     ],
+     "type": "object"
+    },
+    "section": [
+     "clients",
+     "drift"
+    ],
+    "title": "Firmware drift checks"
+   },
+   {
+    "default": {
+     "dwell_s": 10,
+     "period_s": 2,
+     "profile": "default",
+     "profiles": {
+      "default": {}
+     }
+    },
+    "owner": "policy.py",
+    "schema": {
+     "extra": "refuse",
+     "fields": {
+      "dwell_s": {
+       "default": 10,
+       "finite": true,
+       "help": "After the policy changes a key it waits this long before changing it again.",
+       "kind": "daemon",
+       "label": "Shortest time between changes",
+       "max": 600,
+       "min": 0,
+       "type": "number",
+       "unit": "s"
+      },
+      "period_s": {
+       "default": 2,
+       "finite": true,
+       "help": "How often the policy reads the board and sends fan and clock values.",
+       "kind": "daemon",
+       "label": "Policy loop period",
+       "max": 60,
+       "min": 0.5,
+       "type": "number",
+       "unit": "s"
+      },
+      "profile": {
+       "help": "The profile whose curves drive the board now.",
+       "kind": "device",
+       "label": "Active profile",
+       "type": "string"
+      },
+      "profiles": {
+       "help": "Named sets of curves. Only the active one drives the board.",
+       "kind": "device",
+       "label": "Profiles",
+       "type": "map",
+       "values": {
+        "keys": {
+         "format": "key",
+         "type": "string"
+        },
+        "type": "map",
+        "values": {
+         "extra": "refuse",
+         "fields": {
+          "hold_s": {
+           "default": 0,
+           "help": "The value is lowered only after the curve has asked for less for this long.",
+           "label": "Hold before lowering",
+           "max": 3600,
+           "min": 0,
+           "type": "number",
+           "unit": "s"
+          },
+          "hysteresis": {
+           "default": 0,
+           "finite": true,
+           "help": "The input must fall this far before the value is lowered.",
+           "label": "Hysteresis",
+           "min": 0,
+           "type": "number"
+          },
+          "input": {
+           "format": "key",
+           "help": "The reading the curve follows.",
+           "label": "Input reading",
+           "suggest": "readings",
+           "type": "string"
+          },
+          "points": {
+           "control": "curve_points",
+           "help": "Input value, then the value to set. Between two points the value follows a straight line.",
+           "items": {
+            "items": [
+             {
+              "finite": true,
+              "type": "number"
+             },
+             {
+              "type": "integer"
+             }
+            ],
+            "type": "tuple"
+           },
+           "label": "Points",
+           "max_items": 16,
+           "min_items": 2,
+           "rising_by": 0,
+           "type": "list"
+          }
+         },
+         "required": [
+          "input",
+          "points"
+         ],
+         "type": "object"
+        }
+       }
+      }
+     },
+     "required": [
+      "profile",
+      "profiles"
+     ],
+     "rules": [
+      {
+       "field": "profile",
+       "map": "profiles",
+       "rule": "key_of"
+      }
+     ],
+     "type": "object"
+    },
+    "section": [
+     "clients",
+     "policy"
+    ],
+    "title": "Policy"
+   },
+   {
+    "default": {
+     "fan_rpm": {},
+     "hide_fans": []
+    },
+    "owner": "",
+    "schema": {
+     "extra": "refuse",
+     "fields": {
+      "fan_rpm": {
+       "default": {},
+       "help": "The lowest and highest speed of a fan, by duty key. Shown beside its speed.",
+       "kind": "display",
+       "label": "Fan speed range",
+       "suggest": "actuators",
+       "type": "map",
+       "values": {
+        "extra": "refuse",
+        "fields": {
+         "max": {
+          "label": "Highest",
+          "type": "number",
+          "unit": "rpm"
+         },
+         "min": {
+          "label": "Lowest",
+          "type": "number",
+          "unit": "rpm"
+         }
+        },
+        "type": "object"
+       }
+      },
+      "hide_fans": {
+       "default": [],
+       "help": "Fans left out of the fan lists, by duty key. A GPU card still shows its own fan.",
+       "items": {
+        "type": "string"
+       },
+       "kind": "display",
+       "label": "Hidden fans",
+       "suggest": "actuators",
+       "type": "list"
+      },
+      "tui_b70": {
+       "extra": "refuse",
+       "fields": {
+        "busy": {
+         "default": "xe-b70-power/busy_pct",
+         "label": "Busy reading",
+         "type": "string"
+        },
+        "cap": {
+         "default": "xe-b70-power/power_cap_w",
+         "label": "Power cap reading",
+         "type": "string"
+        },
+        "draw": {
+         "default": "xe-b70-power/power_draw_w",
+         "label": "Power draw reading",
+         "type": "string"
+        },
+        "fan": {
+         "default": "xe-b70/fan",
+         "help": "A 0 to 255 duty.",
+         "label": "Fan duty reading",
+         "type": "string"
+        },
+        "gfx_clock": {
+         "default": "xe-b70-power/gt_act_mhz",
+         "label": "Clock reading",
+         "type": "string"
+        },
+        "label": {
+         "default": "B70",
+         "label": "Label",
+         "type": "string"
+        },
+        "temps": {
+         "default": [
+          "xe-b70/temp_pkg",
+          "xe-b70/temp_vram"
+         ],
+         "help": "The hottest is shown.",
+         "items": {
+          "type": "string"
+         },
+         "label": "Temperature readings",
+         "type": "list"
+        }
+       },
+       "help": "The readings of the B70 line in the GPU pane.",
+       "kind": "display",
+       "label": "B70 line",
+       "type": "object"
+      },
+      "tui_bar_hot": {
+       "default": 0.9,
+       "help": "A bar filled to this fraction or more is drawn in the alarm colour.",
+       "kind": "display",
+       "label": "Bar shown as full from",
+       "type": "number"
+      },
+      "tui_bar_warn": {
+       "default": 0.7,
+       "help": "A bar filled to this fraction or more is drawn in the warning colour.",
+       "kind": "display",
+       "label": "Bar shown as busy from",
+       "type": "number"
+      },
+      "tui_board_draw": {
+       "default": [
+        "nvml-gpu/blackwell_power_draw_w",
+        "nvml-gpu/ada_power_draw_w",
+        "cpu/rapl.package-0.power_w"
+       ],
+       "help": "Summed for the board draw graph.",
+       "items": {
+        "type": "string"
+       },
+       "kind": "display",
+       "label": "Board draw readings",
+       "suggest": "readings",
+       "type": "list"
+      },
+      "tui_fans": {
+       "default": [
+        {
+         "duty": "ec/pwm1",
+         "idle": "bios",
+         "label": "CPU Fan",
+         "rpm": "ec/fan_cpu",
+         "unit": "pwm"
+        },
+        {
+         "duty": "ec/pwm2",
+         "idle": "bios",
+         "label": "SYS Fan 1",
+         "rpm": "ec/fan_sys1",
+         "unit": "pwm"
+        },
+        {
+         "duty": "ec/pwm3",
+         "idle": "bios",
+         "label": "SYS Fan 2",
+         "rpm": "ec/fan_sys2",
+         "unit": "pwm"
+        },
+        {
+         "duty": "ec/pwm4",
+         "idle": "bios",
+         "label": "PCIE",
+         "rpm": null,
+         "unit": "pwm"
+        },
+        {
+         "duty": "xe-b70/fan",
+         "idle": "factory",
+         "label": "B70",
+         "rpm": "xe-b70/fan_rpm",
+         "unit": "pwm"
+        },
+        {
+         "duty": "nvml-fan/blackwell_fan",
+         "idle": "service",
+         "label": "Blackwell",
+         "rpm": "nvml-fan/blackwell_fan_rpm",
+         "unit": "pct"
+        },
+        {
+         "duty": "nvml-fan/ada_fan",
+         "idle": "service",
+         "label": "Ada",
+         "rpm": "nvml-fan/ada_fan_rpm",
+         "unit": "pct"
+        }
+       ],
+       "help": "The rows of the fans pane. Speed reading may be left unset for a fan with no tachometer.",
+       "items": {
+        "extra": "refuse",
+        "fields": {
+         "duty": {
+          "label": "Duty",
+          "suggest": "actuators",
+          "type": "string"
+         },
+         "idle": {
+          "label": "Word when not claimed",
+          "pattern": "bios|factory|service",
+          "type": "string"
+         },
+         "label": {
+          "label": "Label",
+          "type": "string"
+         },
+         "rpm": {
+          "label": "Speed reading",
+          "null_ok": true,
+          "suggest": "readings",
+          "type": "string"
+         },
+         "unit": {
+          "help": "pwm: 0 to 255. pct: 0 to 100.",
+          "label": "Duty unit",
+          "pattern": "pwm|pct",
+          "type": "string"
+         }
+        },
+        "required": [
+         "label",
+         "duty",
+         "unit",
+         "idle"
+        ],
+        "type": "object"
+       },
+       "kind": "display",
+       "label": "Fan rows",
+       "type": "list"
+      },
+      "tui_gpus": {
+       "default": [
+        {
+         "differ": "nvml-gpu/blackwell_offset_states_differ",
+         "draw": "nvml-gpu/blackwell_power_draw_w",
+         "gfx_clock": "nvml-gpu/blackwell_gfx_clock_mhz",
+         "gfx_offset": "nvml-gpu/blackwell_gfx_offset_mhz",
+         "label": "Blackwell",
+         "limit": "nvml-gpu/blackwell_power_limit_w",
+         "mem_clock": "nvml-gpu/blackwell_mem_clock_mhz",
+         "mem_offset": "nvml-gpu/blackwell_mem_offset_mhz",
+         "temp": "nvml-fan/blackwell_temp",
+         "util": "powerwatch/powerwatch.bw_util"
+        },
+        {
+         "differ": "nvml-gpu/ada_offset_states_differ",
+         "draw": "nvml-gpu/ada_power_draw_w",
+         "gfx_clock": "nvml-gpu/ada_gfx_clock_mhz",
+         "gfx_offset": "nvml-gpu/ada_gfx_offset_mhz",
+         "label": "Ada",
+         "limit": "nvml-gpu/ada_power_limit_w",
+         "mem_clock": "nvml-gpu/ada_mem_clock_mhz",
+         "mem_offset": "nvml-gpu/ada_mem_offset_mhz",
+         "temp": "nvml-fan/ada_temp",
+         "util": "powerwatch/powerwatch.ada_util"
+        }
+       ],
+       "help": "One row per RTX card in the GPU pane.",
+       "items": {
+        "extra": "refuse",
+        "fields": {
+         "differ": {
+          "label": "Offset states differ reading",
+          "type": "string"
+         },
+         "draw": {
+          "label": "Power draw reading",
+          "type": "string"
+         },
+         "gfx_clock": {
+          "label": "Graphics clock reading",
+          "type": "string"
+         },
+         "gfx_offset": {
+          "label": "Graphics offset reading",
+          "type": "string"
+         },
+         "label": {
+          "label": "Label",
+          "type": "string"
+         },
+         "limit": {
+          "label": "Power limit reading",
+          "type": "string"
+         },
+         "mem_clock": {
+          "label": "Memory clock reading",
+          "type": "string"
+         },
+         "mem_offset": {
+          "label": "Memory offset reading",
+          "type": "string"
+         },
+         "temp": {
+          "label": "Temperature reading",
+          "type": "string"
+         },
+         "util": {
+          "label": "Utilization reading",
+          "type": "string"
+         }
+        },
+        "required": [
+         "label",
+         "util",
+         "temp",
+         "limit",
+         "draw",
+         "gfx_clock",
+         "mem_clock",
+         "gfx_offset",
+         "mem_offset",
+         "differ"
+        ],
+        "type": "object"
+       },
+       "kind": "display",
+       "label": "RTX card rows",
+       "type": "list"
+      },
+      "tui_period_s": {
+       "default": 1.0,
+       "help": "How often the dashboard polls when it opens. The + and - keys still change it while it runs.",
+       "kind": "display",
+       "label": "Refresh time at start",
+       "type": "number",
+       "unit": "s",
+       "xmin": 0
+      },
+      "tui_power": {
+       "default": [
+        {
+         "draw": "nvml-gpu/blackwell_power_draw_w",
+         "label": "Blackwell",
+         "limit": "nvml-gpu/blackwell_power_limit_w"
+        },
+        {
+         "draw": "nvml-gpu/ada_power_draw_w",
+         "label": "Ada",
+         "limit": "nvml-gpu/ada_power_limit_w"
+        },
+        {
+         "draw": "cpu/rapl.package-0.power_w",
+         "label": "CPU PL1",
+         "limit": "cpu-power/pl1_w"
+        },
+        {
+         "draw": "cpu/rapl.package-0.power_w",
+         "label": "CPU PL2",
+         "limit": "cpu-power/pl2_w"
+        },
+        {
+         "draw": "xe-b70-power/power_draw_w",
+         "label": "B70",
+         "limit": "xe-b70-power/power_cap_w"
+        }
+       ],
+       "help": "The rows of the power pane: a name, the limit reading and the draw reading.",
+       "items": {
+        "extra": "refuse",
+        "fields": {
+         "draw": {
+          "label": "Draw reading",
+          "suggest": "readings",
+          "type": "string"
+         },
+         "label": {
+          "label": "Label",
+          "type": "string"
+         },
+         "limit": {
+          "label": "Limit reading",
+          "suggest": "actuators",
+          "type": "string"
+         }
+        },
+        "required": [
+         "label",
+         "limit",
+         "draw"
+        ],
+        "type": "object"
+       },
+       "kind": "display",
+       "label": "Power rows",
+       "type": "list"
+      },
+      "tui_readings": {
+       "extra": "refuse",
+       "fields": {
+        "ada_states_covered": {
+         "default": "nvml-gpu/ada_offset_states_covered",
+         "label": "Ada offset states covered",
+         "type": "string"
+        },
+        "cpu_temp": {
+         "default": "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4",
+         "label": "CPU package temperature",
+         "type": "string"
+        },
+        "ecoflow_input": {
+         "default": "ecoflow/input_watts",
+         "label": "EcoFlow input power",
+         "type": "string"
+        }
+       },
+       "help": "Readings the dashboard shows on its own lines.",
+       "kind": "display",
+       "label": "Single readings",
+       "type": "object"
+      },
+      "tui_sensors": {
+       "default": [
+        {
+         "label": "NVMe1",
+         "reading": "hwmon-ro/nvme.nvme1.temp1"
+        },
+        {
+         "label": "DIMM max",
+         "reading": "hwmon-ro/spd5118.*.temp1"
+        }
+       ],
+       "help": "Drawn after the thermal sensors on the wide screen. The first eight of both lists together are drawn.",
+       "items": {
+        "extra": "refuse",
+        "fields": {
+         "label": {
+          "label": "Label",
+          "type": "string"
+         },
+         "reading": {
+          "label": "Reading",
+          "suggest": "readings",
+          "type": "string"
+         }
+        },
+        "required": [
+         "label",
+         "reading"
+        ],
+        "type": "object"
+       },
+       "kind": "display",
+       "label": "Extra sensors on the wide screen",
+       "type": "list"
+      },
+      "tui_temp_hot_c": {
+       "default": 90,
+       "help": "A temperature at or over this is drawn in the alarm colour.",
+       "kind": "display",
+       "label": "Temperature shown as hot from",
+       "type": "number",
+       "unit": "\u00b0C"
+      },
+      "tui_temp_warn_c": {
+       "default": 80,
+       "help": "A temperature at or over this is drawn in the warning colour.",
+       "kind": "display",
+       "label": "Temperature shown as warm from",
+       "type": "number",
+       "unit": "\u00b0C"
+      },
+      "tui_thermals": {
+       "default": [
+        {
+         "label": "CPU pkg",
+         "reading": "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4"
+        },
+        {
+         "label": "Blackwell",
+         "reading": "nvml-fan/blackwell_temp"
+        },
+        {
+         "label": "NVMe0",
+         "reading": "hwmon-ro/nvme.nvme0.temp1"
+        },
+        {
+         "label": "Ada",
+         "reading": "nvml-fan/ada_temp"
+        },
+        {
+         "label": "B70",
+         "reading": "hwmon-ro/xe.0000:89:00.0.temp*"
+        },
+        {
+         "label": "EC sys2",
+         "reading": "ec/temp_board2"
+        }
+       ],
+       "help": "The sensors of the thermals pane, in order. The first six are drawn. A reading may end in * to show the hottest match.",
+       "items": {
+        "extra": "refuse",
+        "fields": {
+         "label": {
+          "label": "Label",
+          "type": "string"
+         },
+         "reading": {
+          "label": "Reading",
+          "suggest": "readings",
+          "type": "string"
+         }
+        },
+        "required": [
+         "label",
+         "reading"
+        ],
+        "type": "object"
+       },
+       "kind": "display",
+       "label": "Thermal sensors",
+       "type": "list"
+      }
+     },
+     "type": "object"
+    },
+    "section": [
+     "clients",
+     "ui"
+    ],
+    "title": "Display"
+   },
+   {
+    "default": null,
+    "owner": "plugins/lanes",
+    "schema": {
+     "extra": "keep",
+     "fields": {
+      "lanes": {
+       "help": "The llama.cpp servers whose health and load are shown. A name, then a port on this host or a host, port and key file.",
+       "keys": {
+        "min_len": 1,
+        "type": "string"
+       },
+       "kind": "daemon",
+       "label": "Lanes",
+       "type": "map",
+       "values": {
+        "options": [
+         {
+          "label": "Port on this host",
+          "max": 65535,
+          "min": 1,
+          "type": "integer"
+         },
+         {
+          "extra": "refuse",
+          "fields": {
+           "auth_file": {
+            "format": "abs_path",
+            "help": "A file whose first line is sent as the bearer key. The key itself is never stored here.",
+            "label": "Key file",
+            "null_ok": true,
+            "type": "string"
+           },
+           "host": {
+            "format": "lane_host",
+            "label": "Host",
+            "type": "string"
+           },
+           "port": {
+            "label": "Port",
+            "max": 65535,
+            "min": 1,
+            "type": "integer"
+           }
+          },
+          "label": "Host, port and key file",
+          "required": [
+           "host",
+           "port"
+          ],
+          "type": "object"
+         }
+        ],
+        "type": "any_of"
+       }
+      }
+     },
+     "type": "object"
+    },
+    "section": [
+     "plugins",
+     "lanes"
+    ],
+    "title": "LLM lanes"
+   },
+   {
+    "default": null,
+    "owner": "plugins/nvbios",
+    "schema": {
+     "extra": "keep",
+     "fields": {
+      "paths": {
+       "extra": "refuse",
+       "fields": {
+        "addresses": {
+         "default": {
+          "ada": "0000:03:00.0",
+          "blackwell": "0000:02:00.0"
+         },
+         "help": "Card name, then its PCI address.",
+         "label": "Card addresses",
+         "type": "map",
+         "values": {
+          "type": "string"
+         }
+        },
+        "backup_dir": {
+         "default": "/root/config-backups",
+         "label": "Backup folder",
+         "type": "string"
+        },
+        "base_conf": {
+         "default": "/etc/rtx-power.conf",
+         "label": "Base settings file",
+         "type": "string"
+        },
+        "lib_dir": {
+         "default": "/usr/lib/firmware/nvidia/615.71.10/vbios-override/",
+         "label": "Image folder",
+         "type": "string"
+        },
+        "log": {
+         "default": "/var/log/rtx-power.log",
+         "label": "Swap log",
+         "type": "string"
+        },
+        "override": {
+         "default": "/etc/modprobe.d/nvidia-vbios-override.conf",
+         "label": "Module override file",
+         "type": "string"
+        },
+        "state": {
+         "default": "/var/lib/boardctl/nvbios/state.json",
+         "label": "State file",
+         "type": "string"
+        },
+        "swap_conf": {
+         "default": "/var/lib/boardctl/nvbios/swap.conf",
+         "label": "Swap settings file",
+         "type": "string"
+        },
+        "swap_script": {
+         "help": "The script that swaps a card live. Not set: no live swap.",
+         "label": "Swap script",
+         "null_ok": true,
+         "type": "string"
+        }
+       },
+       "help": "Where the VBIOS swap finds its files. A path left out keeps the plugin's built-in value.",
+       "kind": "device",
+       "label": "Paths",
+       "type": "object"
+      }
+     },
+     "type": "object"
+    },
+    "section": [
+     "plugins",
+     "nvbios"
+    ],
+    "title": "VBIOS swap"
+   }
+  ],
+  "skipped": {}
+ }
+}
