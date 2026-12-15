@@ -932,8 +932,11 @@ def _sensor_cell(name, readings, history, pattern):
     return f"{name:<10}{temp:>5} {_spark(_sensor_series(history, pattern)):<{SPARK_W}}"
 
 
-def _thermal_rows(readings, history):
-    cells = [_sensor_cell(name, readings, history, pattern) for name, pattern in THERMALS]
+def _thermal_rows(readings, history, disp=None):
+    """The compact thermals pane: the first six thermal sensors in two columns of three; a missing sensor is a blank cell."""
+    disp = display({}) if disp is None else disp
+    cells = [_sensor_cell(name, readings, history, pattern) for name, pattern in disp["tui_thermals"][:6]]
+    cells += [_pad("", 28)] * (6 - len(cells))
     return [f"{cells[row]}  {cells[row + 3]}" for row in range(3)]
 
 
@@ -952,12 +955,13 @@ def _cpu_package_draw(readings):
     return sum(draws) if draws else None
 
 
-def _power_items(readings):
-    """Each POWER row as (name, limit, draw); a CPU row's draw is the package sum, taken once for both CPU rows."""
+def _power_items(readings, disp=None):
+    """Each tui_power row as (name, limit key, limit, draw); a CPU row's draw is the package sum, taken once for both CPU rows."""
+    disp = display({}) if disp is None else disp
     cpu_draw = _cpu_package_draw(readings)
-    return [(name, _num(readings.get(limit_key)),
+    return [(name, limit_key, _num(readings.get(limit_key)),
              cpu_draw if CPU_PACKAGE_POWER.match(draw_key) else _num(readings.get(draw_key)))
-            for name, limit_key, draw_key in POWER]
+            for name, limit_key, draw_key in disp["tui_power"]]
 
 
 def _ratio(part, whole):
@@ -968,28 +972,29 @@ def _ratio(part, whole):
 
 
 def _budget_totals(items):
-    """(draw, limit) summed over Blackwell, Ada and CPU PL2: the budget rule in budget.py is Blackwell + Ada + PL2 <= budget_w.
-    Either total is None when any of the three is missing."""
-    budget = [item for item in items if item[0] in ("Blackwell", "Ada", "CPU PL2")]
-    return _total([draw for _, _, draw in budget]), _total([limit for _, limit, _ in budget])
+    """(draw, limit) summed over the rows whose limit key is in _SUM_LIMITS (Blackwell, Ada and CPU PL2 by default):
+    the budget rule in budget.py is Blackwell + Ada + PL2 <= budget_w. Either total is None when any of those rows is missing."""
+    budget = [item for item in items if item[1] in _SUM_LIMITS]
+    return _total([draw for _, _, _, draw in budget]), _total([limit for _, _, limit, _ in budget])
 
 
-def _sum_line(items, readings):
+def _sum_line(items, readings, disp=None):
+    disp = display({}) if disp is None else disp
     draw_total, limit_total = _budget_totals(items)
     return (f"sum {_whole(draw_total)} of {_whole(limit_total)} W · EcoFlow in "
-            f"{_whole(readings.get('ecoflow/input_watts'))} W")
+            f"{_whole(readings.get(disp['tui_readings']['ecoflow_input']))} W")
 
 
-def _power_rows(readings):
-    items = _power_items(readings)
+def _power_rows(readings, disp=None):
+    items = _power_items(readings, disp)
     rows = []
-    for name, limit, draw in items:
+    for name, _, limit, draw in items:
         filled = 0
         if limit is not None and limit > 0 and draw is not None:
             filled = min(BAR_W, max(0, round(BAR_W * draw / limit)))
         bar = "█" * filled + "░" * (BAR_W - filled)
         rows.append(f"{name:<10}{_whole(limit, ' W'):>6} {bar} {_whole(draw, ' W'):>6}")
-    rows.append(_sum_line(items, readings))
+    rows.append(_sum_line(items, readings, disp))
     return rows
 
 
@@ -1015,18 +1020,29 @@ def _series(history, key):
     return values if isinstance(values, list) else []
 
 
-def _fan_rows(readings, claims, history, hidden=(), curves=None):
-    """One row per fan not in hidden, then blank rows, so the pane keeps its height for every fan in FANS."""
+def _rpm_cell(readings, rpm_key, duty_key, fan_rpm):
+    """A fan's speed cell: <rpm>/<max> when clients.ui.fan_rpm gives its max and that fits 9 cells, else <rpm> rpm."""
+    rpm = _num(readings.get(rpm_key)) if rpm_key is not None else None
+    if rpm is None:
+        return "—"
+    top = _num(_dict(fan_rpm.get(duty_key)).get("max"))
+    text = f"{round(rpm)}/{round(top)}" if top is not None else ""
+    return text if 0 < len(text) <= 9 else f"{round(rpm)} rpm"
+
+
+def _fan_rows(readings, claims, history, hidden=(), curves=None, disp=None):
+    """One row per fan not in hidden, then blank rows, so the pane keeps the height of the tui_fans list."""
+    disp = display({}) if disp is None else disp
     rows = []
-    for name, rpm_key, duty_key, unit, idle in FANS:
+    for name, rpm_key, duty_key, unit, idle in disp["tui_fans"]:
         if duty_key in hidden:
             continue
         driven = _driven(duty_key, claims, curves, idle)
-        rpm = "—" if rpm_key is None else _whole(readings.get(rpm_key), " rpm")
+        rpm = _rpm_cell(readings, rpm_key, duty_key, disp["fan_rpm"])
         duty = _whole(readings.get(duty_key), "%" if unit == "pct" else "")
         spark = _spark(history.get(rpm_key or duty_key))
         rows.append(f"{name:<10}{rpm:>9}  pwm {duty:>3}  {driven:<8} {spark:<{SPARK_W}}")
-    return rows + [""] * (len(FANS) - len(rows))
+    return rows + [""] * (len(disp["tui_fans"]) - len(rows))
 
 
 def _gpu_states(readings, differ_key):
@@ -1034,26 +1050,29 @@ def _gpu_states(readings, differ_key):
     return "—" if differs is None else ("P0≠P2" if differs else "P0=P2")
 
 
-def _fan_percent(readings):
+def _fan_percent(readings, b70):
     """The B70 fan duty as a whole percent, or a dash when it is missing."""
-    fan = _num(readings.get("xe-b70/fan"))
+    fan = _num(readings.get(b70["fan"]))
     fan_pct = None if fan is None else _num(fan * 100 / 255)  # _num drops an overflow to inf
     return "—" if fan_pct is None else f"{round(fan_pct)}%"
 
 
-def _states_covered(readings):
-    return f"offset states covered {_whole(readings.get('nvml-gpu/ada_offset_states_covered'))}/2"
+def _states_covered(readings, disp=None):
+    disp = display({}) if disp is None else disp
+    return f"offset states covered {_whole(readings.get(disp['tui_readings']['ada_states_covered']))}/2"
 
 
-def _gpu_rows(readings):
+def _gpu_rows(readings, disp=None):
+    disp = display({}) if disp is None else disp
     rows = []
-    for name, gfx, mem, gfx_off, mem_off, differ in GPUS:
+    for _, _, _, _, (name, gfx, mem, gfx_off, mem_off, differ) in disp["tui_gpus"]:
         rows.append(f"{name:<10} gfx {_whole(readings.get(gfx)):>5} MHz  mem {_whole(readings.get(mem)):>5}"
                     f"  off {_signed(readings.get(gfx_off))}/{_signed(readings.get(mem_off))}  "
                     f"{_gpu_states(readings, differ)}")
-    rows.append(f"{'B70':<10} gfx {_whole(readings.get('xe-b70-power/gt_act_mhz')):>5} MHz  cap "
-                f"{_whole(readings.get('xe-b70-power/power_cap_w'), ' W')}  fan {_fan_percent(readings)}")
-    rows.append(_states_covered(readings))
+    b70 = disp["tui_b70"]
+    rows.append(f"{b70['label']:<10} gfx {_whole(readings.get(b70['gfx_clock'])):>5} MHz  cap "
+                f"{_whole(readings.get(b70['cap']), ' W')}  fan {_fan_percent(readings, b70)}")
+    rows.append(_states_covered(readings, disp))
     return rows
 
 
@@ -1135,16 +1154,16 @@ def _actuator_rows(cells, ui):
     return rows, anchor
 
 
-def _main_body(model, ui, width, avail):
+def _main_body(model, ui, width, avail, disp=None):
     status = _dict(model.get("status"))
     readings = dict(_readings(model))
     history = _dict(model.get("history"))
-    power = _power_rows(readings)
+    power = _power_rows(readings, disp)
     _, curves = _policy_profile(status)
-    fans = _fan_rows(readings, _dict(status.get("claims")), history, _hidden_fans(status), curves)
+    fans = _fan_rows(readings, _dict(status.get("claims")), history, _hidden_fans(status), curves, disp)
     left_w = _pane_left(power + fans, width)
-    panes = (_two_col("power budget", power, "thermals", _thermal_rows(readings, history), width, left_w)
-             + _two_col("fans", fans, "GPUs", _gpu_rows(readings), width, left_w, mid="┼"))
+    panes = (_two_col("power budget", power, "thermals", _thermal_rows(readings, history, disp), width, left_w)
+             + _two_col("fans", fans, "GPUs", _gpu_rows(readings, disp), width, left_w, mid="┼"))
     cells = _actuator_cells(model, ui)
     rows, anchor = _actuator_rows(cells, ui)
     table = [_split_rule(_filter_title(ui), "", width, "┴", left_w),
@@ -1158,11 +1177,113 @@ CPU_CELL = 22  # one CPU cell: C<n>, busy percent, a 6-cell meter and GHz
 _CPU_UTIL = re.compile(r"cpu/util\.cpu(\d+)_pct\Z")
 _CPU_FREQ = re.compile(r"cpu/freq\.policy(\d+)\.cur_mhz\Z")
 _BOARD_KEYS = ("nvml-gpu/blackwell_power_draw_w", "nvml-gpu/ada_power_draw_w", "cpu/rapl.package-0.power_w")
-BTOP_SENSORS = THERMALS + (("NVMe1", "hwmon-ro/nvme.nvme1.temp1"), ("DIMM max", "hwmon-ro/spd5118.*.temp1"))
 GPU_CARDS = (  # name, utilization key, temperature key, the POWER row and the GPUS row it reads
     ("Blackwell", "powerwatch/powerwatch.bw_util", "nvml-fan/blackwell_temp", POWER[0], GPUS[0]),
     ("Ada", "powerwatch/powerwatch.ada_util", "nvml-fan/ada_temp", POWER[1], GPUS[1]),
 )
+B70_LINE = {"label": "B70", "busy": "xe-b70-power/busy_pct", "temps": ["xe-b70/temp_pkg", "xe-b70/temp_vram"],
+            "draw": "xe-b70-power/power_draw_w", "cap": "xe-b70-power/power_cap_w",
+            "gfx_clock": "xe-b70-power/gt_act_mhz", "fan": "xe-b70/fan"}  # the tui_b70 defaults
+TUI_READINGS = {"cpu_temp": "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4", "ecoflow_input": "ecoflow/input_watts",
+                "ada_states_covered": "nvml-gpu/ada_offset_states_covered"}  # the tui_readings defaults
+GPU_FIELDS = ("label", "util", "temp", "limit", "draw", "gfx_clock", "mem_clock", "gfx_offset", "mem_offset", "differ")
+_SUM_LIMITS = ("nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl2_w")  # the sum line's rows
+BTOP_SENSORS = (("NVMe1", "hwmon-ro/nvme.nvme1.temp1"), ("DIMM max", "hwmon-ro/spd5118.*.temp1"))
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _table(value, fields):
+    """A list setting of objects as a tuple of their fields, or None when it is not a list of objects that each hold
+    every field as a string."""
+    if not isinstance(value, list):
+        return None
+    rows = []
+    for item in value:
+        if not isinstance(item, dict) or not all(isinstance(item.get(field), str) for field in fields):
+            return None
+        rows.append(tuple(item[field] for field in fields))
+    return tuple(rows)
+
+
+def _fan_table(value):
+    """tui_fans as FANS holds it: rpm may be absent or null, unit is pwm or pct, idle is bios, factory or service."""
+    if not isinstance(value, list):
+        return None
+    rows = []
+    for item in value:
+        if not isinstance(item, dict) or not all(isinstance(item.get(field), str) for field in ("label", "duty")):
+            return None
+        rpm = item.get("rpm")
+        if rpm is not None and not isinstance(rpm, str):
+            return None
+        if item.get("unit") not in ("pwm", "pct") or item.get("idle") not in ("bios", "factory", "service"):
+            return None
+        rows.append((item["label"], rpm, item["duty"], item["unit"], item["idle"]))
+    return tuple(rows)
+
+
+def _gpu_table(value):
+    """tui_gpus as GPU_CARDS holds it: each card's label, utilization and temperature keys, its power row and its GPUS row."""
+    cards = _table(value, GPU_FIELDS)
+    if cards is None:
+        return None
+    return tuple((c[0], c[1], c[2], (c[0], c[3], c[4]), (c[0], c[5], c[6], c[7], c[8], c[9])) for c in cards)
+
+
+def _merged(value, defaults):
+    """An object setting read field by field over its defaults: a field is taken only with the default's type
+    (a string, or a list of strings where the default is a list)."""
+    out = dict(defaults)
+    if isinstance(value, dict):
+        for key, default in defaults.items():
+            new = value.get(key)
+            if isinstance(default, list):
+                if isinstance(new, list) and all(isinstance(item, str) for item in new):
+                    out[key] = new
+            elif isinstance(new, str):
+                out[key] = new
+    return out
+
+
+def _strings(value, default):
+    return tuple(value) if isinstance(value, list) and all(isinstance(item, str) for item in value) else default
+
+
+def _pick(ui, key, default, parse):
+    """ui[key] through parse, which returns None for a malformed value; the default in that case."""
+    value = parse(ui.get(key))
+    return default if value is None else value
+
+
+def display(status):
+    """The terminal's display settings. Each is read from status["clients"]["ui"] when well formed, else it is the
+    built-in value it replaces (config spec section 9.3). A malformed setting falls back whole, an object setting
+    field by field. Never raises."""
+    ui = _dict(_dict(_dict(status).get("clients")).get("ui"))
+    return {
+        "tui_period_s": _pick(ui, "tui_period_s", 1.0, lambda v: v if _number(v) and v > 0 else None),
+        "tui_temp_warn_c": _pick(ui, "tui_temp_warn_c", TEMP_WARN_C, lambda v: v if _number(v) else None),
+        "tui_temp_hot_c": _pick(ui, "tui_temp_hot_c", TEMP_HOT_C, lambda v: v if _number(v) else None),
+        "tui_bar_warn": _pick(ui, "tui_bar_warn", BAR_WARN, lambda v: v if _number(v) else None),
+        "tui_bar_hot": _pick(ui, "tui_bar_hot", BAR_HOT, lambda v: v if _number(v) else None),
+        "tui_thermals": _pick(ui, "tui_thermals", THERMALS, lambda v: _table(v, ("label", "reading"))),
+        "tui_sensors": _pick(ui, "tui_sensors", BTOP_SENSORS, lambda v: _table(v, ("label", "reading"))),
+        "tui_power": _pick(ui, "tui_power", POWER, lambda v: _table(v, ("label", "limit", "draw"))),
+        "tui_fans": _pick(ui, "tui_fans", FANS, _fan_table),
+        "tui_gpus": _pick(ui, "tui_gpus", GPU_CARDS, _gpu_table),
+        "tui_b70": _merged(ui.get("tui_b70"), B70_LINE),
+        "tui_board_draw": _strings(ui.get("tui_board_draw"), _BOARD_KEYS),
+        "tui_readings": _merged(ui.get("tui_readings"), TUI_READINGS),
+        "fan_rpm": _dict(ui.get("fan_rpm")),
+    }
+
+
+def start_period(arg, status):
+    """The refresh time at start: arg when it is given, else tui_period_s from status (1.0 when that is malformed)."""
+    return arg if arg is not None else display(status)["tui_period_s"]
 
 
 def _braille_row(values, width, lo, hi):
@@ -1202,12 +1323,13 @@ def _cpu_numbers(readings):
     return sorted(found)
 
 
-def _cpu_title(readings, room):
+def _cpu_title(readings, room, disp=None):
     """The cpu rule's title: whole cells joined by ' ─ ', as many as fit in room characters."""
+    disp = display({}) if disp is None else disp
     loads = " ".join("—" if n is None else f"{n:.2f}" for n in
                      (_num(readings.get(key)) for key in ("cpu/load.1m", "cpu/load.5m", "cpu/load.15m")))
     return _fit_cells(["cpu", _whole(readings.get("cpu/util.total_pct"), "%"), f"load {loads}",
-                       _whole(readings.get("hwmon-ro/thermal.x86_pkg_temp.thermal_zone4"), "°C"),
+                       _whole(readings.get(disp["tui_readings"]["cpu_temp"]), "°C"),
                        _whole(_cpu_package_draw(readings), " W")], room, sep=" ─ ")
 
 
@@ -1258,73 +1380,82 @@ def graph_blocks(ui, width, height):
     return [(3, 8, 1, 1 + _cpu_graph_width(width))]
 
 
-def _btop_cpu_rows(readings, history, width):
+def _btop_cpu_rows(readings, history, width, disp=None):
     """The CPU pane: its rule, then six rows of a busy graph beside the per-CPU grid."""
     cols = _cpu_cols(width)
     grid = _cpu_grid(readings, _cpu_numbers(readings), cols) if cols else None
     graph_w = _cpu_graph_width(width)
     graph = tui_kit.braille_graph(_series(history, "cpu/util.total_pct"), graph_w, 6, 0, 100)
-    rows = [tui_kit.box_mid(_cpu_title(readings, width - 5), width, 1)]  # the rule's room: "─¹", the title, " "
+    rows = [tui_kit.box_mid(_cpu_title(readings, width - 5, disp), width, 1)]  # the rule's room: "─¹", the title, " "
     for row in range(6):
         rows.append(f"│{graph[row]}│{grid[row]}│" if cols else f"│{graph[row]}│")
     return rows
 
 
-def _budget_board(history):
-    """The per-sample sum of the Blackwell, Ada and CPU package draws, aligned on their last samples."""
-    series = [[n for n in map(_num, _series(history, key)) if n is not None] for key in _BOARD_KEYS]
+def _budget_board(history, keys=_BOARD_KEYS):
+    """The per-sample sum of the board draw readings, aligned on their last samples."""
+    series = [[n for n in map(_num, _series(history, key)) if n is not None] for key in keys]
+    if not series:
+        return []
     count = min(len(values) for values in series)
     if count == 0:
         return []
     return [sum(column) for column in zip(*(values[-count:] for values in series))]
 
 
-def _btop_power_rows(readings, history, width):
-    """Five budget rows, then the sum line with the budget draw graph after it."""
-    items = _power_items(readings)
+def _btop_power_rows(readings, history, width, disp=None):
+    """One row per power row, then the sum line with the budget draw graph after it."""
+    disp = display({}) if disp is None else disp
+    items = _power_items(readings, disp)
     rows = [f"{name:<10}{_whole(limit, ' W'):>6} {tui_kit.meter(_ratio(draw, limit), 14)} {_whole(draw, ' W'):>6}"
-            for name, limit, draw in items]
-    line = _sum_line(items, readings)
+            for name, _, limit, draw in items]
+    line = _sum_line(items, readings, disp)
     rest = width - len(line) - 2
     if rest >= 1:
-        board = _budget_board(history)
+        board = _budget_board(history, disp["tui_board_draw"])
         limit_total = _budget_totals(items)[1]
         hi = max(board, default=0) if limit_total is None else limit_total
         line += "  " + _braille_row(board, rest, 0, hi)
     return rows + [line]
 
 
-def _btop_fan_rows(readings, status, history, width):
+def _btop_fan_rows(readings, status, history, width, disp=None):
     """One row per fan not hidden, each with a meter, the driver and a graph; blank rows keep the pane height."""
+    disp = display({}) if disp is None else disp
     claims, hidden = _dict(status.get("claims")), _hidden_fans(status)
     _, curves = _policy_profile(status)
     rows = []
-    for name, rpm_key, duty_key, unit, idle in FANS:
+    for name, rpm_key, duty_key, unit, idle in disp["tui_fans"]:
         if duty_key in hidden:
             continue
-        rpm = "—" if rpm_key is None else _whole(readings.get(rpm_key), " rpm")
+        rpm = _rpm_cell(readings, rpm_key, duty_key, disp["fan_rpm"])
         frac = _ratio(_num(readings.get(duty_key)), 100 if unit == "pct" else 255)
         pct = "—" if frac is None else f"{round(frac * 100)}%"
         prefix = f"{name:<10}{rpm:>9} {tui_kit.meter(frac, 10)} {pct:>4} " \
                  f"{_driven(duty_key, claims, curves, idle):<8} "
         graph = _braille_row(_duty_percent(_series(history, duty_key), unit), width - len(prefix), 0, 100)
         rows.append(_pad(prefix + graph, width))
-    return rows + [""] * (len(FANS) - len(rows))
+    return rows + [""] * (len(disp["tui_fans"]) - len(rows))
 
 
-def _btop_thermal_rows(readings, history, width):
-    """Eight sensors in two columns of four, each a name, a whole-degree value and a graph of its history."""
+def _btop_thermal_rows(readings, history, width, disp=None):
+    """Eight sensors, the thermal list then the extra list, in two columns of four, each a name, a whole-degree value
+    and a graph of its history; a missing sensor is a blank cell."""
+    disp = display({}) if disp is None else disp
     cw = (width - 2) // 2
+    sensors = (disp["tui_thermals"] + disp["tui_sensors"])[:8]
     cells = [_pad(f"{name:<10}{_whole(_sensor_value(readings, pattern), '°C'):>5} "
                   + _braille_row(_sensor_series(history, pattern), cw - 16, 20, 100), cw)
-             for name, pattern in BTOP_SENSORS]
+             for name, pattern in sensors]
+    cells += [_pad("", cw)] * (8 - len(cells))
     return [f"{cells[row]}  {cells[row + 4]}" for row in range(4)]
 
 
-def _btop_gpu_rows(readings, history, width):
-    """Blackwell, Ada and B70: a stats row and a utilization graph row for each card."""
+def _btop_gpu_rows(readings, history, width, disp=None):
+    """The RTX cards and the B70: a stats row and a utilization graph row for each card."""
+    disp = display({}) if disp is None else disp
     rows = []
-    for name, util_key, temp_key, (_, limit_key, draw_key), (_, gfx_key, _, gfx_off, mem_off, differ) in GPU_CARDS:
+    for name, util_key, temp_key, (_, limit_key, draw_key), (_, gfx_key, _, gfx_off, mem_off, differ) in disp["tui_gpus"]:
         util = _num(readings.get(util_key))
         cells = [f"{name:<10}util {_whole(util, '%'):>4} {tui_kit.meter(_ratio(util, 100), 8)}",
                  f"{_whole(readings.get(temp_key), '°C'):>5}",
@@ -1333,13 +1464,14 @@ def _btop_gpu_rows(readings, history, width):
                  f"off {_signed(readings.get(gfx_off))}/{_signed(readings.get(mem_off))}",
                  _gpu_states(readings, differ)]
         rows += [_fit_cells(cells, width), _braille_row(_series(history, util_key), width, 0, 100)]
-    busy = _num(readings.get("xe-b70-power/busy_pct"))
-    cells = [f"{'B70':<10}busy {_whole(busy, '%'):>4} {tui_kit.meter(_ratio(busy, 100), 8)}",
-             f"{_whole(_hottest(readings, ('xe-b70/temp_pkg', 'xe-b70/temp_vram')), '°C'):>5}",
-             f"{_whole(readings.get('xe-b70-power/power_draw_w'))}/{_whole(readings.get('xe-b70-power/power_cap_w'))} W",
-             f"gfx {_whole(readings.get('xe-b70-power/gt_act_mhz')):>5} MHz",
-             f"fan {_fan_percent(readings)}"]
-    rows += [_fit_cells(cells, width), _braille_row(_series(history, "xe-b70-power/busy_pct"), width, 0, 100)]
+    b70 = disp["tui_b70"]
+    busy = _num(readings.get(b70["busy"]))
+    cells = [f"{b70['label']:<10}busy {_whole(busy, '%'):>4} {tui_kit.meter(_ratio(busy, 100), 8)}",
+             f"{_whole(_hottest(readings, b70['temps']), '°C'):>5}",
+             f"{_whole(readings.get(b70['draw']))}/{_whole(readings.get(b70['cap']))} W",
+             f"gfx {_whole(readings.get(b70['gfx_clock'])):>5} MHz",
+             f"fan {_fan_percent(readings, b70)}"]
+    rows += [_fit_cells(cells, width), _braille_row(_series(history, b70["busy"]), width, 0, 100)]
     return rows
 
 
@@ -1419,7 +1551,7 @@ def _cell_row(left, act_w, right, proc_w):
     return "│" + _pad(left, act_w) + "│" + _pad(right, proc_w) + "│"
 
 
-def _btop_body(model, ui, width, avail):
+def _btop_body(model, ui, width, avail, disp=None):
     """The btop-style main body: CPU, power | GPUs, fans | thermals, then actuators and the journal.
     The actuator rows take the room left, so the body is avail lines when the actuator list is short.
     With a process list in the model and room beside the actuators, the list fills the right cell of the actuator rows."""
@@ -1427,12 +1559,12 @@ def _btop_body(model, ui, width, avail):
     history, status = _dict(model.get("history")), _dict(model.get("status"))
     left_w = (width - 3) // 2
     right_w = width - left_w - 3
-    panes = (_btop_cpu_rows(readings, history, width)
-             + _two_col("²power", _btop_power_rows(readings, history, left_w),
-                        "³gpus ─ " + _states_covered(readings), _btop_gpu_rows(readings, history, right_w),
+    panes = (_btop_cpu_rows(readings, history, width, disp)
+             + _two_col("²power", _btop_power_rows(readings, history, left_w, disp),
+                        "³gpus ─ " + _states_covered(readings, disp), _btop_gpu_rows(readings, history, right_w, disp),
                         width, left_w)
-             + _two_col("⁴fans", _btop_fan_rows(readings, status, history, left_w),
-                        "⁵thermals", _btop_thermal_rows(readings, history, right_w), width, left_w, mid="┼"))
+             + _two_col("⁴fans", _btop_fan_rows(readings, status, history, left_w, disp),
+                        "⁵thermals", _btop_thermal_rows(readings, history, right_w, disp), width, left_w, mid="┼"))
     cells = _actuator_cells(model, ui)
     rows, anchor = _actuator_rows(cells, ui)
     split = _proc_split(model, cells, width, left_w)
@@ -1657,6 +1789,7 @@ def render(model, width, height):
     mode = ui["mode"]
     overlay = mode in (SET_EDIT, CONFIRM, HELP, SENDING, ERROR, CURVE_VIEW, CURVE_EDIT)
     main = ui["tab"] == 0 and not overlay
+    disp = display(model.get("status"))
     head = _main_head(model, width) if main else _head(model, ui)
     avail = height - len(head) - 1
     if overlay:
@@ -1666,9 +1799,9 @@ def render(model, width, height):
     elif ui["tab"] == 2:
         body = _journal_tab(model, ui, width, avail)
     elif width >= BTOP_MIN_W and height >= BTOP_MIN_H:
-        body = _btop_body(model, ui, width, avail)
+        body = _btop_body(model, ui, width, avail, disp)
     else:
-        body = _main_body(model, ui, width, avail)
+        body = _main_body(model, ui, width, avail, disp)
     footer = _key_bar(width) if mode == BROWSE else FOOTERS[mode]
     lines = head + body[:max(avail, 0)] + [footer]
     return [_pad(line, width) for line in lines[:height]]
@@ -1739,7 +1872,8 @@ def _text_span(line, at, out):
         out.append((start, start + size, "dim"))
 
 
-def _bars(line, out):
+def _bars(line, out, disp=None):
+    disp = display({}) if disp is None else disp
     for match in _BAR_RUN.finditer(line):
         run = match.group()
         if len(run) != BAR_W or not _BAR_SHAPE.fullmatch(run):
@@ -1748,16 +1882,17 @@ def _bars(line, out):
         if filled:
             frac = filled / BAR_W
             out.append((match.start(), match.start() + filled,
-                        "ok" if frac < BAR_WARN else "warn" if frac < BAR_HOT else "bad"))
+                        "ok" if frac < disp["tui_bar_warn"] else "warn" if frac < disp["tui_bar_hot"] else "bad"))
         if filled < BAR_W:
             out.append((match.start() + filled, match.end(), "dim"))
 
 
-def _temps(line, out):
+def _temps(line, out, disp=None):
+    disp = display({}) if disp is None else disp
     for match in _TEMP.finditer(line):
         temp = float(match.group(1))
         out.append((match.start(), match.end(),
-                    "ok" if temp < TEMP_WARN_C else "warn" if temp < TEMP_HOT_C else "bad"))
+                    "ok" if temp < disp["tui_temp_warn_c"] else "warn" if temp < disp["tui_temp_hot_c"] else "bad"))
 
 
 def _selected_row(line, out):
@@ -1770,7 +1905,7 @@ def _selected_row(line, out):
         out.append((first, end, "sel"))
 
 
-def spans(line):
+def spans(line, disp=None):
     """Color spans of one line of plain text as (start, end, role). Later spans win where they overlap."""
     out = [(i, i + 1, "frame") for i, ch in enumerate(line) if ch in FRAME_CHARS]
     out += _each(line, "—", "dim")
@@ -1793,8 +1928,8 @@ def spans(line):
         out.append((budget.start(2), budget.end(2), "ok" if budget.group(2) == "enforcing" else "warn"))
     out += _each(line, "P0=P2", "ok") + _each(line, "P0≠P2", "warn")
     out += [(m.start(1), m.end(1), "frame" if m.group(1) == "policy" else "dim") for m in _FAN.finditer(line)]
-    _bars(line, out)
-    _temps(line, out)
+    _bars(line, out, disp)
+    _temps(line, out, disp)
     if line.startswith("│sum "):
         _text_span(line, 1, out)
     covered = _COVERED.search(line)
@@ -1873,6 +2008,7 @@ def proc_spans(frame, procs):
 
 def _draw(stdscr, model, state, attrs=None):
     height, width = stdscr.getmaxyx()
+    disp = display(model.get("status"))
     frame = render(dict(model, ui=state), width, height)
     graded = tui_kit.frame_spans(frame, graph_blocks(state, width, height)) if attrs else []
     procs_graded = proc_spans(frame, model.get("procs") or []) if attrs else []
@@ -1880,7 +2016,7 @@ def _draw(stdscr, model, state, attrs=None):
     for row, line in enumerate(frame):
         try:
             stdscr.addnstr(row, 0, line, max(width - 1, 0))
-            for start, end, role in (spans(line) + graded[row] + procs_graded[row] if attrs else []):
+            for start, end, role in (spans(line, disp) + graded[row] + procs_graded[row] if attrs else []):
                 end = min(end, width - 1)
                 if start < end and role in attrs:
                     stdscr.chgat(row, start, end - start, attrs[role])
@@ -1913,7 +2049,8 @@ def _run(stdscr, client, store, host, period, want_color=False):
         attrs["dim"] |= curses.A_DIM
         attrs["sel"] |= curses.A_BOLD
     state, model = new_state(), new_model(host)
-    state["period"] = period
+    state["period"] = 1.0 if period is None else period
+    from_status = period is None  # the refresh time comes from the first status reply
     sampler = procs.Sampler()
     last_poll = None
     while not state["quit"]:
@@ -1922,6 +2059,9 @@ def _run(stdscr, client, store, host, period, want_color=False):
             poll(client, model, now, time.time())
             model["procs"] = sampler.update()
             last_poll = now
+            if from_status and isinstance(model.get("status"), dict):
+                state["period"] = start_period(None, model["status"])
+                from_status = False
         _draw(stdscr, model, state, attrs)
         stdscr.timeout(max(1, int(state["period"] * 1000)))
         code = stdscr.getch()
@@ -1943,10 +2083,10 @@ def _run(stdscr, client, store, host, period, want_color=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="boardctl terminal dashboard")
     parser.add_argument("--socket", default=DEFAULT_SOCKET)
-    parser.add_argument("--period", type=float, default=1.0)
+    parser.add_argument("--period", type=float, default=None)
     parser.add_argument("--no-color", action="store_true")
     args = parser.parse_args(argv)
-    if args.period <= 0:
+    if args.period is not None and args.period <= 0:
         parser.error("--period must be positive")
     host = socket.gethostname().split(".")[0]
     want_color = not args.no_color and not os.environ.get("NO_COLOR")

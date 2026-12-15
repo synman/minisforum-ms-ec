@@ -1,5 +1,7 @@
 """Tests for the boardctl terminal dashboard (tui.py). Never starts curses, never touches a live path."""
+import contextlib
 import copy
+import io
 import json
 import os
 import random
@@ -2364,6 +2366,248 @@ class ProcPaneTests(unittest.TestCase):
             tui._run(screen, FakeClient(status=good["status"], listing=good["list"]), FakeStore({"manage": []}),
                      "ms02", 1.0)
         self.assertTrue(any("zzprog" in line for line in screen.drawn))
+
+
+class DisplayConfigTests(unittest.TestCase):
+    """The terminal's display settings (clients.ui tui_*): display(), start_period() and the rows they drive."""
+
+    SCHEMA = os.path.join(os.path.dirname(tui.__file__), "ui.schema.json")
+
+    def settings(self, ui):
+        return {"clients": {"ui": ui}}
+
+    def model_with(self, ui):
+        model = fixture()
+        model["status"] = dict(model["status"], clients={"ui": ui})
+        return model
+
+    def frame(self, model, width=160, height=50):
+        return tui.render(dict(model, ui=tui.new_state()), width, height)
+
+    def test_display_defaults_equal_the_constants(self):
+        d = tui.display({})
+        self.assertEqual(d["tui_thermals"], tui.THERMALS)
+        self.assertEqual(d["tui_sensors"], tui.BTOP_SENSORS)
+        self.assertEqual(d["tui_power"], tui.POWER)
+        self.assertEqual(d["tui_fans"], tui.FANS)
+        self.assertEqual(d["tui_gpus"], tui.GPU_CARDS)
+        self.assertEqual(d["tui_b70"], tui.B70_LINE)
+        self.assertEqual(d["tui_board_draw"], tui._BOARD_KEYS)
+        self.assertEqual(d["tui_readings"], tui.TUI_READINGS)
+        self.assertEqual((d["tui_temp_warn_c"], d["tui_temp_hot_c"]), (tui.TEMP_WARN_C, tui.TEMP_HOT_C))
+        self.assertEqual((d["tui_bar_warn"], d["tui_bar_hot"]), (tui.BAR_WARN, tui.BAR_HOT))
+        self.assertEqual(d["tui_period_s"], 1.0)
+        self.assertEqual(d["fan_rpm"], {})
+
+    def test_tui_thermals(self):
+        model = self.model_with({"tui_thermals": [{"label": "ZZ temp", "reading": "ec/temp_cpu"}]})
+        text = "\n".join(self.frame(model))
+        self.assertIn("ZZ temp", text)
+        self.assertNotIn("CPU pkg", text)
+        compact = "\n".join(self.frame(model, 100, 30))
+        self.assertIn("ZZ temp", compact)
+        self.assertNotIn("CPU pkg", compact)
+        rows = tui._thermal_rows(dict(fixture()["list"]["readings"]), {}, tui.display(model["status"]))
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(rows[0].startswith("ZZ temp"))
+        self.assertTrue(rows[0].endswith(" " * 28))  # the right column is blank: one sensor, padded
+
+    def test_tui_sensors(self):
+        model = self.model_with({"tui_sensors": [{"label": "ZZ extra", "reading": "ec/temp_cpu"}]})
+        self.assertIn("ZZ extra", "\n".join(self.frame(model, 160, 50)))
+
+    def test_tui_power(self):
+        ui = {"tui_power": [{"label": "ZZ power", "limit": "xe-b70-power/power_cap_w",
+                             "draw": "cpu/rapl.package-0.power_w"}]}
+        status = self.settings(ui)
+        readings = dict(fixture()["list"]["readings"])
+        rows = tui._power_rows(readings, tui.display(status))
+        self.assertTrue(rows[0].startswith("ZZ power"))
+        self.assertFalse(any(row.startswith("Blackwell") for row in rows))
+        btop = tui._btop_power_rows(readings, {}, 79, tui.display(status))
+        self.assertTrue(btop[0].startswith("ZZ power"))
+        self.assertFalse(any(row.startswith("Blackwell") for row in btop))
+
+    def test_budget_totals_counts_rows_by_limit_key(self):
+        readings = {"nvml-gpu/blackwell_power_limit_w": 300, "nvml-gpu/blackwell_power_draw_w": 200}
+        status = self.settings({"tui_power": [{"label": "ZZ gpu", "limit": "nvml-gpu/blackwell_power_limit_w",
+                                               "draw": "nvml-gpu/blackwell_power_draw_w"}]})
+        items = tui._power_items(readings, tui.display(status))
+        self.assertEqual(tui._budget_totals(items), (200.0, 300.0))
+
+    def test_tui_fans(self):
+        ui = {"tui_fans": [{"label": "ZZ fan", "rpm": None, "duty": "ec/pwm1", "unit": "pwm", "idle": "bios"}]}
+        rows = tui._fan_rows({"ec/pwm1": 0}, {}, {}, (), None, tui.display(self.settings(ui)))
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0].startswith("ZZ fan"))
+
+    def test_tui_gpus(self):
+        card = {"label": "ZZ card", "util": "powerwatch/powerwatch.bw_util", "temp": "nvml-fan/blackwell_temp",
+                "limit": "nvml-gpu/blackwell_power_limit_w", "draw": "nvml-gpu/blackwell_power_draw_w",
+                "gfx_clock": "nvml-gpu/blackwell_gfx_clock_mhz", "mem_clock": "nvml-gpu/blackwell_mem_clock_mhz",
+                "gfx_offset": "nvml-gpu/blackwell_gfx_offset_mhz", "mem_offset": "nvml-gpu/blackwell_mem_offset_mhz",
+                "differ": "nvml-gpu/blackwell_offset_states_differ"}
+        disp = tui.display(self.settings({"tui_gpus": [card]}))
+        readings = dict(fixture()["list"]["readings"])
+        rows = tui._gpu_rows(readings, disp)
+        self.assertTrue(rows[0].startswith("ZZ card"))
+        self.assertFalse(any(row.startswith("Ada") for row in rows))
+        btop = tui._btop_gpu_rows(readings, {}, 79, disp)
+        self.assertTrue(btop[0].startswith("ZZ card"))
+        self.assertFalse(any(row.startswith("Ada") for row in btop))
+
+    def test_tui_b70(self):
+        disp = tui.display(self.settings({"tui_b70": {"label": "ZZ b70"}}))
+        rows = tui._gpu_rows(dict(fixture()["list"]["readings"]), disp)
+        self.assertTrue(rows[2].startswith("ZZ b70"))
+        self.assertIn("cap 275 W", rows[2])
+        self.assertEqual(disp["tui_b70"]["busy"], tui.B70_LINE["busy"])
+
+    def test_tui_board_draw(self):
+        disp = tui.display(self.settings({"tui_board_draw": ["cpu/rapl.package-0.power_w"]}))
+        history = {"cpu/rapl.package-0.power_w": [40.0, 48.0]}
+        self.assertEqual(tui._budget_board(history, disp["tui_board_draw"]), [40.0, 48.0])
+        readings = dict(fixture()["list"]["readings"])
+        history = {"ec/temp_cpu": [60.0, 61.0]}
+        disp = tui.display(self.settings({"tui_board_draw": ["ec/temp_cpu"]}))
+        line = tui._btop_power_rows(readings, history, 160, disp)[-1]
+        board = tui._budget_board(history, ("ec/temp_cpu",))
+        rest = 160 - len(tui._sum_line(tui._power_items(readings), readings)) - 2
+        graph = tui._braille_row(board, rest, 0, max(board))
+        self.assertTrue(graph)
+        self.assertTrue(line.endswith(graph))
+
+    def test_tui_readings(self):
+        disp = tui.display(self.settings({"tui_readings": {"cpu_temp": "ec/temp_cpu"}}))
+        readings = dict(fixture()["list"]["readings"])
+        self.assertIn("61°C", tui._cpu_title(readings, 200, disp))
+        self.assertIn("61°C", tui._btop_cpu_rows(readings, {}, 160, disp)[0])
+
+    def test_tui_temp_bands(self):
+        disp = tui.display(self.settings({"tui_temp_warn_c": 10, "tui_temp_hot_c": 20}))
+        self.assertIn((1, 5, "warn"), tui.spans("x15°C", disp))
+        self.assertIn((1, 5, "bad"), tui.spans("x25°C", disp))
+
+    def test_tui_bar_bands(self):
+        disp = tui.display(self.settings({"tui_bar_warn": 0.1, "tui_bar_hot": 0.2}))
+        self.assertIn((1, 3, "warn"), tui.spans("x" + "█" * 2 + "░" * 12 + "y", disp))  # 2 of 14 cells: 0.14
+        self.assertIn((1, 5, "bad"), tui.spans("x" + "█" * 4 + "░" * 10 + "y", disp))  # 4 of 14 cells: 0.29
+
+    def test_tui_period(self):
+        st = {"clients": {"ui": {"tui_period_s": 2.0}}}
+        self.assertEqual(tui.start_period(None, st), 2.0)
+        self.assertEqual(tui.start_period(0.5, st), 0.5)
+        self.assertEqual(tui.start_period(None, {}), 1.0)
+        self.assertEqual(tui.start_period(None, {"clients": {"ui": {"tui_period_s": 0}}}), 1.0)
+
+    def test_fan_rpm_max(self):
+        disp = tui.display(self.settings({"fan_rpm": {"ec/pwm1": {"max": 5000}}}))
+        rows = tui._fan_rows(dict(fixture()["list"]["readings"]), {"ec/pwm1": "ec"}, {}, (), None, disp)
+        self.assertIn("1450/5000", rows[0])
+
+    def test_hide_fans_still_hides(self):
+        status = self.settings({"hide_fans": ["ec/pwm4"]})
+        rows = tui._fan_rows({}, {}, {}, tui._hidden_fans(status), None, tui.display(status))
+        self.assertFalse(any(row.startswith("PCIE") for row in rows))
+
+    def test_malformed_setting_falls_back(self):
+        plain = self.frame(fixture())
+        bad = [{"tui_thermals": "x"}, {"tui_thermals": [{"label": 1}]}, {"tui_period_s": 0},
+               {"tui_fans": [{"label": "a", "duty": "ec/pwm1", "unit": "volts", "idle": "bios"}]},
+               {"tui_b70": []}]
+        bad.append({"tui_b70": {"label": 1}})
+        for ui in bad:
+            with self.subTest(ui=ui):
+                self.assertEqual(self.frame(self.model_with(ui)), plain)
+        for key in ("tui_period_s", "tui_temp_warn_c", "tui_bar_hot"):
+            with self.subTest(key=key):
+                self.assertNotIsInstance(tui.display(self.settings({key: True}))[key], bool)
+        self.assertEqual(tui.display(self.settings({"tui_b70": {"label": 1}}))["tui_b70"]["label"], "B70")
+
+    def test_wide_render_with_settings(self):
+        with open(self.SCHEMA, encoding="utf-8") as handle:
+            fields = json.load(handle)["schema"]["fields"]
+        ui = {}
+        for key, spec in fields.items():
+            if key.startswith("tui_"):  # an object setting carries its defaults per field
+                ui[key] = spec["default"] if "default" in spec else {
+                    name: sub["default"] for name, sub in spec["fields"].items()}
+        self.assertEqual(len(ui), 13)
+        for width, height in ((160, 50), (100, 30)):
+            with self.subTest(width=width, height=height):
+                self.assertEqual(self.frame(self.model_with(ui), width, height), self.frame(fixture(), width, height))
+
+    def test_fan_rpm_max_falls_back_when_it_does_not_fit(self):
+        disp = tui.display(self.settings({"fan_rpm": {"ec/pwm1": {"max": 1000000}}}))
+        rows = tui._fan_rows(dict(fixture()["list"]["readings"]), {"ec/pwm1": "ec"}, {}, (), None, disp)
+        self.assertIn("1450 rpm", rows[0])
+        self.assertNotIn("/", rows[0][:20])
+
+    def test_fan_rpm_max_reaches_the_wide_fan_pane(self):
+        disp = tui.display(self.settings({"fan_rpm": {"ec/pwm1": {"max": 5000}}}))
+        rows = tui._btop_fan_rows(dict(fixture()["list"]["readings"]), {}, {}, 79, disp)
+        self.assertIn("1450/5000", rows[0])
+
+    def test_tui_readings_feed_the_sum_line_and_the_ada_line(self):
+        disp = tui.display(self.settings({"tui_readings": {"ecoflow_input": "ec/temp_cpu",
+                                                           "ada_states_covered": "ec/temp_cpu"}}))
+        readings = dict(fixture()["list"]["readings"])
+        self.assertIn("EcoFlow in 61 W", tui._sum_line(tui._power_items(readings), readings, disp))
+        self.assertEqual(tui._states_covered(readings, disp), "offset states covered 61/2")
+
+    def test_tui_b70_fields_feed_the_b70_rows(self):
+        disp = tui.display(self.settings({"tui_b70": {"label": "ZZ b70", "busy": "ec/temp_cpu",
+                                                      "temps": ["ec/temp_cpu"], "fan": "ec/pwm2"}}))
+        readings = dict(fixture()["list"]["readings"])
+        self.assertTrue(tui._gpu_rows(readings, disp)[2].startswith("ZZ b70"))
+        self.assertTrue(tui._gpu_rows(readings, disp)[2].endswith("fan 47%"))
+        btop = tui._btop_gpu_rows(readings, {}, 79, disp)[4]
+        self.assertTrue(btop.startswith("ZZ b70"))
+        self.assertIn("busy  61%", btop)
+        self.assertIn("61°C", btop)
+        self.assertIn("fan 47%", btop)
+
+    def test_run_starts_at_the_status_period_when_no_flag_is_given(self):
+        screen = KeyScreen([ord("q")])
+        good = fixture()
+        good["status"] = dict(good["status"], clients={"ui": {"tui_period_s": 2.0}})
+        with mock.patch.object(tui.curses, "curs_set"), mock.patch.object(tui.curses, "set_escdelay", create=True):
+            tui._run(screen, FakeClient(status=good["status"], listing=good["list"]), FakeStore({"manage": []}),
+                     "ms02", None)
+        self.assertEqual(screen.timeouts, [2000])
+
+    def test_draw_colours_temperatures_by_the_display_settings(self):
+        model = self.model_with({"tui_thermals": [{"label": "ZZ temp", "reading": "ec/temp_cpu"}],
+                                 "tui_temp_warn_c": 10, "tui_temp_hot_c": 20})
+        attrs = {role: index for index, role in enumerate(tui.ROLES, start=1)}
+        screen = _Screen(50, 160)
+        tui._draw(screen, model, tui.new_state(), attrs)
+        frame = tui.render(dict(model, ui=tui.new_state()), 160, 50)
+        row = next(index for index, line in enumerate(frame) if "ZZ temp" in line)
+        start = frame[row].index("61°C")
+        self.assertIn((row, start), [(call[0], call[1]) for call in screen.chgat_calls if call[3] == attrs["bad"]])
+
+    def test_main_period_defaults_to_none_and_takes_the_flag(self):
+        with mock.patch.object(tui.curses, "wrapper") as wrapper:
+            tui.main([])
+            self.assertIsNone(wrapper.call_args[0][4])
+            tui.main(["--period", "2"])
+            self.assertEqual(wrapper.call_args[0][4], 2.0)
+        with mock.patch.object(tui.curses, "wrapper") as wrapper, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                tui.main(["--period", "0"])
+            wrapper.assert_not_called()
+
+    def test_config_put_modes_unchanged(self):
+        import ast
+        with open(tui.__file__, encoding="utf-8") as handle:
+            tree = ast.parse(handle.read())
+        senders = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                if any(isinstance(sub, ast.Constant) and sub.value == "config_put" for sub in ast.walk(node)):
+                    senders.add(node.name)
+        self.assertEqual(senders, {"_curve_enter", "_take_control", "describe", "send"})
 
 
 if __name__ == "__main__":
