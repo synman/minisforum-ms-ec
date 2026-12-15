@@ -15,6 +15,7 @@ import time
 from . import budget as budget_mod
 from . import config
 from . import schema
+from . import versions
 from . import plugin as plugin_mod
 
 _FAIL = object()   # a plugin call raised; that plugin is now faulted
@@ -87,6 +88,7 @@ class Core:
         self._applied = False  # a config has been applied: the boot fallback is over
         self.sig = _UNSET
         self.config_error = None
+        self._versions_error = None  # the text of the last config version write that failed (§6 V8), or None
         self.plugins, self.skipped, self.acts = {}, {}, {}
         self._discovered = None
         self.state, self.errors = {}, {}
@@ -467,6 +469,11 @@ class Core:
         else:
             self._apply(cfg)
         if self.store is not None:
+            newest = versions.newest_sig(os.path.join(self.root, versions.DIR))
+            if newest is None:
+                self._record_version(doc, sig, "found at start", False)
+            else:
+                self._record_version(doc, sig, "outside the daemon", True)
             self._adopt_overrides(cfg)
 
     def _reload_vault(self, force=False):
@@ -699,9 +706,9 @@ class Core:
         # the latest error, which after a signature failure is the vault's, not the entry's
         return f"not saved: {where} last read as {word} (now: {error}); in memory only until a good entry loads"
 
-    def _commit(self, doc, **where):
+    def _commit(self, doc, version_source="daemon", **where):
         """Check a whole entry document and write it. The config is taken only once the store wrote it: a refused
-        write raises Refused and changes nothing."""
+        write raises Refused and changes nothing. The written document is kept as a config version (§6)."""
         try:
             cfg = config.check(doc)
             self.store.write(doc)
@@ -719,7 +726,22 @@ class Core:
             self.sig = _UNSET
             self._fail("signature", exc, _UNSET, "vault")
             self._vault_checked, self._vault_stat = None, None
+        self._record_version(doc, self.sig, version_source, False)
         return cfg
+
+    def _record_version(self, doc, sig, source, outside):
+        """Keep doc as a config version (§6 V8, V10). A document that names a secret is never kept. A failed write is
+        journaled once and never fails the config write, which already stands."""
+        if self.store is None or not isinstance(sig, str) or config.secret_names(doc):
+            return
+        try:
+            versions.record(os.path.join(self.root, versions.DIR), doc, sig, source, outside, time.time())
+        except OSError as exc:
+            self._versions_error = f"config version not saved: {exc.strerror}"
+            self._note("versions", self._versions_error)
+        else:
+            self._versions_error = None
+            self._note("versions", None)
 
     def _vault_full_check_due(self, now):
         """The first full check after start, then one each vault_check_s."""
@@ -752,7 +774,7 @@ class Core:
                 bad = config.blocking(self.doc, doc, config.sections(self.cfg["plugins_dir"])[0])
             if bad:
                 raise self._refuse(f"the config has {len(bad)} new fault(s): {bad[0]['message']}", source)
-            cfg = self._commit(doc)
+            cfg = self._commit(doc, version_source=source)
             self._apply(cfg)
             self._adopt_overrides(cfg)
             self._journal("config", reason=f"entry written by {source}", source=source)
@@ -1634,6 +1656,26 @@ class Core:
         """The system default document (§5.3), with each section's own default."""
         with self.lock:
             return {"doc": config.default_document(config.sections(self.cfg["plugins_dir"])[0])}
+
+    def config_versions(self):
+        """The config version headers, newest first, and the error of the last version write that failed (§6)."""
+        with self.lock:
+            if self.store is None:
+                return {"versions": [], "error": None}
+            return {"versions": versions.listing(os.path.join(self.root, versions.DIR)), "error": self._versions_error}
+
+    def config_version(self, version_id):
+        """One stored config version, whole. A bad, unknown or unreadable id is refused."""
+        with self.lock:
+            shown = str(version_id)[:40]
+            if self.store is None:
+                raise Refused(f"refused: no config version {shown}")
+            try:
+                return versions.read(os.path.join(self.root, versions.DIR), version_id)
+            except KeyError:
+                raise Refused(f"refused: no config version {shown}")
+            except ValueError:
+                raise Refused(f"refused: config version {shown} is unreadable")
 
     def status(self):
         with self.lock:

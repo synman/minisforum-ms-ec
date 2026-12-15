@@ -84,6 +84,10 @@ class Api:
             return core.config_check(req["doc"])
         if op == "config_defaults":
             return core.config_defaults()
+        if op == "config_versions":
+            return core.config_versions()
+        if op == "config_version":
+            return core.config_version(req["id"])
         if op == "get":
             return core.get(req["key"])
         if op == "journal":
