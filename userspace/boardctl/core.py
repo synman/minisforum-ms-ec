@@ -1607,10 +1607,13 @@ class Core:
             return reason
 
     def config_schema(self):
-        """The schema rows of the core keys, the default document's plugin entry node, the fault texts and the defaults.
-        The section files are not read here yet, so sections is empty and skipped is empty."""
+        """The schema rows of the core keys, the default document's plugin entry node, the section schema files (without
+        their test cases), the section files that were skipped and why, the fault texts and the defaults."""
         with self.lock:
-            return {"core": config.SCHEMA, "plugin_entry": config.PLUGIN_ENTRY, "sections": [], "skipped": {},
+            found, skipped = config.sections(self.cfg["plugins_dir"])
+            listed = sorted(found.values(), key=lambda f: f["section"])
+            return {"core": config.SCHEMA, "plugin_entry": config.PLUGIN_ENTRY,
+                    "sections": [{k: v for k, v in f.items() if k != "cases"} for f in listed], "skipped": skipped,
                     "fault_text": schema.FAULT_TEXT, "defaults": config.defaults()}
 
     def status(self):

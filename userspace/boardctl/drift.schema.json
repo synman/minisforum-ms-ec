@@ -1,0 +1,234 @@
+{
+  "section": [
+    "clients",
+    "drift"
+  ],
+  "title": "Firmware drift checks",
+  "owner": "drift.py",
+  "default": {
+    "period_s": 60,
+    "checks": []
+  },
+  "schema": {
+    "type": "object",
+    "extra": "refuse",
+    "required": [
+      "checks"
+    ],
+    "fields": {
+      "period_s": {
+        "type": "integer",
+        "min": 10,
+        "max": 86400,
+        "default": 60,
+        "unit": "s",
+        "kind": "daemon",
+        "label": "Drift check period",
+        "help": "How often each check reads its file."
+      },
+      "checks": {
+        "type": "list",
+        "unique_by": "name",
+        "kind": "device",
+        "label": "Checks",
+        "help": "Each check reads a version string from a file. If it differs from the recorded value, the listed plugins are turned off.",
+        "items": {
+          "type": "object",
+          "extra": "refuse",
+          "required": [
+            "name",
+            "path",
+            "regex",
+            "expect",
+            "plugins"
+          ],
+          "fields": {
+            "name": {
+              "type": "string",
+              "label": "Name"
+            },
+            "path": {
+              "type": "string",
+              "label": "File",
+              "help": "The file the version is read from."
+            },
+            "regex": {
+              "type": "string",
+              "format": "regex_one_group",
+              "label": "Pattern",
+              "help": "A regular expression with one group. The group is the version."
+            },
+            "expect": {
+              "type": "string",
+              "label": "Recorded value",
+              "help": "The version this board was verified with."
+            },
+            "plugins": {
+              "type": "list",
+              "items": {
+                "type": "string"
+              },
+              "suggest": "plugins",
+              "label": "Plugins to turn off",
+              "help": "Turned off when the file reads another version. Leave empty to only report."
+            }
+          }
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "no checks",
+      "ok": true,
+      "value": {
+        "period_s": 60,
+        "checks": []
+      }
+    },
+    {
+      "name": "one check",
+      "ok": true,
+      "value": {
+        "checks": [
+          {
+            "name": "driver",
+            "path": "/sys/module/nvidia/version",
+            "regex": "^(\\S+)",
+            "expect": "1.0",
+            "plugins": [
+              "nvml-gpu"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "no checks field",
+      "ok": false,
+      "value": {
+        "period_s": 60
+      }
+    },
+    {
+      "name": "period too low",
+      "ok": false,
+      "value": {
+        "period_s": 9,
+        "checks": []
+      }
+    },
+    {
+      "name": "missing field",
+      "ok": false,
+      "value": {
+        "checks": [
+          {
+            "name": "driver",
+            "path": "/x",
+            "regex": "^(\\S+)",
+            "expect": "1.0"
+          }
+        ]
+      }
+    },
+    {
+      "name": "extra field",
+      "ok": false,
+      "value": {
+        "checks": [
+          {
+            "name": "driver",
+            "path": "/x",
+            "regex": "^(\\S+)",
+            "expect": "1.0",
+            "plugins": [],
+            "note": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "name twice",
+      "ok": false,
+      "value": {
+        "checks": [
+          {
+            "name": "a",
+            "path": "/x",
+            "regex": "(a)",
+            "expect": "1",
+            "plugins": []
+          },
+          {
+            "name": "a",
+            "path": "/y",
+            "regex": "(a)",
+            "expect": "1",
+            "plugins": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "regex with no group",
+      "ok": false,
+      "value": {
+        "checks": [
+          {
+            "name": "a",
+            "path": "/x",
+            "regex": "abc",
+            "expect": "1",
+            "plugins": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "regex with two groups",
+      "ok": false,
+      "value": {
+        "checks": [
+          {
+            "name": "a",
+            "path": "/x",
+            "regex": "(a)(b)",
+            "expect": "1",
+            "plugins": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "regex that does not compile",
+      "ok": false,
+      "value": {
+        "checks": [
+          {
+            "name": "a",
+            "path": "/x",
+            "regex": "(a",
+            "expect": "1",
+            "plugins": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "plugins not a list",
+      "ok": false,
+      "value": {
+        "checks": [
+          {
+            "name": "a",
+            "path": "/x",
+            "regex": "(a)",
+            "expect": "1",
+            "plugins": "nvml-gpu"
+          }
+        ]
+      }
+    }
+  ]
+}

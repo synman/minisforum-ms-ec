@@ -1,0 +1,177 @@
+{
+  "section": [
+    "plugins",
+    "lanes"
+  ],
+  "title": "LLM lanes",
+  "owner": "plugins/lanes",
+  "default": null,
+  "schema": {
+    "type": "object",
+    "extra": "keep",
+    "fields": {
+      "lanes": {
+        "type": "map",
+        "kind": "daemon",
+        "label": "Lanes",
+        "help": "The llama.cpp servers whose health and load are shown. A name, then a port on this host or a host, port and key file.",
+        "keys": {
+          "type": "string",
+          "min_len": 1
+        },
+        "values": {
+          "type": "any_of",
+          "options": [
+            {
+              "type": "integer",
+              "min": 1,
+              "max": 65535,
+              "label": "Port on this host"
+            },
+            {
+              "type": "object",
+              "extra": "refuse",
+              "required": [
+                "host",
+                "port"
+              ],
+              "label": "Host, port and key file",
+              "fields": {
+                "host": {
+                  "type": "string",
+                  "format": "lane_host",
+                  "label": "Host"
+                },
+                "port": {
+                  "type": "integer",
+                  "min": 1,
+                  "max": 65535,
+                  "label": "Port"
+                },
+                "auth_file": {
+                  "type": "string",
+                  "format": "abs_path",
+                  "null_ok": true,
+                  "label": "Key file",
+                  "help": "A file whose first line is sent as the bearer key. The key itself is never stored here."
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "no lanes field",
+      "ok": true,
+      "value": {
+        "enabled": true
+      }
+    },
+    {
+      "name": "empty lanes",
+      "ok": true,
+      "value": {
+        "lanes": {}
+      }
+    },
+    {
+      "name": "port lane",
+      "ok": true,
+      "value": {
+        "lanes": {
+          "a": 8080
+        }
+      }
+    },
+    {
+      "name": "host lane",
+      "ok": true,
+      "value": {
+        "lanes": {
+          "a": {
+            "host": "172.30.88.20",
+            "port": 8080,
+            "auth_file": "/data/llm/secrets/api-keys"
+          }
+        }
+      }
+    },
+    {
+      "name": "port zero",
+      "ok": false,
+      "value": {
+        "lanes": {
+          "a": 0
+        }
+      }
+    },
+    {
+      "name": "port true",
+      "ok": false,
+      "value": {
+        "lanes": {
+          "a": true
+        }
+      }
+    },
+    {
+      "name": "lan host",
+      "ok": false,
+      "value": {
+        "lanes": {
+          "a": {
+            "host": "10.0.0.5",
+            "port": 8080
+          }
+        }
+      }
+    },
+    {
+      "name": "relative key file",
+      "ok": false,
+      "value": {
+        "lanes": {
+          "a": {
+            "host": "localhost",
+            "port": 8080,
+            "auth_file": "keys"
+          }
+        }
+      }
+    },
+    {
+      "name": "extra lane field",
+      "ok": false,
+      "value": {
+        "lanes": {
+          "a": {
+            "host": "localhost",
+            "port": 8080,
+            "tls": true
+          }
+        }
+      }
+    },
+    {
+      "name": "empty name",
+      "ok": false,
+      "value": {
+        "lanes": {
+          "": 8080
+        }
+      }
+    },
+    {
+      "name": "lanes not an object",
+      "ok": false,
+      "value": {
+        "lanes": [
+          8080
+        ]
+      }
+    }
+  ]
+}

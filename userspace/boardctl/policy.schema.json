@@ -1,0 +1,507 @@
+{
+  "section": [
+    "clients",
+    "policy"
+  ],
+  "title": "Policy",
+  "owner": "policy.py",
+  "default": {
+    "period_s": 2,
+    "dwell_s": 10,
+    "profile": "default",
+    "profiles": {
+      "default": {}
+    }
+  },
+  "schema": {
+    "type": "object",
+    "extra": "refuse",
+    "required": [
+      "profile",
+      "profiles"
+    ],
+    "rules": [
+      {
+        "rule": "key_of",
+        "field": "profile",
+        "map": "profiles"
+      }
+    ],
+    "fields": {
+      "period_s": {
+        "type": "number",
+        "min": 0.5,
+        "max": 60,
+        "finite": true,
+        "default": 2,
+        "unit": "s",
+        "kind": "daemon",
+        "label": "Policy loop period",
+        "help": "How often the policy reads the board and sends fan and clock values."
+      },
+      "dwell_s": {
+        "type": "number",
+        "min": 0,
+        "max": 600,
+        "finite": true,
+        "default": 10,
+        "unit": "s",
+        "kind": "daemon",
+        "label": "Shortest time between changes",
+        "help": "After the policy changes a key it waits this long before changing it again."
+      },
+      "profile": {
+        "type": "string",
+        "kind": "device",
+        "label": "Active profile",
+        "help": "The profile whose curves drive the board now."
+      },
+      "profiles": {
+        "type": "map",
+        "kind": "device",
+        "label": "Profiles",
+        "help": "Named sets of curves. Only the active one drives the board.",
+        "values": {
+          "type": "map",
+          "keys": {
+            "type": "string",
+            "format": "key"
+          },
+          "values": {
+            "type": "object",
+            "required": [
+              "input",
+              "points"
+            ],
+            "extra": "refuse",
+            "fields": {
+              "input": {
+                "type": "string",
+                "format": "key",
+                "label": "Input reading",
+                "suggest": "readings",
+                "help": "The reading the curve follows."
+              },
+              "points": {
+                "type": "list",
+                "min_items": 2,
+                "max_items": 16,
+                "rising_by": 0,
+                "control": "curve_points",
+                "label": "Points",
+                "help": "Input value, then the value to set. Between two points the value follows a straight line.",
+                "items": {
+                  "type": "tuple",
+                  "items": [
+                    {
+                      "type": "number",
+                      "finite": true
+                    },
+                    {
+                      "type": "integer"
+                    }
+                  ]
+                }
+              },
+              "hysteresis": {
+                "type": "number",
+                "min": 0,
+                "finite": true,
+                "default": 0,
+                "label": "Hysteresis",
+                "help": "The input must fall this far before the value is lowered."
+              },
+              "hold_s": {
+                "type": "number",
+                "min": 0,
+                "max": 3600,
+                "default": 0,
+                "unit": "s",
+                "label": "Hold before lowering",
+                "help": "The value is lowered only after the curve has asked for less for this long."
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "default",
+      "ok": true,
+      "value": {
+        "period_s": 2,
+        "dwell_s": 10,
+        "profile": "default",
+        "profiles": {
+          "default": {}
+        }
+      }
+    },
+    {
+      "name": "one curve",
+      "ok": true,
+      "value": {
+        "profile": "a",
+        "profiles": {
+          "a": {
+            "ec/pwm1": {
+              "input": "ec/temp_cpu",
+              "points": [
+                [
+                  45,
+                  77
+                ],
+                [
+                  60,
+                  128
+                ]
+              ],
+              "hysteresis": 4
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "hold curve",
+      "ok": true,
+      "value": {
+        "profile": "a",
+        "profiles": {
+          "a": {
+            "xe-b70-power/gt_min_mhz": {
+              "input": "xe-b70-power/busy",
+              "points": [
+                [
+                  0,
+                  400
+                ],
+                [
+                  1,
+                  2800
+                ]
+              ],
+              "hold_s": 30
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "profile not in profiles",
+      "ok": false,
+      "value": {
+        "profile": "b",
+        "profiles": {
+          "a": {}
+        }
+      }
+    },
+    {
+      "name": "no profiles",
+      "ok": false,
+      "value": {
+        "profile": "a"
+      }
+    },
+    {
+      "name": "period too low",
+      "ok": false,
+      "value": {
+        "period_s": 0.1,
+        "profile": "a",
+        "profiles": {
+          "a": {}
+        }
+      }
+    },
+    {
+      "name": "dwell too high",
+      "ok": false,
+      "value": {
+        "dwell_s": 601,
+        "profile": "a",
+        "profiles": {
+          "a": {}
+        }
+      }
+    },
+    {
+      "name": "curve key without slash",
+      "ok": false,
+      "value": {
+        "profile": "a",
+        "profiles": {
+          "a": {
+            "pwm1": {
+              "input": "ec/temp_cpu",
+              "points": [
+                [
+                  45,
+                  77
+                ],
+                [
+                  60,
+                  128
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "input without slash",
+      "ok": false,
+      "value": {
+        "profile": "a",
+        "profiles": {
+          "a": {
+            "ec/pwm1": {
+              "input": "temp",
+              "points": [
+                [
+                  45,
+                  77
+                ],
+                [
+                  60,
+                  128
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "one point",
+      "ok": false,
+      "value": {
+        "profile": "a",
+        "profiles": {
+          "a": {
+            "ec/pwm1": {
+              "input": "ec/temp_cpu",
+              "points": [
+                [
+                  45,
+                  77
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "seventeen points",
+      "ok": false,
+      "value": {
+        "profile": "a",
+        "profiles": {
+          "a": {
+            "ec/pwm1": {
+              "input": "ec/temp_cpu",
+              "points": [
+                [
+                  1,
+                  1
+                ],
+                [
+                  2,
+                  1
+                ],
+                [
+                  3,
+                  1
+                ],
+                [
+                  4,
+                  1
+                ],
+                [
+                  5,
+                  1
+                ],
+                [
+                  6,
+                  1
+                ],
+                [
+                  7,
+                  1
+                ],
+                [
+                  8,
+                  1
+                ],
+                [
+                  9,
+                  1
+                ],
+                [
+                  10,
+                  1
+                ],
+                [
+                  11,
+                  1
+                ],
+                [
+                  12,
+                  1
+                ],
+                [
+                  13,
+                  1
+                ],
+                [
+                  14,
+                  1
+                ],
+                [
+                  15,
+                  1
+                ],
+                [
+                  16,
+                  1
+                ],
+                [
+                  17,
+                  1
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "x not rising",
+      "ok": false,
+      "value": {
+        "profile": "a",
+        "profiles": {
+          "a": {
+            "ec/pwm1": {
+              "input": "ec/temp_cpu",
+              "points": [
+                [
+                  60,
+                  77
+                ],
+                [
+                  45,
+                  128
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "y not whole",
+      "ok": false,
+      "value": {
+        "profile": "a",
+        "profiles": {
+          "a": {
+            "ec/pwm1": {
+              "input": "ec/temp_cpu",
+              "points": [
+                [
+                  45,
+                  77.5
+                ],
+                [
+                  60,
+                  128
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "extra curve field",
+      "ok": false,
+      "value": {
+        "profile": "a",
+        "profiles": {
+          "a": {
+            "ec/pwm1": {
+              "input": "ec/temp_cpu",
+              "points": [
+                [
+                  45,
+                  77
+                ],
+                [
+                  60,
+                  128
+                ]
+              ],
+              "note": 1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "negative hysteresis",
+      "ok": false,
+      "value": {
+        "profile": "a",
+        "profiles": {
+          "a": {
+            "ec/pwm1": {
+              "input": "ec/temp_cpu",
+              "points": [
+                [
+                  45,
+                  77
+                ],
+                [
+                  60,
+                  128
+                ]
+              ],
+              "hysteresis": -1
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "hold too long",
+      "ok": false,
+      "value": {
+        "profile": "a",
+        "profiles": {
+          "a": {
+            "ec/pwm1": {
+              "input": "ec/temp_cpu",
+              "points": [
+                [
+                  45,
+                  77
+                ],
+                [
+                  60,
+                  128
+                ]
+              ],
+              "hold_s": 3601
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,590 @@
+{
+  "section": [
+    "clients",
+    "ui"
+  ],
+  "title": "Display",
+  "owner": "",
+  "default": {
+    "hide_fans": [],
+    "fan_rpm": {}
+  },
+  "schema": {
+    "type": "object",
+    "extra": "refuse",
+    "fields": {
+      "hide_fans": {
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "suggest": "actuators",
+        "default": [],
+        "kind": "display",
+        "label": "Hidden fans",
+        "help": "Fans left out of the fan lists, by duty key. A GPU card still shows its own fan."
+      },
+      "fan_rpm": {
+        "type": "map",
+        "suggest": "actuators",
+        "default": {},
+        "kind": "display",
+        "label": "Fan speed range",
+        "help": "The lowest and highest speed of a fan, by duty key. Shown beside its speed.",
+        "values": {
+          "type": "object",
+          "extra": "refuse",
+          "fields": {
+            "min": {
+              "type": "number",
+              "unit": "rpm",
+              "label": "Lowest"
+            },
+            "max": {
+              "type": "number",
+              "unit": "rpm",
+              "label": "Highest"
+            }
+          }
+        }
+      },
+      "tui_period_s": {
+        "type": "number",
+        "xmin": 0,
+        "default": 1.0,
+        "unit": "s",
+        "kind": "display",
+        "label": "Refresh time at start",
+        "help": "How often the dashboard polls when it opens. The + and - keys still change it while it runs."
+      },
+      "tui_temp_warn_c": {
+        "type": "number",
+        "default": 80,
+        "unit": "°C",
+        "kind": "display",
+        "label": "Temperature shown as warm from",
+        "help": "A temperature at or over this is drawn in the warning colour."
+      },
+      "tui_temp_hot_c": {
+        "type": "number",
+        "default": 90,
+        "unit": "°C",
+        "kind": "display",
+        "label": "Temperature shown as hot from",
+        "help": "A temperature at or over this is drawn in the alarm colour."
+      },
+      "tui_bar_warn": {
+        "type": "number",
+        "default": 0.7,
+        "kind": "display",
+        "label": "Bar shown as busy from",
+        "help": "A bar filled to this fraction or more is drawn in the warning colour."
+      },
+      "tui_bar_hot": {
+        "type": "number",
+        "default": 0.9,
+        "kind": "display",
+        "label": "Bar shown as full from",
+        "help": "A bar filled to this fraction or more is drawn in the alarm colour."
+      },
+      "tui_thermals": {
+        "type": "list",
+        "kind": "display",
+        "label": "Thermal sensors",
+        "help": "The sensors of the thermals pane, in order. The first six are drawn. A reading may end in * to show the hottest match.",
+        "items": {
+          "type": "object",
+          "extra": "refuse",
+          "required": [
+            "label",
+            "reading"
+          ],
+          "fields": {
+            "label": {
+              "type": "string",
+              "label": "Label"
+            },
+            "reading": {
+              "type": "string",
+              "label": "Reading",
+              "suggest": "readings"
+            }
+          }
+        },
+        "default": [
+          {
+            "label": "CPU pkg",
+            "reading": "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4"
+          },
+          {
+            "label": "Blackwell",
+            "reading": "nvml-fan/blackwell_temp"
+          },
+          {
+            "label": "NVMe0",
+            "reading": "hwmon-ro/nvme.nvme0.temp1"
+          },
+          {
+            "label": "Ada",
+            "reading": "nvml-fan/ada_temp"
+          },
+          {
+            "label": "B70",
+            "reading": "hwmon-ro/xe.0000:89:00.0.temp*"
+          },
+          {
+            "label": "EC sys2",
+            "reading": "ec/temp_board2"
+          }
+        ]
+      },
+      "tui_sensors": {
+        "type": "list",
+        "kind": "display",
+        "label": "Extra sensors on the wide screen",
+        "help": "Drawn after the thermal sensors on the wide screen. The first eight of both lists together are drawn.",
+        "items": {
+          "type": "object",
+          "extra": "refuse",
+          "required": [
+            "label",
+            "reading"
+          ],
+          "fields": {
+            "label": {
+              "type": "string",
+              "label": "Label"
+            },
+            "reading": {
+              "type": "string",
+              "label": "Reading",
+              "suggest": "readings"
+            }
+          }
+        },
+        "default": [
+          {
+            "label": "NVMe1",
+            "reading": "hwmon-ro/nvme.nvme1.temp1"
+          },
+          {
+            "label": "DIMM max",
+            "reading": "hwmon-ro/spd5118.*.temp1"
+          }
+        ]
+      },
+      "tui_power": {
+        "type": "list",
+        "kind": "display",
+        "label": "Power rows",
+        "help": "The rows of the power pane: a name, the limit reading and the draw reading.",
+        "items": {
+          "type": "object",
+          "extra": "refuse",
+          "required": [
+            "label",
+            "limit",
+            "draw"
+          ],
+          "fields": {
+            "label": {
+              "type": "string",
+              "label": "Label"
+            },
+            "limit": {
+              "type": "string",
+              "label": "Limit reading",
+              "suggest": "actuators"
+            },
+            "draw": {
+              "type": "string",
+              "label": "Draw reading",
+              "suggest": "readings"
+            }
+          }
+        },
+        "default": [
+          {
+            "label": "Blackwell",
+            "limit": "nvml-gpu/blackwell_power_limit_w",
+            "draw": "nvml-gpu/blackwell_power_draw_w"
+          },
+          {
+            "label": "Ada",
+            "limit": "nvml-gpu/ada_power_limit_w",
+            "draw": "nvml-gpu/ada_power_draw_w"
+          },
+          {
+            "label": "CPU PL1",
+            "limit": "cpu-power/pl1_w",
+            "draw": "cpu/rapl.package-0.power_w"
+          },
+          {
+            "label": "CPU PL2",
+            "limit": "cpu-power/pl2_w",
+            "draw": "cpu/rapl.package-0.power_w"
+          },
+          {
+            "label": "B70",
+            "limit": "xe-b70-power/power_cap_w",
+            "draw": "xe-b70-power/power_draw_w"
+          }
+        ]
+      },
+      "tui_fans": {
+        "type": "list",
+        "kind": "display",
+        "label": "Fan rows",
+        "help": "The rows of the fans pane. Speed reading may be left unset for a fan with no tachometer.",
+        "items": {
+          "type": "object",
+          "extra": "refuse",
+          "required": [
+            "label",
+            "duty",
+            "unit",
+            "idle"
+          ],
+          "fields": {
+            "label": {
+              "type": "string",
+              "label": "Label"
+            },
+            "rpm": {
+              "type": "string",
+              "null_ok": true,
+              "label": "Speed reading",
+              "suggest": "readings"
+            },
+            "duty": {
+              "type": "string",
+              "label": "Duty",
+              "suggest": "actuators"
+            },
+            "unit": {
+              "type": "string",
+              "pattern": "pwm|pct",
+              "label": "Duty unit",
+              "help": "pwm: 0 to 255. pct: 0 to 100."
+            },
+            "idle": {
+              "type": "string",
+              "pattern": "bios|factory|service",
+              "label": "Word when not claimed"
+            }
+          }
+        },
+        "default": [
+          {
+            "label": "CPU Fan",
+            "rpm": "ec/fan_cpu",
+            "duty": "ec/pwm1",
+            "unit": "pwm",
+            "idle": "bios"
+          },
+          {
+            "label": "SYS Fan 1",
+            "rpm": "ec/fan_sys1",
+            "duty": "ec/pwm2",
+            "unit": "pwm",
+            "idle": "bios"
+          },
+          {
+            "label": "SYS Fan 2",
+            "rpm": "ec/fan_sys2",
+            "duty": "ec/pwm3",
+            "unit": "pwm",
+            "idle": "bios"
+          },
+          {
+            "label": "PCIE",
+            "rpm": null,
+            "duty": "ec/pwm4",
+            "unit": "pwm",
+            "idle": "bios"
+          },
+          {
+            "label": "B70",
+            "rpm": "xe-b70/fan_rpm",
+            "duty": "xe-b70/fan",
+            "unit": "pwm",
+            "idle": "factory"
+          },
+          {
+            "label": "Blackwell",
+            "rpm": "nvml-fan/blackwell_fan_rpm",
+            "duty": "nvml-fan/blackwell_fan",
+            "unit": "pct",
+            "idle": "service"
+          },
+          {
+            "label": "Ada",
+            "rpm": "nvml-fan/ada_fan_rpm",
+            "duty": "nvml-fan/ada_fan",
+            "unit": "pct",
+            "idle": "service"
+          }
+        ]
+      },
+      "tui_gpus": {
+        "type": "list",
+        "kind": "display",
+        "label": "RTX card rows",
+        "help": "One row per RTX card in the GPU pane.",
+        "items": {
+          "type": "object",
+          "extra": "refuse",
+          "required": [
+            "label",
+            "util",
+            "temp",
+            "limit",
+            "draw",
+            "gfx_clock",
+            "mem_clock",
+            "gfx_offset",
+            "mem_offset",
+            "differ"
+          ],
+          "fields": {
+            "label": {
+              "type": "string",
+              "label": "Label"
+            },
+            "util": {
+              "type": "string",
+              "label": "Utilization reading"
+            },
+            "temp": {
+              "type": "string",
+              "label": "Temperature reading"
+            },
+            "limit": {
+              "type": "string",
+              "label": "Power limit reading"
+            },
+            "draw": {
+              "type": "string",
+              "label": "Power draw reading"
+            },
+            "gfx_clock": {
+              "type": "string",
+              "label": "Graphics clock reading"
+            },
+            "mem_clock": {
+              "type": "string",
+              "label": "Memory clock reading"
+            },
+            "gfx_offset": {
+              "type": "string",
+              "label": "Graphics offset reading"
+            },
+            "mem_offset": {
+              "type": "string",
+              "label": "Memory offset reading"
+            },
+            "differ": {
+              "type": "string",
+              "label": "Offset states differ reading"
+            }
+          }
+        },
+        "default": [
+          {
+            "label": "Blackwell",
+            "util": "powerwatch/powerwatch.bw_util",
+            "temp": "nvml-fan/blackwell_temp",
+            "limit": "nvml-gpu/blackwell_power_limit_w",
+            "draw": "nvml-gpu/blackwell_power_draw_w",
+            "gfx_clock": "nvml-gpu/blackwell_gfx_clock_mhz",
+            "mem_clock": "nvml-gpu/blackwell_mem_clock_mhz",
+            "gfx_offset": "nvml-gpu/blackwell_gfx_offset_mhz",
+            "mem_offset": "nvml-gpu/blackwell_mem_offset_mhz",
+            "differ": "nvml-gpu/blackwell_offset_states_differ"
+          },
+          {
+            "label": "Ada",
+            "util": "powerwatch/powerwatch.ada_util",
+            "temp": "nvml-fan/ada_temp",
+            "limit": "nvml-gpu/ada_power_limit_w",
+            "draw": "nvml-gpu/ada_power_draw_w",
+            "gfx_clock": "nvml-gpu/ada_gfx_clock_mhz",
+            "mem_clock": "nvml-gpu/ada_mem_clock_mhz",
+            "gfx_offset": "nvml-gpu/ada_gfx_offset_mhz",
+            "mem_offset": "nvml-gpu/ada_mem_offset_mhz",
+            "differ": "nvml-gpu/ada_offset_states_differ"
+          }
+        ]
+      },
+      "tui_b70": {
+        "type": "object",
+        "extra": "refuse",
+        "kind": "display",
+        "label": "B70 line",
+        "help": "The readings of the B70 line in the GPU pane.",
+        "fields": {
+          "label": {
+            "type": "string",
+            "label": "Label",
+            "default": "B70"
+          },
+          "busy": {
+            "type": "string",
+            "label": "Busy reading",
+            "default": "xe-b70-power/busy_pct"
+          },
+          "temps": {
+            "type": "list",
+            "items": {
+              "type": "string"
+            },
+            "label": "Temperature readings",
+            "help": "The hottest is shown.",
+            "default": [
+              "xe-b70/temp_pkg",
+              "xe-b70/temp_vram"
+            ]
+          },
+          "draw": {
+            "type": "string",
+            "label": "Power draw reading",
+            "default": "xe-b70-power/power_draw_w"
+          },
+          "cap": {
+            "type": "string",
+            "label": "Power cap reading",
+            "default": "xe-b70-power/power_cap_w"
+          },
+          "gfx_clock": {
+            "type": "string",
+            "label": "Clock reading",
+            "default": "xe-b70-power/gt_act_mhz"
+          },
+          "fan": {
+            "type": "string",
+            "label": "Fan duty reading",
+            "help": "A 0 to 255 duty.",
+            "default": "xe-b70/fan"
+          }
+        }
+      },
+      "tui_board_draw": {
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "suggest": "readings",
+        "kind": "display",
+        "label": "Board draw readings",
+        "help": "Summed for the board draw graph.",
+        "default": [
+          "nvml-gpu/blackwell_power_draw_w",
+          "nvml-gpu/ada_power_draw_w",
+          "cpu/rapl.package-0.power_w"
+        ]
+      },
+      "tui_readings": {
+        "type": "object",
+        "extra": "refuse",
+        "kind": "display",
+        "label": "Single readings",
+        "help": "Readings the dashboard shows on its own lines.",
+        "fields": {
+          "cpu_temp": {
+            "type": "string",
+            "label": "CPU package temperature",
+            "default": "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4"
+          },
+          "ecoflow_input": {
+            "type": "string",
+            "label": "EcoFlow input power",
+            "default": "ecoflow/input_watts"
+          },
+          "ada_states_covered": {
+            "type": "string",
+            "label": "Ada offset states covered",
+            "default": "nvml-gpu/ada_offset_states_covered"
+          }
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "default",
+      "ok": true,
+      "value": {
+        "hide_fans": [],
+        "fan_rpm": {}
+      }
+    },
+    {
+      "name": "live shape",
+      "ok": true,
+      "value": {
+        "hide_fans": [
+          "ec/pwm4"
+        ],
+        "fan_rpm": {
+          "nvml-fan/ada_fan": {
+            "max": 8000
+          },
+          "nvml-fan/blackwell_fan": {
+            "min": 3600,
+            "max": 7600
+          }
+        }
+      }
+    },
+    {
+      "name": "hide entry not text",
+      "ok": false,
+      "value": {
+        "hide_fans": [
+          4
+        ]
+      }
+    },
+    {
+      "name": "range not an object",
+      "ok": false,
+      "value": {
+        "fan_rpm": {
+          "ec/pwm1": 5000
+        }
+      }
+    },
+    {
+      "name": "unknown setting",
+      "ok": false,
+      "value": {
+        "theme": "dark"
+      }
+    },
+    {
+      "name": "tui default period",
+      "ok": true,
+      "value": {
+        "tui_period_s": 2
+      }
+    },
+    {
+      "name": "tui period zero",
+      "ok": false,
+      "value": {
+        "tui_period_s": 0
+      }
+    },
+    {
+      "name": "tui fan row without duty",
+      "ok": false,
+      "value": {
+        "tui_fans": [
+          {
+            "label": "CPU Fan"
+          }
+        ]
+      }
+    }
+  ]
+}

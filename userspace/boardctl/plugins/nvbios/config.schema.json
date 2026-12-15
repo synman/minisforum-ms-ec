@@ -1,0 +1,124 @@
+{
+  "section": [
+    "plugins",
+    "nvbios"
+  ],
+  "title": "VBIOS swap",
+  "owner": "plugins/nvbios",
+  "default": null,
+  "schema": {
+    "type": "object",
+    "extra": "keep",
+    "fields": {
+      "paths": {
+        "type": "object",
+        "extra": "refuse",
+        "kind": "device",
+        "label": "Paths",
+        "help": "Where the VBIOS swap finds its files. A path left out keeps the plugin's built-in value.",
+        "fields": {
+          "lib_dir": {
+            "type": "string",
+            "label": "Image folder",
+            "default": "/usr/lib/firmware/nvidia/615.71.10/vbios-override/"
+          },
+          "override": {
+            "type": "string",
+            "label": "Module override file",
+            "default": "/etc/modprobe.d/nvidia-vbios-override.conf"
+          },
+          "backup_dir": {
+            "type": "string",
+            "label": "Backup folder",
+            "default": "/root/config-backups"
+          },
+          "log": {
+            "type": "string",
+            "label": "Swap log",
+            "default": "/var/log/rtx-power.log"
+          },
+          "state": {
+            "type": "string",
+            "label": "State file",
+            "default": "/var/lib/boardctl/nvbios/state.json"
+          },
+          "swap_conf": {
+            "type": "string",
+            "label": "Swap settings file",
+            "default": "/var/lib/boardctl/nvbios/swap.conf"
+          },
+          "base_conf": {
+            "type": "string",
+            "label": "Base settings file",
+            "default": "/etc/rtx-power.conf"
+          },
+          "swap_script": {
+            "type": "string",
+            "null_ok": true,
+            "label": "Swap script",
+            "help": "The script that swaps a card live. Not set: no live swap."
+          },
+          "addresses": {
+            "type": "map",
+            "values": {
+              "type": "string"
+            },
+            "label": "Card addresses",
+            "help": "Card name, then its PCI address.",
+            "default": {
+              "blackwell": "0000:02:00.0",
+              "ada": "0000:03:00.0"
+            }
+          }
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "no paths",
+      "ok": true,
+      "value": {
+        "enabled": true
+      }
+    },
+    {
+      "name": "live shape",
+      "ok": true,
+      "value": {
+        "enabled": true,
+        "paths": {
+          "swap_script": "/opt/rtx-power/scripts/swap-live.sh"
+        }
+      }
+    },
+    {
+      "name": "all nine names",
+      "ok": true,
+      "value": {
+        "paths": {
+          "lib_dir": "/a/",
+          "override": "/b",
+          "backup_dir": "/c",
+          "log": "/d",
+          "state": "/e/state.json",
+          "swap_conf": "/f",
+          "base_conf": "/g",
+          "swap_script": "/h",
+          "addresses": {
+            "blackwell": "0000:02:00.0"
+          }
+        }
+      }
+    },
+    {
+      "name": "unknown path name",
+      "ok": false,
+      "value": {
+        "paths": {
+          "firmware": "/x"
+        }
+      }
+    }
+  ]
+}

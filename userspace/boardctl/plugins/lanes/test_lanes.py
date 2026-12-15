@@ -18,7 +18,8 @@ import urllib.request
 from unittest import mock
 
 from userspace.boardctl.plugin import Plugin
-from userspace.boardctl.plugins.lanes import DOWN, MAX_BODY, MAX_KEY, PERIOD, PLUGIN, STALE, TIMEOUT, LanesPlugin, http_get
+from userspace.boardctl.plugins.lanes import (DOWN, MAX_BODY, MAX_KEY, PERIOD, PLUGIN, STALE, TIMEOUT, LanesPlugin,
+                                              _lanes_from, http_get)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_SRC = os.path.join(HERE, "__init__.py")
@@ -711,6 +712,19 @@ class LanesTests(unittest.TestCase):
 
     def test_flip_imports_nothing_from_other_plugins_or_clients(self):
         self.assertIsNone(FORBIDDEN_IMPORT.search(source()))
+
+
+class SectionSchemaTests(unittest.TestCase):
+    """The plugins.lanes section schema file and this module give the same verdict on every case (spec §4.3)."""
+
+    def test_schema_cases_agree_with_this_module(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.schema.json")
+        with open(path, encoding="utf-8") as handle:
+            section = json.load(handle)
+        for case in section["cases"]:
+            with self.subTest(name=case["name"]):
+                lanes = case["value"].get("lanes", {})
+                self.assertEqual(lanes == {} or bool(_lanes_from(lanes)), case["ok"])
 
 
 if __name__ == "__main__":

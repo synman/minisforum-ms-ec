@@ -939,5 +939,25 @@ class OnceTests(unittest.TestCase):
         self.assertIn("alerts: sent a batch", err)
 
 
+class SectionSchemaTests(unittest.TestCase):
+    """The clients.alerts section schema file and this module give the same verdict on every case (spec §4.3)."""
+
+    def setUp(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alerts.schema.json")
+        with open(path, encoding="utf-8") as handle:
+            self.section = json.load(handle)
+
+    def test_schema_cases_agree_with_this_module(self):
+        for case in self.section["cases"]:
+            with self.subTest(name=case["name"]):
+                config, _problem = al.check_config({"clients": {"alerts": case["value"]}})
+                self.assertEqual(config is not None, case["ok"])
+
+    def test_schema_defaults_match_this_module(self):
+        fields = self.section["schema"]["fields"]
+        self.assertEqual(fields["period_s"]["default"], al.DEFAULT_PERIOD_S)
+        self.assertEqual(fields["min_gap_s"]["default"], al.DEFAULT_GAP_S)
+
+
 if __name__ == "__main__":
     unittest.main()

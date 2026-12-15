@@ -1,0 +1,138 @@
+{
+  "section": [
+    "clients",
+    "alerts"
+  ],
+  "title": "Alerts",
+  "owner": "alerts.py",
+  "default": null,
+  "schema": {
+    "type": "object",
+    "extra": "refuse",
+    "required": [
+      "account_id",
+      "group_id",
+      "session"
+    ],
+    "fields": {
+      "account_id": {
+        "type": "string",
+        "min_len": 1,
+        "kind": "daemon",
+        "label": "Signal account id",
+        "help": "The Signal account the alerts are sent from, as node-signal-mcp names it."
+      },
+      "group_id": {
+        "type": "string",
+        "min_len": 1,
+        "kind": "daemon",
+        "label": "Signal group id",
+        "help": "The Signal group that receives the alerts."
+      },
+      "session": {
+        "type": "string",
+        "pattern": "[A-Za-z0-9._-]+@[A-Za-z0-9._-]+",
+        "kind": "daemon",
+        "label": "Sender session",
+        "help": "The session name sent with each alert, as name@host."
+      },
+      "period_s": {
+        "type": "integer",
+        "min": 5,
+        "max": 86400,
+        "default": 15,
+        "unit": "s",
+        "kind": "daemon",
+        "label": "Alert loop period",
+        "help": "How often the sender reads the board's status."
+      },
+      "min_gap_s": {
+        "type": "integer",
+        "min": 0,
+        "default": 300,
+        "unit": "s",
+        "kind": "daemon",
+        "label": "Shortest gap between sends",
+        "help": "Alerts raised inside this gap wait and go out together."
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "full",
+      "ok": true,
+      "value": {
+        "account_id": "00000000-0000-4000-8000-000000000000",
+        "group_id": "0000000000000000",
+        "session": "infra@example-host",
+        "period_s": 15,
+        "min_gap_s": 300
+      }
+    },
+    {
+      "name": "defaults for the two periods",
+      "ok": true,
+      "value": {
+        "account_id": "a",
+        "group_id": "g",
+        "session": "a@b"
+      }
+    },
+    {
+      "name": "no account",
+      "ok": false,
+      "value": {
+        "group_id": "g",
+        "session": "a@b"
+      }
+    },
+    {
+      "name": "empty group",
+      "ok": false,
+      "value": {
+        "account_id": "a",
+        "group_id": "",
+        "session": "a@b"
+      }
+    },
+    {
+      "name": "session without host",
+      "ok": false,
+      "value": {
+        "account_id": "a",
+        "group_id": "g",
+        "session": "infra"
+      }
+    },
+    {
+      "name": "period a float",
+      "ok": false,
+      "value": {
+        "account_id": "a",
+        "group_id": "g",
+        "session": "a@b",
+        "period_s": 15.5
+      }
+    },
+    {
+      "name": "period too low",
+      "ok": false,
+      "value": {
+        "account_id": "a",
+        "group_id": "g",
+        "session": "a@b",
+        "period_s": 4
+      }
+    },
+    {
+      "name": "negative gap",
+      "ok": false,
+      "value": {
+        "account_id": "a",
+        "group_id": "g",
+        "session": "a@b",
+        "min_gap_s": -1
+      }
+    }
+  ]
+}

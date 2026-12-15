@@ -557,5 +557,27 @@ class BoundedReadTests(unittest.TestCase):
                     drift.Client(self.serve_raw(reply)).call({"op": "status"})
 
 
+class SectionSchemaTests(unittest.TestCase):
+    """The clients.drift section schema file and this module give the same verdict on every case (spec §4.3)."""
+
+    def setUp(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "drift.schema.json")
+        with open(path, encoding="utf-8") as handle:
+            self.section = json.load(handle)
+
+    def test_schema_cases_agree_with_this_module(self):
+        for case in self.section["cases"]:
+            with self.subTest(name=case["name"]):
+                try:
+                    drift.parse_config(case["value"])
+                    ok = True
+                except drift.ConfigError:
+                    ok = False
+                self.assertEqual(ok, case["ok"])
+
+    def test_schema_defaults_match_this_module(self):
+        self.assertEqual(self.section["schema"]["fields"]["period_s"]["default"], drift.DEFAULT_PERIOD_S)
+
+
 if __name__ == "__main__":
     unittest.main()

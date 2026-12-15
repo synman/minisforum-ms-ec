@@ -3,6 +3,7 @@
 The config is one JSON object. Its source is either a file (load) or the vault entry VAULT_ENTRY (VaultStore).
 """
 import copy
+import glob
 import hashlib
 import json
 import os
@@ -223,6 +224,51 @@ def faults(raw, sections=None):
                     continue
                 out += schema.faults(node, value, [seg0, seg1])
     return out
+
+
+SECTION_FIELDS = ("section", "title", "default", "schema")
+SECTION_ROOTS = ("clients", "plugins")
+
+
+def sections(plugins_dir, core_dir=None):
+    """Read the section schema files: *.schema.json beside this module, then <plugins_dir>/*/config.schema.json. Returns
+    (found, skipped): found maps (seg0, seg1) to the parsed file, skipped maps the file's name to the reason it was not
+    used. A missing plugins_dir is not an error. Nothing is cached or written."""
+    core_dir = core_dir or os.path.dirname(os.path.abspath(__file__))
+    paths = [(path, core_dir) for path in sorted(glob.glob(os.path.join(glob.escape(core_dir), "*.schema.json")))]
+    paths += [(path, plugins_dir) for path in
+              sorted(glob.glob(os.path.join(glob.escape(plugins_dir), "*", "config.schema.json")))]
+    found, skipped, origin = {}, {}, {}
+    for path, root in paths:
+        name = os.path.relpath(path, root)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except OSError as exc:
+            skipped[name] = f"unreadable: {exc.strerror}"
+            continue
+        except ValueError:
+            skipped[name] = "not JSON"
+            continue
+        missing = [field for field in SECTION_FIELDS if not isinstance(data, dict) or field not in data]
+        if missing:
+            skipped[name] = f"missing field {missing[0]}"
+            continue
+        section = data["section"]
+        if not (isinstance(section, list) and len(section) == 2 and all(isinstance(s, str) for s in section)
+                and section[0] in SECTION_ROOTS):
+            skipped[name] = "bad section"
+            continue
+        key = (section[0], section[1])
+        if key in found:
+            skipped[name] = f"duplicate of {origin[key]}"
+            continue
+        reason = schema.check_node(data["schema"])
+        if reason is not None:
+            skipped[name] = f"bad schema: {reason}"
+            continue
+        found[key], origin[key] = data, name
+    return found, skipped
 
 
 def load(path):

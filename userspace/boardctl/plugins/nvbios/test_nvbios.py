@@ -1,6 +1,7 @@
 """Tests for the nvbios plugin: actuators, boot no-write, refusals (a) to (f), atomic rewrite, swap conf, result handling,
 rollback and reload, and a seeded fuzz over sets, holders, results and restarts (V1, V2, V4, V5)."""
 import datetime
+import inspect
 import json
 import os
 import random
@@ -676,6 +677,19 @@ class NvbiosGuardTests(unittest.TestCase):
         self.assertEqual(self.rig.read(self.rig.override), before)
         self.assertFalse(os.path.isdir(self.rig.backups))
         self.assertEqual(self.rig.runs, [])
+
+
+class SectionSchemaTests(unittest.TestCase):
+    """The plugins.nvbios section schema file and this module give the same verdict on every case (spec §4.3)."""
+
+    def test_schema_cases_agree_with_this_module(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.schema.json")
+        with open(path, encoding="utf-8") as handle:
+            section = json.load(handle)
+        params = set(inspect.signature(NvbiosPlugin.configure).parameters) - {"self"}
+        for case in section["cases"]:
+            with self.subTest(name=case["name"]):
+                self.assertEqual(set(case["value"].get("paths", {})) <= params, case["ok"])
 
 
 if __name__ == "__main__":
