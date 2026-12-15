@@ -78,6 +78,8 @@ class Api:
             return core.status()
         if op == "list":
             return core.listing()
+        if op == "config_schema":
+            return core.config_schema()
         if op == "get":
             return core.get(req["key"])
         if op == "journal":
@@ -136,6 +138,7 @@ def serve(core, may_write=None):
             os.chown(path, -1, gid)
         except OSError as exc:
             print(f"boardctl: cannot set socket group: {exc}", file=sys.stderr)
+    core.serving = {"socket": path, "write_group": core.cfg["write_group"]}
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 

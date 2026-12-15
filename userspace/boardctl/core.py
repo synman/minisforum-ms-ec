@@ -14,6 +14,7 @@ import time
 
 from . import budget as budget_mod
 from . import config
+from . import schema
 from . import plugin as plugin_mod
 
 _FAIL = object()   # a plugin call raised; that plugin is now faulted
@@ -98,6 +99,7 @@ class Core:
         self.tripped, self.clear_ticks, self.stop = False, 0, False
         self.clock = time.monotonic  # injectable for tests
         self.journal_error = None
+        self.serving = None  # the socket and write group the running daemon serves with: set by api.serve
         self.budget = budget_mod.Budget(root)
         self.split = {}          # this tick's budget split: the request for each budget key, {} when not managed
         self.group_prior = {}    # budget key -> the reading taken at claim: the prior its release returns to
@@ -1604,6 +1606,13 @@ class Core:
                         self._release(key, "plugin off" if not on else "plugin faulted", force=True)  # operator command: acts now
             return reason
 
+    def config_schema(self):
+        """The schema rows of the core keys, the default document's plugin entry node, the fault texts and the defaults.
+        The section files are not read here yet, so sections is empty and skipped is empty."""
+        with self.lock:
+            return {"core": config.SCHEMA, "plugin_entry": config.PLUGIN_ENTRY, "sections": [], "skipped": {},
+                    "fault_text": schema.FAULT_TEXT, "defaults": config.defaults()}
+
     def status(self):
         with self.lock:
             plugins = {n: {"state": "skipped", "error": e} for n, e in self.skipped.items()}
@@ -1612,7 +1621,8 @@ class Core:
             out = {"plugins": plugins, "tripped": self.tripped, "claims": dict(self.claims),
                    "config_error": self.config_error, "journal_error": self.journal_error,
                    "budget": self._budget_status(), "untaken": dict(self._untaken), "waits": self._waits(),
-                   "tick_s": self.cfg["tick_s"], "budget_w": self.cfg["budget_w"], "commit": self.commit}
+                   "tick_s": self.cfg["tick_s"], "budget_w": self.cfg["budget_w"], "commit": self.commit,
+                   "serving": self.serving}
             if self.transient:  # T9: a client's in-memory value, told apart from a stored one
                 out["transient"] = {k: {"value": self.overrides[k][0], "source": self.overrides[k][1]}
                                     for k in sorted(self.transient)}

@@ -12,6 +12,7 @@ import sys
 import threading
 
 from . import budget as budget_mod
+from . import schema
 
 DEFAULT_PATH = "/etc/boardctl/config.json"
 TICK_CAP_S = 5.0  # the default tick_cap_s: a budget key is put back within one tick, so the tick is capped
@@ -56,61 +57,119 @@ class ConfigError(Exception):
     pass
 
 
-def _is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
-
-
-def _is_int(v):
-    return isinstance(v, int) and not isinstance(v, bool)
-
-
-def _all(v, pred):
-    return isinstance(v, dict) and all(isinstance(k, str) and pred(x) for k, x in v.items())
-
-
-CHECKS = {
-    "tick_s": lambda v: _is_num(v) and v >= 0.01,
-    "tick_cap_s": lambda v: _is_num(v) and v > 0,
-    "vault_check_s": lambda v: _is_num(v) and v > 0,
-    "journal_max_bytes": lambda v: _is_int(v) and v > 0,
-    "budget_w": lambda v: _is_num(v) and v > 0,
-    "budget_min_w": lambda v: _is_num(v) and v > 0,
-    "pl1_w": lambda v: _is_num(v) and v > 0,
-    "pl2_min_w": lambda v: _is_num(v) and v > 0,
-    "pl2_max_w": lambda v: _is_num(v) and v > 0,
-    "split_w": lambda v: v is None or (isinstance(v, dict) and set(v) == {budget_mod.B_KEY, budget_mod.A_KEY}
-                                       and all(_is_num(x) and x > 0 for x in v.values())),
-    "refresh_s": lambda v: _is_num(v) and v >= 0,
-    "plugins_dir": lambda v: isinstance(v, str),
-    "plugins": lambda v: _all(v, lambda x: isinstance(x, dict)),
-    "manage": lambda v: isinstance(v, list) and all(isinstance(k, str) and "/" in k for k in v),
-    "targets": lambda v: _all(v, _is_int),
-    "overrides": lambda v: _all(v, _is_int),
-    "inputs": lambda v: _all(v, lambda x: isinstance(x, list) and all(isinstance(i, str) for i in x)),
-    "trips": lambda v: _all(v, _is_num),
-    "trip_hysteresis": lambda v: _is_num(v) and v >= 0,
-    "trip_clear_ticks": lambda v: _is_int(v) and v >= 1,
-    "socket": lambda v: isinstance(v, str),
-    "journal": lambda v: isinstance(v, str),
-    "write_group": lambda v: isinstance(v, str),
-    "clients": lambda v: _all(v, lambda x: isinstance(x, dict)) and len(json.dumps(v, separators=(",", ":"))) <= CLIENTS_MAX_CHARS,
-}
+_SPLIT_NODE = {"type": "object", "null_ok": True, "required": [budget_mod.B_KEY, budget_mod.A_KEY],
+               "extra": "refuse", "fields": {budget_mod.B_KEY: {"type": "number", "xmin": 0},
+                                             budget_mod.A_KEY: {"type": "number", "xmin": 0}}}
+SCHEMA = {"type": "object", "extra": "refuse", "fields": {
+    "tick_s": {"type": "number", "min": 0.01, "label": "Tick", "help": "How often the daemon reads and drives the board.",
+               "unit": "s", "kind": "daemon", "group": "daemon", "default": DEFAULTS["tick_s"]},
+    "tick_cap_s": {"type": "number", "xmin": 0, "label": "Longest allowed tick",
+                   "help": "The tick cannot be set over this. A budget key is put back within one tick.",
+                   "unit": "s", "kind": "daemon", "group": "daemon", "default": DEFAULTS["tick_cap_s"]},
+    "vault_check_s": {"type": "number", "xmin": 0, "label": "Full config check",
+                      "help": "The stored config is decrypted and compared at most this often when its file has not changed.",
+                      "unit": "s", "kind": "daemon", "group": "daemon", "default": DEFAULTS["vault_check_s"]},
+    "journal_max_bytes": {"type": "integer", "xmin": 0, "label": "Journal size",
+                          "help": "The journal rolls over to `journal.1` at this size.",
+                          "unit": "bytes", "kind": "daemon", "group": "daemon", "default": DEFAULTS["journal_max_bytes"]},
+    "budget_w": {"type": "number", "xmin": 0, "label": "Power budget",
+                 "help": "The most the two RTX cards and the CPU may draw together: Blackwell + Ada + PL2.",
+                 "unit": "W", "kind": "device", "group": "budget", "default": DEFAULTS["budget_w"]},
+    "budget_min_w": {"type": "number", "xmin": 0, "label": "Lowest allowed budget",
+                     "help": "The power budget cannot be set under this.",
+                     "unit": "W", "kind": "device", "group": "budget", "default": DEFAULTS["budget_min_w"]},
+    "pl1_w": {"type": "number", "xmin": 0, "label": "CPU long-term limit (PL1)",
+              "help": "The CPU's sustained power limit. Held at or under PL2.",
+              "unit": "W", "kind": "device", "group": "budget", "default": DEFAULTS["pl1_w"]},
+    "pl2_min_w": {"type": "number", "xmin": 0, "label": "CPU short-term floor (PL2 min)",
+                  "help": "PL2 never goes under this, even when the budget does not fit.",
+                  "unit": "W", "kind": "device", "group": "budget", "default": DEFAULTS["pl2_min_w"]},
+    "pl2_max_w": {"type": "number", "xmin": 0, "label": "CPU short-term ceiling (PL2 max)",
+                  "help": "PL2 never goes over this.",
+                  "unit": "W", "kind": "device", "group": "budget", "default": DEFAULTS["pl2_max_w"]},
+    "split_w": dict(_SPLIT_NODE, label="GPU share of the budget",
+                    help="Watts for each RTX card. Not set: the shares are read from `/etc/rtx-power.conf` and "
+                         "`/etc/rtx-power-ada.conf`.",
+                    unit="W", kind="device", group="budget", default=DEFAULTS["split_w"],
+                    null_label="Read the shares from the rtx-power files"),
+    "trips": {"type": "map", "keys": {"type": "string"}, "values": {"type": "number"}, "label": "Over-temperature trips",
+              "help": "A reading at or over its limit trips the board: every managed cooling key goes to full and the power "
+                      "budget is handed back.",
+              "unit": "°C", "kind": "device", "group": "trips", "default": DEFAULTS["trips"]},
+    "trip_hysteresis": {"type": "number", "min": 0, "label": "Trip clears this far below",
+                        "help": "A trip clears only after the reading falls this many degrees under its limit.",
+                        "unit": "°C", "kind": "device", "group": "trips", "default": DEFAULTS["trip_hysteresis"]},
+    "trip_clear_ticks": {"type": "integer", "min": 1, "label": "Ticks below before a trip clears",
+                         "help": "The reading must stay below for this many ticks in a row.",
+                         "unit": "ticks", "kind": "device", "group": "trips", "default": DEFAULTS["trip_clear_ticks"]},
+    "inputs": {"type": "map", "keys": {"type": "string"}, "values": {"type": "list", "items": {"type": "string"}},
+               "label": "Readings a key depends on",
+               "help": "For each managed key, the readings that must be readable. If one is missing the key goes to "
+                       "its safe state.",
+               "kind": "device", "group": "trips", "default": DEFAULTS["inputs"]},
+    "manage": {"type": "list", "items": {"type": "string", "format": "key"}, "label": "Managed keys",
+               "help": "Keys boardctl may drive. A key not listed here stays with its BIOS, firmware or driver. The "
+                       "four power budget keys count only when all four are listed.",
+               "kind": "device", "group": "managed", "default": DEFAULTS["manage"]},
+    "targets": {"type": "map", "keys": {"type": "string"}, "values": {"type": "integer"}, "label": "Stored targets",
+                "help": "The value boardctl holds each managed key at. A managed key with no target follows its curve, "
+                        "floor or firmware.",
+                "unit": "per key", "kind": "device", "group": "managed", "default": DEFAULTS["targets"]},
+    "overrides": {"type": "map", "keys": {"type": "string"}, "values": {"type": "integer"}, "label": "Budget overrides",
+                  "help": "A stored Set on a power budget key. Kept apart from targets because the budget split is the "
+                          "request for those keys.",
+                  "unit": "W", "kind": "device", "group": "managed", "default": DEFAULTS["overrides"]},
+    "plugins": {"type": "map", "keys": {"type": "string"}, "values": {"type": "object", "extra": "keep"}, "label": "Plugins",
+                "help": "One entry per plugin: on or off, plus that plugin's own settings.",
+                "kind": "device", "group": "plugins", "default": DEFAULTS["plugins"]},
+    "clients": {"type": "map", "keys": {"type": "string"}, "values": {"type": "object", "extra": "keep"}, "max_json_chars": CLIENTS_MAX_CHARS,
+                "label": "Client sections",
+                "help": "Settings of the programs that run beside the daemon. The daemon never reads inside them.",
+                "kind": "device", "group": "clients", "default": DEFAULTS["clients"]},
+    "plugins_dir": {"type": "string", "label": "Plugins folder",
+                    "help": "The folder plugins are discovered in. Changing it releases every key and loads the plugins "
+                            "found there.",
+                    "unit": "path", "kind": "daemon", "group": "paths"},
+    "journal": {"type": "string", "label": "Journal file",
+                "help": "Where the daemon appends its journal. Applies at once.",
+                "unit": "path", "kind": "daemon", "group": "paths", "default": DEFAULTS["journal"]},
+    "socket": {"type": "string", "restart": True, "label": "Socket path",
+               "help": "The Unix socket every client talks to. Applies when the daemon next starts. Every client must "
+                       "then use the new path.",
+               "unit": "path", "kind": "daemon", "group": "paths", "default": DEFAULTS["socket"]},
+    "write_group": {"type": "string", "restart": True, "label": "Write group",
+                    "help": "Members of this group may change the board. The membership check applies at once; the "
+                            "socket file's group applies when the daemon next starts.",
+                    "unit": "group", "kind": "daemon", "group": "paths", "default": DEFAULTS["write_group"]},
+    "refresh_s": {"type": "number", "min": 0, "label": "Actuator table refresh",
+                  "help": "How often a plugin's actuator table is read again.",
+                  "unit": "s", "kind": "daemon", "group": "daemon", "default": DEFAULTS["refresh_s"]},
+}, "rules": [{"rule": "le", "a": "tick_s", "b": "tick_cap_s"}, {"rule": "le", "a": "pl2_min_w", "b": "pl2_max_w"},
+             {"rule": "le", "a": "budget_min_w", "b": "budget_w"}]}
+SCHEMA["fields"] = {key: SCHEMA["fields"][key] for key in DEFAULTS}  # the checks run in DEFAULTS order, as check() always has
+PLUGIN_ENTRY = {"type": "object", "extra": "keep", "fields": {"enabled": {"type": "boolean", "label": "On"}}}
+CHECKS = {key: (lambda v, n=node, k=key: not schema.faults(n, v, [k])) for key, node in SCHEMA["fields"].items()}
 
 
 def defaults():
     return copy.deepcopy(DEFAULTS)
 
 
-def secret_names(node, prefix=""):
-    """Dotted paths of every key named like a secret (password, token, secret, key as a word of its name)."""
+def secret_paths(node, prefix=()):
+    """Every key named like a secret (password, token, secret, key as a word of its name), as a list of path segments."""
     found = []
     if isinstance(node, dict):
         for name, value in node.items():
-            path = prefix + str(name)
+            path = prefix + (str(name),)
             if any(word in re.split(r"[^a-z0-9]+", str(name).lower()) for word in SECRET_WORDS):
-                found.append(path)
-            found += secret_names(value, path + ".")
+                found.append(list(path))
+            found += secret_paths(value, path)
     return found
+
+
+def secret_names(node):
+    """Dotted paths of every key named like a secret (password, token, secret, key as a word of its name)."""
+    return [".".join(path) for path in secret_paths(node)]
 
 
 def check(raw):
@@ -136,6 +195,34 @@ def check(raw):
     if cfg["budget_w"] < cfg["budget_min_w"]:
         raise ConfigError(f"budget_w {cfg['budget_w']} is under budget_min_w {cfg['budget_min_w']}")
     return cfg
+
+
+def faults(raw, sections=None):
+    """Every fault of a whole config document, as {path, code, message} dicts. Never raises. sections is the found map
+    of section schema files: when given, each clients entry and each plugin entry is checked against its section node."""
+    if not isinstance(raw, dict):
+        return [schema.fault([], "not_object")]
+    out = [schema.fault([key], "unknown_key") for key in sorted(set(raw) - set(DEFAULTS))]
+    out += [schema.fault(path, "secret_name") for path in secret_paths(raw)]
+    known = {key: value for key, value in raw.items() if key in DEFAULTS}
+    out += [f for f in schema.faults(SCHEMA, {**defaults(), **known}) if f["code"] != "extra"]
+    if sections is not None:
+        for seg0 in ("clients", "plugins"):
+            entries = raw[seg0] if isinstance(raw.get(seg0), dict) else {}
+            for seg1, value in entries.items():
+                if not isinstance(value, dict):
+                    continue
+                own = sections[(seg0, seg1)]["schema"] if (seg0, seg1) in sections else None
+                if seg0 == "plugins":  # a plugin entry always gets PLUGIN_ENTRY, merged with its section's fields
+                    node = dict(PLUGIN_ENTRY) if own is None else {
+                        "type": "object", "fields": {**own.get("fields", {}), "enabled": PLUGIN_ENTRY["fields"]["enabled"]},
+                        **{k: own[k] for k in ("required", "extra", "rules") if k in own}}
+                elif own is not None:
+                    node = own
+                else:
+                    continue
+                out += schema.faults(node, value, [seg0, seg1])
+    return out
 
 
 def load(path):
