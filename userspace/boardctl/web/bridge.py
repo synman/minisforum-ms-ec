@@ -33,7 +33,7 @@ State model:
 
 Invariants (each pinned by test_bridge.py):
   B1 no request without the right bearer reaches the socket or the store.
-  B2 only the seven ops reach the socket, and the bytes sent equal json.dumps(body)+"\\n" of the parsed body.
+  B2 only the ops in OPS reach the socket, and the bytes sent equal json.dumps(body)+"\\n" of the parsed body.
   B3 an enroll token is accepted at most once, never after expires, and never when its sha256 does not match.
   B4 a stored counter never decreases.
   B5 the token, the bearer and any vault value never appear in a log line or an HTTP response; the one exception is the
@@ -65,7 +65,10 @@ DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 DEFAULT_TOKEN_FILE = "/run/boardctl-web/bridge-token"
 DEFAULT_BASE = "https://board.shellware.com"
 TOKEN_GROUP = "boardctl-web"
-OPS = frozenset({"status", "list", "get", "journal", "set", "clear", "plugin", "config_put"})
+OPS = frozenset({
+    "status", "list", "get", "journal", "set", "clear", "plugin", "config_put",
+    "config_schema", "config_check", "config_defaults", "config_versions", "config_version",
+})
 MAX_BODY = 65536
 REPLY_CAP = 1 << 20
 SOCKET_TIMEOUT_S = 5.0

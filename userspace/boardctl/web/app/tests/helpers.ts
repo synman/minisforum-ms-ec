@@ -7,7 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from "@simplewebauthn/server";
 
-export const DAEMON_OPS = ["status", "list", "get", "set", "clear", "plugin", "config_put", "journal"];
+export const DAEMON_OPS = [
+  "status", "list", "get", "set", "clear", "plugin", "config_put", "journal",
+  "config_schema", "config_check", "config_defaults", "config_versions", "config_version",
+];
 export const WRITE_OPS = ["set", "clear", "plugin", "config_put"];
 
 export type Call = { method: string; path: string; body: unknown; authorized: boolean };

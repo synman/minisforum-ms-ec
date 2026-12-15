@@ -6,6 +6,10 @@ import { GET as status } from "@/app/api/board/status/route";
 import { GET as journal } from "@/app/api/board/journal/route";
 import { GET as list } from "@/app/api/board/list/route";
 import { POST as write } from "@/app/api/board/write/route";
+import { GET as configSchema } from "@/app/api/board/config/schema/route";
+import { POST as configCheck } from "@/app/api/board/config/check/route";
+import { GET as configDefaults } from "@/app/api/board/config/defaults/route";
+import { GET as configVersions } from "@/app/api/board/config/versions/route";
 import { signSession, SESSION_COOKIE } from "@/lib/session";
 import { daemonCall, DAEMON_OPS as BRIDGE_DAEMON_OPS } from "@/lib/bridge";
 import {
@@ -74,7 +78,7 @@ describe("bridge surface (W3)", () => {
     expect(bridge.daemonCalls.at(-1)?.body).toEqual(body);
   });
 
-  it("daemonCall refuses an op outside the eight without a bridge call", async () => {
+  it("daemonCall refuses an op outside the thirteen without a bridge call", async () => {
     const before = bridge.calls.length;
     const reply = await daemonCall({ op: "reboot" });
     expect(reply.status).toBe(400);
@@ -98,14 +102,94 @@ describe("bridge surface (W3)", () => {
     expect(bridge.daemonCalls.at(-1)?.body).toEqual({ op: "journal", n: 200 });
   });
 
-  it("only the eight daemon ops and only the four write ops ever reach the bridge", async () => {
-    expect(DAEMON_OPS).toHaveLength(8);
-    expect(BRIDGE_DAEMON_OPS).toHaveLength(8);
+  it("only the thirteen daemon ops and only the four write ops ever reach the bridge", async () => {
+    expect(DAEMON_OPS).toHaveLength(13);
+    expect(BRIDGE_DAEMON_OPS).toHaveLength(13);
     expect(BRIDGE_DAEMON_OPS).toContain("journal");
     expect(WRITE_OPS).toHaveLength(4);
     for (const call of bridge.daemonCalls) {
       expect(DAEMON_OPS).toContain(call.op);
     }
+  });
+
+  it("config schema route needs a session", async () => {
+    const before = bridge.daemonCalls.length;
+    const res = await configSchema(getWith({}));
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ ok: false, error: "unauthorized" });
+    expect(bridge.daemonCalls.length).toBe(before);
+  });
+
+  it("config check route needs a session", async () => {
+    const before = bridge.daemonCalls.length;
+    const res = await configCheck(postWrite({ doc: {} }, {}));
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ ok: false, error: "unauthorized" });
+    expect(bridge.daemonCalls.length).toBe(before);
+  });
+
+  it("config defaults route needs a session", async () => {
+    const before = bridge.daemonCalls.length;
+    const res = await configDefaults(getWith({}));
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ ok: false, error: "unauthorized" });
+    expect(bridge.daemonCalls.length).toBe(before);
+  });
+
+  it("config versions route needs a session", async () => {
+    const before = bridge.daemonCalls.length;
+    const res = await configVersions(getWith({}));
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ ok: false, error: "unauthorized" });
+    expect(bridge.daemonCalls.length).toBe(before);
+  });
+
+  it("config schema route sends config_schema", async () => {
+    const res = await configSchema(getWith());
+    expect(res.status).toBe(200);
+    expect(bridge.daemonCalls.at(-1)?.body).toEqual({ op: "config_schema" });
+  });
+
+  it("config defaults route sends config_defaults", async () => {
+    const res = await configDefaults(getWith());
+    expect(res.status).toBe(200);
+    expect(bridge.daemonCalls.at(-1)?.body).toEqual({ op: "config_defaults" });
+  });
+
+  it("config check route sends the doc", async () => {
+    const res = await configCheck(postWrite({ doc: { tick_s: 2 } }));
+    expect(res.status).toBe(200);
+    expect(bridge.daemonCalls.at(-1)?.body).toEqual({ op: "config_check", doc: { tick_s: 2 } });
+  });
+
+  it("config check route refuses a body without doc", async () => {
+    const before = bridge.daemonCalls.length;
+    for (const body of [{}, "nope"]) {
+      const res = await configCheck(postWrite(body));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ ok: false, error: "body must be a JSON object with doc" });
+    }
+    expect(bridge.daemonCalls.length).toBe(before);
+  });
+
+  it("config check route is not a write", async () => {
+    await configCheck(postWrite({ doc: {} }));
+    expect(bridge.daemonCalls.at(-1)?.op).toBe("config_check");
+    expect(WRITE_OPS).not.toContain("config_check");
+  });
+
+  it("config versions route lists", async () => {
+    const res = await configVersions(getWith());
+    expect(res.status).toBe(200);
+    expect(bridge.daemonCalls.at(-1)?.body).toEqual({ op: "config_versions" });
+  });
+
+  it("config versions route reads one", async () => {
+    const id = "1765771200000-0123456789ab";
+    const req = new Request(`https://board.shellware.com/api/board/config/versions?id=${id}`, { headers: cookie });
+    const res = await configVersions(req);
+    expect(res.status).toBe(200);
+    expect(bridge.daemonCalls.at(-1)?.body).toEqual({ op: "config_version", id });
   });
 
   it("the browser bundle never imports the bridge, webauthn or session server code, nor reads the token", () => {

@@ -204,6 +204,11 @@ class BridgeCase(unittest.TestCase):
 
 
 class ApiForwardTests(BridgeCase):
+    def test_ops_are_the_thirteen(self):
+        self.assertEqual(len(b.OPS), 13)
+        for op in ("config_schema", "config_check", "config_defaults", "config_versions", "config_version"):
+            self.assertIn(op, b.OPS)
+
     def test_every_op_is_forwarded_as_the_exact_bytes(self):
         for op in sorted(b.OPS):
             body = {"op": op, "key": "value", "n": 3}

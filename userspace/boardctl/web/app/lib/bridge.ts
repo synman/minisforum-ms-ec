@@ -3,7 +3,10 @@ import { readFile } from "node:fs/promises";
 
 export const BRIDGE_TIMEOUT_MS = 5000;
 
-export const DAEMON_OPS = ["status", "list", "get", "set", "clear", "plugin", "config_put", "journal"] as const;
+export const DAEMON_OPS = [
+  "status", "list", "get", "set", "clear", "plugin", "config_put", "journal",
+  "config_schema", "config_check", "config_defaults", "config_versions", "config_version",
+] as const;
 export type DaemonOp = (typeof DAEMON_OPS)[number];
 
 export type BridgeReply = { status: number; body: unknown };
@@ -58,7 +61,7 @@ export async function bridgeCall(
   }
 }
 
-/** Forward one daemon op through the bridge's POST /api. Only the seven ops are allowed through. */
+/** Forward one daemon op through the bridge's POST /api. Only the ops in DAEMON_OPS are allowed through. */
 export function daemonCall(request: Record<string, unknown>): Promise<BridgeReply> {
   const op = request.op;
   if (typeof op !== "string" || !(DAEMON_OPS as readonly string[]).includes(op)) {
