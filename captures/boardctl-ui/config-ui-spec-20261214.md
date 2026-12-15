@@ -951,7 +951,7 @@ One new pure function, `display(status)`, returns a dict with one entry per sett
 |---|---|---|
 | `tui_thermals` | `_thermal_rows` | the first 6 rows; fewer rows leave blank cells |
 | `tui_thermals` + `tui_sensors` | `_btop_thermal_rows` | the first 8 of the two lists joined; fewer leave blank cells |
-| `tui_power` | `_power_items`, `_power_rows`, `_btop_power_rows` | one row per entry; the sum line's rule (which rows count toward the budget) is unchanged: a row counts when its `limit` is one of `BUDGET` |
+| `tui_power` | `_power_items`, `_power_rows`, `_btop_power_rows` | one row per entry; the sum line's rule (which rows count toward the budget) is unchanged: a row counts when its `limit` is the Blackwell, Ada or CPU PL2 limit key (`_SUM_LIMITS`), the three that `budget.py` sums; CPU PL1 is in `BUDGET` but not in the sum |
 | `tui_fans` | `_fan_rows`, `_btop_fan_rows` | one row per entry not in `hide_fans`; the pane's height is the list's length |
 | `fan_rpm` | the same two | when `fan_rpm[duty]["max"]` is a number and the fan has a speed reading, the speed cell reads `<rpm>/<max>` (whole numbers, no unit) if that fits its 9 cells, else it stays `<rpm> rpm`. `min` is shown by the web app only: the cell has no room for it |
 | `tui_gpus` | `_gpu_rows`, `_btop_gpu_rows` | one row (wide: one stats row and one graph row) per entry |
