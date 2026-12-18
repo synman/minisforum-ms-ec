@@ -144,8 +144,15 @@ class UpsPlanTests(unittest.TestCase):
         self.configure()
         reading = self.plugin.read()
         self.assertEqual((reading["calibrating"], reading["want_full"]), (0, 0))
-        self.assertEqual(self.saved()["last_start"], T0)
-        self.assertEqual(reading["next_calibration_h"], 30 * 24)
+        self.assertEqual(self.saved()["last_start"], T0 - 6 * H)
+        self.assertEqual(reading["next_calibration_h"], 30 * 24 - 6)
+
+    def test_reads_after_install_charge_nothing(self):
+        self.configure()
+        self.plugin.read()
+        for later in (1, 60, H, 6 * H, 29 * D):
+            self.wall.t = T0 + later
+            self.assertEqual(self.plugin.read()["want_full"], 0, later)
 
     def test_due_calibration_waits_for_its_start_hour(self):
         self.configure(calibrate_every_days=30, calibrate_start_hour=2)

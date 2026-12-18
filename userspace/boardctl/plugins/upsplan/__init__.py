@@ -204,7 +204,9 @@ class UpsPlanPlugin(Plugin):
         if every == 0:
             return 0
         if state["last_start"] is None:
-            state["last_start"] = now
+            # Seed the clock as a window that has just ended, so the first
+            # calibration comes one interval after install, never at install.
+            state["last_start"] = now - settings["calibrate_hours"] * 3600
             self._save()
             return 0
         since = now - state["last_start"]
