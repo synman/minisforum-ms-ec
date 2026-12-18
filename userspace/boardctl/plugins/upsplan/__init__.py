@@ -25,9 +25,10 @@ A failed poll never sets last_seen, so a dead feed ends a storm after the hold a
 Calibration, from last_start (wall time the last calibration started, saved across restarts):
 | last_start | now - last_start              | local hour            | calibrating                          |
 |------------|-------------------------------|-----------------------|--------------------------------------|
-| none       | any                           | any                   | 0; last_start = now (no charge at    |
-|            |                               |                       | install, the first is a full period  |
-|            |                               |                       | later)                               |
+| none       | any                           | any                   | 0; last_start = now - calibrate_hours|
+|            |                               |                       | h (a window that just ended: no      |
+|            |                               |                       | charge at install, the first is one  |
+|            |                               |                       | period later)                        |
 | set        | < calibrate_hours h           | any                   | 1                                    |
 | set        | >= calibrate_every_days d     | start hour, or None   | 1; last_start = now                  |
 | set        | otherwise                     | any                   | 0                                    |
