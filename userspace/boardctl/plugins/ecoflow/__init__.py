@@ -11,6 +11,10 @@ Actuators: max_charge_soc, min_discharge_soc and backup_reserve_soc, which keep 
 <= max_charge_soc; ac_charge_watts; the 0/1 switches ac_output, xboost, car_charger, dc_output and quiet_mode; and
 car_input_current_ma.
 
+Derived reading: soc_over_cap, soc_percent minus max_charge_soc, None unless both read. A charge limit lowered below the
+charge stops charging but does not drain on wall bypass (live, 2026-12-17), so a policy curve on this reading driving
+grid_bypass_disabled drains the pack down to whatever limit the config holds.
+
 STATE MODEL (amended on e6f7639). Every send follows from this model and nothing else. Per aid:
 - FREE: no saved entry, not claimed.
 - CLAIMED: claimed; a saved entry holds the first prior.
@@ -128,6 +132,14 @@ def _num(value):
     if isinstance(value, (int, float)):
         return value
     return None
+
+
+def _over_cap(soc, cap):
+    """soc_over_cap: points of charge above the charge limit, so one curve follows the limit wherever it is set.
+    None unless both readings are numbers; a lost reading is no reading, never a guess."""
+    if soc is None or cap is None:
+        return None
+    return soc - cap
 
 
 def _fresh(dev):
@@ -359,6 +371,7 @@ class EcoFlowPlugin(Plugin):
         out = {"online": 0, "age_s": None if age is None else round(age, 1), "restored_at_bound": self._restored_at_bound}
         if dev is None:
             out.update({aid: None for aid in SPEC})
+            out["soc_over_cap"] = None
             return out
         fresh = _fresh(dev)
         out["online"] = 1 if _num(dev.get("online")) == 1 else 0
@@ -367,6 +380,7 @@ class EcoFlowPlugin(Plugin):
                 out[key] = _num(value) if fresh else None
         for aid in SPEC:  # the real value, even outside its range: status shows what the device holds
             out[aid] = _num(dev.get(aid)) if fresh else None
+        out["soc_over_cap"] = _over_cap(out.get("soc_percent"), out[MAX_CHARGE])
         return out
 
     def floor(self, aid, readings):

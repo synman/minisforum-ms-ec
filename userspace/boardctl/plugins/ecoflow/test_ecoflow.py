@@ -532,6 +532,21 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual(reading["dc_output_enabled"], 0)
         self.assertIsNone(reading.get("remaining_minutes"))  # a key the device did not report is no reading
 
+    def test_soc_over_cap_is_charge_minus_the_charge_limit(self):
+        self.assertEqual(self.refresh_read()["soc_over_cap"], 64 - 100)  # lcdShowSoc 64, maxChargeSoc 100
+        self.fake.quotas["bms_emsStatus.maxChargeSoc"] = 60
+        self.fake.quotas["bms_emsStatus.lcdShowSoc"] = 99
+        self.assertEqual(self.refresh_read()["soc_over_cap"], 39)
+
+    def test_soc_over_cap_is_none_when_either_reading_is_lost(self):
+        del self.fake.quotas["bms_emsStatus.lcdShowSoc"]
+        self.assertIsNone(self.refresh_read()["soc_over_cap"])
+        self.fake.device_online = False
+        self.assertIsNone(self.refresh_read()["soc_over_cap"])
+
+    def test_soc_over_cap_reads_none_with_no_device_record(self):
+        self.assertIsNone(self.plugin.read()["soc_over_cap"])
+
     def test_array_keys_flatten_to_element_names(self):
         """sanitize.go:70-93: element 1 of pd.reserved is the grid bypass state."""
         self.fake.quotas["pd.reserved"] = [1, 0]  # element 1 is 0: inside the grid range 0..1, so it reads
