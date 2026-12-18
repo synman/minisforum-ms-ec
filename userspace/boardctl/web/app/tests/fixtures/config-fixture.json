@@ -2004,6 +2004,103 @@
      "nvbios"
     ],
     "title": "VBIOS swap"
+   },
+   {
+    "default": null,
+    "owner": "plugins/upsplan",
+    "schema": {
+     "extra": "keep",
+     "fields": {
+      "calibrate_every_days": {
+       "default": 30,
+       "help": "Days between full charges that let the battery recalibrate its gauge and balance its cells. 0 turns them off.",
+       "kind": "daemon",
+       "label": "Calibration interval",
+       "max": 365,
+       "min": 0,
+       "type": "integer",
+       "unit": "d"
+      },
+      "calibrate_hours": {
+       "default": 6,
+       "help": "How long each calibration charge asks for a full battery.",
+       "kind": "daemon",
+       "label": "Calibration length",
+       "max": 48,
+       "min": 0.5,
+       "type": "number",
+       "unit": "h"
+      },
+      "calibrate_start_hour": {
+       "default": 2,
+       "help": "Local hour a due calibration may start. Not set: it starts as soon as it is due.",
+       "kind": "daemon",
+       "label": "Calibration start hour",
+       "max": 23,
+       "min": 0,
+       "null_ok": true,
+       "type": "integer"
+      },
+      "events": {
+       "default": [
+        "Tornado Warning",
+        "Tornado Watch",
+        "Severe Thunderstorm Warning",
+        "Severe Thunderstorm Watch",
+        "Winter Storm Warning",
+        "Ice Storm Warning",
+        "Blizzard Warning",
+        "High Wind Warning",
+        "Hurricane Warning",
+        "Hurricane Watch",
+        "Tropical Storm Warning",
+        "Tropical Storm Watch"
+       ],
+       "help": "NWS alert names that count as a storm. Any one of them active for the home location asks for a full battery.",
+       "items": {
+        "min_len": 1,
+        "type": "string"
+       },
+       "kind": "daemon",
+       "label": "Storm alerts",
+       "type": "list"
+      },
+      "exit_hold_h": {
+       "default": 12,
+       "help": "How long the battery stays full after the last storm alert clears.",
+       "kind": "daemon",
+       "label": "Storm hold",
+       "max": 168,
+       "min": 0,
+       "type": "number",
+       "unit": "h"
+      },
+      "point": {
+       "help": "Latitude and longitude, as lat,lon, used to read active weather alerts from the US National Weather Service. Not set: no storm check.",
+       "kind": "daemon",
+       "label": "Home location",
+       "null_ok": true,
+       "pattern": "-?[0-9]{1,2}(\\.[0-9]+)?, ?-?[0-9]{1,3}(\\.[0-9]+)?",
+       "type": "string"
+      },
+      "poll_s": {
+       "default": 300,
+       "help": "How often the weather alerts are read.",
+       "kind": "daemon",
+       "label": "Alert check period",
+       "max": 3600,
+       "min": 60,
+       "type": "integer",
+       "unit": "s"
+      }
+     },
+     "type": "object"
+    },
+    "section": [
+     "plugins",
+     "upsplan"
+    ],
+    "title": "UPS battery plan"
    }
   ],
   "skipped": {}

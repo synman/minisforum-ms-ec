@@ -62,7 +62,9 @@ function OtherFields({ draft, name, entry, known }: { draft: ConfigDraft; name: 
 export default function PluginSettings({ draft }: { draft: ConfigDraft }) {
   const status = isObj(draft.status) && isObj(draft.status.plugins) ? draft.status.plugins : {};
   const docPlugins = getAt(draft.doc, ["plugins"]);
-  const names = [...new Set([...Object.keys(status), ...(isObj(docPlugins) ? Object.keys(docPlugins) : [])])].sort();
+  // A plugin with a schema section is listed even before the status or the document names it.
+  const schemaPlugins = (draft.schema?.sections ?? []).filter((s) => s.section[0] === "plugins").map((s) => s.section[1]);
+  const names = [...new Set([...Object.keys(status), ...(isObj(docPlugins) ? Object.keys(docPlugins) : []), ...schemaPlugins])].sort();
   return (
     <Panel title="Plugin settings">
       <Typography variant="body2" sx={{ mb: 2 }}>

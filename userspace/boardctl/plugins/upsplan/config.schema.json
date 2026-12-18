@@ -1,0 +1,96 @@
+{
+  "section": ["plugins", "upsplan"],
+  "title": "UPS battery plan",
+  "owner": "plugins/upsplan",
+  "default": null,
+  "schema": {
+    "type": "object",
+    "extra": "keep",
+    "fields": {
+      "point": {
+        "type": "string",
+        "null_ok": true,
+        "pattern": "-?[0-9]{1,2}(\\.[0-9]+)?, ?-?[0-9]{1,3}(\\.[0-9]+)?",
+        "kind": "daemon",
+        "label": "Home location",
+        "help": "Latitude and longitude, as lat,lon, used to read active weather alerts from the US National Weather Service. Not set: no storm check."
+      },
+      "events": {
+        "type": "list",
+        "kind": "daemon",
+        "label": "Storm alerts",
+        "help": "NWS alert names that count as a storm. Any one of them active for the home location asks for a full battery.",
+        "default": ["Tornado Warning", "Tornado Watch", "Severe Thunderstorm Warning", "Severe Thunderstorm Watch",
+                    "Winter Storm Warning", "Ice Storm Warning", "Blizzard Warning", "High Wind Warning",
+                    "Hurricane Warning", "Hurricane Watch", "Tropical Storm Warning", "Tropical Storm Watch"],
+        "items": {"type": "string", "min_len": 1}
+      },
+      "exit_hold_h": {
+        "type": "number",
+        "min": 0,
+        "max": 168,
+        "default": 12,
+        "unit": "h",
+        "kind": "daemon",
+        "label": "Storm hold",
+        "help": "How long the battery stays full after the last storm alert clears."
+      },
+      "poll_s": {
+        "type": "integer",
+        "min": 60,
+        "max": 3600,
+        "default": 300,
+        "unit": "s",
+        "kind": "daemon",
+        "label": "Alert check period",
+        "help": "How often the weather alerts are read."
+      },
+      "calibrate_every_days": {
+        "type": "integer",
+        "min": 0,
+        "max": 365,
+        "default": 30,
+        "unit": "d",
+        "kind": "daemon",
+        "label": "Calibration interval",
+        "help": "Days between full charges that let the battery recalibrate its gauge and balance its cells. 0 turns them off."
+      },
+      "calibrate_hours": {
+        "type": "number",
+        "min": 0.5,
+        "max": 48,
+        "default": 6,
+        "unit": "h",
+        "kind": "daemon",
+        "label": "Calibration length",
+        "help": "How long each calibration charge asks for a full battery."
+      },
+      "calibrate_start_hour": {
+        "type": "integer",
+        "null_ok": true,
+        "min": 0,
+        "max": 23,
+        "default": 2,
+        "kind": "daemon",
+        "label": "Calibration start hour",
+        "help": "Local hour a due calibration may start. Not set: it starts as soon as it is due."
+      }
+    }
+  },
+  "cases": [
+    {"name": "no settings", "ok": true, "value": {"enabled": true}},
+    {"name": "all settings", "ok": true, "value": {"point": "40.7128,-74.0060", "events": ["Tornado Warning"],
+      "exit_hold_h": 12, "poll_s": 300, "calibrate_every_days": 30, "calibrate_hours": 6, "calibrate_start_hour": 2}},
+    {"name": "no point", "ok": true, "value": {"point": null}},
+    {"name": "no start hour", "ok": true, "value": {"calibrate_start_hour": null}},
+    {"name": "calibration off", "ok": true, "value": {"calibrate_every_days": 0}},
+    {"name": "point not a pair", "ok": false, "value": {"point": "home"}},
+    {"name": "events not a list", "ok": false, "value": {"events": "Tornado Warning"}},
+    {"name": "empty event name", "ok": false, "value": {"events": [""]}},
+    {"name": "hold too long", "ok": false, "value": {"exit_hold_h": 200}},
+    {"name": "poll too fast", "ok": false, "value": {"poll_s": 10}},
+    {"name": "window too short", "ok": false, "value": {"calibrate_hours": 0}},
+    {"name": "hour out of range", "ok": false, "value": {"calibrate_start_hour": 24}},
+    {"name": "interval a string", "ok": false, "value": {"calibrate_every_days": "30"}}
+  ]
+}

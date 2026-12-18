@@ -13,8 +13,8 @@ from .core import Core
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGINS_DIR = config.DEFAULTS["plugins_dir"]
-SIX = {("clients", "policy"), ("clients", "alerts"), ("clients", "drift"), ("clients", "ui"),
-       ("plugins", "lanes"), ("plugins", "nvbios")}
+SECTIONS = {("clients", "policy"), ("clients", "alerts"), ("clients", "drift"), ("clients", "ui"),
+            ("plugins", "lanes"), ("plugins", "nvbios"), ("plugins", "upsplan")}
 CORE_SECTIONS = {("clients", "policy"), ("clients", "alerts"), ("clients", "drift"), ("clients", "ui")}
 CORE_FILES = ("policy.schema.json", "alerts.schema.json", "drift.schema.json", "ui.schema.json")
 TUI = ["tui_period_s", "tui_temp_warn_c", "tui_temp_hot_c", "tui_bar_warn", "tui_bar_hot", "tui_thermals",
@@ -57,9 +57,9 @@ class SectionSchemaTests(unittest.TestCase):
             handle.write(text)
         return folder
 
-    def test_six_files_are_found(self):
+    def test_every_section_file_is_found(self):
         found, skipped = config.sections(PLUGINS_DIR)
-        self.assertEqual(set(found), SIX)
+        self.assertEqual(set(found), SECTIONS)
         self.assertEqual(skipped, {})
 
     def test_cases_match_the_schema_verdict(self):
@@ -147,7 +147,7 @@ class SectionSchemaTests(unittest.TestCase):
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(doc, handle)
         out = Core(path, root=self.tmp).config_schema()
-        self.assertEqual([s["section"] for s in out["sections"]], [list(k) for k in sorted(SIX)])
+        self.assertEqual([s["section"] for s in out["sections"]], [list(k) for k in sorted(SECTIONS)])
         for section in out["sections"]:
             self.assertNotIn("cases", section)
         self.assertEqual(out["skipped"], {})
