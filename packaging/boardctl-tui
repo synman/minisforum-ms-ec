@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+#
+# Run the boardctl terminal dashboard from the installed tree as root.
+# A non-root caller re-runs this script through sudo. The sudoers rule in
+# packaging/boardctl-tui.sudoers lets user shell do that with no password.
+# Install: sudo install -o root -g root -m 0755 packaging/boardctl-tui /usr/local/bin/boardctl-tui
+if [ "$(id -u)" -ne 0 ]; then
+    exec sudo /usr/local/bin/boardctl-tui "$@"
+fi
+cd /opt/boardctl || exit 1
+exec /usr/bin/python3 -m userspace.boardctl.tui "$@"

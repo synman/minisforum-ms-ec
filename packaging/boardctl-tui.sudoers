@@ -1,0 +1,6 @@
+# Let user shell run the boardctl terminal dashboard as root with no password.
+# Only this one root-owned script is allowed. It runs code from /opt/boardctl,
+# which only root can write.
+# Install: sudo install -o root -g root -m 0440 packaging/boardctl-tui.sudoers /etc/sudoers.d/boardctl-tui
+# Check:   sudo visudo -cf /etc/sudoers.d/boardctl-tui
+shell ALL=(root) NOPASSWD: /usr/local/bin/boardctl-tui
