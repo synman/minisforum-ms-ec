@@ -1497,11 +1497,13 @@ def _btop_gpu_rows(readings, history, width, disp=None):
 
 
 def _vram_cell(readings, label):
-    """A card's VRAM in use under its stats row: an 8-cell meter, then used over total in GiB; a dash while missing."""
+    """A card's VRAM in use under its stats row, in the stats row's columns: the percent under util, the meter under
+    its meter, then used over total in GiB right-aligned in 11, so every card's graph starts in one column."""
     used, total = (_num(readings.get(key)) for key in VRAM.get(label, (None, None)))
-    if used is None or total is None:
-        return f"{'':<10}vram {tui_kit.meter(None, 8)} —"
-    return f"{'':<10}vram {tui_kit.meter(_ratio(used, total), 8)} {used / 1024:.1f}/{total / 1024:.1f}G"
+    if used is None or total is None or total <= 0:
+        return f"{'':<10}vram {'—':>4} {tui_kit.meter(None, 8)}  {'—':>11}"
+    gib = f"{used / 1024:.1f}/{total / 1024:.1f}G"
+    return f"{'':<10}vram {_whole(100 * used / total, '%'):>4} {tui_kit.meter(_ratio(used, total), 8)}  {gib:>11}"
 
 
 def _vram_graph_row(readings, history, label, busy_key, width):
@@ -1617,6 +1619,32 @@ def _procs_alone(model, width, room, under, left_w, hidden):
              _frame_row(_proc_header(prog_w), width)] + [_frame_row(row, width) for row in rows])
 
 
+def _stack_beside_procs(model, stack, width, room, left_w, hidden):
+    """The rows under the CPU pane when the actuators are hidden and the process list is shown: the shown panes of
+    2 to 5 stacked down the left column, each under its own title rule, and the process list down the right column,
+    room lines in all. None when there is no list, no pane to stack, too little width, or the stack would not fit."""
+    procs_list = model.get("procs")
+    proc_w = width - left_w - 3
+    if 8 in hidden or not isinstance(procs_list, list) or not stack or proc_w < PROC_MIN_W or room < 2:
+        return None
+    left = []  # (title or None, text): a title opens a pane under its own rule, None is one of its rows
+    for _, title, rows in stack:
+        left += [(title, "")] + [(None, row) for row in rows(left_w)]
+    if len(left) > room:
+        return None
+    left += [(None, "")] * (room - len(left))
+    prog_w = proc_w - 40
+    right = [_proc_header(prog_w)] + [_proc_row(proc, prog_w) for proc in procs_list]
+    lines = [_split_rule(left[0][0], f"⁸procs ─ {len(procs_list)} ─ by cpu", width, "┬", left_w)]
+    for index, (title, text) in enumerate(left[1:]):
+        cell_r = _pad(right[index] if index < len(right) else "", proc_w)
+        if title is None:
+            lines.append("│" + _pad(text, left_w) + "│" + cell_r + "│")
+        else:
+            lines.append("├" + _seg(title, left_w) + "┤" + cell_r + "│")
+    return lines
+
+
 def _btop_body(model, ui, width, avail, disp=None):
     """The btop-style main body: CPU, power | GPUs, fans | thermals, then actuators and the journal.
     The actuator rows take the room left, so the body is avail lines when the actuator list is short.
@@ -1631,6 +1659,14 @@ def _btop_body(model, ui, width, avail, disp=None):
               (3, "³gpus ─ " + _states_covered(readings, disp), lambda w: _btop_gpu_rows(readings, history, w, disp))),
              ((4, "⁴fans", lambda w: _btop_fan_rows(readings, status, history, w, disp)),
               (5, "⁵thermals", lambda w: _btop_thermal_rows(readings, history, w, disp))))
+    journal = _journal_block(model, width, "⁷journal") if 7 not in hidden else []
+    if 6 in hidden:  # 2 to 5 stack down the left beside the process list, when they fit; else the pairs as usual
+        stack = [pane for pair in pairs for pane in pair if pane[0] not in hidden]
+        stacked = _stack_beside_procs(model, stack, width, avail - len(panes) - len(journal), left_w, hidden)
+        if stacked is not None:
+            if journal:
+                journal[0] = _set_join(journal[0], left_w + 1, "┴")
+            return panes + stacked + journal
     for pair in pairs:
         lines, split_above = _pane_pair([pane for pane in pair if pane[0] not in hidden], width, left_w, split_above)
         panes += lines
@@ -1638,7 +1674,6 @@ def _btop_body(model, ui, width, avail, disp=None):
     cells = _actuator_cells(model, ui)
     rows, anchor = _actuator_rows(cells, ui)
     split = _proc_split(model, cells, width, left_w) if 8 not in hidden else None
-    journal = _journal_block(model, width, "⁷journal") if 7 not in hidden else []
     if 6 in hidden:
         return panes + _procs_alone(model, width, avail - len(panes) - len(journal), under, left_w, hidden) + journal
     room = avail - len(panes) - 2 - len(journal)

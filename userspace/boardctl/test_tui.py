@@ -1916,13 +1916,29 @@ class BtopLayoutTests(unittest.TestCase):
     def test_vram_row_sits_under_each_card_at_160_and_120(self):
         for width in (160, 120):
             text = "\n".join(btop_lines(width, 50))
-            for cell in ("vram ■■■■■■■□ 21.6/23.9G", "vram ■■■■□□□□ 10.0/20.0G", "vram ■■■■■■■■ 31.9/31.9G"):
+            for cell in ("vram  90% ■■■■■■■□   21.6/23.9G", "vram  50% ■■■■□□□□   10.0/20.0G", "vram 100% ■■■■■■■■   31.9/31.9G"):
                 self.assertIn(cell, text, width)
 
+    def test_vram_row_lines_up_with_its_stats_row_and_every_graph_starts_in_one_column(self):
+        lines = btop_lines(160, 50)
+        starts = set()
+        for i, line in enumerate(lines):
+            if "vram " not in line:
+                continue
+            left = line.index("vram ") - 10  # the GPU pane may sit right of another pane
+            stats, vram = lines[i - 1][left:], line[left:]
+            self.assertEqual(stats.index("%"), vram.index("%"), (stats, vram))
+            self.assertEqual(min(stats.index(c) for c in "■□" if c in stats),
+                             min(vram.index(c) for c in "■□" if c in vram), (stats, vram))
+            starts.add(vram.index("G") + 3)
+        self.assertEqual(len(starts), 1, starts)
+        self.assertEqual(tui._vram_cell({}, "Ada").index("□"), tui._vram_cell(
+            {"nvml-gpu/ada_vram_used_mib": 1, "nvml-gpu/ada_vram_total_mib": 2}, "Ada").index("■"))
+
     def test_vram_cell_shows_a_dash_while_a_reading_is_missing(self):
-        self.assertEqual(tui._vram_cell({}, "Ada").strip(), "vram □□□□□□□□ —")
-        self.assertEqual(tui._vram_cell({"xe-b70/vram_used_mib": 5}, "B70").strip(), "vram □□□□□□□□ —")
-        self.assertEqual(tui._vram_cell({}, "Unknown card").strip(), "vram □□□□□□□□ —")
+        self.assertEqual(tui._vram_cell({}, "Ada").strip(), "vram    — □□□□□□□□            —")
+        self.assertEqual(tui._vram_cell({"xe-b70/vram_used_mib": 5}, "B70").strip(), "vram    — □□□□□□□□            —")
+        self.assertEqual(tui._vram_cell({}, "Unknown card").strip(), "vram    — □□□□□□□□            —")
 
     def test_vram_row_is_the_graph_alone_when_too_narrow(self):
         row = tui._vram_graph_row({}, {}, "Ada", "x", 30)
@@ -2686,6 +2702,27 @@ class HiddenPaneTests(unittest.TestCase):
                     for index, line in enumerate(lines[1:-1], 1):
                         self.assertIn(line[0], "│├", (hidden, width, procs, index, line))
                         self.assertIn(line[-1], "│┤", (hidden, width, procs, index, line))
+
+    def test_with_the_actuators_hidden_2_to_5_stack_beside_the_process_list(self):
+        model = dict(btop_fixture(), procs=self.PROCS * 30)
+        for hidden, titles in (((6,), ("²power", "³gpus", "⁴fans", "⁵thermals")), ((6, 3), ("²power", "⁴fans", "⁵thermals"))):
+            lines = tui.render(dict(model, ui=dict(tui.new_state(), hidden=hidden)), 160, 50)
+            mid = (160 - 3) // 2 + 1
+            opened = [i for i, line in enumerate(lines) if line.startswith("├ ") and "¹cpu" not in line and "journal" not in line]
+            self.assertEqual([next(t for t in titles if t in lines[i][:mid]) for i in opened], list(titles), hidden)
+            self.assertIn("⁸procs ─ 30 ─ by cpu", lines[opened[0]][mid:])
+            self.assertEqual(lines[opened[0]][mid], "┬")
+            journal = next(i for i, line in enumerate(lines) if "⁷journal" in line)
+            for index in range(opened[0] + 1, journal):
+                self.assertEqual(lines[index][mid], "┤" if index in opened else "│", lines[index])
+            self.assertEqual(lines[journal][mid], "┴")
+            self.assertIn("hotproc", lines[opened[0] + 2][mid:])
+
+    def test_a_stack_that_would_not_fit_keeps_the_pairs(self):
+        model = dict(btop_fixture(), procs=self.PROCS * 30)
+        lines = tui.render(dict(model, ui=dict(tui.new_state(), hidden=(6,))), 120, 36)
+        self.assertTrue(any("²power" in line and "³gpus" in line for line in lines))
+        self.assertTrue(any(line.startswith("├ ⁸procs") for line in lines))
 
     def test_a_join_only_closes_a_split_above_it(self):
         for hidden in [(n,) for n in range(1, 9)] + [(2, 3), (4, 5), (2, 5), (3, 4)]:
