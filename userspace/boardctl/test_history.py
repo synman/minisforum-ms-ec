@@ -254,7 +254,7 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(times, sorted(times))
         self.assertEqual(len(times), 40)
 
-    def test_main_polls_the_socket_into_the_dir_with_a_64_mb_default_cap(self):
+    def test_main_polls_the_socket_into_the_dir_with_a_1024_mb_default_cap(self):
         sock_path = os.path.join(self.tmp, "d.sock")
         thread, _ = serve_once(sock_path, b'{"ok": true, "readings": {"ec/temp_cpu": 62}}\n')
         with mock.patch.object(hist, "Feature", wraps=Feature) as make, \
@@ -262,7 +262,7 @@ class HistoryTests(unittest.TestCase):
             with self.assertRaises(Stop):
                 hist.main(["--socket", sock_path, "--dir", self.dir, "--period", "0"])
         thread.join(5)
-        self.assertEqual(make.call_args.args[2], 64 * 1024 * 1024)
+        self.assertEqual(make.call_args.args[2], 1024 * 1024 * 1024)
         self.assertEqual([row["r"] for row in read_history(self.dir)], [{"ec/temp_cpu": 62}])
 
     def test_module_run_as_main_starts_the_loop(self):
@@ -319,7 +319,7 @@ class HistoryTests(unittest.TestCase):
             with self.assertRaises(Stop):
                 hist.main([])
         client.assert_called_once_with(hist.DEFAULT_SOCKET)
-        self.assertEqual(feature.call_args.args[1:], (hist.DEFAULT_DIR, 64 * 1024 * 1024))
+        self.assertEqual(feature.call_args.args[1:], (hist.DEFAULT_DIR, 1024 * 1024 * 1024))
         sleep.assert_called_once_with(10)
 
     def test_main_period_must_be_0_to_a_day(self):
@@ -491,6 +491,14 @@ class HistoryTests(unittest.TestCase):
         for _, path in segments(self.dir):
             with open(path) as handle:
                 self.assertEqual(len(handle.read().splitlines()), 1)
+
+    def test_a_large_cap_rolls_at_seg_max_not_at_an_eighth(self):
+        line_len = len(json.dumps({"t": 1.0, "r": READINGS}, separators=(",", ":"))) + 1
+        with mock.patch.object(hist, "SEG_MAX", line_len):
+            feature = Feature(FakeClient(), self.dir, 1000 * line_len, clock=lambda: 1.0)
+            for _ in range(3):
+                feature.poll_once()
+        self.assertEqual(len(segments(self.dir)), 3)  # an eighth of the cap would have kept all three in one
 
     def test_cap_keeps_a_total_equal_to_the_cap_and_never_exceeds_it(self):
         line_len = len(json.dumps({"t": 1.0, "r": READINGS}, separators=(",", ":"))) + 1

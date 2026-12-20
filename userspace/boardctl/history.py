@@ -1,7 +1,7 @@
 """History module: records the daemon's readings in a bounded on-disk ring of JSON-lines segments.
 
 Class Feature. Its one switch is its own unit, packaging/boardctl-history.service.
-Run: python3 -m userspace.boardctl.history [--socket PATH] [--dir PATH] [--period 10] [--cap-mb 64]
+Run: python3 -m userspace.boardctl.history [--socket PATH] [--dir PATH] [--period 10] [--cap-mb 1024]
 
 It is an API client of the boardctl daemon. It imports nothing from core, policy, drift, mcp or plugins;
 its client is adapted from policy.py Client.call, adding the reply cap below. Each loop it sends op "list" and appends one line
@@ -11,7 +11,8 @@ or ok false skips that loop. A reading that cannot be written as strict JSON is 
 
 State model, in memory, rebuilt from the directory at the first write:
 - seg: the number of the current segment. The next write opens seg + 1 once the current segment has
-  reached cap/8 bytes. The first write after start opens max(existing) + 1, so a torn line left by a
+  reached cap/8 bytes or SEG_MAX (16 MiB), whichever is smaller, so a reader of a short window opens little.
+  The first write after start opens max(existing) + 1, so a torn line left by a
   crash is never appended to.
 - size: bytes in the current segment, read from disk after each write.
 - total: bytes on disk across all segments, summed from the directory after each write.
@@ -38,6 +39,7 @@ DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 DEFAULT_DIR = "/var/lib/boardctl/history"
 TIMEOUT_S = 5.0
 REPLY_CAP = 1 << 20
+SEG_MAX = 16 << 20  # the largest segment; a large cap makes many segments, never a few huge ones
 SEG_RE = re.compile(r"seg-(\d{12})\.jsonl$")
 _INF = float("inf")
 
@@ -165,7 +167,7 @@ class Feature:
             existing = segments(self.dir)
             self.seg = existing[-1][0] + 1 if existing else 0
             os.makedirs(self.dir, exist_ok=True)
-        if self.size >= max(1, self.cap // 8):
+        if self.size >= max(1, min(self.cap // 8, SEG_MAX)):
             self.seg += 1
             self.size = 0
         with open(self.path(self.seg), "ab") as handle:
@@ -197,7 +199,7 @@ def _period(text):
     return value
 
 
-MAX_CAP_MB = 4096  # 4 GiB, far above the 64 MB default
+MAX_CAP_MB = 4096  # 4 GiB, four times the 1024 MB default
 
 
 def _cap_mb(text):
@@ -214,7 +216,7 @@ def main(argv=None):
     parser.add_argument("--socket", default=DEFAULT_SOCKET)
     parser.add_argument("--dir", default=DEFAULT_DIR)
     parser.add_argument("--period", type=_period, default=10)
-    parser.add_argument("--cap-mb", type=_cap_mb, default=64)
+    parser.add_argument("--cap-mb", type=_cap_mb, default=1024)
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="history: %(levelname)s %(message)s")
     feature = Feature(Client(args.socket), args.dir, args.cap_mb * 1024 * 1024)

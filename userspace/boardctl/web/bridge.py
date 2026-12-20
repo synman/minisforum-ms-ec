@@ -39,7 +39,8 @@ Invariants (each pinned by test_bridge.py):
   B5 the token, the bearer and any vault value never appear in a log line or an HTTP response; the one exception is the
      mint-link stdout line.
   B6 a socket or store failure, a malformed body, an oversize body or a client that hangs up never kills the server.
-  B7 /history reads only the history directory, never writes it, and replies with at most limit rows of the requested keys.
+  B7 /history reads only the history directory, never writes it, and replies with at most limit rows of the requested keys,
+     spread evenly over the window with the newest row kept.
 """
 import argparse
 import grp
@@ -341,7 +342,7 @@ class Bridge:
         """POST /history. A stateless read: no lock, no shared state, nothing written (B7)."""
         keys, since, limit = _history_params(body)
         rows = _history_rows(self.history_dir, since, keys)
-        return 200, {"ok": True, "rows": rows[-limit:]}
+        return 200, {"ok": True, "rows": _thin(rows, limit)}
 
     def bump_counter(self, cred_id, counter):
         with self.lock:
@@ -404,20 +405,66 @@ def _history_row(raw, since, keys):
     return {"t": t, "r": {k: v for k, v in r.items() if k in keys}}
 
 
+T_PREFIX = re.compile(rb'\{"t":\s*(-?[0-9][0-9.eE+-]*)\s*,')  # the time history.py writes first on every line
+TAIL_BYTES = 1 << 20  # how much of a segment's end is read to find its newest time; a line is about 22 KB
+
+
+def _prefix_t(raw):
+    """The time at the start of a ring line, read without parsing the line, or None when it has no readable one."""
+    match = T_PREFIX.match(raw)
+    if match is None:
+        return None
+    try:
+        t = float(match.group(1))
+    except ValueError:
+        return None
+    return t if math.isfinite(t) else None
+
+
+def _newest_t(handle):
+    """The time of the last line in a segment whose start can be read, or None when none can: the caller reads it all."""
+    size = handle.seek(0, os.SEEK_END)
+    start = max(size - TAIL_BYTES, 0)
+    handle.seek(start)
+    for raw in reversed(handle.read().split(b"\n")):  # a mid-line first piece never matches: JSON escapes its quotes
+        t = _prefix_t(raw)
+        if t is not None:
+            return t
+    return None
+
+
 def _history_rows(directory, since, keys):
-    """Rows in time order from every segment. A segment that cannot be read is skipped whole."""
+    """Rows in time order from every segment. A segment that cannot be read is skipped whole. A segment whose newest
+    line is older than since is skipped unread, and a line whose leading time is older than since is never parsed,
+    so a short window over a large ring stays cheap."""
     rows = []
     for _, path in _history_segments(directory):
         try:
             with open(path, "rb") as handle:
+                newest = _newest_t(handle)
+                if newest is not None and newest < since:
+                    continue
+                handle.seek(0)
                 lines = handle.readlines()
         except OSError:
             continue
         for raw in lines:
+            t = _prefix_t(raw)
+            if t is not None and t < since:
+                continue
             row = _history_row(raw, since, keys)
             if row is not None:
                 rows.append(row)
     return rows
+
+
+def _thin(rows, limit):
+    """At most limit rows spread evenly over the whole window, the newest always kept, so a long window shows its
+    whole span rather than only its last limit rows."""
+    if len(rows) <= limit:
+        return rows
+    step = -(-len(rows) // limit)
+    return rows[::-1][::step][::-1]
 
 
 class Handler(http.server.BaseHTTPRequestHandler):

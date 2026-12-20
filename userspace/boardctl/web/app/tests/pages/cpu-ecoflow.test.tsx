@@ -319,7 +319,7 @@ function serveWithHistory(routes: Record<string, unknown>, series: Record<string
 describe("CPU page load card and meters, drawn", () => {
   it("the CPU load card draws its gauge and plots the busy-percent history", async () => {
     serveWithHistory({ ...ROUTES, "/api/board/list": LOADED, "/api/board/status": SNAP_STATUS },
-      { "cpu/util.total_pct": [20, 30, 40] });
+      { "cpu/util.total_pct": [20, 30, 40], "cpu/mem.used_pct": [70, 75, 80] });
     render(<Cpu />);
     const load = within(await screen.findByRole("group", { name: "CPU load" }));
     expect(load.getByTestId("gauge").getAttribute("data-value")).toBe("37");
@@ -328,6 +328,8 @@ describe("CPU page load card and meters, drawn", () => {
     await waitFor(() => {
       const spark = screen.getByRole("img", { name: "CPU load history" }).querySelector('[data-testid="spark"]');
       expect(spark?.getAttribute("data-values")).toBe("[20,30,40]");
+      const mem = screen.getByRole("img", { name: "Memory history" }).querySelector('[data-testid="spark"]');
+      expect(mem?.getAttribute("data-values")).toBe("[70,75,80]");   // the page asks history for the memory key
     });
   });
 

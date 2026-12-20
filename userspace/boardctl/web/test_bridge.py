@@ -662,11 +662,49 @@ class HistoryTests(BridgeCase):
         self.assertEqual(status, 200)
         self.assertEqual(reply, {"ok": True, "rows": [{"t": 10, "r": {"a": 1, "b": 2}}, {"t": 20, "r": {}}]})
 
-    def test_limit_returns_only_the_last_n_rows(self):
-        self.write_segment(1, [self.row(t, a=t) for t in (1, 2, 3, 4, 5)])
-        status, reply = self.history({"keys": ["a"], "limit": 2})
+    def test_limit_spreads_rows_over_the_whole_window_and_keeps_the_newest(self):
+        self.write_segment(1, [self.row(t, a=t) for t in range(1, 11)])
+        status, reply = self.history({"keys": ["a"], "limit": 4})
         self.assertEqual(status, 200)
-        self.assertEqual(reply, {"ok": True, "rows": [{"t": 4, "r": {"a": 4}}, {"t": 5, "r": {"a": 5}}]})
+        self.assertEqual([row["t"] for row in reply["rows"]], [1, 4, 7, 10])
+        status, reply = self.history({"keys": ["a"], "limit": 10})
+        self.assertEqual([row["t"] for row in reply["rows"]], list(range(1, 11)))
+
+    def test_a_segment_whose_newest_line_is_older_than_since_is_skipped_unread(self):
+        # The middle line keeps its time last, so only a full read of segment 1 would find it.
+        self.write_segment(1, [self.row(10, a=1), json.dumps({"r": {"a": 9}, "t": 50}) + "\n", self.row(20, a=2)])
+        self.write_segment(2, [self.row(30, a=3), self.row(40, a=4)])
+        status, reply = self.history({"keys": ["a"], "since": 30})
+        self.assertEqual([row["t"] for row in reply["rows"]], [30, 40])
+
+    def test_a_line_whose_leading_time_is_older_than_since_is_never_parsed(self):
+        self.write_segment(1, [self.row(10, a=1), self.row(20, a=2), self.row(30, a=3), self.row(40, a=4)])
+        with mock.patch.object(b, "_history_row", wraps=b._history_row) as parsed:
+            status, reply = self.history({"keys": ["a"], "since": 30})
+        self.assertEqual([row["t"] for row in reply["rows"]], [30, 40])
+        self.assertEqual(parsed.call_count, 2)
+
+    def test_a_segment_whose_end_cannot_be_read_is_still_read_whole(self):
+        self.write_segment(1, [self.row(10, a=1), self.row(20, a=2), "not a row\n"])
+        status, reply = self.history({"keys": ["a"], "since": 15})
+        self.assertEqual([row["t"] for row in reply["rows"]], [20])
+        self.write_segment(2, ["junk\n"])
+        self.assertEqual([row["t"] for row in self.history({"keys": ["a"], "since": 15})[1]["rows"]], [20])
+
+    def test_newest_t_reads_only_the_tail_of_a_long_segment(self):
+        data = "".join(self.row(t, a="x" * 400) for t in range(1, 200)).encode()
+
+        class Counting(io.BytesIO):
+            got = 0
+
+            def read(self, *args):
+                out = super().read(*args)
+                Counting.got += len(out)
+                return out
+
+        with mock.patch.object(b, "TAIL_BYTES", 1000):
+            self.assertEqual(b._newest_t(Counting(data)), 199)
+        self.assertEqual(Counting.got, 1000)
 
     def test_empty_or_absent_directory_is_200_with_no_rows(self):
         expected = (200, {"ok": True, "rows": []})

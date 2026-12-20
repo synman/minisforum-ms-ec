@@ -10,7 +10,7 @@ Wants=boardctl.service
 # A daemon that is down skips a loop and is logged; the process goes on, so Restart covers only a crash.
 Type=simple
 WorkingDirectory=/opt/boardctl
-ExecStart=/usr/bin/python3 -m userspace.boardctl.history --period 10 --cap-mb 64
+ExecStart=/usr/bin/python3 -m userspace.boardctl.history --period 10 --cap-mb 1024
 Restart=on-failure
 RestartSec=10
 

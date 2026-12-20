@@ -442,7 +442,7 @@ describe("Overview CPU load card", () => {
 describe("Overview CPU load card, drawn", () => {
   it("draws the load gradient and plots only the busy-percent series it asked for", async () => {
     const readings = { ...gpuOnlyReadings, "cpu/util.total_pct": 37.4, "cpu/load.1m": 1.21, "cpu/load.5m": 0.98, "cpu/load.15m": 0.8, "cpu/load.cpus": 24 };
-    const series: Record<string, number[]> = { "cpu/util.total_pct": [20, 30, 40] };
+    const series: Record<string, number[]> = { "cpu/util.total_pct": [20, 30, 40], "cpu/mem.used_pct": [70, 75, 80] };
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       if (url === "/api/history") {
         const keys = (JSON.parse(String(init?.body)) as { keys: string[] }).keys;
@@ -460,6 +460,8 @@ describe("Overview CPU load card, drawn", () => {
     await vi.waitFor(() => {
       const spark = screen.getByRole("img", { name: "CPU load history" }).querySelector('[data-testid="spark"]');
       expect(spark?.getAttribute("data-values")).toBe("[20,30,40]");
+      const mem = screen.getByRole("img", { name: "Memory history" }).querySelector('[data-testid="spark"]');
+      expect(mem?.getAttribute("data-values")).toBe("[70,75,80]");   // the page asks history for the memory key
     });
   });
 });
