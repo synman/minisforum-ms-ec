@@ -1,5 +1,7 @@
 """boardctl xe_b70 plugin: the Arc B70 fan (PWM) through the patched xe driver's hwmon files.
 
+Readings vram_used_mib and vram_total_mib come from the xe debugfs tile0/vram_mm of the DRM minor whose name file names
+this card's PCI address (root only; both None while no such minor or no size and usage lines can be read).
 Actuator: fan (pwm1, 0-255, full on fallback). claim switches pwm1 to manual mode; release runs
 the operator's kept-table restore script, which hands the card back to that owner's state.
 """
@@ -13,7 +15,9 @@ from fractions import Fraction
 
 from userspace.boardctl.plugin import Actuator, Plugin
 
-PCI = os.path.join("sys", "bus", "pci", "devices", "0000:89:00.0")
+BUS = "0000:89:00.0"
+PCI = os.path.join("sys", "bus", "pci", "devices", BUS)
+DEBUG_DRI = os.path.join("sys", "kernel", "debug", "dri")
 RESTORE = "/data/b70-tune/fanapply.sh"
 REAP_S = 1  # how long a killed restore group is waited for before the release fails anyway
 RESTORE_TIMEOUT_S = 5  # fanapply.sh is ten sysfs writes and a log line; past this it is hung, and a release must finish inside
@@ -75,6 +79,22 @@ def _run_in_group(argv, timeout):
         raise
 
 
+def _vram_mib(root):
+    """{vram_used_mib, vram_total_mib} from the size and usage lines of this card's xe vram_mm, else both None."""
+    for name in sorted(glob.glob(os.path.join(root, DEBUG_DRI, "*", "name"))):
+        if f"unique={BUS}" not in (_read(name) or "").split():
+            continue
+        found = {}
+        for line in (_read(os.path.join(os.path.dirname(name), "tile0", "vram_mm")) or "").splitlines():
+            key, _, value = line.strip().partition(":")
+            if key in ("size", "usage") and key not in found and value.strip().isdigit():
+                found[key] = int(value)
+        size, usage = found.get("size"), found.get("usage")
+        if size and usage is not None and usage <= size:
+            return {"vram_used_mib": usage >> 20, "vram_total_mib": size >> 20}
+    return {"vram_used_mib": None, "vram_total_mib": None}
+
+
 def _hwmon(root):
     """The hwmon whose name reads exactly 'xe' (not xe_oc)."""
     for d in sorted(glob.glob(os.path.join(root, PCI, "hwmon", "hwmon*"))):
@@ -114,6 +134,9 @@ class XeB70Plugin(Plugin):
         return [Actuator("fan", "pwm", 0, 255, "full")]
 
     def read(self):
+        return dict(self._read_hwmon(), **_vram_mib(self.root))
+
+    def _read_hwmon(self):
         dev = _hwmon(self.root)
         if dev is None:
             self._fan = []

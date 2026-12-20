@@ -54,6 +54,13 @@ export function fmtDuration(min: unknown): string {
   return h > 0 ? `${ints(h)} h ${m} min` : `${m} min`;
 }
 
+/** "21.6 of 23.9 GiB" from two GiB values, one decimal; DASH when either is missing. */
+export function fmtGib(used: unknown, total: unknown): string {
+  const u = num(used);
+  const t = num(total);
+  return u === null || t === null ? DASH : `${u.toFixed(1)} of ${t.toFixed(1)} GiB`;
+}
+
 /** "9 W of 110 W"; a missing side prints DASH in its place. */
 export function fmtRatio(v: unknown, max: unknown, unit: string): string {
   const side = (x: unknown) => {

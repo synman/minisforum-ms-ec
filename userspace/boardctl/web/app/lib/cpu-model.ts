@@ -18,6 +18,7 @@ export type CpuView = {
   load: { m1: number | null; m5: number | null; m15: number | null };
   cpus: number | null;
   coreUtil: { cpu: number; pct: number }[];
+  memory: { usedGib: number | null; totalGib: number | null; usedPct: number | null };
 };
 
 // coretemp temp1 is the package sensor, so cores start at temp2.
@@ -81,6 +82,7 @@ export function cpuView(list: unknown, status: unknown): CpuView {
     load: { m1: n("cpu/load.1m"), m5: n("cpu/load.5m"), m15: n("cpu/load.15m") },
     cpus: n("cpu/load.cpus"),
     coreUtil,
+    memory: { usedGib: n("cpu/mem.used_gib"), totalGib: n("cpu/mem.total_gib"), usedPct: n("cpu/mem.used_pct") },
   };
 }
 

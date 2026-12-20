@@ -103,6 +103,39 @@ class XeB70Tests(unittest.TestCase):
                 out.append(plugin.read())
             return out
 
+    VRAM_MM = ("  use_type: 1\n  use_tt: 0\n  size: 34242297856\n  usage: 17121148928\n"
+               "default_page_size: 4KiB\nman size:34242297856\n")
+
+    def vram_tree(self, root, minor="0", unique="0000:89:00.0", vram_mm=None):
+        base = os.path.join(root, "sys", "kernel", "debug", "dri", minor)
+        os.makedirs(os.path.join(base, "tile0"), exist_ok=True)
+        write_file(base, "name", f"xe dev={unique} unique={unique}")
+        if vram_mm is not None:
+            write_file(os.path.join(base, "tile0"), "vram_mm", vram_mm)
+
+    def test_vram_reads_size_and_usage_of_this_cards_minor(self):
+        with tempfile.TemporaryDirectory(prefix="xe") as root:
+            make_tree(root)
+            self.vram_tree(root, "1", "0000:00:02.0", "  size: 1048576\n  usage: 0\n")  # another card's minor
+            self.vram_tree(root, "2", vram_mm=self.VRAM_MM)
+            got = XeB70Plugin(root=root).read()
+        self.assertEqual(got["vram_total_mib"], 32656)
+        self.assertEqual(got["vram_used_mib"], 16328)
+
+    def test_vram_is_none_without_a_minor_a_file_or_good_lines(self):
+        for vram_mm in (None, "", "  size: 100\n", "  size: 100\n  usage: 200\n", "  size: 0\n  usage: 0\n",
+                        "  size: abc\n  usage: 1\n"):
+            with tempfile.TemporaryDirectory(prefix="xe") as root:
+                make_tree(root)
+                self.vram_tree(root, vram_mm=vram_mm)
+                got = XeB70Plugin(root=root).read()
+            self.assertIsNone(got["vram_used_mib"], vram_mm)
+            self.assertIsNone(got["vram_total_mib"], vram_mm)
+        with tempfile.TemporaryDirectory(prefix="xe") as root:  # no hwmon and no debugfs: every key is None
+            got = XeB70Plugin(root=root).read()
+        self.assertTrue(all(v is None for v in got.values()))
+        self.assertIn("vram_used_mib", got)
+
     def test_fan_rpm_is_the_peak_of_the_window_and_zero_reads_counts_zeros(self):
         last = self.read_fan_series([(0, 0), (1, 953), (2, 0), (3, 78)])[-1]
         self.assertEqual(last["fan_rpm"], 953)

@@ -204,7 +204,7 @@ class TransitionTests(unittest.TestCase):
         for plugin_state, enabled in (("running", False), ("faulted", False), ("off", True),
                                       ("skipped", True), ("mystery", False)):
             model = {"status": {"plugins": {"p": {"state": plugin_state}}}, "list": {}}
-            state, _ = press(tui.new_state(), model, ord("2"), ord("p"))
+            state, _ = press(tui.new_state(), model, TAB, ord("p"))
             self.assertEqual(state["confirm"]["request"], {"op": "plugin", "name": "p", "enabled": enabled},
                              plugin_state)
         state, requests = press(state, model, ENTER)
@@ -245,7 +245,9 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(state["tab"], 1)
         state, _ = press(state, model, TAB, TAB)
         self.assertEqual(state["tab"], 0)
-        state, _ = press(state, model, ord("3"))
+        state, _ = press(state, model, ord("3"))  # on main, 3 toggles the gpus pane, not the tab
+        self.assertEqual((state["tab"], state["hidden"]), (0, (3,)))
+        state, _ = press(state, model, TAB, ord("3"))  # off main, 3 picks the journal tab
         self.assertEqual(state["tab"], 2)
 
 
@@ -271,7 +273,7 @@ class StateTableTests(unittest.TestCase):
         self.assertEqual(state["confirm"]["request"], {"op": "clear", "key": "cpu-power/pl1_w", "persist": True})
 
     def test_row_4_p_on_plugins_tab_opens_plugin_confirm(self):
-        state, requests = press(tui.new_state(), fixture(), ord("2"), ord("p"))
+        state, requests = press(tui.new_state(), fixture(), TAB, ord("p"))
         self.assertEqual(requests, [])
         self.assertEqual(state["mode"], tui.CONFIRM)
         self.assertEqual(state["confirm"]["request"],
@@ -289,6 +291,12 @@ class StateTableTests(unittest.TestCase):
     def test_row_7_question_mark_opens_help(self):
         state, requests = press(tui.new_state(), fixture(), ord("?"))
         self.assertEqual((state["mode"], requests), (tui.HELP, []))
+
+    def test_digits_on_main_toggle_their_pane(self):
+        state, _ = press(tui.new_state(), fixture(), ord("2"), ord("6"), ord("8"), ord("2"))
+        self.assertEqual((state["tab"], state["hidden"]), (0, (6, 8)))
+        state, _ = press(state, fixture(), ord("9"))
+        self.assertEqual(state["hidden"], (6, 8))
 
     def test_row_8_tab_and_digits_change_the_tab(self):
         state, requests = press(tui.new_state(), fixture(), TAB)
@@ -442,7 +450,7 @@ class StateTableTests(unittest.TestCase):
     def test_key_bar_in_browse_is_the_wireframe_text(self):
         lines = tui.render(dict(fixture(), ui=tui.new_state()), 160, 50)
         self.assertTrue(lines[-1].startswith(
-            "╰ s set  c clear  p plugin  / filter  a all keys  ↑↓ select  tab panes  ? help  q quit ─"), lines[-1])
+            "╰ s set  c clear  p plugin  / filter  a all keys  ↑↓ select  1-8 panes  tab tabs  ? help  q quit ─"), lines[-1])
 
     def test_power_sum_counts_the_cpu_package_once_and_sums_limits(self):
         readings = {"nvml-gpu/blackwell_power_limit_w": 110, "nvml-gpu/blackwell_power_draw_w": 96,
@@ -872,7 +880,7 @@ class JournalAndLayoutTests(unittest.TestCase):
         self.assertTrue(any("journal: unknown op 'journal'" in line for line in lines), lines)
 
     def test_journal_tab_shows_daemon_entries_then_this_session_rule(self):
-        state, _ = press(tui.new_state(), fixture(), ord("3"))
+        state, _ = press(tui.new_state(), fixture(), TAB, TAB)
         model = dict(fixture(), journal=[self.EXAMPLE], ui=state)
         lines = tui.render(model, 160, 50)
         daemon = next(i for i, line in enumerate(lines) if tui._journal_line(self.EXAMPLE) in line)
@@ -882,7 +890,7 @@ class JournalAndLayoutTests(unittest.TestCase):
     def test_journal_tab_lists_the_newer_daemon_entry_on_the_line_above_the_older(self):
         older = dict(self.EXAMPLE, event="older", ts=1765131598)
         newer = dict(self.EXAMPLE, event="newer", ts=1765131600)
-        state, _ = press(tui.new_state(), fixture(), ord("3"))
+        state, _ = press(tui.new_state(), fixture(), TAB, TAB)
         model = dict(fixture(), journal=[older, newer], ui=state)
         lines = tui.render(model, 160, 50)
         at_newer = next(i for i, line in enumerate(lines) if tui._journal_line(newer) in line)
@@ -1661,6 +1669,10 @@ def btop_fixture():
     readings.update({
         "cpu/util.total_pct": 37.4, "cpu/load.1m": 0.52, "cpu/load.5m": 0.48, "cpu/load.15m": 0.40,
         "cpu/load.cpus": 24, "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4": 61.2,
+        "cpu/mem.used_gib": 100.4, "cpu/mem.total_gib": 125.0,
+        "nvml-gpu/blackwell_vram_used_mib": 22095, "nvml-gpu/blackwell_vram_total_mib": 24467,
+        "nvml-gpu/ada_vram_used_mib": 10240, "nvml-gpu/ada_vram_total_mib": 20475,
+        "xe-b70/vram_used_mib": 32655, "xe-b70/vram_total_mib": 32656,
         "cpu/rapl.package-0.power_w": 48.2, "cpu-power/pl1_w": 65,
         "nvml-gpu/blackwell_power_limit_w": 100, "nvml-gpu/blackwell_power_draw_w": 50,
         "nvml-gpu/ada_power_limit_w": 100, "nvml-gpu/ada_power_draw_w": 40,
@@ -1826,10 +1838,12 @@ class BtopSourceTests(unittest.TestCase):
         history = {"powerwatch/powerwatch.bw_util": [float(i) for i in range(80)],
                    "powerwatch/powerwatch.ada_util": [float(80 - i) for i in range(80)],
                    "xe-b70-power/busy_pct": [float((i * 7) % 100) for i in range(80)]}
-        rows = tui._btop_gpu_rows(btop_fixture()["list"]["readings"], history, 79)
-        for row, key in ((1, "powerwatch/powerwatch.bw_util"), (3, "powerwatch/powerwatch.ada_util"),
-                         (5, "xe-b70-power/busy_pct")):
-            self.assertEqual(rows[row], tui_kit.braille_graph(history[key], 79, 1, 0, 100)[0], key)
+        readings = btop_fixture()["list"]["readings"]
+        rows = tui._btop_gpu_rows(readings, history, 79)
+        for row, key, label in ((1, "powerwatch/powerwatch.bw_util", "Blackwell"),
+                                (3, "powerwatch/powerwatch.ada_util", "Ada"), (5, "xe-b70-power/busy_pct", "B70")):
+            cell = tui._vram_cell(readings, label) + "  "  # the graph shares its row with the card's VRAM cell
+            self.assertEqual(rows[row], cell + tui_kit.braille_graph(history[key], 79 - len(cell), 1, 0, 100)[0], key)
 
     def test_cpu_graph_is_busy_percent_on_0_to_100(self):
         history = {"cpu/util.total_pct": [float(i) for i in range(80)]}
@@ -1896,7 +1910,29 @@ class BtopLayoutTests(unittest.TestCase):
         self.assertEqual(len(set(positions)), 5)
 
     def test_cpu_title_is_exact_with_values(self):
-        self.assertTrue(btop_lines()[2].startswith("├─¹cpu ─ 37% ─ load 0.52 0.48 0.40 ─ 61°C ─ 48 W "))
+        self.assertTrue(btop_lines()[2].startswith(
+            "├─¹cpu ─ 37% ─ load 0.52 0.48 0.40 ─ 61°C ─ 48 W ─ mem ■■■■■□ 100/125G "), btop_lines()[2])
+
+    def test_vram_row_sits_under_each_card_at_160_and_120(self):
+        for width in (160, 120):
+            text = "\n".join(btop_lines(width, 50))
+            for cell in ("vram ■■■■■■■□ 21.6/23.9G", "vram ■■■■□□□□ 10.0/20.0G", "vram ■■■■■■■■ 31.9/31.9G"):
+                self.assertIn(cell, text, width)
+
+    def test_vram_cell_shows_a_dash_while_a_reading_is_missing(self):
+        self.assertEqual(tui._vram_cell({}, "Ada").strip(), "vram □□□□□□□□ —")
+        self.assertEqual(tui._vram_cell({"xe-b70/vram_used_mib": 5}, "B70").strip(), "vram □□□□□□□□ —")
+        self.assertEqual(tui._vram_cell({}, "Unknown card").strip(), "vram □□□□□□□□ —")
+
+    def test_vram_row_is_the_graph_alone_when_too_narrow(self):
+        row = tui._vram_graph_row({}, {}, "Ada", "x", 30)
+        self.assertNotIn("vram", row)
+        self.assertEqual(len(row), 30)
+
+    def test_mem_cell_shows_a_dash_while_a_reading_is_missing(self):
+        self.assertEqual(tui._mem_cell({"cpu/mem.used_gib": 4.0}), "mem —")
+        self.assertEqual(tui._mem_cell({"cpu/mem.total_gib": 8.0}), "mem —")
+        self.assertEqual(tui._mem_cell({"cpu/mem.used_gib": 4.0, "cpu/mem.total_gib": 0}), "mem □□□□□□ 4/0G")
 
     def test_cpu_title_shows_dashes_without_units_when_missing(self):
         model = fixture()
@@ -1952,7 +1988,9 @@ class BtopLayoutTests(unittest.TestCase):
         for marker, start in expected.items():
             index = next(i for i, line in enumerate(lines) if marker in right(line))
             self.assertTrue(right(lines[index]).startswith(start), right(lines[index]))
-            self.assertTrue(set(right(lines[index + 1])) <= BRAILLE)
+            graph_row = right(lines[index + 1])
+            self.assertTrue(graph_row.startswith(" " * 10 + "vram "), graph_row)
+            self.assertTrue(set(graph_row[graph_row.index("G  ") + 3:]) <= BRAILLE, graph_row)
 
     def test_fan_row_meter_is_10_cells_with_percent(self):
         left = next(line for line in btop_lines() if line.startswith("│SYS Fan 1"))[1:79]
@@ -2625,6 +2663,59 @@ class DisplayConfigTests(unittest.TestCase):
                 if any(isinstance(sub, ast.Constant) and sub.value == "config_put" for sub in ast.walk(node)):
                     senders.add(node.name)
         self.assertEqual(senders, {"_curve_enter", "_take_control", "describe", "send"})
+
+
+
+class HiddenPaneTests(unittest.TestCase):
+    """1 to 8 on the main tab hide their pane, as btop does; the frame stays whole and its joins stay true."""
+
+    PROCS = [{"pid": 22, "name": "hotproc", "user": "shell", "rss": 4096, "mem": 0.01, "cpu": 47.0, "hist": [47.0],
+              "threads": 4}]
+
+    def lines(self, hidden, width=160, height=50, procs=True):
+        model = dict(btop_fixture(), procs=list(self.PROCS) if procs else None)
+        return tui.render(dict(model, ui=dict(tui.new_state(), hidden=hidden)), width, height)
+
+    def test_every_single_and_paired_hide_keeps_the_frame_whole(self):
+        for hidden in [(n,) for n in range(1, 9)] + [(2, 3), (4, 5), (2, 5), (1, 2, 3, 4, 5), (6, 8), (6, 7, 8)]:
+            for width, height in ((160, 50), (120, 36)):
+                for procs in (True, False):
+                    lines = self.lines(hidden, width, height, procs)
+                    self.assertEqual(len(lines), height, (hidden, width, procs))
+                    self.assertEqual({len(line) for line in lines}, {width}, (hidden, width, procs))
+                    for index, line in enumerate(lines[1:-1], 1):
+                        self.assertIn(line[0], "│├", (hidden, width, procs, index, line))
+                        self.assertIn(line[-1], "│┤", (hidden, width, procs, index, line))
+
+    def test_a_join_only_closes_a_split_above_it(self):
+        for hidden in [(n,) for n in range(1, 9)] + [(2, 3), (4, 5), (2, 5), (3, 4)]:
+            lines = self.lines(hidden)
+            for above, line in zip(lines, lines[1:]):
+                for col, mark in enumerate(line):
+                    if mark in "┴┼":
+                        self.assertIn(above[col], "│┼┬", (hidden, line))
+                    if mark == "┬" and above[col] in "│":
+                        self.fail((hidden, line))
+
+    def test_each_hidden_pane_title_is_gone_and_the_rest_stay(self):
+        titles = {1: "¹cpu", 2: "²power", 3: "³gpus", 4: "⁴fans", 5: "⁵thermals", 6: "⁶", 7: "⁷journal", 8: "⁸procs"}
+        for number, title in titles.items():
+            text = "\n".join(self.lines((number,)))
+            self.assertNotIn(title, text, number)
+            for other, kept in titles.items():
+                if other != number and not (number == 6 and other == 8) and not (number == 8 and other == 6):
+                    self.assertIn(kept, text, (number, other))
+
+    def test_procs_take_the_whole_width_when_the_actuators_are_hidden(self):
+        text = "\n".join(self.lines((6,)))
+        self.assertIn("⁸procs ─ 1 ─ by cpu", text)
+        self.assertIn("hotproc", text)
+        self.assertNotIn("KEY", text)
+
+    def test_cpu_graph_block_is_gone_when_the_cpu_pane_is_hidden(self):
+        ui = dict(tui.new_state(), hidden=(1,))
+        self.assertEqual(tui.graph_blocks(ui, 160, 50), [])
+        self.assertNotEqual(tui.graph_blocks(tui.new_state(), 160, 50), [])
 
 
 if __name__ == "__main__":

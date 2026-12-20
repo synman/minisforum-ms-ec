@@ -101,6 +101,17 @@ describe("page table: one test per row", () => {
     expect(b70.getByText("mem clock").parentElement?.textContent).toBe("mem clock—");
   });
 
+  it("GPUs: each card has a VRAM row, in GiB when the readings are there and — when not", async () => {
+    const readings = { ...(SNAP_LIST as { readings: Record<string, unknown> }).readings,
+      "nvml-gpu/ada_vram_used_mib": 10240, "nvml-gpu/ada_vram_total_mib": 20480 };
+    serve({ ...ROUTES, "/api/board/list": { ...SNAP_LIST, readings }, "/api/board/status": SNAP_STATUS }, []);
+    render(<Gpus />);
+    const ada = within(await screen.findByRole("group", { name: "Ada" }));
+    expect(ada.getByText("VRAM").parentElement?.textContent).toBe("VRAM10.0 of 20.0 GiB");
+    const b70 = within(await screen.findByRole("group", { name: "B70" }));
+    expect(b70.getByText("VRAM").parentElement?.textContent).toBe("VRAM—");
+  });
+
   it("GPUs: the B70 second gauge is its package temperature", async () => {
     serve({ ...ROUTES, "/api/board/list": SNAP_LIST, "/api/board/status": SNAP_STATUS }, []);
     render(<Gpus />);

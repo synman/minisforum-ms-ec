@@ -71,6 +71,9 @@ class FakeNvml:
     def power_draw_w(self, uuid):
         return self.cards[uuid]["draw"] / 1000
 
+    def vram_mib(self, uuid):
+        return self.cards[uuid].get("vram", (22156, 24467))
+
     def device_uuids(self):
         return list(self.cards)  # NVML's enumeration: a card removed from the chassis is no longer listed
 
@@ -326,6 +329,20 @@ class NvmlGpuTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "ultra-powerguard.service"):
             plugin.claim("ada_power_limit_w")
         plugin.claim("ada_gfx_offset_mhz")  # no owning service
+
+    def test_vram_reads_used_and_total_mib_per_card(self):
+        values = self.plugin(FakeNvml(fake_cards())).read()
+        for prefix in ("blackwell_", "ada_"):
+            self.assertEqual(values[prefix + "vram_used_mib"], 22156)
+            self.assertEqual(values[prefix + "vram_total_mib"], 24467)
+
+    def test_vram_reads_none_when_nvml_cannot_answer(self):
+        class NoMemory(FakeNvml):
+            def vram_mib(self, uuid):
+                raise RuntimeError("nvmlDeviceGetMemoryInfo rc=3")
+        values = self.plugin(NoMemory(fake_cards())).read()
+        self.assertIsNone(values["ada_vram_used_mib"])
+        self.assertIsNone(values["ada_vram_total_mib"])
 
     def test_missing_library_reads_none_without_raising(self):
         with mock.patch("ctypes.CDLL", side_effect=OSError("libnvidia-ml.so.1: cannot open")):

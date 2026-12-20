@@ -6,7 +6,7 @@ import { BarChart } from "@mui/x-charts/BarChart";
 import { actuatorRows, CPU_PACKAGE_TEMP, type ActuatorRow } from "@/lib/board-model";
 import { cpuView, loadCaption } from "@/lib/cpu-model";
 import { ownerOf, pageCurves } from "@/lib/pages-model";
-import { fmtC, fmtInt, fmtMhz, fmtPct, fmtRatio, fmtW } from "@/lib/format";
+import { fmtC, fmtGib, fmtInt, fmtMhz, fmtPct, fmtRatio, fmtW } from "@/lib/format";
 import { COLOR, ENTITY, loadBand, tempBand, tint } from "@/lib/tokens";
 import { ActuatorTable } from "./ActuatorTable";
 import { Panel } from "./Panel";
@@ -72,7 +72,7 @@ export default function Cpu() {
       <WriteNotice text={notice} ok={noticeOk} onClose={() => setNotice(null)} />
       <Dim when={stale}>
         <Grid container spacing={2} sx={{ mb: 2 }}>
-          <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
+          <Grid size={{ xs: 12, sm: 6, lg: 2 }}>
             {waiting ? <LoadingBlock height={150} /> : (
               <StatCard
                 label="CPU load" value={fmtPct(c.utilPct)}
@@ -82,7 +82,16 @@ export default function Cpu() {
               />
             )}
           </Grid>
-          <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
+          <Grid size={{ xs: 12, sm: 6, lg: 2 }}>
+            {waiting ? <LoadingBlock height={150} /> : (
+              <StatCard
+                label="Memory" value={fmtPct(c.memory.usedPct)} caption={fmtGib(c.memory.usedGib, c.memory.totalGib)} accent={ENTITY.cpu}
+                gauge={c.memory.usedPct === null ? null : { value: Math.round(c.memory.usedPct), max: 100, gradient: loadBand(c.memory.usedPct / 100).gradient }}
+                spark={seriesOf(history, "cpu/mem.used_pct")}
+              />
+            )}
+          </Grid>
+          <Grid size={{ xs: 12, sm: 6, lg: 2 }}>
             {waiting ? <LoadingBlock height={150} /> : (
               <StatCard
                 label="Package temperature" value={fmtC(c.packageC)}
@@ -92,7 +101,7 @@ export default function Cpu() {
               />
             )}
           </Grid>
-          <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
+          <Grid size={{ xs: 12, sm: 6, lg: 2 }}>
             {waiting ? <LoadingBlock height={150} /> : (
               <StatCard
                 label="Package power" value={fmtW(c.packageW)}
@@ -101,7 +110,7 @@ export default function Cpu() {
               />
             )}
           </Grid>
-          <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
+          <Grid size={{ xs: 12, sm: 6, lg: 2 }}>
             {waiting ? <LoadingBlock height={150} /> : (
               <StatCard
                 label="Peak frequency" value={fmtMhz(c.freqMaxMhz)}
@@ -109,7 +118,7 @@ export default function Cpu() {
               />
             )}
           </Grid>
-          <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
+          <Grid size={{ xs: 12, sm: 6, lg: 2 }}>
             {waiting ? <LoadingBlock height={150} /> : (
               <StatCard
                 label="Throttle events" value={fmtInt(c.throttle.pkg)}

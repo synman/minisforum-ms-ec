@@ -463,3 +463,25 @@ describe("Overview CPU load card, drawn", () => {
     });
   });
 });
+
+describe("Overview memory card and GPU VRAM meters", () => {
+  it("shows host memory as a card and each card's VRAM in the GPUs panel", async () => {
+    overviewFetch(statusFixture, {
+      readings: {
+        ...gpuOnlyReadings, "cpu/mem.used_gib": 100.4, "cpu/mem.total_gib": 125.2, "cpu/mem.used_pct": 80.2,
+        "nvml-gpu/blackwell_vram_used_mib": 22095, "nvml-gpu/blackwell_vram_total_mib": 24467,
+        "xe-b70/vram_used_mib": 16328, "xe-b70/vram_total_mib": 32656,
+      },
+      actuators: {},
+    });
+    render(<Overview />);
+    await screen.findByText("input 312 W");
+    expect(valueOf("Memory")).toBe("80%");
+    expect(captionOf("Memory")).toBe("100.4 of 125.2 GiB");
+    expect(gaugeOf("Memory")?.getAttribute("data-value")).toBe("80");
+    const gpus = within(panel("GPUs"));
+    expect(gpus.getByText("21.6 of 23.9 GiB")).toBeTruthy();
+    expect(gpus.getByText("15.9 of 31.9 GiB")).toBeTruthy();
+    expect(gpus.getAllByText("—").length).toBeGreaterThan(0); // Ada has no VRAM readings here
+  });
+});

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { gpuViews } from "@/lib/gpu-model";
+import { gpuViews, vramGib } from "@/lib/gpu-model";
+import { fmtGib } from "@/lib/format";
 import { cpuView, loadCaption } from "@/lib/cpu-model";
 import { ecoflowView } from "@/lib/ecoflow-model";
 import { SNAP_LIST, SNAP_STATUS } from "./fixtures/snap";
@@ -189,5 +190,35 @@ describe("CPU load readings", () => {
     expect(loadCaption(partial)).toBe("load 1.20 · — · —");
     const noCount = cpuView({ readings: { "cpu/load.1m": 1.2, "cpu/load.5m": 0.5, "cpu/load.15m": 0.25 }, actuators: {} }, {});
     expect(loadCaption(noCount)).toBe("load 1.20 · 0.50 · 0.25");
+  });
+});
+
+describe("memory and VRAM readings", () => {
+  it("cpuView reads host memory used, total and percent, and nulls when missing", () => {
+    const v = cpuView({ readings: { "cpu/mem.used_gib": 100.4, "cpu/mem.total_gib": 125, "cpu/mem.used_pct": 80.3 }, actuators: {} }, {});
+    expect(v.memory).toEqual({ usedGib: 100.4, totalGib: 125, usedPct: 80.3 });
+    expect(cpuView({ readings: {}, actuators: {} }, {}).memory).toEqual({ usedGib: null, totalGib: null, usedPct: null });
+  });
+
+  it("gpuViews gives each card its VRAM in GiB from the MiB readings", () => {
+    const list = {
+      readings: {
+        "nvml-gpu/blackwell_vram_used_mib": 22095, "nvml-gpu/blackwell_vram_total_mib": 24467,
+        "nvml-gpu/ada_vram_used_mib": 10240, "nvml-gpu/ada_vram_total_mib": 20480,
+        "xe-b70/vram_used_mib": 16328, "xe-b70/vram_total_mib": 32656,
+      },
+      actuators: {},
+    };
+    const [bw, ada, b70] = gpuViews(list, {});
+    expect(fmtGib(bw.vram.usedGib, bw.vram.totalGib)).toBe("21.6 of 23.9 GiB");
+    expect(ada.vram).toEqual({ usedGib: 10, totalGib: 20 });
+    expect(b70.vram).toEqual({ usedGib: 15.9453125, totalGib: 31.890625 });
+  });
+
+  it("VRAM is null on both sides when either reading is missing or the total is not positive", () => {
+    expect(vramGib({ "a": 5 }, "a", "b")).toEqual({ usedGib: null, totalGib: null });
+    expect(vramGib({ "a": 5, "b": 0 }, "a", "b")).toEqual({ usedGib: null, totalGib: null });
+    expect(vramGib(null, "a", "b")).toEqual({ usedGib: null, totalGib: null });
+    expect(fmtGib(null, 4)).toBe("—");
   });
 });

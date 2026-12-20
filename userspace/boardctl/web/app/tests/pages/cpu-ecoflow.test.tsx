@@ -107,8 +107,8 @@ describe("CPU and EcoFlow loading and stale states", () => {
   it("CPU: shows a loading block until the first list reply", () => {
     vi.stubGlobal("fetch", vi.fn(() => new Promise(() => {})));
     render(<Cpu />);
-    // Five cards, and six panels: Per-CPU load, Frequency by core, Core temperatures, System temperatures, PL1 and PL2, Frequency controls.
-    expect(screen.getAllByLabelText("loading")).toHaveLength(11);
+    // Six cards (Memory added), and six panels: Per-CPU load, Frequency by core, Core temperatures, System temperatures, PL1 and PL2, Frequency controls.
+    expect(screen.getAllByLabelText("loading")).toHaveLength(12);
   });
 
   it("CPU: a failed status poll marks the page stale and dims the cards", async () => {

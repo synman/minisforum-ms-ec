@@ -8,7 +8,8 @@ import { asObject, CPU_PACKAGE_TEMP, DASH, finiteNumber, overview, splitName, ty
 import { configOf, wholeOrDash } from "@/lib/pages-model";
 import { cpuView, loadCaption } from "@/lib/cpu-model";
 import { fanViews } from "@/lib/fan-model";
-import { fmtC, fmtMhz, fmtPct, fmtRatio, fmtW } from "@/lib/format";
+import { vramGib } from "@/lib/gpu-model";
+import { fmtC, fmtGib, fmtMhz, fmtPct, fmtRatio, fmtW } from "@/lib/format";
 import { COLOR, ENTITY, MONO, loadBand, tempBand } from "@/lib/tokens";
 import { dataGridSx } from "@/components/theme";
 import { StatePill, TempChip } from "@/components/kit/chips";
@@ -44,9 +45,9 @@ const THERMALS = [
 
 // The GPU blocks read the same keys as the GPUs page's model. Each card's fan comes from fanViews.
 const GPUS = [
-  { name: "Blackwell", color: ENTITY.blackwell, temp: "nvml-fan/blackwell_temp", draw: "nvml-gpu/blackwell_power_draw_w", limit: "nvml-gpu/blackwell_power_limit_w", clock: "nvml-gpu/blackwell_gfx_clock_mhz", clockMax: "nvml-gpu/blackwell_locked_gfx_max_mhz" },
-  { name: "Ada", color: ENTITY.ada, temp: "nvml-fan/ada_temp", draw: "nvml-gpu/ada_power_draw_w", limit: "nvml-gpu/ada_power_limit_w", clock: "nvml-gpu/ada_gfx_clock_mhz", clockMax: "nvml-gpu/ada_locked_gfx_max_mhz" },
-  { name: "B70", color: ENTITY.b70, temp: "xe-b70/temp_pkg", draw: "xe-b70-power/power_draw_w", limit: "xe-b70-power/power_cap_w", clock: "xe-b70-power/gt_act_mhz", clockMax: "xe-b70-power/gt_max_mhz" },
+  { name: "Blackwell", color: ENTITY.blackwell, temp: "nvml-fan/blackwell_temp", draw: "nvml-gpu/blackwell_power_draw_w", limit: "nvml-gpu/blackwell_power_limit_w", clock: "nvml-gpu/blackwell_gfx_clock_mhz", clockMax: "nvml-gpu/blackwell_locked_gfx_max_mhz", vramUsed: "nvml-gpu/blackwell_vram_used_mib", vramTotal: "nvml-gpu/blackwell_vram_total_mib" },
+  { name: "Ada", color: ENTITY.ada, temp: "nvml-fan/ada_temp", draw: "nvml-gpu/ada_power_draw_w", limit: "nvml-gpu/ada_power_limit_w", clock: "nvml-gpu/ada_gfx_clock_mhz", clockMax: "nvml-gpu/ada_locked_gfx_max_mhz", vramUsed: "nvml-gpu/ada_vram_used_mib", vramTotal: "nvml-gpu/ada_vram_total_mib" },
+  { name: "B70", color: ENTITY.b70, temp: "xe-b70/temp_pkg", draw: "xe-b70-power/power_draw_w", limit: "xe-b70-power/power_cap_w", clock: "xe-b70-power/gt_act_mhz", clockMax: "xe-b70-power/gt_max_mhz", vramUsed: "xe-b70/vram_used_mib", vramTotal: "xe-b70/vram_total_mib" },
 ];
 
 export default function Overview() {
@@ -115,27 +116,35 @@ export default function Overview() {
       <WriteNotice text={notice} ok={noticeOk} onClose={() => setNotice(null)} />
 
       <Grid container spacing={2} sx={{ mb: 2 }}>
-        <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
+        <Grid size={{ xs: 12, sm: 6, lg: 2 }}>
           <StatCard
             label="Board draw" value={fmtW(boardDraw)} caption={`of ${budget === null ? DASH : fmtW(budget)} budget`}
             accent={COLOR.cyan} gauge={load} spark={sumSeries(rows, BOARD_DRAW_KEYS)}
           />
         </Grid>
-        <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
+        <Grid size={{ xs: 12, sm: 6, lg: 2 }}>
           <StatCard
             label="CPU package" value={fmtC(cpuC)} caption={hottestCore === null ? "package sensor" : `hottest core ${fmtC(hottestCore)}`}
             accent={cpuC === null ? COLOR.cyan : tempBand(cpuC).color}
             gauge={cpuC === null ? null : { value: Math.round(cpuC), max: 100, gradient: "heat" }} spark={seriesOf(rows, CPU_PACKAGE_TEMP)}
           />
         </Grid>
-        <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
+        <Grid size={{ xs: 12, sm: 6, lg: 2 }}>
           <StatCard
             label="CPU load" value={fmtPct(cpu.utilPct)} caption={loadCaption(cpu)} accent={ENTITY.cpu}
             gauge={cpu.utilPct === null ? null : { value: Math.round(cpu.utilPct), max: 100, gradient: loadBand(cpu.utilPct / 100).gradient }}
             spark={seriesOf(rows, "cpu/util.total_pct")}
           />
         </Grid>
-        <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
+        <Grid size={{ xs: 12, sm: 6, lg: 2 }}>
+          <StatCard
+            label="Memory" value={fmtPct(cpu.memory.usedPct)} caption={fmtGib(cpu.memory.usedGib, cpu.memory.totalGib)}
+            accent={ENTITY.cpu}
+            gauge={cpu.memory.usedPct === null ? null : { value: Math.round(cpu.memory.usedPct), max: 100, gradient: loadBand(cpu.memory.usedPct / 100).gradient }}
+            spark={seriesOf(rows, "cpu/mem.used_pct")}
+          />
+        </Grid>
+        <Grid size={{ xs: 12, sm: 6, lg: 2 }}>
           <StatCard
             label="Hottest GPU" value={fmtC(hottest?.c ?? null)} caption={hottest?.name ?? DASH}
             accent={hottestCard?.color ?? COLOR.cyan}
@@ -143,7 +152,7 @@ export default function Overview() {
             spark={hottestCard ? seriesOf(rows, hottestCard.temp) : undefined}
           />
         </Grid>
-        <Grid size={{ xs: 12, sm: 6, lg: 12 / 5 }}>
+        <Grid size={{ xs: 12, sm: 6, lg: 2 }}>
           <StatCard
             label="EcoFlow" value={fmtPct(soc)} caption={`input ${fmtW(model.ecoflowInputW)}`}
             accent={ENTITY.ecoflow}
@@ -213,6 +222,7 @@ export default function Overview() {
               const clock = finiteNumber(readings[g.clock]);
               const clockMax = finiteNumber(readings[g.clockMax]);
               const fanPct = fans.find((f) => f.name === g.name)?.speedPct ?? null;
+              const vram = vramGib(readings, g.vramUsed, g.vramTotal);
               return (
                 <Box key={g.name} sx={{ mb: 2 }}>
                   <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: 0.5 }}>
@@ -224,6 +234,9 @@ export default function Overview() {
                   <GradientMeter dense label="power" value={draw} max={limit} valueText={fmtRatio(draw, limit, " W")} />
                   <Box sx={{ mt: 0.5 }}>
                     <GradientMeter dense label="clock" value={clock} max={clockMax} valueText={fmtMhz(clock)} />
+                  </Box>
+                  <Box sx={{ mt: 0.5 }}>
+                    <GradientMeter dense label="VRAM" value={vram.usedGib} max={vram.totalGib} valueText={fmtGib(vram.usedGib, vram.totalGib)} />
                   </Box>
                 </Box>
               );

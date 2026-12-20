@@ -23,11 +23,15 @@ ALLOWED = (
     r"sys/devices/system/cpu/intel_pstate/(max_perf_pct|min_perf_pct|no_turbo)",
     r"proc/stat",
     r"proc/loadavg",
+    r"proc/meminfo",
 )
 FORBIDDEN_IMPORT = re.compile(r"^\s*(?:from\s+\.|from\s+\S*plugins\.|import\s+\S*plugins\.)", re.M)
 ANCHOR = "        self._throttle(out)\n"  # planted probes go in read(), right after this line
 WRITE_PLANT = '        with open(os.path.join(self._p(PSTATE), "no_turbo"), "w"):\n            pass\n'
 DEV_PLANT = '        _text("/dev/null")\n'
+
+
+MEMINFO_GOOD = "MemTotal:       131072000 kB\nMemFree:         1048576 kB\nMemAvailable:   26214400 kB\n"
 
 
 def source():
@@ -73,6 +77,7 @@ class CpuTests(unittest.TestCase):
         write(os.path.join(pstate, "no_turbo"), "0\n")
         self.set_stat(cpu_line("cpu", 100, 900), cpu_line("cpu0", 50, 450), cpu_line("cpu1", 50, 450))
         self.set_loadavg("0.52 0.58 0.59 1/345 6789")
+        self.set_meminfo(MEMINFO_GOOD)
 
     def p(self, *parts):
         return os.path.join(self.root, *parts)
@@ -82,6 +87,9 @@ class CpuTests(unittest.TestCase):
 
     def set_loadavg(self, text):
         write(self.p("proc/loadavg"), f"{text}\n")
+
+    def set_meminfo(self, text):
+        write(self.p("proc/meminfo"), text)
 
     def rapl(self, zone, name, energy, max_uj=1 << 40):
         base = self.p("sys/class/powercap", zone)
@@ -352,6 +360,27 @@ class CpuTests(unittest.TestCase):
         self.assertEqual(self.plugin.read()["load.cpus"], 2)  # the aggregate cpu line is not counted
         os.remove(self.p("proc/stat"))
         self.assertIsNone(self.plugin.read()["load.cpus"])
+
+    def test_meminfo_good(self):
+        got = self.plugin.read()
+        self.assertEqual(got["mem.total_gib"], 125.0)  # 131072000 kB
+        self.assertEqual(got["mem.used_gib"], 100.0)  # total less MemAvailable, not less MemFree
+        self.assertEqual(got["mem.used_pct"], 80.0)
+
+    def test_meminfo_missing_file_is_all_none(self):
+        os.remove(self.p("proc/meminfo"))
+        got = self.plugin.read()
+        for key in ("mem.total_gib", "mem.used_gib", "mem.used_pct"):
+            self.assertIsNone(got[key])
+
+    def test_meminfo_bad_values_are_all_none(self):
+        for text in ("MemTotal: 0 kB\nMemAvailable: 0 kB\n", "MemTotal: 100 kB\nMemAvailable: 200 kB\n",
+                     "MemTotal: 100 kB\nMemAvailable: -1 kB\n", "MemTotal: 100 kB\n",
+                     "MemTotal: nan kB\nMemAvailable: 1 kB\n", "MemTotal: abc kB\nMemAvailable: 1 kB\n"):
+            self.set_meminfo(text)
+            got = self.plugin.read()
+            self.assertIsNone(got["mem.used_pct"], text)
+            self.assertIsNone(got["mem.total_gib"], text)
 
 
 if __name__ == "__main__":

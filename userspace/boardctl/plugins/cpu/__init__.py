@@ -1,7 +1,8 @@
 """boardctl cpu plugin: RAPL energy and power, cpufreq, throttle counters and intel_pstate limits.
 
 Read-only. It opens only the RAPL name, energy_uj and max_energy_range_uj files, cpufreq
-scaling_cur_freq, the two thermal_throttle counters, the three intel_pstate knobs, proc/stat and proc/loadavg, and writes nothing.
+scaling_cur_freq, the two thermal_throttle counters, the three intel_pstate knobs, proc/stat, proc/loadavg and
+proc/meminfo, and writes nothing.
 Keys that are None by design: every rapl.<domain>.power_w on the first read after start, on a
 non-positive time step, while the energy file is unreadable, above 1000 W, and when a counter reset
 would read as a wrap (a delta over half the zone's max_energy_range_uj). Such keys must never be used
@@ -9,7 +10,8 @@ as a trips or inputs key. The util.* keys are None by design on the first read, 
 delta of 0 or less, or a busy delta outside 0 to the total delta), and while /proc/stat is unreadable or its
 line is malformed or missing; a util.cpuN key is absent while its line is gone. load.cpus is None while
 /proc/stat is unreadable. Each load.* key is None when its /proc/loadavg field is missing, not a number, or
-not finite.
+not finite. The mem.* keys are all None while /proc/meminfo is unreadable or lacks a finite MemTotal
+above 0 or a finite MemAvailable from 0 to MemTotal; mem.used_gib counts what MemAvailable does not.
 """
 import math
 import os
@@ -29,6 +31,8 @@ PSTATE_KEYS = ("max_perf_pct", "min_perf_pct", "no_turbo")
 MAX_POWER_W = 1000.0  # above this, a delta is a counter reset or a bad sample, not a power
 STAT = "proc/stat"
 LOADAVG = "proc/loadavg"
+MEMINFO = "proc/meminfo"
+KIB_PER_GIB = 1024 * 1024
 STAT_CPU = re.compile(r"^cpu\d*$")  # the aggregate "cpu" line and each "cpuN" line
 LOAD_KEYS = ("1m", "5m", "15m")
 
@@ -107,6 +111,7 @@ class CpuPlugin(Plugin):
         self._throttle(out)
         self._cpu_stat(out)
         self._loadavg(out)
+        self._meminfo(out)
         for key in PSTATE_KEYS:
             out[f"pstate.{key}"] = _int(os.path.join(self._p(PSTATE), key))
         return out
@@ -200,6 +205,20 @@ class CpuPlugin(Plugin):
         parts = (_text(self._p(LOADAVG)) or "").split()
         for i, key in enumerate(LOAD_KEYS):
             out[f"load.{key}"] = _finite(parts[i]) if i < len(parts) else None
+
+    def _meminfo(self, out):
+        fields = {}
+        for line in (_text(self._p(MEMINFO)) or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] in ("MemTotal:", "MemAvailable:"):
+                fields[parts[0]] = _finite(parts[1])
+        total, avail = fields.get("MemTotal:"), fields.get("MemAvailable:")
+        if total is None or avail is None or total <= 0 or not 0 <= avail <= total:
+            total = avail = None
+        used = None if total is None else total - avail
+        out["mem.total_gib"] = None if total is None else round(total / KIB_PER_GIB, 1)
+        out["mem.used_gib"] = None if used is None else round(used / KIB_PER_GIB, 1)
+        out["mem.used_pct"] = None if used is None else round(100 * used / total, 1)
 
 
 PLUGIN = CpuPlugin()

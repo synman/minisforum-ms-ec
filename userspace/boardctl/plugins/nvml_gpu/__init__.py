@@ -1,6 +1,7 @@
 """boardctl nvml_gpu plugin: the RTX cards' power limit, locked graphics clock and clock offsets through NVML (ctypes, no pynvml).
 
-Per card (prefix blackwell_ or ada_): power_limit_w, locked_gfx_max_mhz, gfx_offset_mhz, mem_offset_mhz, and the readings
+Per card (prefix blackwell_ or ada_): the readings vram_used_mib and vram_total_mib (nvmlDeviceGetMemoryInfo_v2, None while
+NVML cannot answer), then power_limit_w, locked_gfx_max_mhz, gfx_offset_mhz, mem_offset_mhz, and the readings
 offset_states_covered and offset_states_differ. An offset is written on every P-state the card answers (P0 and P2; the deprecated
 pair alone when the versioned API is missing).
 Each actuator is listed only when NVML states its bounds, and its floor is that minimum. power_limit_w is owned by
@@ -216,6 +217,17 @@ class _CtypesNvml:
 
     def power_draw_w(self, uuid):
         return self._out("nvmlDeviceGetPowerUsage", uuid, ctypes.c_uint) / 1000
+
+    class _Memory(ctypes.Structure):
+        """nvmlMemory_v2_t: used leaves out the driver's reserved memory, so it matches nvidia-smi."""
+        _fields_ = [("version", ctypes.c_uint), ("total", ctypes.c_ulonglong), ("reserved", ctypes.c_ulonglong),
+                    ("free", ctypes.c_ulonglong), ("used", ctypes.c_ulonglong)]
+
+    def vram_mib(self, uuid):
+        """(used, total) framebuffer memory in MiB, from nvmlDeviceGetMemoryInfo_v2."""
+        info = self._Memory(version=ctypes.sizeof(self._Memory) | (2 << 24))
+        self._call("nvmlDeviceGetMemoryInfo_v2", self._handle(uuid), ctypes.byref(info))
+        return info.used // (1 << 20), info.total // (1 << 20)
 
     def clock_mhz(self, uuid, kind):
         return self._out("nvmlDeviceGetClockInfo", uuid, ctypes.c_uint, ctypes.c_uint(kind))
@@ -569,6 +581,8 @@ class NvmlGpuPlugin(Plugin):
             out[prefix + "power_draw_w"] = self._ask("power_draw_w", uuid)
             out[prefix + "gfx_clock_mhz"] = self._ask("clock_mhz", uuid, CLOCK_GRAPHICS)
             out[prefix + "mem_clock_mhz"] = self._ask("clock_mhz", uuid, CLOCK_MEM)
+            vram = self._ask("vram_mib", uuid)
+            out[prefix + "vram_used_mib"], out[prefix + "vram_total_mib"] = (None, None) if vram is None else vram
             for kind in KINDS:
                 out[prefix + kind] = _try(self._current, prefix + kind)
             out[prefix + "offset_states_covered"] = _try(self._covered, uuid)

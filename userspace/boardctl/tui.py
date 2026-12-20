@@ -15,7 +15,8 @@ State model (one thread; the only timer is the curses input timeout of the refre
 - BROWSE: the default. s opens SET_EDIT on the selected actuator and c opens CONFIRM with a clear
   request. On the plugins tab (2), p opens CONFIRM with a toggle for the selected plugin. / opens FILTER,
   a toggles all keys (the actuators show only claimed keys by default), ? opens HELP, q quits. Tab cycles
-  the tabs, 1 2 3 pick one, up and down move the selection, and + and - step the refresh time along PERIODS.
+  the tabs. On the main tab 1 to 8 hide or show the numbered pane, as btop does; on the other tabs 1 2 3
+  pick a tab. Up and down move the selection, and + and - step the refresh time along PERIODS.
 - CURVE_VIEW: v on a selected actuator (BROWSE) opens it and reads the config store once. It shows the
   active policy profile's curve for that key, and "not driven" with the reason when the key has no request
   (not managed) or a request kind a curve cannot drive. e opens CURVE_EDIT when a profile exists and the
@@ -148,7 +149,7 @@ def _act_cols(rows):
 PLUGIN_HEADER = ("NAME", "STATE", "KEYS", "ERROR", "SWITCH")
 PLUGIN_COLS = (16, 12, 6, 30, 8)
 FOOTERS = {
-    BROWSE: "s set  c clear  p plugin  / filter  a all keys  ↑↓ select  tab panes  ? help  q quit",
+    BROWSE: "s set  c clear  p plugin  / filter  a all keys  ↑↓ select  1-8 panes  tab tabs  ? help  q quit",
     SET_EDIT: "Tab field  Space persist  Enter review  Esc cancel",
     CONFIRM: "Enter confirm  Esc cancel",
     FILTER: "type to filter  Enter keep  Esc clear",
@@ -160,7 +161,8 @@ FOOTERS = {
 }
 HELP_LINES = (
     "BROWSE    s set  c clear  v curve  p plugin (on tab 2)  / filter  a all keys  ? help  q quit",
-    "          Tab or 1 2 3 pick a pane; up and down move the selection",
+    "          Tab cycles the tabs; on main 1 to 8 hide or show a pane, elsewhere 1 2 3 pick a tab",
+    "          up and down move the selection",
     "          + - refresh time, slower or faster (0.5 to 30 s)",
     "SET_EDIT  Tab next field  Space toggles persist  Enter review  Esc cancel",
     "CURVE     e edits the active profile's curve; Enter in edit reviews the write; Esc backs out",
@@ -398,7 +400,7 @@ def due(last_poll, now, period):
 def new_state():
     return {"mode": BROWSE, "tab": 0, "sel": None, "psel": None, "filter": "", "all_keys": False,
             "form": None, "confirm": None, "curve": None, "pending": None, "error": None, "journal": [], "quit": False,
-            "period": 1.0}
+            "period": 1.0, "hidden": ()}
 
 
 def _step_period(period, up):
@@ -631,6 +633,10 @@ def _browse(state, code, model):
         state["quit"] = True
     elif code == TAB:
         state["tab"] = (state["tab"] + 1) % len(TABS)
+    elif state["tab"] == 0 and ord("1") <= code <= ord("8"):
+        hidden = set(state.get("hidden", ()))
+        hidden ^= {code - ord("0")}
+        state["hidden"] = tuple(sorted(hidden))
     elif code in (ord("1"), ord("2"), ord("3")):
         state["tab"] = code - ord("1")
     elif code in (UP, DOWN):
@@ -1191,6 +1197,9 @@ TUI_READINGS = {"cpu_temp": "hwmon-ro/thermal.x86_pkg_temp.thermal_zone4", "ecof
                 "ada_states_covered": "nvml-gpu/ada_offset_states_covered"}  # the tui_readings defaults
 GPU_FIELDS = ("label", "util", "temp", "limit", "draw", "gfx_clock", "mem_clock", "gfx_offset", "mem_offset", "differ")
 _SUM_LIMITS = ("nvml-gpu/blackwell_power_limit_w", "nvml-gpu/ada_power_limit_w", "cpu-power/pl2_w")  # the sum line's rows
+VRAM = {"Blackwell": ("nvml-gpu/blackwell_vram_used_mib", "nvml-gpu/blackwell_vram_total_mib"),
+        "Ada": ("nvml-gpu/ada_vram_used_mib", "nvml-gpu/ada_vram_total_mib"),
+        "B70": ("xe-b70/vram_used_mib", "xe-b70/vram_total_mib")}  # each card label's VRAM used and total keys, in MiB
 BTOP_SENSORS = (("NVMe1", "hwmon-ro/nvme.nvme1.temp1"), ("DIMM max", "hwmon-ro/spd5118.*.temp1"))
 
 
@@ -1334,7 +1343,15 @@ def _cpu_title(readings, room, disp=None):
                      (_num(readings.get(key)) for key in ("cpu/load.1m", "cpu/load.5m", "cpu/load.15m")))
     return _fit_cells(["cpu", _whole(readings.get("cpu/util.total_pct"), "%"), f"load {loads}",
                        _whole(readings.get(disp["tui_readings"]["cpu_temp"]), "°C"),
-                       _whole(_cpu_package_draw(readings), " W")], room, sep=" ─ ")
+                       _whole(_cpu_package_draw(readings), " W"), _mem_cell(readings)], room, sep=" ─ ")
+
+
+def _mem_cell(readings):
+    """Host RAM in use: a 6-cell meter, then used over total in whole GiB; a dash while either is missing."""
+    used, total = _num(readings.get("cpu/mem.used_gib")), _num(readings.get("cpu/mem.total_gib"))
+    if used is None or total is None:
+        return "mem —"
+    return f"mem {tui_kit.meter(_ratio(used, total), 6)} {round(used)}/{round(total)}G"
 
 
 def _cpu_cell(number, util, mhz):
@@ -1379,7 +1396,7 @@ def graph_blocks(ui, width, height):
     """The multi-row graphs on the frame render() draws, as (top, bottom, left, right) blocks for tui_kit.frame_spans.
     Only the btop main screen has one: the CPU busy graph, six rows under the two header lines and the cpu rule."""
     overlay = ui["mode"] in (SET_EDIT, CONFIRM, HELP, SENDING, ERROR, CURVE_VIEW, CURVE_EDIT)
-    if ui["tab"] != 0 or overlay or width < BTOP_MIN_W or height < BTOP_MIN_H:
+    if ui["tab"] != 0 or overlay or width < BTOP_MIN_W or height < BTOP_MIN_H or 1 in ui.get("hidden", ()):
         return []
     return [(3, 8, 1, 1 + _cpu_graph_width(width))]
 
@@ -1467,7 +1484,7 @@ def _btop_gpu_rows(readings, history, width, disp=None):
                  f"gfx {_whole(readings.get(gfx_key)):>5} MHz",
                  f"off {_signed(readings.get(gfx_off))}/{_signed(readings.get(mem_off))}",
                  _gpu_states(readings, differ)]
-        rows += [_fit_cells(cells, width), _braille_row(_series(history, util_key), width, 0, 100)]
+        rows += [_fit_cells(cells, width), _vram_graph_row(readings, history, name, util_key, width)]
     b70 = disp["tui_b70"]
     busy = _num(readings.get(b70["busy"]))
     cells = [f"{b70['label']:<10}busy {_whole(busy, '%'):>4} {tui_kit.meter(_ratio(busy, 100), 8)}",
@@ -1475,8 +1492,24 @@ def _btop_gpu_rows(readings, history, width, disp=None):
              f"{_whole(readings.get(b70['draw']))}/{_whole(readings.get(b70['cap']))} W",
              f"gfx {_whole(readings.get(b70['gfx_clock'])):>5} MHz",
              f"fan {_fan_percent(readings, b70)}"]
-    rows += [_fit_cells(cells, width), _braille_row(_series(history, b70["busy"]), width, 0, 100)]
+    rows += [_fit_cells(cells, width), _vram_graph_row(readings, history, b70["label"], b70["busy"], width)]
     return rows
+
+
+def _vram_cell(readings, label):
+    """A card's VRAM in use under its stats row: an 8-cell meter, then used over total in GiB; a dash while missing."""
+    used, total = (_num(readings.get(key)) for key in VRAM.get(label, (None, None)))
+    if used is None or total is None:
+        return f"{'':<10}vram {tui_kit.meter(None, 8)} —"
+    return f"{'':<10}vram {tui_kit.meter(_ratio(used, total), 8)} {used / 1024:.1f}/{total / 1024:.1f}G"
+
+
+def _vram_graph_row(readings, history, label, busy_key, width):
+    """The VRAM cell, then the card's busy graph in the room left; the graph alone when the cell would not leave 8."""
+    cell = _vram_cell(readings, label) + "  "
+    if width - len(cell) < 8:
+        return _braille_row(_series(history, busy_key), width, 0, 100)
+    return cell + _braille_row(_series(history, busy_key), width - len(cell), 0, 100)
 
 
 def _pct(value):
@@ -1555,38 +1588,74 @@ def _cell_row(left, act_w, right, proc_w):
     return "│" + _pad(left, act_w) + "│" + _pad(right, proc_w) + "│"
 
 
+def _pane_pair(panes, width, left_w, split_above):
+    """(lines, split) for a row of shown panes, each (number, title, rows at a width): two side by side, one across the
+    whole width, or none. split says whether the lines end in a two-pane row; split_above, whether the lines above do."""
+    if len(panes) == 2:
+        (_, left_title, left), (_, right_title, right) = panes
+        return _two_col(left_title, left(left_w), right_title, right(width - left_w - 3), width, left_w,
+                        mid="┼" if split_above else "┬"), True
+    if len(panes) == 1:
+        _, title, rows = panes[0]
+        rule = _split_rule(title, "", width, "┴" if split_above else "─", left_w)
+        return [rule] + [_frame_row(row, width) for row in rows(width - 2)], False
+    return [], split_above
+
+
+def _procs_alone(model, width, room, under, left_w, hidden):
+    """The rows under the panes when the actuators are hidden: the process list across the whole width when it is shown
+    and the model has one, else blank frame rows; room lines either way."""
+    if room <= 0:
+        return []
+    procs_list = model.get("procs")
+    if 8 in hidden or not isinstance(procs_list, list) or room < 2:
+        return [_split_rule("", "", width, under, left_w)] + [_frame_row("", width)] * (room - 1)
+    prog_w = width - 2 - 40
+    rows = [_proc_row(proc, prog_w) for proc in procs_list][:room - 2]
+    rows += [""] * (room - 2 - len(rows))
+    return ([_split_rule(f"⁸procs ─ {len(procs_list)} ─ by cpu", "", width, under, left_w),
+             _frame_row(_proc_header(prog_w), width)] + [_frame_row(row, width) for row in rows])
+
+
 def _btop_body(model, ui, width, avail, disp=None):
     """The btop-style main body: CPU, power | GPUs, fans | thermals, then actuators and the journal.
     The actuator rows take the room left, so the body is avail lines when the actuator list is short.
     With a process list in the model and room beside the actuators, the list fills the right cell of the actuator rows."""
     readings = dict(_readings(model))
     history, status = _dict(model.get("history")), _dict(model.get("status"))
+    hidden = set(ui.get("hidden", ()))
     left_w = (width - 3) // 2
-    right_w = width - left_w - 3
-    panes = (_btop_cpu_rows(readings, history, width, disp)
-             + _two_col("²power", _btop_power_rows(readings, history, left_w, disp),
-                        "³gpus ─ " + _states_covered(readings, disp), _btop_gpu_rows(readings, history, right_w, disp),
-                        width, left_w)
-             + _two_col("⁴fans", _btop_fan_rows(readings, status, history, left_w, disp),
-                        "⁵thermals", _btop_thermal_rows(readings, history, right_w, disp), width, left_w, mid="┼"))
+    panes = _btop_cpu_rows(readings, history, width, disp) if 1 not in hidden else []
+    split_above = False  # whether the lines above end in a split pane pair, whose join the next rule must close
+    pairs = (((2, "²power", lambda w: _btop_power_rows(readings, history, w, disp)),
+              (3, "³gpus ─ " + _states_covered(readings, disp), lambda w: _btop_gpu_rows(readings, history, w, disp))),
+             ((4, "⁴fans", lambda w: _btop_fan_rows(readings, status, history, w, disp)),
+              (5, "⁵thermals", lambda w: _btop_thermal_rows(readings, history, w, disp))))
+    for pair in pairs:
+        lines, split_above = _pane_pair([pane for pane in pair if pane[0] not in hidden], width, left_w, split_above)
+        panes += lines
+    under = "┴" if split_above else "─"
     cells = _actuator_cells(model, ui)
     rows, anchor = _actuator_rows(cells, ui)
-    split = _proc_split(model, cells, width, left_w)
-    journal = _journal_block(model, width, "⁷journal")
+    split = _proc_split(model, cells, width, left_w) if 8 not in hidden else None
+    journal = _journal_block(model, width, "⁷journal") if 7 not in hidden else []
+    if 6 in hidden:
+        return panes + _procs_alone(model, width, avail - len(panes) - len(journal), under, left_w, hidden) + journal
     room = avail - len(panes) - 2 - len(journal)
     shown = _window(rows, anchor, room)
     shown += [""] * max(room - len(shown), 0)
     if split is None:
-        table = [_split_rule("⁶" + _filter_title(ui), "", width, "┴", left_w),
+        table = [_split_rule("⁶" + _filter_title(ui), "", width, under, left_w),
                  _frame_row("  " + _columns(ACT_HEADER, _act_cols(cells)), width)]
         return panes + table + [_frame_row(row, width) for row in shown] + journal
     act_w, proc_w = split
     procs_list = model["procs"]
     prog_w = proc_w - 40
     rule = _split_rule("⁶" + _filter_title(ui), f"⁸procs ─ {len(procs_list)} ─ by cpu", width, "┬", act_w)
-    table = [_set_join(rule, left_w + 1, "┴"),
+    table = [_set_join(rule, left_w + 1, under) if split_above else rule,
              _cell_row("  " + _columns(ACT_HEADER, _act_cols(cells)), act_w, _proc_header(prog_w), proc_w)]
-    journal[0] = _set_join(journal[0], act_w + 1, "┴")
+    if journal:
+        journal[0] = _set_join(journal[0], act_w + 1, "┴")
     proc_rows = [_proc_row(proc, prog_w) for proc in procs_list]
     body = [_cell_row(row, act_w, proc_rows[index] if index < len(proc_rows) else "", proc_w)
             for index, row in enumerate(shown)]

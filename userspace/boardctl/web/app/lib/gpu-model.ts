@@ -14,6 +14,8 @@ export type GpuView = {
   temps: { label: string; c: number | null }[];
   clock: { label: string; mhz: number | null; maxMhz: number | null; markers: { at: number; label: string }[] };
   memClockMhz: number | null;
+  /** VRAM in use and in total, in GiB (the plugins read MiB). */
+  vram: { usedGib: number | null; totalGib: number | null };
   power: { draw: number | null; limit: number | null; limitLabel: "limit" | "cap" };
   fan: FanView;
   utilPct: number | null;
@@ -34,6 +36,20 @@ const OC_APPLIED = /^hwmon-ro\/xe_oc\..+\.freq1$/;
 function ocAppliedOf(readings: Obj): number | null {
   const key = Object.keys(readings).find((k) => OC_APPLIED.test(k));
   return key === undefined ? null : finiteNumber(readings[key]);
+}
+
+const gib = (mib: number | null): number | null => (mib === null ? null : mib / 1024);
+
+/** Both sides or neither: a used value with no total has no scale to show against. */
+function vramOf(usedMib: number | null, totalMib: number | null): GpuView["vram"] {
+  if (usedMib === null || totalMib === null || totalMib <= 0) return { usedGib: null, totalGib: null };
+  return { usedGib: gib(usedMib), totalGib: gib(totalMib) };
+}
+
+/** A card's VRAM in GiB from its two MiB reading keys; never throws. */
+export function vramGib(readings: unknown, usedKey: string, totalKey: string): GpuView["vram"] {
+  const r = asObject(readings);
+  return vramOf(finiteNumber(r[usedKey]), finiteNumber(r[totalKey]));
 }
 
 function fanOf(fans: FanView[], dutyKey: string): FanView {
@@ -61,6 +77,7 @@ function nvidia(
     temps: [{ label: "GPU", c: n(`nvml-fan/${c}_temp`) }],
     clock: { label: "gfx clock", mhz: n(`nvml-gpu/${c}_gfx_clock_mhz`), maxMhz: n(`nvml-gpu/${c}_locked_gfx_max_mhz`), markers: [] },
     memClockMhz: n(`nvml-gpu/${c}_mem_clock_mhz`),
+    vram: vramOf(n(`nvml-gpu/${c}_vram_used_mib`), n(`nvml-gpu/${c}_vram_total_mib`)),
     power: { draw: n(`nvml-gpu/${c}_power_draw_w`), limit: n(`nvml-gpu/${c}_power_limit_w`), limitLabel: "limit" },
     fan: fanOf(fans, `nvml-fan/${c}_fan`),
     utilPct: n(utilKey),
@@ -94,6 +111,7 @@ function b70(readings: Obj, rows: ActuatorRow[], fans: FanView[]): GpuView {
     temps: [{ label: "pkg", c: n("xe-b70/temp_pkg") }, { label: "VRAM", c: n("xe-b70/temp_vram") }],
     clock: { label: "gt clock", mhz: n("xe-b70-power/gt_act_mhz"), maxMhz: n("xe-b70-power/gt_max_mhz"), markers },
     memClockMhz: null,
+    vram: vramOf(n("xe-b70/vram_used_mib"), n("xe-b70/vram_total_mib")),
     power: { draw: n("xe-b70-power/power_draw_w"), limit: n("xe-b70-power/power_cap_w"), limitLabel: "cap" },
     fan: fanOf(fans, "xe-b70/fan"),
     utilPct: n("xe-b70-power/busy_pct"),

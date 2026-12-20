@@ -7,7 +7,7 @@ import { DataGrid, type GridColDef } from "@mui/x-data-grid";
 import { actuatorRows, asObject, DASH, text, type ActuatorRow } from "@/lib/board-model";
 import { gpuViews, type GpuView } from "@/lib/gpu-model";
 import { ownerOf, pageCurves } from "@/lib/pages-model";
-import { fmtC, fmtMhz, fmtPct, fmtRatio, fmtRpm, fmtW } from "@/lib/format";
+import { fmtC, fmtGib, fmtMhz, fmtPct, fmtRatio, fmtRpm, fmtW } from "@/lib/format";
 import { COLOR, ENTITY, MONO, TEXT, loadBand, tempBand } from "@/lib/tokens";
 import { dataGridSx } from "@/components/theme";
 import { ArcGauge } from "@/components/kit/ArcGauge";
@@ -110,6 +110,7 @@ function GpuCard({ g, history, open, openCurve, curveLabel, ocState }: { g: GpuV
           valueText={fmtRatio(g.clock.mhz, g.clock.maxMhz, " MHz")} gradient="power" markers={g.clock.markers}
         />
         <GradientMeter label="mem clock" value={g.memClockMhz} max={null} valueText={fmtMhz(g.memClockMhz)} />
+        <GradientMeter label="VRAM" value={g.vram.usedGib} max={g.vram.totalGib} valueText={fmtGib(g.vram.usedGib, g.vram.totalGib)} />
         <GradientMeter
           label="utilization" value={g.utilPct} max={100}
           valueText={nvidia ? fmtPct(g.utilPct) : `${fmtPct(g.utilPct)} · ${g.utilNote}`}
