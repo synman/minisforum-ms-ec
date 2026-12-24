@@ -72,14 +72,16 @@ describe("enrollment (W6)", () => {
 
   it("answers 502 to a valid token when the credential store is unavailable", async () => {
     const real = bridge.mint();
+    expect(await listCredentials()).toEqual([]);
     bridge.credentialsDown = true;
     try {
-      await new Promise((r) => setTimeout(r, 5100)); // past the 5 s credential cache
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() + 5100); // past the 5 s credential cache
       expect((await registerOptions(jsonRequest({ t: real }))).status).toBe(502);
     } finally {
       bridge.credentialsDown = false;
     }
-  }, 15000);
+  });
 
   it("does not forward a valid registration to the bridge when the token is wrong", async () => {
     const real = bridge.mint();
