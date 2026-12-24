@@ -20,6 +20,8 @@ type Stored = { id: string; publicKey: string; counter: number; transports: stri
 export class FakeBridge {
   /** When set, GET /auth/credentials answers 503, as the bridge does when the vault read fails. */
   credentialsDown = false;
+  /** The status POST /auth/enroll-check answers with. The body is the same at any status. */
+  enrollCheckStatus = 200;
   server!: Server;
   token = randomBytes(32).toString("hex");
   enroll: { sha256: string; expires: number } | null = null;
@@ -87,7 +89,7 @@ export class FakeBridge {
     }
     if (req.method === "POST" && path === "/auth/enroll-check") {
       const token = (body as { enroll_token?: unknown } | null)?.enroll_token;
-      return send(200, { valid: this.tokenValid(token, Date.now()) });
+      return send(this.enrollCheckStatus, { valid: this.tokenValid(token, Date.now()) });
     }
     if (req.method === "POST" && path === "/auth/credentials") {
       const b = body as { enroll_token?: unknown; credential?: Omit<Stored, "created"> } | null;

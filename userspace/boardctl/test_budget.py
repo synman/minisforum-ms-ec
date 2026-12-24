@@ -878,6 +878,18 @@ class RefusedBudgetTests(unittest.TestCase):
             self.assertIn(key, self.core.claims)
         self.assertIn("injected release refusal", self.journal())
 
+    def test_a_frozen_key_asked_below_a_raised_card_minimum_is_lowered_to_that_minimum(self):
+        self.core._held[B_KEY] = ("test", "release held: test")
+        self.nv.refuse = {"release"}
+        self.core.tick()
+        self.assertTrue(self.core._frozen)
+        self.assertEqual(self.rig.watts()[B_KEY], 70)
+        self.core.set(B_KEY, 62, "test")  # inside the 60 W minimum of this moment
+        set_card_min(self.rig, B_KEY, 65)  # the card's minimum rises before the tick that writes it
+        self.core.tick()
+        self.assertTrue(self.core._frozen)
+        self.assertEqual(self.rig.watts()[B_KEY], 65)
+
     def test_a_refused_pl2_write_skips_the_tick_increases(self):
         self.core.set(P1_KEY, 80, "test")  # PL1 first: PL1 never sits above PL2
         self.core.set(P2_KEY, 80, "test")  # PL2 must come down, and its write is refused

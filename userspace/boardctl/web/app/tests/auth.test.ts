@@ -70,6 +70,17 @@ describe("enrollment (W6)", () => {
     expect(bridge.credentialPosts).toHaveLength(0);
   });
 
+  it("refuses a token when the bridge's check fails, whatever the body says", async () => {
+    const real = bridge.mint();
+    bridge.enrollCheckStatus = 503;
+    try {
+      expect((await registerOptions(jsonRequest({ t: real }))).status).toBe(403);
+    } finally {
+      bridge.enrollCheckStatus = 200;
+    }
+    expect((await registerOptions(jsonRequest({ t: real }))).status).toBe(200); // the same token, once the check answers
+  });
+
   it("answers 502 to a valid token when the credential store is unavailable", async () => {
     const real = bridge.mint();
     expect(await listCredentials()).toEqual([]);
