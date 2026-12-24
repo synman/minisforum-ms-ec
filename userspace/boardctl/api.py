@@ -80,6 +80,7 @@ class Api:
         except KeyError as exc:
             return {"ok": False, "error": f"missing field {exc}"}
         except Exception as exc:  # the client always gets a reply
+            log.error("request failed op=%.40r error=%s", req.get("op"), type(exc).__name__)
             return {"ok": False, "error": f"internal error: {type(exc).__name__}: {exc}"}
 
     def _do(self, req, uid, gid):

@@ -153,6 +153,6 @@ def discover(plugins_dir):
                 raise ValueError(f"duplicate plugin name {plugin.name}")
             found[plugin.name] = plugin
         except Exception as exc:  # a broken plugin is skipped, never fatal
-            log.debug("plugin skipped at load name=%s error=%s", entry, type(exc).__name__)
+            log.warning("plugin skipped at load name=%s error=%s", entry, type(exc).__name__)
             skipped[entry] = f"{type(exc).__name__}: {exc}"
     return found, skipped

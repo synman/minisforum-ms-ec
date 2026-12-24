@@ -10,9 +10,10 @@ services:
       - "${BOARDCTL_WEB_GID:?set to the boardctl-web group id}"
     volumes:
       - /run/boardctl-web:/run/boardctl-web:ro
-    # At most three files of 10 MB, the oldest dropped first.
+    # At most three files of 10 MB, the oldest dropped first. This driver has no age limit.
     logging:
       driver: json-file
       options:
         max-size: "10m"
         max-file: "3"
+        compress: "true"

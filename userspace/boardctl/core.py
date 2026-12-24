@@ -274,6 +274,7 @@ class Core:
             self._streak[name] = streak
             self._retry_at[name] = self.clock() + self._backoff(streak)
             self.state[name] = "faulted"
+            log.warning("plugin faulted name=%s error=%s", name, type(exc).__name__)
             self._journal("plugin", name=name, new="faulted", reason=self.errors[name], source="core")
 
     def _run(self, name, fn):
@@ -480,6 +481,7 @@ class Core:
         boot fallback until one is applied), and the failure is journaled once per distinct error (rule 7)."""
         self._boot_fallback()
         if self.config_error != str(exc):
+            log.warning("config refused, the one in force is kept kind=%s error=%s", kind, type(exc).__name__)
             self._journal("config", reason=f"kept previous config: {exc}", source=source)
         self.config_error = str(exc)
         if kind == "signature" and self._failure in ("check", "read"):

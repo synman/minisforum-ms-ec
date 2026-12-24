@@ -56,7 +56,12 @@ def _finite_float(text):
 
 
 class ClientError(Exception):
-    """A socket failure, a malformed reply, or ok false."""
+    """A socket failure, a malformed reply, or ok false. `kind` is fixed words for the log: the text of a refusal is the
+    daemon's own, and must not reach a line."""
+
+    def __init__(self, text, kind="refused"):
+        super().__init__(text)
+        self.kind = kind
 
 
 class Client:
@@ -76,15 +81,15 @@ class Client:
                 with sock.makefile("rb") as stream:
                     line = stream.readline(REPLY_CAP + 2)
         except OSError as exc:
-            raise ClientError(f"socket {self.path} unreachable: {exc}") from exc
+            raise ClientError(f"socket {self.path} unreachable: {exc}", f"socket unreachable {type(exc).__name__}") from exc
         if len(line.rstrip(b"\n")) > REPLY_CAP:
-            raise ClientError("reply too long")
+            raise ClientError("reply too long", "reply too long")
         try:
             reply = json.loads(line, parse_constant=_reject_constant, parse_float=_finite_float)
         except (ValueError, RecursionError) as exc:
-            raise ClientError("malformed reply") from exc
+            raise ClientError("malformed reply", "malformed reply") from exc
         if not isinstance(reply, dict):
-            raise ClientError("malformed reply")
+            raise ClientError("malformed reply", "malformed reply")
         if reply.get("ok") is not True:
             raise ClientError(str(reply.get("error", "refused")))
         return reply
@@ -144,19 +149,19 @@ class Feature:
         try:
             reply = self.client.call({"op": "list"})
         except ClientError as exc:
-            log.warning("list skipped: %s", exc)
+            log.warning("list skipped: %s", exc.kind)
             return False
         record = {"t": self.clock(), "r": reply.get("readings", {})}
         try:
             line = json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n"
         except ValueError as exc:
-            log.warning("list skipped, reading is not strict JSON: %s", exc)
+            log.warning("list skipped, reading is not strict JSON error=%s", type(exc).__name__)
             return False
         try:
             self.append(line.encode())
         except OSError as exc:
             if not self.write_failed:
-                log.error("history write failed, will keep trying: %s", exc)
+                log.error("history write failed, will keep trying error=%s errno=%s", type(exc).__name__, exc.errno)
             self.write_failed = True
             return False
         if self.write_failed:
