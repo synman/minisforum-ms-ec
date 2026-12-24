@@ -14,6 +14,7 @@ from userspace.boardctl.core import Core
 from userspace.boardctl.plugin import OwnerActive, Refused
 from userspace.boardctl.plugins import nvml_gpu
 from userspace.boardctl.plugins.nvml_gpu import NvmlError, NvmlGpuPlugin
+from userspace.boardctl.seed_parts import in_parts
 
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 BLACKWELL = "GPU-3e3d4d5f-96df-5440-d10d-92e8d160445c"
@@ -849,10 +850,11 @@ class NvmlGpuTests(unittest.TestCase):
         if release:  # I4: a refused release keeps every claim prior for the key
             self.assertEqual(saved_at(root).get(aid), before)
 
-    def test_offset_invariants_hold_over_500_seeds(self):
+    @in_parts(500, 8)
+    def test_offset_invariants_hold_over_500_seeds(self, seeds):
         """I1 to I4 over 500 seeds of 200 random steps: sets, sets to the held reading, claims, releases and queued faults."""
         stats = {"ok": 0, "refused": 0, "i1": 0, "i2": 0}
-        for seed in range(500):
+        for seed in seeds:
             rng = random.Random(seed)
             root = os.path.join(self.root, f"seed{seed}")
             fake = FakeNvml(fake_cards())

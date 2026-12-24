@@ -21,6 +21,7 @@ from collections import defaultdict
 from unittest import mock
 
 from . import bridge as b
+from ..seed_parts import in_parts
 
 DEFAULT_AUTH = object()  # req() sends the suite's good bearer unless a test passes auth explicitly, even None
 CLIENT_TIMEOUT_S = 3.0  # every client socket is bounded: a bridge that stops answering fails the test within seconds
@@ -915,16 +916,17 @@ def _run_seed(seed):
 
 
 class FuzzTests(unittest.TestCase):
-    def test_fuzz_300_seeds_have_no_failing_seed(self):
+    @in_parts(FUZZ_SEEDS, 10)
+    def test_fuzz_300_seeds_have_no_failing_seed(self, seeds):
         failing, ran = {}, 0
-        for seed in range(FUZZ_SEEDS):
+        for seed in seeds:
             found = _run_seed(seed)
             ran += 1
             if found:
                 failing[seed] = found
                 if any(v.startswith(("HANG", "B6 client error")) for v in found):
                     break  # a hung or dead connection: stop the sweep so a regression fails within seconds
-        print(f"\nfuzz: {ran} of {FUZZ_SEEDS} seeds x {FUZZ_REQUESTS} requests x {FUZZ_THREADS} threads, "
+        print(f"\nfuzz: {ran} of {len(seeds)} seeds x {FUZZ_REQUESTS} requests x {FUZZ_THREADS} threads, "
               f"failing seeds = {len(failing)}")
         self.assertEqual(failing, {}, "failing seeds: %s" % sorted(failing)[:10])
 

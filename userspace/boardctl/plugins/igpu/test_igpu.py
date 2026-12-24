@@ -11,6 +11,7 @@ from userspace.boardctl.core import Core
 from userspace.boardctl.plugin import Refused
 from userspace.boardctl.plugins import igpu as igpu_mod
 from userspace.boardctl.plugins.igpu import B70_PCI, IgpuPlugin
+from userspace.boardctl.seed_parts import in_parts
 
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PREFIX = "igpu/"  # keys are igpu/<actuator id>
@@ -295,9 +296,10 @@ class IgpuTests(unittest.TestCase):
         self.assertEqual(core.status()["claims"], {})
         self.assertFalse(os.path.exists(os.path.join(self.root, "var")))
 
-    def test_core_writes_stay_inside_hardware_bounds(self):
+    @in_parts(100, 2)
+    def test_core_writes_stay_inside_hardware_bounds(self, seeds):
         writes = 0
-        for seed in range(100):
+        for seed in seeds:
             rng = random.Random(seed)
             tmp = os.path.join(self.root, f"seed{seed}")
             build_tree(tmp)

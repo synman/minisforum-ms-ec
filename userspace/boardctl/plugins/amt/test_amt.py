@@ -1042,6 +1042,11 @@ def wait_until(pred, bound=3.0):
 
 
 class ThreadedSendTests(unittest.TestCase):
+    def setUp(self):  # an idle sender sees stop() at its next look, so ten plugins in one test wait ten looks
+        patch = mock.patch.object(amt_mod, "SEND_POLL_S", 0.02)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def _plugin(self, remote):
         p = AmtPlugin(transport=remote, vault=lambda: TOKEN, clock=Clock(), threaded=True,
                       root=tempfile.mkdtemp(dir=TMP))
@@ -1107,7 +1112,7 @@ class ThreadedSendTests(unittest.TestCase):
         p.write("power_cmd", 113)  # in flight, held at the gate
         self.assertTrue(wait_until(lambda: p._in_flight is not None))
         p.write("power_cmd", 213)  # queued behind it
-        with self.assertLogs("boardctl.amt", level="WARNING") as cm:
+        with self.assertLogs("boardctl.amt", level="WARNING") as cm, mock.patch.object(amt_mod, "JOIN_S", 0.2):
             reported = p.stop()
         gate.set()
         p._sender.join(3)
@@ -1126,7 +1131,8 @@ class ThreadedSendTests(unittest.TestCase):
         p.write("power_cmd", 313)  # queued
         self.assertTrue(wait_until(lambda: p._outbox.qsize() == 2))
         p.release("power_cmd")  # the core releases every key before stop()
-        self.assertEqual(p.stop(), ["power_cmd 213 dropped", "power_cmd 313 dropped", "power_cmd 113 in flight"])
+        with mock.patch.object(amt_mod, "JOIN_S", 0.2):
+            self.assertEqual(p.stop(), ["power_cmd 213 dropped", "power_cmd 313 dropped", "power_cmd 113 in flight"])
 
     def test_stop_lists_only_releases_inside_the_shutdown_window(self):
         gate = threading.Event()
@@ -1143,7 +1149,8 @@ class ThreadedSendTests(unittest.TestCase):
         p.write("power_cmd", 313)
         p.release("power_cmd")  # at 980: 20 s before the stop, inside the window
         clock.now = 1000.0
-        self.assertEqual(p.stop(), ["power_cmd 313 dropped", "power_cmd 113 in flight"])
+        with mock.patch.object(amt_mod, "JOIN_S", 0.2):
+            self.assertEqual(p.stop(), ["power_cmd 313 dropped", "power_cmd 113 in flight"])
 
     def test_stop_lists_an_outcome_unknown_settled_during_the_join(self):
         gate = threading.Event()
@@ -1166,7 +1173,8 @@ class ThreadedSendTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: p._in_flight is not None))
         p._stop.set()
         p._outcome(p._in_flight, 2)  # settled before the sender's finally runs, as when stop()'s join timed out
-        self.assertEqual(p.stop(), ["power_cmd 113 outcome unknown"])
+        with mock.patch.object(amt_mod, "JOIN_S", 0.2):
+            self.assertEqual(p.stop(), ["power_cmd 113 outcome unknown"])
 
     def test_queued_commands_are_sent_in_order(self):
         remote = Remote()

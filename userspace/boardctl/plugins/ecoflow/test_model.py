@@ -18,6 +18,7 @@ from userspace.boardctl.plugins.ecoflow import BACKUP, MAX_CHARGE, MIN_DISCHARGE
 from userspace.boardctl.plugins.ecoflow import _coerce, _within
 from userspace.boardctl.plugin import OwnerActive
 from userspace.boardctl.plugins.ecoflow.appapi import READINGS, AppApiError
+from userspace.boardctl.seed_parts import in_parts
 
 SEEDS, STEPS = 500, 200
 START = {MAX_CHARGE: 90, MIN_DISCHARGE: 10, BACKUP: 40, "ac_charge_watts": 1000, "car_input_current_ma": 6000,
@@ -375,10 +376,11 @@ def run_seed(seed):
 
 
 class ModelFuzz(unittest.TestCase):
-    def test_fuzz_release_500_seeds_by_200_steps_with_0_failing_seeds(self):
+    @in_parts(SEEDS, 5)
+    def test_fuzz_release_500_seeds_by_200_steps_with_0_failing_seeds(self, seeds):
         totals = [0, 0]
         failing = []
-        for seed in range(SEEDS):
+        for seed in seeds:
             restores, voids, violations, events = run_seed(seed)
             totals[0] += restores
             totals[1] += voids
@@ -386,7 +388,7 @@ class ModelFuzz(unittest.TestCase):
                 failing.append(seed)
                 print(f"FAILING SEED {seed}: {violations[:5]}")
                 print(f"EVENTS {seed}: {events}")
-        print(f"fuzz_release: {SEEDS} seeds, {STEPS} steps, {totals[0]} restores, {totals[1]} voids, "
+        print(f"fuzz_release: {len(seeds)} seeds, {STEPS} steps, {totals[0]} restores, {totals[1]} voids, "
               f"{len(failing)} failing seeds")
         self.assertEqual(failing, [])
 

@@ -14,6 +14,7 @@ import unittest
 
 from . import drift
 from .drift import REASON_CAP, READ_CAP, Client, ClientError, Feature, Refused
+from .seed_parts import in_parts
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EXPECT = "550.54"
@@ -40,7 +41,7 @@ class FakeDaemon:
                 self.wfile.write((json.dumps(daemon.answer(req)) + "\n").encode())
 
         self.server = socketserver.ThreadingUnixStreamServer(self.path, Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     def answer(self, req):
         if req["op"] == "status":
@@ -465,14 +466,15 @@ class DriftTest(unittest.TestCase):
         with self.assertRaisesRegex(drift.ConfigError, r"^period_s must be an integer from 10 to 86400$"):
             drift.parse_config({"period_s": 86401, "checks": []})
 
-    def test_fuzz_300_seeds_by_50_loops_has_zero_failing_seeds_and_every_branch_is_hit(self):
+    @in_parts(FUZZ_SEEDS, 4)
+    def test_fuzz_300_seeds_by_50_loops_has_zero_failing_seeds_and_every_branch_is_hit(self, seeds):
         failing, hits = [], collections.Counter()
-        for seed in range(FUZZ_SEEDS):
+        for seed in seeds:
             problems, seed_hits = fuzz_seed(seed, self.dir)
             hits.update(seed_hits)
             if problems:
                 failing.append((seed, problems[0]))
-        print(f"\nfuzz branch counters ({FUZZ_SEEDS} seeds x {FUZZ_LOOPS} loops, loops reaching each branch): "
+        print(f"\nfuzz branch counters ({len(seeds)} seeds x {FUZZ_LOOPS} loops, loops reaching each branch): "
               + ", ".join(f"{name}={hits[name]}" for name in BRANCHES), flush=True)
         self.assertEqual(failing, [])
         for name in BRANCHES:
@@ -508,7 +510,7 @@ class BoundedReadTests(unittest.TestCase):
                 self.wfile.write(b"x" * (drift.REPLY_CAP + 10))
 
         server = socketserver.ThreadingUnixStreamServer(path, Long)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         with self.assertRaisesRegex(drift.ClientError, "reply too long"):
@@ -525,7 +527,7 @@ class BoundedReadTests(unittest.TestCase):
                 self.wfile.write(b"[" * 200000 + b"]" * 200000 + b"\n")
 
         server = socketserver.ThreadingUnixStreamServer(path, Nested)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         logs = []
@@ -544,7 +546,7 @@ class BoundedReadTests(unittest.TestCase):
                 self.wfile.write(reply)
 
         server = socketserver.ThreadingUnixStreamServer(path, Fixed)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return path

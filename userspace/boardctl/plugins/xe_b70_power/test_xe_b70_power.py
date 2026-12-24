@@ -11,6 +11,7 @@ from userspace.boardctl.core import Core
 from userspace.boardctl.plugin import Refused
 from userspace.boardctl.plugins import xe_b70_power as xe
 from userspace.boardctl.plugins.xe_b70_power import PCI_NAME, XeB70PowerPlugin
+from userspace.boardctl.seed_parts import in_parts
 
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PREFIX = "xe-b70-power/"
@@ -317,9 +318,10 @@ class XeB70PowerTests(unittest.TestCase):
         self.assertEqual(core.status()["claims"], {})
         self.assertFalse(os.path.exists(os.path.join(self.root, "var")))
 
-    def test_core_writes_stay_inside_hardware_bounds(self):
+    @in_parts(100, 2)
+    def test_core_writes_stay_inside_hardware_bounds(self, seeds):
         writes = 0
-        for seed in range(100):
+        for seed in seeds:
             rng = random.Random(seed)
             tmp = os.path.join(self.root, f"seed{seed}")
             build_tree(tmp)
@@ -538,10 +540,11 @@ class XeB70SetterTests(unittest.TestCase):
         self.assertEqual(self.kernel.log, [])
         self.assertFalse(os.path.exists(os.path.join(self.root, "var")))
 
-    def test_core_fuzz_every_device_write_lies_within_the_live_bounds_and_none_repeats_a_value(self):
+    @in_parts(100, 3)
+    def test_core_fuzz_every_device_write_lies_within_the_live_bounds_and_none_repeats_a_value(self, seeds):
         writes = 0
         keys = ("gt0_power_profile", "gt1_power_profile")
-        for seed in range(100):
+        for seed in seeds:
             rng = random.Random(seed)
             tmp = os.path.join(self.root, f"seed{seed}")
             build_tree(tmp)

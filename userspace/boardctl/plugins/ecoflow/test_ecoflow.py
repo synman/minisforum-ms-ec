@@ -1992,8 +1992,11 @@ class EcoFlowTests(unittest.TestCase):
         self.assertEqual((self.fake.value(MAX), self.fake.value("xboost"), self.fake.value("car_charger")), (90, 0, 1))
         self.fake.mute = True  # the dead cloud
         started = time.monotonic()
-        core.shutdown()
-        self.assertLess(time.monotonic() - started, 20.0)
+        # 1 s here. The real 9 s and its fit in the core's 20 s are pinned beside READ_TIMEOUT_S above.
+        with mock.patch.object(eco, "RELEASE_WAIT_S", 1):
+            core.shutdown()
+        self.assertGreaterEqual(time.monotonic() - started, 1.0)  # stop() used its whole wait on the dead cloud
+        self.assertLess(time.monotonic() - started, 12.0)
         self.assertIn(("release", "x"), probe.calls)
         self.assertEqual(probe.calls[-1], ("stop",))
         self.assertEqual(self.load_saved().keys(), {MAX, "xboost", "car_charger"})  # the releases did not land

@@ -168,8 +168,9 @@ class SectionSchemaTests(unittest.TestCase):
                     tokens = (node.module or "").split(".") + [alias.name for alias in node.names]
                 else:
                     tokens = []
-                with self.subTest(file=name):
-                    self.assertEqual(set(tokens) & BANNED, set())
+                if set(tokens) & BANNED:  # a subtest per clean node would be 26,000 reports
+                    with self.subTest(file=name, line=node.lineno):
+                        self.assertEqual(set(tokens) & BANNED, set())
                 if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
                     if "schema.json" in node.value:
                         with self.subTest(file=name, value=node.value):

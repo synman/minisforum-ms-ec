@@ -30,6 +30,7 @@ from .plugins.cpu_power import CpuPowerPlugin
 from .plugins.cpu_power.test_cpu_power import limit, make_tree
 from .plugins.nvml_gpu import NvmlGpuPlugin
 from .plugins.nvml_gpu.test_nvml_gpu import ADA, BLACKWELL, FakeNvml, card
+from .seed_parts import in_parts
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -1069,9 +1070,10 @@ class BoardctlTests(unittest.TestCase):
                 break
         return problems, step + 1
 
-    def test_fuzz_invariants(self):
+    @in_parts(300, 6)
+    def test_fuzz_invariants(self, seed_range):
         seeds, steps, failing = 0, 0, []
-        for seed in range(300):
+        for seed in seed_range:
             tmp = tempfile.mkdtemp(prefix="bf")
             try:
                 problems, ran = self._fuzz_one(tmp, random.Random(seed))
@@ -3395,7 +3397,8 @@ class BootFallbackTests(unittest.TestCase):
         self.assert_group_claimed(core)
         self.assertEqual(len(self.boot_rows()), 1)
         self.assertIn("budget defaults", self.boot_rows()[0]["reason"])
-        store.edit({"tick_s": 0.2, "journal": self.journal})  # a good entry later replaces the fallback
+        # A good entry later replaces the fallback. It names the test's plugins: without that the real ones load.
+        store.edit({"tick_s": 0.2, "journal": self.journal, "plugins_dir": os.path.join(self.tmp, "plugins")})
         core.clock = lambda later=time.monotonic() + 1000: later  # past vault_check_s: the entry is read in full
         core.tick()
         self.assertEqual(core.cfg["manage"], [])
@@ -5288,11 +5291,12 @@ def _entry_fuzz_one(tmp, rng, steps):
 
 
 class EntryFuzzTests(unittest.TestCase):
-    def test_fuzz_entry(self):
-        seeds, steps, failing = 300, 60, []
+    @in_parts(300, 5)
+    def test_fuzz_entry(self, seed_range):
+        seeds, steps, failing = len(seed_range), 60, []
         totals = {"not_saved": 0, "returns": 0, "read_fails": 0, "signature_fails": 0, "absent": 0, "config_puts": 0,
                   "not_saved_extra": 0}
-        for seed in range(seeds):
+        for seed in seed_range:
             tmp = tempfile.mkdtemp(prefix="boardctl-entry-")
             try:
                 problems, counts = _entry_fuzz_one(tmp, random.Random(seed), steps)

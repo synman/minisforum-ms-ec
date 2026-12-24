@@ -545,7 +545,9 @@ class P7CleanStop(Rig):
         self.d.requests = {"ec/pwm1": {"kind": "transient", "value": 128}}
         self.d.refuse.add("ec/pwm1")
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertFalse(clear_transient(self.d))
+            with mock.patch.object(pol.time, "sleep") as pause:
+                self.assertFalse(clear_transient(self.d))
+        self.assertEqual(pause.mock_calls, [mock.call(1), mock.call(1)])  # a pause between tries, none after the last
 
 
 FUZZ_SEEDS, FUZZ_LOOPS = 300, 60
@@ -844,7 +846,9 @@ class Round4Tests(unittest.TestCase):
 
     def test_p7_a_refused_stop_clear_is_retried(self):
         c = self.C(fail_clears=2)
-        self.assertTrue(clear_transient(c))
+        with mock.patch.object(pol.time, "sleep") as pause:
+            self.assertTrue(clear_transient(c))
+        self.assertEqual(pause.mock_calls, [mock.call(1), mock.call(1)])
         self.assertEqual([x for x in c.calls if x[0] == "clear"], [("clear", "ec/pwm1", None)] * 3)
 
     def test_one_bad_key_does_not_stop_the_others(self):

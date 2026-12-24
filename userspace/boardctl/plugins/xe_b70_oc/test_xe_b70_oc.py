@@ -11,6 +11,7 @@ from userspace.boardctl.core import Core
 from userspace.boardctl.plugin import Refused
 from userspace.boardctl.plugins import xe_b70_oc as oc_mod
 from userspace.boardctl.plugins.xe_b70_oc import XeB70OcPlugin
+from userspace.boardctl.seed_parts import in_parts
 
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PREFIX = "xe-b70-oc/"
@@ -425,11 +426,12 @@ class XeB70OcTests(unittest.TestCase):
         core.tick()
         self.assertEqual(sorted(core.status()["claims"]), [mem])
 
-    def test_core_fuzz_every_device_write_lies_within_the_live_bounds_and_none_repeats_a_value(self):
+    @in_parts(100, 2)
+    def test_core_fuzz_every_device_write_lies_within_the_live_bounds_and_none_repeats_a_value(self, seeds):
         writes = 0
         ranges = {"mem_speed_mbps": (14000, 21500), "temp_limit_c": (60, 100),
                   "vf0_mv": (400, 1200), "vf1_mv": (400, 1200), "vf2_mv": (400, 1200)}
-        for seed in range(100):
+        for seed in seeds:
             rng = random.Random(seed)
             tmp = os.path.join(self.root, f"seed{seed}")
             build_tree(tmp)

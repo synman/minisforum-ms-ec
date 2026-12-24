@@ -14,6 +14,7 @@ from userspace.boardctl.core import Core
 from userspace.boardctl.plugin import OwnerActive
 from userspace.boardctl.plugins.nvml_fan import NvmlFanPlugin
 from userspace.boardctl.plugins import nvml_fan as fan_mod
+from userspace.boardctl.private_core import refuse_shared_plugins
 
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 BLACKWELL = "GPU-3e3d4d5f-96df-5440-d10d-92e8d160445c"
@@ -105,6 +106,9 @@ def write_config(tmp, manage, targets=None):
 
 
 class NvmlFanTests(unittest.TestCase):
+    def setUp(self):
+        refuse_shared_plugins(self, Core, PLUGINS_DIR)
+
     def test_floor_matches_service_curves(self):
         plugin = plugin_for(FakeNvml({}, {}))
         for aid, cases in EXPECTED.items():
@@ -283,20 +287,14 @@ class NvmlFanTests(unittest.TestCase):
                 self.assertTrue(nvml.sets)
 
     def test_core_tests_use_private_plugins_dir(self):
-        seen = []
-        real_init = Core.__init__
-
-        def spy(obj, config_path, *args, **kwargs):
-            with open(config_path) as f:
-                seen.append(os.path.realpath(json.load(f).get("plugins_dir", PLUGINS_DIR)))
-            return real_init(obj, config_path, *args, **kwargs)
-
-        with mock.patch.object(Core, "__init__", spy):
-            for name in unittest.TestLoader().getTestCaseNames(NvmlFanTests):
-                if name != "test_core_tests_use_private_plugins_dir":
-                    NvmlFanTests(name).run(unittest.TestResult())
-        self.assertTrue(seen, "no Core was built, so the guard is vacuous")
-        self.assertNotIn(os.path.realpath(PLUGINS_DIR), seen)
+        """setUp guards every Core of this class. Here the guard refuses the real plugins, named or by default."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for doc in ({"manage": []}, {"manage": [], "plugins_dir": PLUGINS_DIR}):
+                path = os.path.join(tmp, "shared.json")
+                with open(path, "w") as f:
+                    json.dump(doc, f)
+                with self.assertRaisesRegex(AssertionError, "real plugins"):
+                    Core(path)
 
 
 class ServiceTimeoutTests(unittest.TestCase):

@@ -13,6 +13,7 @@ from unittest import mock
 from userspace.boardctl.plugin import Refused
 from userspace.boardctl.plugins import nvbios
 from userspace.boardctl.plugins.nvbios import ADDRESSES, PLUGIN, NvbiosPlugin, _ms_ec_cpu_c, _pairs
+from userspace.boardctl.seed_parts import in_parts
 
 # Names from the live library listing (nvbios-facts.txt); the sizes are the live ones per family.
 LIB_NAMES = [
@@ -530,9 +531,10 @@ class NvbiosTest(unittest.TestCase):
                                                     "faulted": {}}))
         self.assertIsNone(self.rig.make().read()["blackwell_vbios_image"])
 
-    def test_fuzz_invariants_over_300_seeds(self):
+    @in_parts(300, 4)
+    def test_fuzz_invariants_over_300_seeds(self, seeds):
         totals = {"distinct": 0, "swaps": 0, "held": 0, "faults": 0, "live": 0}
-        for seed in range(300):
+        for seed in seeds:
             with self.subTest(seed=seed):
                 for key, value in self._fuzz(seed).items():
                     totals[key] += value

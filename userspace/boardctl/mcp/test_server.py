@@ -35,7 +35,7 @@ class FakeDaemon:
         self.server = socketserver.ThreadingUnixStreamServer(path, _Handler)
         self.server.daemon_threads = True
         self.server.fake = self
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
     def close(self):
         self.server.shutdown()
@@ -153,10 +153,13 @@ class DaemonFailureTest(Base):
 
     def test_silent_daemon_times_out(self):
         self.daemon.silent = True
+        self.assertEqual(server.TIMEOUT_S, 5.0)
         started = time.monotonic()
-        result = self.call("boardctl_status")
+        with mock.patch.object(server, "TIMEOUT_S", 0.3):
+            result = self.call("boardctl_status")
         self.assertTrue(result["isError"])
-        self.assertLess(time.monotonic() - started, 8)
+        self.assertGreaterEqual(time.monotonic() - started, 0.3)
+        self.assertLess(time.monotonic() - started, 8)  # the daemon stays silent for 9 s
 
 
 class BadArgumentTest(Base):
@@ -362,7 +365,7 @@ class NonFiniteTest(Base):
                 self.wfile.write(payload)
 
         srv = socketserver.ThreadingUnixStreamServer(path, Raw)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         return server.handle({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
@@ -438,7 +441,7 @@ class ReplyCapTests(unittest.TestCase):
                 self.wfile.write(b"x" * (server.REPLY_CAP + 10))
 
         srv = socketserver.ThreadingUnixStreamServer(path, Long)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         result = server.call_tool("boardctl_status", {}, path)
@@ -457,7 +460,7 @@ class ReplyCapTests(unittest.TestCase):
                 self.wfile.write(deep)
 
         srv = socketserver.ThreadingUnixStreamServer(path, Deep)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         reply = server.handle({"jsonrpc": "2.0", "id": 6, "method": "tools/call",

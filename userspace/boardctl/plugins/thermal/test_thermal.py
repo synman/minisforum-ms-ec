@@ -11,6 +11,7 @@ from userspace.boardctl.core import Core
 from userspace.boardctl.plugin import OwnerActive, Refused
 from userspace.boardctl.plugins import thermal as thermal_mod
 from userspace.boardctl.plugins.thermal import ThermalPlugin
+from userspace.boardctl.seed_parts import in_parts
 
 NAME = "thermal"
 MODULE = "userspace.boardctl.plugins.thermal"
@@ -375,7 +376,8 @@ class ThermalTests(unittest.TestCase):
         self.assertEqual(read_int(trip_file(self.root, 5, 0)), -274000)
         self.assertFalse(os.path.exists(os.path.join(self.root, SAVED)))
 
-    def test_core_fuzz_every_device_write_lies_within_the_live_bounds_and_never_repeats(self):
+    @in_parts(100, 8)
+    def test_core_fuzz_every_device_write_lies_within_the_live_bounds_and_never_repeats(self, seeds):
         keys = [f"thermal/{k}" for k in CDEV_KEYS] + ["thermal/x86_pkg_temp_trip0_mc", "thermal/x86_pkg_temp_trip1_mc"]
         writes, device = 0, []
 
@@ -384,7 +386,7 @@ class ThermalTests(unittest.TestCase):
                 device.append((path, f.read().strip(), text))
             REAL_PUT(path, text)
         with mock.patch(f"{MODULE}._put", side_effect=spy):
-            for seed in range(100):
+            for seed in seeds:
                 rng = random.Random(seed)
                 with self.subTest(seed=seed), tempfile.TemporaryDirectory(prefix="thermal-fuzz") as tmp:
                     make_tree(tmp)
@@ -412,8 +414,8 @@ class ThermalTests(unittest.TestCase):
                     claims = core.status()["claims"]
                     self.assertNotIn("thermal/cdev_processor_0_state", claims)  # bound to an enabled zone
                     core.shutdown()
-        self.assertGreaterEqual(writes, 100)
-        print(f"fuzz thermal: 100 seeds, {writes} device writes, 0 failing seeds")
+        self.assertGreaterEqual(writes, len(seeds))  # a write a seed on average, so no part is vacuous
+        print(f"fuzz thermal: {len(seeds)} seeds, {writes} device writes, 0 failing seeds")
 
 
 def spy_puts(case):

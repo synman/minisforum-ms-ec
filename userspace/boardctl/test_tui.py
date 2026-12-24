@@ -12,9 +12,11 @@ import tempfile
 import threading
 import time
 import unittest
+from functools import lru_cache
 from unittest import mock
 
 from userspace.boardctl import config, tui, tui_kit
+from userspace.boardctl.seed_parts import in_parts
 
 ENTER, ESC, TAB, SPACE, BACKSPACE, DOWN, UP = 10, 27, 9, 32, 127, 258, 259
 UI_KEYS = [TAB, ord("s"), ord("c"), ord("p"), ord("/"), ord("?"), ord("q"), ENTER, ESC, SPACE,
@@ -1000,8 +1002,17 @@ def _fuzz_seed(seed):
 
 
 class FuzzTests(unittest.TestCase):
-    def test_t1_t2_t3_seeded_fuzz_has_no_failing_seed(self):
-        failing = {seed: problems for seed in range(FUZZ_SEEDS) if (problems := _fuzz_seed(seed))}
+    def setUp(self):
+        # The fuzz draws the same few graphs 840,000 times. Each distinct graph is drawn once by the real function.
+        real = tui_kit.braille_graph
+        drawn = lru_cache(maxsize=None)(lambda values, *rest: tuple(real(values, *rest)))
+        patch = mock.patch.object(tui_kit, "braille_graph", lambda values, *rest: list(drawn(tuple(values), *rest)))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @in_parts(FUZZ_SEEDS, 12)
+    def test_t1_t2_t3_seeded_fuzz_has_no_failing_seed(self, seeds):
+        failing = {seed: problems for seed in seeds if (problems := _fuzz_seed(seed))}
         self.assertEqual(len(failing), 0, list(failing.items())[:3])
 
 

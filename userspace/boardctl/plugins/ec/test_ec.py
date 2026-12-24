@@ -28,6 +28,7 @@ import ms_ec_ctl as ctl  # noqa: E402
 from userspace.boardctl import core as core_mod  # noqa: E402
 from userspace.boardctl.plugins import ec as ecmod  # noqa: E402
 from userspace.boardctl.plugins.ec import EcPlugin  # noqa: E402
+from userspace.boardctl.private_core import refuse_shared_plugins  # noqa: E402
 
 real_open = builtins.open
 real_replace = os.replace
@@ -205,6 +206,9 @@ def base_writer(log, bad=None):
 
 
 class EcTests(unittest.TestCase):
+    def setUp(self):
+        refuse_shared_plugins(self, core_mod.Core, PLUGINS)
+
     def tree(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d)
@@ -531,20 +535,14 @@ class EcTests(unittest.TestCase):
         self.assertGreater(writes, 0, "no write happened, so the fuzz is vacuous")
 
     def test_core_tests_use_private_plugins_dir(self):
-        seen = []
-        real_init = core_mod.Core.__init__
-
-        def spy(obj, config_path, *args, **kwargs):
-            with open(config_path) as f:
-                seen.append(os.path.realpath(json.load(f).get("plugins_dir", PLUGINS)))
-            return real_init(obj, config_path, *args, **kwargs)
-
-        with mock.patch.object(core_mod.Core, "__init__", spy):
-            for name in unittest.TestLoader().getTestCaseNames(EcTests):
-                if name != "test_core_tests_use_private_plugins_dir":
-                    EcTests(name).run(unittest.TestResult())
-        self.assertTrue(seen, "no Core was built, so the guard is vacuous")
-        self.assertNotIn(os.path.realpath(PLUGINS), seen)
+        """setUp guards every Core of this class. Here the guard refuses the real plugins, named or by default."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for doc in ({"manage": []}, {"manage": [], "plugins_dir": PLUGINS}):
+                path = os.path.join(tmp, "shared.json")
+                with open(path, "w") as f:
+                    json.dump(doc, f)
+                with self.assertRaisesRegex(AssertionError, "real plugins"):
+                    core_mod.Core(path)
 
 
 class FirmwareOwnedFanTests(unittest.TestCase):

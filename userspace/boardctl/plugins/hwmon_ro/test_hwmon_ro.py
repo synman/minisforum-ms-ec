@@ -12,6 +12,7 @@ from unittest import mock
 
 from userspace.boardctl import api, cli, core
 from userspace.boardctl.plugins.hwmon_ro import INPUT, HwmonRoPlugin
+from userspace.boardctl.private_core import refuse_shared_plugins
 
 REAL_OPEN = builtins.open
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
@@ -63,6 +64,7 @@ class _Unreadable:
 
 class HwmonRoTests(unittest.TestCase):
     def setUp(self):
+        refuse_shared_plugins(self, core.Core, PLUGINS_DIR)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
@@ -215,20 +217,14 @@ class HwmonRoTests(unittest.TestCase):
             c.shutdown()
 
     def test_core_tests_use_private_plugins_dir(self):
-        seen = []
-        real_init = core.Core.__init__
-
-        def spy(obj, config_path, *args, **kwargs):
-            with open(config_path) as f:
-                seen.append(os.path.realpath(json.load(f).get("plugins_dir", PLUGINS_DIR)))
-            return real_init(obj, config_path, *args, **kwargs)
-
-        with mock.patch.object(core.Core, "__init__", spy):
-            for name in unittest.TestLoader().getTestCaseNames(HwmonRoTests):
-                if name != "test_core_tests_use_private_plugins_dir":
-                    HwmonRoTests(name).run(unittest.TestResult())
-        self.assertTrue(seen, "no Core was built, so the guard is vacuous")
-        self.assertNotIn(os.path.realpath(PLUGINS_DIR), seen)
+        """setUp guards every Core of this class. Here the guard refuses the real plugins, named or by default."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for doc in ({"manage": []}, {"manage": [], "plugins_dir": PLUGINS_DIR}):
+                path = os.path.join(tmp, "shared.json")
+                with open(path, "w") as f:
+                    json.dump(doc, f)
+                with self.assertRaisesRegex(AssertionError, "real plugins"):
+                    core.Core(path)
 
 
 if __name__ == "__main__":

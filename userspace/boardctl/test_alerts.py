@@ -428,7 +428,8 @@ class ClientTests(unittest.TestCase):
                 if expect == "ok":
                     self.assertEqual(al.Client(d.path).call({"op": "status"})["x"], 1)
                 else:
-                    with self.assertRaisesRegex(al.ClientError, expect):
+                    wait = al.TIMEOUT_S if reply else 0.3  # the empty reply is a silent daemon: the client waits it out
+                    with mock.patch.object(al, "TIMEOUT_S", wait), self.assertRaisesRegex(al.ClientError, expect):
                         al.Client(d.path).call({"op": "status"})
             finally:
                 d.close()

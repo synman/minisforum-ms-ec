@@ -649,7 +649,7 @@ class LanesTests(unittest.TestCase):
         httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
-        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         return httpd, hits
 
     def test_real_transport_sends_bearer_to_configured_host(self):

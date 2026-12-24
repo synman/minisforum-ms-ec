@@ -8,6 +8,7 @@ import unittest
 from . import budget as budget_mod
 from .budget import A_KEY, B_KEY, FALLBACK, KEYS, P1_KEY, P2_KEY, Budget
 from .core import Refused
+from .seed_parts import in_parts
 from .test_core import BudgetRig, MANAGE, NVML_SPEC, CPU_SPEC, put_conf, set_card_min, drop_act, unlist_act, add_act
 
 BOUNDS = {B_KEY: (60, 200), A_KEY: (60, 200), P1_KEY: (15, 125), P2_KEY: (15, 125)}
@@ -956,12 +957,13 @@ class RefusedRouteTests(unittest.TestCase):
 
 
 class BudgetFuzzTests(unittest.TestCase):
-    def test_fuzz_packet_invariant(self):
+    @in_parts(300, 4)
+    def test_fuzz_packet_invariant(self, seed_range):
         seeds, failing = 0, []
         totals = {"write": 0, "release": 0, "push": 0, "external": 0, "limits": 0,
                   "card_min": 0, "infeasible": 0, "held_restart": 0, "faulted_calls": 0, "free_pl1_floor": 0,
                   "refused": 0, "refused_down": 0, "absent_steps": 0, "unlisted_steps": 0}
-        for seed in range(300):
+        for seed in seed_range:
             tmp = tempfile.mkdtemp(prefix="bz")
             try:
                 problems, post = _fuzz_one(tmp, random.Random(seed), seed)
