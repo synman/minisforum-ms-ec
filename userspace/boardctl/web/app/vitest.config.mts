@@ -1,11 +1,13 @@
 import { fileURLToPath } from "node:url";
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 
 export default defineConfig({
   resolve: {
     alias: { "@": fileURLToPath(new URL("./", import.meta.url)) },
   },
   test: {
+    // The last line of each run: passed and failed, as every other suite of the workspace ends.
+    reporters: [...configDefaults.reporters, "./tests/result-line.mjs"],
     include: ["tests/**/*.test.{ts,tsx}"],
     environment: "node",
     setupFiles: ["tests/setup-charts.tsx", "tests/setup-styles.ts"],
