@@ -543,7 +543,16 @@ sudo rm /etc/boardctl/log-switch                                # back to the st
 
 `BOARDCTL_LOG_SWITCH` names that file and every unit sets it; without it a program uses `~/.config/log-switch/boardctl`. A raised level always ends, and no switch can hide a WARNING. The command line, the MCP server, the terminal dashboard and `ms_ec_ctl.py` say nothing at INFO, and read the file once, at start. The dashboard logs only when its stderr is sent to a file, such as `2>tui.log`, since a line would spoil the screen. At INFO a tick that changes nothing writes no line, and the `write`, `set` and `clear` events of a temperature curve are DEBUG. A caught error logs its type, never its text, and no line holds a token, a credential, an account, a location or a request body. `log_switch.py` is the shared testing kit's file, copied byte for byte: change it there.
 
-What bounds each log: the daemon's journal is at most two files of `journal_max_bytes`, the older kept 90 days; the history ring is capped by `--cap-mb`; the systemd journal is capped for the whole host by `packaging/journald-boardctl.conf` at 1 GiB and 90 days, once it is installed as `/etc/systemd/journald.conf.d/boardctl.conf`.
+The web app (`web/app/lib/log.ts`) follows the same rules with its own two settings, `BOARDCTL_WEB_LOG_LEVEL` and `BOARDCTL_WEB_LOG_SWITCH`. Its file is `/run/boardctl-web/log-switch`, in the folder the container already mounts, and is looked at once a second at most, when a line is due. It takes one line, a level and an optional `until=`, for the whole server, and a restart of the host clears it:
+
+```bash
+echo DEBUG | sudo tee /run/boardctl-web/log-switch   # for 60 minutes
+sudo rm /run/boardctl-web/log-switch                 # back to the start level
+```
+
+Its lines go to stderr under `boardctl_web`, so `docker logs boardctl-web` shows them. Each API request is one DEBUG line with the route's own name, status and time. A failure the browser polls into is said once at INFO or WARNING, then at DEBUG until the answer changes. Sign-in, enrollment, lockout and each board write are INFO or above. The code that runs in the browser logs nothing.
+
+What bounds each log: the daemon's journal is at most two files of `journal_max_bytes`, the older kept 90 days; the history ring is capped by `--cap-mb`; the systemd journal is capped for the whole host by `packaging/journald-boardctl.conf` at 1 GiB and 90 days, once it is installed as `/etc/systemd/journald.conf.d/boardctl.conf`; the web app's container log is three files of 10 MB, set in its `compose.yaml`.
 
 **Fault retry.** A plugin faulted by an exception in `read`, `floor`, `write`, `release` or `claim` is no longer dead until a config edit: it is set back to `running` once its backoff has passed, with its actuator table re-read. The backoff is 5 s after the first fault in a row, doubled after each further fault, capped at 300 s; a tick with no fault from that plugin resets it. The fault, each retry and each change are journaled once, and `status` shows a faulted plugin's `retry_in_s`. A plugin switched off by config or by `plugin` is never retried. A budget group whose plugin heals is claimed again through the normal claim gate.
 

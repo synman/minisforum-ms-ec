@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
+import { logged } from "@/lib/route";
 
-export async function GET() {
+export const GET = logged("/api/health", async () => {
   return NextResponse.json({ ok: true });
-}
+});

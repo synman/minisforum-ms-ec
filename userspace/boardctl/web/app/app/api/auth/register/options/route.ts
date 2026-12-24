@@ -1,12 +1,13 @@
 import { NextResponse } from "next/server";
 import { takeAuthCall } from "@/lib/pace";
 import { enrollTokenValid, listCredentials, registrationOptions } from "@/lib/webauthn";
+import { jsonBody, logged } from "@/lib/route";
 
-export async function POST(request: Request) {
+export const POST = logged("/api/auth/register/options", async (request: Request) => {
   if (!takeAuthCall()) {
     return NextResponse.json({ ok: false, error: "too many sign-in calls, wait a minute" }, { status: 429 });
   }
-  const body = (await request.json().catch(() => null)) as { t?: unknown } | null;
+  const body = (await jsonBody(request)) as { t?: unknown } | null;
   const token = typeof body?.t === "string" ? body.t : "";
   if (!token || !(await enrollTokenValid(token))) {
     return NextResponse.json({ ok: false, error: "invalid enrollment link" }, { status: 403 });
@@ -16,4 +17,4 @@ export async function POST(request: Request) {
     return NextResponse.json({ ok: false, error: "credential store unavailable" }, { status: 502 });
   }
   return NextResponse.json(await registrationOptions(existing));
-}
+});

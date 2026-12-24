@@ -1,13 +1,17 @@
 import { NextResponse } from "next/server";
 import { takeAuthCall } from "@/lib/pace";
 import type { RegistrationResponseJSON } from "@simplewebauthn/server";
+import { logger } from "@/lib/log";
 import { enrollTokenValid, storeCredential, verifyRegistration } from "@/lib/webauthn";
+import { jsonBody, logged } from "@/lib/route";
 
-export async function POST(request: Request) {
+const log = logger("auth");
+
+export const POST = logged("/api/auth/register/verify", async (request: Request) => {
   if (!takeAuthCall()) {
     return NextResponse.json({ ok: false, error: "too many sign-in calls, wait a minute" }, { status: 429 });
   }
-  const body = (await request.json().catch(() => null)) as
+  const body = (await jsonBody(request)) as
     | { t?: unknown; response?: unknown }
     | null;
   const token = typeof body?.t === "string" ? body.t : "";
@@ -24,5 +28,6 @@ export async function POST(request: Request) {
   if (!(await storeCredential(token, credential))) {
     return NextResponse.json({ ok: false, error: "enrollment link is no longer valid" }, { status: 403 });
   }
+  log.info("credential enrolled");
   return NextResponse.json({ ok: true });
-}
+});

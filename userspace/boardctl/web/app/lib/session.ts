@@ -1,7 +1,10 @@
 // Signed session cookie: HMAC-SHA256 over {user, exp}. The key lives in process memory,
 // so a restart signs everyone out.
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { errorType, logger } from "./log";
 import { processState } from "./process-state";
+
+const log = logger("session");
 
 export const SESSION_COOKIE = "boardctl_session";
 export const SESSION_USER = "shell";
@@ -30,7 +33,8 @@ export function verifySession(value: string | undefined, now: number = Date.now(
   let claims: unknown;
   try {
     claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
-  } catch {
+  } catch (error) {
+    log.info("session claims unreadable", { error: errorType(error) });
     return null;
   }
   if (typeof claims !== "object" || claims === null) return null;

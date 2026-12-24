@@ -10,7 +10,10 @@ import {
 } from "@simplewebauthn/server";
 import { isoBase64URL } from "@simplewebauthn/server/helpers";
 import { bridgeCall } from "./bridge";
+import { errorType, logger } from "./log";
 import { processState } from "./process-state";
+
+const log = logger("webauthn");
 
 export const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 export const RP_NAME = "Board Center";
@@ -140,7 +143,10 @@ export async function verifyRegistration(response: RegistrationResponseJSON): Pr
       expectedRPID: rpID,
       requireUserVerification: true,
     });
-    if (!result.verified) return null;
+    if (!result.verified) {
+      log.info("registration refused", { error: "not verified" });
+      return null;
+    }
     const { credential } = result.registrationInfo;
     return {
       id: credential.id,
@@ -149,7 +155,8 @@ export async function verifyRegistration(response: RegistrationResponseJSON): Pr
       transports: credential.transports ?? [],
       created: Math.floor(Date.now() / 1000),
     };
-  } catch {
+  } catch (error) {
+    log.info("registration refused", { error: errorType(error) });
     return null;
   }
 }
@@ -171,7 +178,10 @@ export async function verifyAuthentication(
   creds: StoredCredential[],
 ): Promise<{ id: string; newCounter: number } | null> {
   const stored = creds.find((c) => c.id === response.id);
-  if (!stored) return null;
+  if (!stored) {
+    log.info("sign-in refused", { error: "unknown credential" });
+    return null;
+  }
   const { rpID, origin } = rpConfig();
   try {
     const result = await verifyAuthenticationResponse({
@@ -187,9 +197,13 @@ export async function verifyAuthentication(
       },
       requireUserVerification: true,
     });
-    if (!result.verified) return null;
+    if (!result.verified) {
+      log.info("sign-in refused", { error: "not verified" });
+      return null;
+    }
     return { id: stored.id, newCounter: result.authenticationInfo.newCounter };
-  } catch {
+  } catch (error) {
+    log.info("sign-in refused", { error: errorType(error) });
     return null;
   }
 }
