@@ -15,6 +15,7 @@ gives no lanes.
 """
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -25,6 +26,8 @@ import time
 import urllib.request
 
 from userspace.boardctl.plugin import Plugin
+
+log = logging.getLogger("boardctl.lanes")
 
 PERIOD = 5.0
 STALE = 3 * PERIOD
@@ -50,6 +53,7 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedire
 
 def http_get(url, headers=None):
     req = urllib.request.Request(url, headers=dict(headers or {}))
+    log.debug("lane call")
     with _OPENER.open(req, timeout=TIMEOUT) as resp:
         return resp.read(MAX_BODY).decode("utf-8", "replace")
 
@@ -66,7 +70,8 @@ def _read_key(path):
     try:
         with open(path, "rb") as f:
             raw = f.read(MAX_KEY)
-    except OSError:
+    except OSError as err:
+        log.debug("key file not read error=%s", type(err).__name__)
         return None
     return raw.decode("utf-8", "replace").split("\n", 1)[0].strip() or None
 
@@ -88,7 +93,8 @@ def _on_link(host):
     try:
         with open(ROUTES) as f:
             rows = f.read().splitlines()[1:]
-    except OSError:
+    except OSError as err:
+        log.debug("route table not read error=%s", type(err).__name__)
         return False
     best = None
     for row in rows:
@@ -100,7 +106,8 @@ def _on_link(host):
             mask = socket.inet_ntoa(struct.pack("<I", int(cols[7], 16)))
             net = ipaddress.IPv4Network(f"{dest}/{mask}", strict=False)
             metric = int(cols[6])
-        except (ValueError, struct.error):
+        except (ValueError, struct.error) as err:
+            log.debug("route line not parsed error=%s", type(err).__name__)
             continue
         if addr not in net:
             continue
@@ -116,6 +123,7 @@ def _is_host(host):
     try:
         addr = ipaddress.IPv4Address(host)
     except ValueError:
+        log.debug("host is not an IPv4 address")
         return False
     return addr.is_loopback or addr in _LAN_NET
 
@@ -208,7 +216,8 @@ class LanesPlugin(Plugin):
         for name, spec in lanes.items():
             try:
                 values[name] = self._lane_values(spec)
-            except Exception:
+            except Exception as err:
+                log.debug("lane poll failed lane=%s error=%s", name, type(err).__name__)
                 values[name] = dict(DOWN)
         with self._lock:
             self._values = values

@@ -33,7 +33,7 @@ import socket
 import sys
 import time
 
-log = logging.getLogger("history")
+log = logging.getLogger("boardctl.history")
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 DEFAULT_DIR = "/var/lib/boardctl/history"
@@ -69,6 +69,7 @@ class Client:
         """Raises ClientError on a socket failure, a malformed reply, or ok false."""
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                log.debug("daemon call op=%s", req.get("op"))
                 sock.settimeout(TIMEOUT_S)
                 sock.connect(self.path)
                 sock.sendall((json.dumps(req) + "\n").encode())
@@ -109,7 +110,8 @@ def read_history(directory, since=0.0, keys=None):
             for raw in handle:
                 try:
                     row = json.loads(raw)
-                except (ValueError, RecursionError):
+                except (ValueError, RecursionError) as err:
+                    log.debug("torn history line skipped error=%s", type(err).__name__)
                     continue
                 if not isinstance(row, dict):
                     continue
@@ -218,7 +220,6 @@ def main(argv=None):
     parser.add_argument("--period", type=_period, default=10)
     parser.add_argument("--cap-mb", type=_cap_mb, default=1024)
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="history: %(levelname)s %(message)s")
     feature = Feature(Client(args.socket), args.dir, args.cap_mb * 1024 * 1024)
     while True:
         feature.poll_once()
@@ -226,4 +227,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    from userspace.boardctl import logs
+    logs.start("history", daemon=True)
     sys.exit(main())

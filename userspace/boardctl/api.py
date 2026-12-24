@@ -1,6 +1,7 @@
 """Unix-socket API: one newline-delimited JSON request and one reply per connection."""
 import grp
 import json
+import logging
 import os
 import pwd
 import socket
@@ -10,6 +11,8 @@ import sys
 import threading
 
 from .core import Refused
+
+log = logging.getLogger("boardctl.api")
 
 WRITE_OPS = ("set", "clear", "plugin", "config_put")
 
@@ -25,6 +28,7 @@ def default_may_write(group):
             entry = grp.getgrnam(group)
             user = pwd.getpwuid(uid).pw_name
         except KeyError:
+            log.debug("user or group is unknown, write refused")
             return False
         return gid == entry.gr_gid or user in entry.gr_mem
     return check
@@ -57,9 +61,15 @@ class Api:
         return default_may_write(self.core.cfg["write_group"])(uid, gid)
 
     def reply(self, raw, uid, gid):
+        out = self._reply(raw, uid, gid)
+        log.debug("request uid=%s ok=%s", uid, out["ok"])
+        return out
+
+    def _reply(self, raw, uid, gid):
         try:
             req = json.loads(raw)
         except ValueError:
+            log.debug("request is not JSON")
             return {"ok": False, "error": "request is not valid JSON"}
         if not isinstance(req, dict):
             return {"ok": False, "error": "request must be a JSON object"}
@@ -140,11 +150,13 @@ def serve(core, may_write=None):
     try:
         gid = grp.getgrnam(core.cfg["write_group"]).gr_gid
     except KeyError:
+        log.debug("write group is unknown, socket keeps its group")
         gid = None  # no such group: keep the default group
     if gid is not None:
         try:
             os.chown(path, -1, gid)
         except OSError as exc:
+            log.debug("socket group not set error=%s", type(exc).__name__)
             print(f"boardctl: cannot set socket group: {exc}", file=sys.stderr)
     core.serving = {"socket": path, "write_group": core.cfg["write_group"]}
     threading.Thread(target=server.serve_forever, daemon=True).start()

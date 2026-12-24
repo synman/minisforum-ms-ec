@@ -13,6 +13,7 @@ README.md, section "Policy module".
 """
 import argparse
 import json
+import logging
 import math
 import os
 import signal
@@ -20,6 +21,8 @@ import socket
 import sys
 import threading
 import time
+
+log = logging.getLogger("boardctl.policy")
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 5.0
@@ -123,6 +126,7 @@ class Client:
         """Raises ClientError on a socket failure, a malformed reply, or ok false."""
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                log.debug("daemon call op=%s", req.get("op"))
                 sock.settimeout(TIMEOUT_S)
                 sock.connect(self.path)
                 sock.sendall((json.dumps(req) + "\n").encode())
@@ -175,6 +179,7 @@ class Policy:
             try:
                 self.good = check_config(raw)
             except ConfigError as exc:
+                log.debug("config refused, last good one kept")
                 self.log_once(f"policy: config refused, keeping the last good one: {exc}")
         if status.get("tripped"):
             return  # R2: the core's trip owns the fans
@@ -197,6 +202,7 @@ class Policy:
             try:
                 self._drive(key, curve, requests, listing)
             except Exception as exc:  # one bad key never stops the others; its value is handed back
+                log.debug("curve failed, the fan is handed back key=%s error=%s", key, type(exc).__name__)
                 self.log_once(f"policy: {key}: {type(exc).__name__}: {exc}")
                 self._drop(key)
 
@@ -279,6 +285,7 @@ class Policy:
         try:
             self.client.call(req)
         except ClientError as exc:
+            log.debug("daemon refused op=%s key=%s", verb, key)
             self.log_once(f"policy: {verb} {key} refused: {exc}")
             if value is None:
                 self.owed.add(key)
@@ -300,6 +307,7 @@ def notify(state, report):
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
             sock.sendto(state.encode(), addr)
     except OSError as exc:
+        log.debug("systemd not notified error=%s", type(exc).__name__)
         report(f"policy: notify {state} failed: {exc}")
 
 
@@ -311,8 +319,10 @@ def serve(policy, stop):
         try:
             policy.step(policy.client.call({"op": "status"}), policy.client.call({"op": "list"}))
         except ClientError as exc:
+            log.debug("daemon not reached")
             policy.log_once(f"policy: daemon: {exc}")
         except Exception as exc:  # R5: a malformed reply shape never ends the loop
+            log.debug("daemon reply is malformed error=%s", type(exc).__name__)
             policy.log_once(f"policy: bad reply: {type(exc).__name__}: {exc}")
         left = policy.period()
         while left > 0 and not stop.is_set():
@@ -332,6 +342,7 @@ def clear_transient(client):
                     client.call({"op": "clear", "key": key, "persist": False, "reason": "policy stop"})
                     break
                 except ClientError as exc:
+                    log.debug("clear refused key=%s try=%s", key, attempt + 1)
                     print(f"policy: clear {key} refused (try {attempt + 1}): {exc}", file=sys.stderr)
                     if attempt == 2:
                         ok = False
@@ -354,9 +365,12 @@ def main(argv=None):
     try:
         return 0 if clear_transient(client) else 1
     except ClientError as exc:
+        log.debug("clear failed")
         print(f"policy: clear failed: {exc}", file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
+    from userspace.boardctl import logs
+    logs.start("policy", daemon=True)
     sys.exit(main())

@@ -4,9 +4,12 @@ A frozen leaf: stdlib only, no I/O, no state. The browser's config-schema.ts eva
 """
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
+
+log = logging.getLogger("boardctl.schema")
 
 TYPES = ("number", "integer", "string", "boolean", "object", "map", "list", "tuple", "any_of", "json")
 FORMATS = ("key", "abs_path", "lane_host", "regex_one_group")
@@ -83,6 +86,7 @@ def _matches(pattern, value):
     try:
         return re.fullmatch(pattern, value) is not None
     except re.error:
+        log.debug("pattern does not compile")
         return False
 
 
@@ -97,12 +101,14 @@ def _format_ok(name, value):
         try:
             addr = ipaddress.IPv4Address(value)
         except ValueError:
+            log.debug("value is not an IPv4 address")
             return False
         return addr.is_loopback or addr in ipaddress.IPv4Network("172.16.0.0/12")
     if name == "regex_one_group":
         try:
             return re.compile(value).groups == 1
-        except Exception:  # any compile error fails the check
+        except Exception as err:  # any compile error fails the check
+            log.debug("value is not a pattern error=%s", type(err).__name__)
             return False
     return True
 
@@ -215,6 +221,7 @@ def _rules(node, value, path, failed):
                 try:
                     too_big = value[a] > value[b]
                 except TypeError:
+                    log.debug("values have no order")
                     too_big = False
                 if too_big:
                     out.append(fault(path + [a], "le", b=value[b]))
@@ -259,7 +266,8 @@ def check_node(node):
     if "pattern" in node:
         try:
             re.compile(node["pattern"])
-        except (re.error, TypeError):
+        except (re.error, TypeError) as err:
+            log.debug("pattern does not compile error=%s", type(err).__name__)
             return "pattern does not compile"
     if "rules" in node:
         if not isinstance(node["rules"], list):

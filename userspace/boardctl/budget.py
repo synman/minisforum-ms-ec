@@ -17,8 +17,11 @@ only when the plugins are disabled, when `manage` lacks one of the four keys, wh
 the group back, and while a failed release freezes it; `status()` reports which as `budget`. It replaces ultra-powerguard.service, which
 kept the same limits, because the box's 350 W supply tripped twice on 2026-11-24 without a guard in place.
 """
+import logging
 import os
 import re
+
+log = logging.getLogger("boardctl.budget")
 
 BUDGET_W = 285  # the default budget_w: the config value the guard reads
 BUDGET_MIN_W = 180  # the default budget_min_w: the floor budget_w may not go under (Blackwell 60 + Ada 30 + CPU 90)
@@ -68,6 +71,7 @@ def _parse(path):
         with open(path) as handle:
             found = _LINE.findall(handle.read())
     except OSError as exc:
+        log.debug("budget conf not read path=%s error=%s", path, type(exc).__name__)
         return None, f"cannot read {path}: {exc.strerror}"
     if len(found) != 1:
         return None, f"{path} must hold one POWER_LIMIT_W=<watts> line"
@@ -126,7 +130,8 @@ class Budget:
         try:
             st = os.stat(path)
             sig = (st.st_mtime_ns, st.st_size, st.st_ino)
-        except OSError:
+        except OSError as err:
+            log.debug("budget conf not found path=%s error=%s", path, type(err).__name__)
             sig = None
         cached = self._conf.get(key)
         if reload or cached is None or cached[0] != sig:

@@ -3,8 +3,11 @@
 Stdlib only and read-only: it opens /proc files and never signals a process. update() never raises. A pid that
 vanishes or cannot be parsed mid-read is skipped; an unreadable /proc/stat or /proc/meminfo gives [].
 """
+import logging
 import os
 import pwd
+
+log = logging.getLogger("boardctl.procs")
 
 HIST_LEN = 10  # cpu values kept per pid, oldest first
 USER_LEN = 8  # user names are cut to this many characters
@@ -28,7 +31,8 @@ class Sampler:
             total, cores = self._total_jiffies()
             mem_bytes = self._mem_total_kb() * 1024
             names = os.listdir(self.root)
-        except (OSError, ValueError, IndexError):
+        except (OSError, ValueError, IndexError) as err:
+            log.debug("process totals not read error=%s", type(err).__name__)
             return []
         self._cores = cores
         rows, state = [], {}
@@ -38,7 +42,8 @@ class Sampler:
             pid = int(name)
             try:
                 info = self._read(pid)
-            except (OSError, ValueError, IndexError):
+            except (OSError, ValueError, IndexError) as err:
+                log.debug("process ended before it was read error=%s", type(err).__name__)
                 continue
             before = self._prev.get(pid)
             if before is None or before[0] != info["start"]:
@@ -98,6 +103,7 @@ class Sampler:
             try:
                 name = pwd.getpwuid(uid).pw_name
             except KeyError:
+                log.debug("user id has no name")
                 name = str(uid)
             self._users[uid] = name[:USER_LEN]
         return self._users[uid]

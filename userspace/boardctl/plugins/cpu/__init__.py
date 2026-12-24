@@ -13,12 +13,15 @@ line is malformed or missing; a util.cpuN key is absent while its line is gone. 
 not finite. The mem.* keys are all None while /proc/meminfo is unreadable or lacks a finite MemTotal
 above 0 or a finite MemAvailable from 0 to MemTotal; mem.used_gib counts what MemAvailable does not.
 """
+import logging
 import math
 import os
 import re
 import time
 
 from userspace.boardctl.plugin import Plugin
+
+log = logging.getLogger("boardctl.cpu")
 
 POWERCAP = "sys/class/powercap"
 CPU = "sys/devices/system/cpu"
@@ -42,28 +45,32 @@ def _text(path):
     try:
         with open(path) as f:
             return f.read().strip()
-    except (OSError, ValueError):
+    except (OSError, ValueError) as err:
+        log.debug("file not read path=%s error=%s", path, type(err).__name__)
         return None
 
 
 def _int(path):
     try:
         return int(_text(path))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("file holds no number path=%s error=%s", path, type(err).__name__)
         return None
 
 
 def _entries(path):
     try:
         return sorted(os.listdir(path))
-    except OSError:
+    except OSError as err:
+        log.debug("folder not listed path=%s error=%s", path, type(err).__name__)
         return []
 
 
 def _finite(token):
     try:
         value = float(token)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("value is not a number error=%s", type(err).__name__)
         return None
     return value if math.isfinite(value) else None
 

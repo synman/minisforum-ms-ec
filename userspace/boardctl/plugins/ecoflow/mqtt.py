@@ -6,10 +6,13 @@ and the host name are verified, with TLS 1.2 as the minimum (mqtt.go:33). Not im
 reconnects, QoS 2, wildcards. One Session is one connection and is used by one call.
 """
 import json
+import logging
 import socket
 import ssl
 import struct
 import time
+
+log = logging.getLogger("boardctl.ecoflow.mqtt")
 
 CONNECT, CONNACK, PUBLISH, PUBACK, SUBSCRIBE, SUBACK, DISCONNECT = 1, 2, 3, 4, 8, 9, 14
 CONNACK_WAIT_S = 15   # mqtt.go:36 connect timeout
@@ -102,6 +105,7 @@ def open_tls(host, port, timeout):
     """TCP, then TLS with certificate and host name verified, TLS 1.2 minimum (mqtt.go:33)."""
     ctx = ssl.create_default_context()
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    log.debug("broker connect port=%s", port)
     try:
         raw = socket.create_connection((host, port), timeout=timeout)
     except OSError as exc:
@@ -192,7 +196,8 @@ class Session:
             try:
                 got, payload, _ = publish_fields(first, body)
                 doc = json.loads(payload.decode("utf-8"))
-            except (struct.error, ValueError):
+            except (struct.error, ValueError) as err:
+                log.debug("message is not the awaited reply error=%s", type(err).__name__)
                 return False
             return got == topic and isinstance(doc, dict) and predicate(doc)
 
@@ -202,9 +207,10 @@ class Session:
     def close(self):
         try:
             self.sock.sendall(DISCONNECT_PACKET)
-        except OSError:
-            pass  # the broker may already be gone; the socket is closed either way
+        except OSError as err:
+            # the broker may already be gone; the socket is closed either way
+            log.debug("disconnect not sent error=%s", type(err).__name__)
         try:
             self.sock.close()
-        except OSError:
-            pass
+        except OSError as err:
+            log.debug("socket not closed cleanly error=%s", type(err).__name__)

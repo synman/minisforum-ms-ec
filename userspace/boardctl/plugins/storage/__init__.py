@@ -10,6 +10,7 @@ temp_sensor1_c and temp_sensor2_c are None when the drive does not report that s
 must never be used as a trips or inputs key.
 """
 import json
+import logging
 import os
 import re
 import subprocess
@@ -17,6 +18,8 @@ import threading
 import time
 
 from userspace.boardctl.plugin import Plugin
+
+log = logging.getLogger("boardctl.storage")
 
 NVME = "sys/class/nvme"
 CONTROLLER = re.compile(r"^nvme\d+$")
@@ -32,22 +35,26 @@ def _text(path):
     try:
         with open(path) as f:
             return f.read().strip()
-    except (OSError, ValueError):
+    except (OSError, ValueError) as err:
+        log.debug("file not read path=%s error=%s", path, type(err).__name__)
         return None
 
 
 def _entries(path):
     try:
         return sorted(os.listdir(path))
-    except OSError:
+    except OSError as err:
+        log.debug("folder not listed path=%s error=%s", path, type(err).__name__)
         return []
 
 
 def _default_run(argv):
     try:
+        log.debug("command run program=%s", argv[0])
         done = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               text=True, timeout=5, check=False)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as err:
+        log.debug("nvme command failed error=%s", type(err).__name__)
         return None, ""
     return done.returncode, done.stdout
 
@@ -59,7 +66,8 @@ def _int_only(value):
 def _parse(text):
     try:
         doc = json.loads(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("smart log is not JSON error=%s", type(err).__name__)
         return None
     if not isinstance(doc, dict):
         return None
@@ -101,7 +109,8 @@ class StoragePlugin(Plugin):
     def _refresh_one(self, ctrl):
         try:
             rc, out = self.run(["nvme", "smart-log", f"/dev/{ctrl}", "-o", "json"])
-        except Exception:
+        except Exception as err:
+            log.debug("smart log not read controller=%s error=%s", ctrl, type(err).__name__)
             rc, out = None, ""
         fields = _parse(out) if rc == 0 else None
         stamp = self.clock()
@@ -121,7 +130,8 @@ class StoragePlugin(Plugin):
         while True:
             try:
                 self._refresh_due()
-            except Exception:
+            except Exception as err:
+                log.debug("refresh failed, no SMART values shown error=%s", type(err).__name__)
                 with self.lock:
                     self.smart = {}  # a broken refresh reads as None, never as the last good value
             time.sleep(TICK_S)

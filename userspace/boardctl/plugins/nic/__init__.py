@@ -5,9 +5,12 @@ It opens speed, carrier, operstate and statistics/{rx,tx}_bytes under each inter
 Keys that are None by design: speed_mbps while the link is down (the kernel reports -1 or an error),
 and any key whose file is unreadable. Such keys must never be used as a trips or inputs key.
 """
+import logging
 import os
 
 from userspace.boardctl.plugin import Plugin
+
+log = logging.getLogger("boardctl.nic")
 
 NET = "sys/class/net"
 
@@ -17,14 +20,16 @@ def _text(path):
     try:
         with open(path) as f:
             return f.read().strip()
-    except (OSError, ValueError):
+    except (OSError, ValueError) as err:
+        log.debug("file not read path=%s error=%s", path, type(err).__name__)
         return None
 
 
 def _int(path):
     try:
         return int(_text(path))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("file holds no number path=%s error=%s", path, type(err).__name__)
         return None
 
 
@@ -40,7 +45,8 @@ class NicPlugin(Plugin):
         base = os.path.join(self.root, NET)
         try:
             ifaces = sorted(os.listdir(base))
-        except OSError:
+        except OSError as err:
+            log.debug("no network folder error=%s", type(err).__name__)
             return out
         for ifc in ifaces:
             path = os.path.join(base, ifc)

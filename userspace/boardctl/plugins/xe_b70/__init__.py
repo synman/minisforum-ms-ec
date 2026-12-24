@@ -6,6 +6,7 @@ Actuator: fan (pwm1, 0-255, full on fallback). claim switches pwm1 to manual mod
 the operator's kept-table restore script, which hands the card back to that owner's state.
 """
 import glob
+import logging
 import math
 import os
 import signal
@@ -14,6 +15,8 @@ import time
 from fractions import Fraction
 
 from userspace.boardctl.plugin import Actuator, Plugin
+
+log = logging.getLogger("boardctl.xe_b70")
 
 BUS = "0000:89:00.0"
 PCI = os.path.join("sys", "bus", "pci", "devices", BUS)
@@ -51,19 +54,22 @@ def _read(path):
     try:
         with open(path) as f:
             return f.read().strip()
-    except OSError:
+    except OSError as err:
+        log.debug("file not read path=%s error=%s", path, type(err).__name__)
         return None
 
 
 def _num(path):
     try:
         return int(_read(path))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("file holds no number path=%s error=%s", path, type(err).__name__)
         return None
 
 
 def _run_in_group(argv, timeout):
     """Runs argv in its own process group. On expiry the whole group is SIGKILLed and reaped, then TimeoutExpired is raised."""
+    log.info("command run program=%s", os.path.basename(argv[0]))
     proc = subprocess.Popen(argv, start_new_session=True)
     try:
         return proc.wait(timeout=timeout)
@@ -71,11 +77,12 @@ def _run_in_group(argv, timeout):
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
-            pass  # the group already ended between the expiry and the kill
+            # the group already ended between the expiry and the kill
+            log.debug("command group already ended")
         try:  # bash runs the sysfs writes itself (echo is a builtin): one stuck in the kernel takes SIGKILL only when the write
             proc.wait(timeout=REAP_S)  # returns, so the reap is bounded too and the release fails on time either way
         except subprocess.TimeoutExpired:
-            pass
+            log.debug("command not reaped in time")
         raise
 
 

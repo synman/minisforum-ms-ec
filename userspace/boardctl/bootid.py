@@ -2,7 +2,10 @@
 
 RAPL, NVML, the xe GT window and cap, i915 RPS and cpufreq all reset at boot, so a saved prior written in another boot
 names a gone state. An on-box setter stamps its saved file with the boot id and drops the entries of another boot."""
+import logging
 import os
+
+log = logging.getLogger("boardctl.bootid")
 
 BOOT_ID = os.path.join("proc", "sys", "kernel", "random", "boot_id")
 BOOT_KEY = "_boot_id"
@@ -12,7 +15,8 @@ def boot_id(root):
     try:
         with open(os.path.join(root, BOOT_ID)) as f:
             return f.read().strip()
-    except OSError:
+    except OSError as err:
+        log.debug("boot id not read error=%s", type(err).__name__)
         return None
 
 

@@ -5,6 +5,7 @@ Run: python3 -m userspace.boardctl.core --config /etc/boardctl/config.json
 import argparse
 import copy
 import json
+import logging
 import os
 import re
 import signal
@@ -18,6 +19,8 @@ from . import schema
 from . import versions
 from . import plugin as plugin_mod
 
+log = logging.getLogger("boardctl.core")
+
 _FAIL = object()   # a plugin call raised; that plugin is now faulted
 _UNSET = object()  # config not read yet
 URGENT_WRITES = ("safe fallback", "release failed")  # a trip's and a failed release's writes never wait
@@ -25,6 +28,9 @@ _WAIT = object()   # a plugin call met OwnerActive: not a fault, retried next ti
 TABLE_RETRY_S = 30.0  # a running plugin whose table is short of a managed key is re-read at most this often
 GROUP = budget_mod.KEYS  # the packet power budget: managed, claimed and released as one group
 CPU_KEYS = (budget_mod.P1_KEY, budget_mod.P2_KEY)  # the CPU limits: with both absent the guard does nothing
+JOURNAL_KEEP_S = 90 * 86400  # the rotated journal is deleted once its last line is this old
+JOURNAL_AGE_CHECK_S = 3600.0  # how often a tick looks at that age
+FREQUENT_EVENTS = ("write", "set", "clear")  # a temperature curve makes hundreds an hour: logged at DEBUG, the rest at INFO
 LAST_GOOD = "var/lib/boardctl/last-good-config.json"  # under root: the last config applied, the boot fallback
 JOURNAL_TAIL_BYTES = 1 << 20  # the most of each journal file journal_tail reads, from its end
 
@@ -69,7 +75,8 @@ def _read_commit(path):
     try:
         with open(path, encoding="utf-8") as fh:
             line = fh.readline().strip()
-    except (OSError, UnicodeDecodeError):
+    except (OSError, UnicodeDecodeError) as err:
+        log.debug("commit file not read error=%s", type(err).__name__)
         return None
     return line if re.fullmatch(r"[0-9a-f]{1,64}", line) else None
 
@@ -117,6 +124,7 @@ class Core:
         self._table_read = {}  # plugin name -> when its actuator table was last re-read
         self._streak = {}  # plugin name -> faults in a row, reset by a clean tick
         self._retry_at = {}  # plugin name -> clock time of its next retry after a fault
+        self._journal_aged = None  # the clock time of the last look at the rotated journal's age
         self._faulted_now = set()  # plugins that faulted during this tick
         self._wait = {}  # slot (a key for its write, (key, "release") for its release) -> (target, waits in a row, retry time)
         self._last_read = {}  # budget key -> its last reading, for a key whose plugin is off and cannot be read now
@@ -141,6 +149,8 @@ class Core:
         """Append one line. A failure is kept as journal_error and printed; it never interrupts the caller. A failed
         rotation is kept the same way, and the append is still tried."""
         line = {"ts": round(time.time(), 3), "event": event, **fields}
+        log.log(logging.DEBUG if event in FREQUENT_EVENTS else logging.INFO, "journal event=%s key=%.80r name=%.80r source=%s",
+                event, fields.get("key"), fields.get("name"), fields.get("source"))
         try:
             path = self.cfg["journal"]
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -151,6 +161,7 @@ class Core:
             if error is not None:
                 print(f"boardctl: journal {error}", file=sys.stderr)
         except Exception as exc:
+            log.debug("journal write failed error=%s", type(exc).__name__)
             self.journal_error = f"{type(exc).__name__}: {exc}"
             print(f"boardctl: journal write failed: {self.journal_error}", file=sys.stderr)
 
@@ -164,6 +175,20 @@ class Core:
         except OSError as exc:
             return f"rotation failed: {type(exc).__name__}: {exc}"
 
+    def _age_journal(self):
+        """Once an hour: delete path.1 when nothing was written to it for JOURNAL_KEEP_S. A failure is tried again."""
+        now = self.clock()
+        if self._journal_aged is not None and now - self._journal_aged < JOURNAL_AGE_CHECK_S:
+            return
+        self._journal_aged = now
+        old = self.cfg["journal"] + ".1"
+        try:
+            if time.time() - os.path.getmtime(old) > JOURNAL_KEEP_S:
+                os.remove(old)
+                log.info("rotated journal deleted by age path=%s", old)
+        except OSError as exc:
+            log.debug("rotated journal not aged path=%s error=%s", old, type(exc).__name__)
+
     @staticmethod
     def _journal_lines(path):
         """The complete lines at the end of a journal file, oldest first: at most JOURNAL_TAIL_BYTES are read, and the first
@@ -174,6 +199,7 @@ class Core:
                 handle.seek(start)
                 data = handle.read()
         except FileNotFoundError:
+            log.debug("no journal file path=%s", path)
             return []
         lines = data.split(b"\n")
         if lines[-1] == b"":
@@ -193,6 +219,7 @@ class Core:
                 try:
                     entry = json.loads(raw)
                 except ValueError:
+                    log.debug("journal line is not JSON, skipped")
                     skipped += 1
                     continue
                 if isinstance(entry, dict):
@@ -254,6 +281,7 @@ class Core:
         try:
             return fn()
         except Exception as exc:
+            log.debug("plugin call failed plugin=%s error=%s", name, type(exc).__name__)
             self._fault(name, exc)
             return _FAIL
 
@@ -313,9 +341,11 @@ class Core:
         try:
             out = fn()
         except plugin_mod.OwnerActive as exc:
+            log.debug("plugin call waits for an owner plugin=%s", name)
             self._note(tag, str(exc))
             return _WAIT
         except Exception as exc:
+            log.debug("plugin call failed plugin=%s error=%s", name, type(exc).__name__)
             self._fault(name, exc)
             return _FAIL
         self._note(tag, None)
@@ -326,9 +356,11 @@ class Core:
         try:
             self.plugins[name].claim(aid)
         except plugin_mod.OwnerActive as exc:
+            log.debug("claim waits for an owner key=%s/%s", name, aid)
             self._note(f"owner {name}/{aid}", str(exc))
             return False
         except Exception as exc:
+            log.debug("claim failed key=%s/%s error=%s", name, aid, type(exc).__name__)
             self._fault(name, exc)
             return False
         self._note(f"owner {name}/{aid}", None)
@@ -421,7 +453,8 @@ class Core:
         try:
             st = os.stat(self.config_path)
             sig = (st.st_mtime_ns, st.st_size, st.st_ino)
-        except OSError:
+        except OSError as err:
+            log.debug("config file not found error=%s", type(err).__name__)
             sig = None
         if sig == self.sig and self._failure is None:  # the loaded text, nothing failed: nothing to load
             return
@@ -434,6 +467,7 @@ class Core:
         try:
             new = config.load(self.config_path)
         except config.ConfigError as exc:
+            log.debug("config file not loaded, last good config kept")
             if isinstance(exc.__cause__, OSError):  # read-fail: retried at the next tick
                 self._fail("read", exc, _UNSET, "reload")
             else:  # check-fail: a file that was read and fails its check is not read again until its stat moves
@@ -487,6 +521,7 @@ class Core:
             try:
                 stat_sig = _stat_sig(path)
             except OSError as exc:  # keeps the last good config; journaled once per change, retried next tick
+                log.debug("vault data file has no stat, last good config kept error=%s", type(exc).__name__)
                 self._boot_fallback()
                 reason = f"cannot stat the vault data file {path}: {exc.strerror}"
                 if self._vault_stat_error != reason:
@@ -506,6 +541,7 @@ class Core:
         try:
             sig = self.store.signature()
         except config.ConfigError as exc:  # Signature-fail: an unreadable vault is not a bad entry, nothing is known of it
+            log.debug("vault signature failed, last good config kept")
             self._fail("signature", exc, _UNSET, "vault")
             return
         self._store_read = True  # the signature is a digest of the entry's text: the vault is readable from here on
@@ -519,6 +555,7 @@ class Core:
         try:
             doc = self.store.read()
         except config.ConfigError as exc:
+            log.debug("vault entry not read, last good config kept")
             if isinstance(exc.__cause__, ValueError):  # Check-fail: the entry text is not JSON, so it is not read again
                 self._fail("check", exc, sig, "vault")
             else:  # Read-fail: a failure after a good signature is no verdict on the entry; retried at the next tick
@@ -539,6 +576,7 @@ class Core:
         try:
             new = config.check(doc)
         except config.ConfigError as exc:  # Check-fail: the text read fails its check, not read again until the signature moves
+            log.debug("vault entry fails its check, last good config kept")
             self._fail("check", exc, sig, "vault")
             return
         self._good(sig, new, doc)
@@ -594,6 +632,7 @@ class Core:
             cfg = config.check(raw)
             self.store.write(raw)
         except (OSError, ValueError, config.ConfigError) as exc:
+            log.debug("config file not imported error=%s", type(exc).__name__)
             # left as it is, and journaled so the failure is visible; the file is not renamed, so the next start retries
             self._journal("config", reason=f"not imported from {path}: {exc}", source="import")
             return
@@ -603,6 +642,7 @@ class Core:
             os.rename(path, f"{path}.imported-{stamp}")
             note = f"renamed to {path}.imported-{stamp}"
         except OSError as exc:
+            log.debug("imported config file not renamed error=%s", type(exc).__name__)
             note = f"rename failed: {exc.strerror}"
         self._journal("config", reason=f"imported {path} into the {config.VAULT_ENTRY} vault entry; {note}",
                       source="import")
@@ -683,6 +723,7 @@ class Core:
         try:
             sig = self.store.signature()
         except config.ConfigError as exc:
+            log.debug("vault signature failed before a change")
             self._fail("signature", exc, _UNSET, "vault")
             return True
         if sig == self.sig or sig is None:  # unchanged, or no entry: there is no unread edit to overwrite
@@ -723,6 +764,7 @@ class Core:
         try:
             self.sig = self.store.signature()
         except Exception as exc:  # the write stands; its signature is unknown, so the next due check reads the entry again
+            log.debug("vault signature failed after a write error=%s", type(exc).__name__)
             self.sig = _UNSET
             self._fail("signature", exc, _UNSET, "vault")
             self._vault_checked, self._vault_stat = None, None
@@ -737,6 +779,7 @@ class Core:
         try:
             versions.record(os.path.join(self.root, versions.DIR), doc, sig, source, outside, time.time())
         except OSError as exc:
+            log.debug("config version not saved error=%s", type(exc).__name__)
             self._versions_error = f"config version not saved: {exc.strerror}"
             self._note("versions", self._versions_error)
         else:
@@ -753,7 +796,8 @@ class Core:
             return None
         try:
             return _stat_sig(path)
-        except OSError:
+        except OSError as err:
+            log.debug("vault data file has no stat, checked again next tick error=%s", type(err).__name__)
             return None  # no stat recorded: the next tick checks the entry once, and finds it unchanged
 
     def config_put(self, doc, expect, source):
@@ -768,7 +812,8 @@ class Core:
                 raise self._refuse("the config entry changed since it was read; nothing was written, read it again", source)
             try:
                 config.check(doc)
-            except Exception:
+            except Exception as err:
+                log.debug("stored config fails its check error=%s", type(err).__name__)
                 bad = []  # a core fault keeps today's refusal text, which _commit raises below (R2)
             else:
                 bad = config.blocking(self.doc, doc, config.sections(self.cfg["plugins_dir"])[0])
@@ -788,7 +833,8 @@ class Core:
         try:
             with open(path) as handle:
                 return config.check(json.load(handle))
-        except (OSError, ValueError, config.ConfigError):
+        except (OSError, ValueError, config.ConfigError) as err:
+            log.debug("no last good config error=%s", type(err).__name__)
             return None
 
     def _save_last_good(self, cfg):
@@ -800,8 +846,8 @@ class Core:
                 with open(path) as handle:
                     if handle.read() == text:
                         return
-            except OSError:
-                pass
+            except OSError as err:
+                log.debug("no saved last good config to compare error=%s", type(err).__name__)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             tmp = path + ".tmp"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -811,6 +857,7 @@ class Core:
             os.replace(tmp, path)
             self._note("last-good", None)
         except OSError as exc:
+            log.debug("last good config not saved error=%s", type(exc).__name__)
             self._note("last-good", f"last good config not saved: {exc.strerror}")
 
     def _boot_fallback(self):
@@ -891,6 +938,7 @@ class Core:
             try:
                 gone = set(self.plugins[name].absent())
             except Exception as exc:
+                log.debug("absent() failed plugin=%s error=%s", name, type(exc).__name__)
                 gone = set()
                 self._note(f"absent {name}", f"{name} absent() failed, so it reports nothing absent: {type(exc).__name__}: {exc}")
             else:
@@ -939,6 +987,7 @@ class Core:
     def tick(self):
         with self.lock:
             self._reload()
+            self._age_journal()
             self._faulted_now = set()
             self._group_retried = False  # a group release retry runs at most once per tick (_release_unrunnable)
             self._retry_faulted()
@@ -1723,7 +1772,8 @@ class Core:
             if self.state.get(name) == "running" and getattr(self.plugins[name], "fresh_read", False):
                 try:
                     values = self.plugins[name].read()  # the hardware now, not the tick's reading
-                except Exception:
+                except Exception as err:
+                    log.debug("fresh read failed, the tick reading is shown key=%s error=%s", key, type(err).__name__)
                     values = None  # a read that raises is not a fault here: the tick's reading is shown, fresh false
                 if isinstance(values, dict) and aid in values and (values[aid] is None or _is_num(values[aid])):
                     value, fresh = values[aid], True
@@ -1781,5 +1831,7 @@ def main(argv=None):
 
 if __name__ == "__main__":
     # Run the package module, not this __main__ copy: api.py catches the package's Refused.
+    from userspace.boardctl import logs
     from userspace.boardctl.core import main as package_main
+    logs.start("core", daemon=True)
     package_main()

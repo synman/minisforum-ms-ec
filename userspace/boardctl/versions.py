@@ -3,8 +3,11 @@
 Stdlib only, functions and no class. Every function takes the directory, so tests pass a temp dir.
 """
 import json
+import logging
 import os
 import re
+
+log = logging.getLogger("boardctl.versions")
 
 VERSIONS_MAX = 50  # the ring's size
 DIR = "var/lib/boardctl/config-versions"  # under the core's root, beside LAST_GOOD
@@ -16,7 +19,8 @@ def _files(directory):
     """The version file names in the directory, oldest first; anything not named <id>.json is ignored."""
     try:
         names = os.listdir(directory)
-    except OSError:
+    except OSError as err:
+        log.debug("no config versions folder error=%s", type(err).__name__)
         return []
     return sorted(name for name in names if name.endswith(".json") and ID_RE.match(name[:-5]))
 
@@ -48,8 +52,8 @@ def record(directory, doc, sig, source, outside, now):
     except OSError:
         try:  # a partial .tmp is never listed or pruned, so it would stay and eat the space the next write needs
             os.remove(tmp)
-        except OSError:
-            pass
+        except OSError as err:
+            log.debug("no temp file to remove error=%s", type(err).__name__)
         raise
     for name in _files(directory)[:-VERSIONS_MAX]:
         os.remove(os.path.join(directory, name))
@@ -68,7 +72,8 @@ def listing(directory):
                 obj = json.load(handle)
             headers.append({"id": version_id, "ts": obj["ts"], "source": obj["source"], "outside": obj["outside"],
                             "sig": obj["sig"], "bytes": os.path.getsize(path)})
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            log.debug("config version not read id=%s error=%s", version_id, type(err).__name__)
             headers.append({"id": version_id, "unreadable": True})
     return headers
 

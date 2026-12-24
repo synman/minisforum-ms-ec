@@ -11,6 +11,7 @@ one day's rows, but for a row stamped just after midnight before the date check 
 the file's date all fall before the file's start is dated the next day.
 """
 import glob
+import logging
 import math
 import os
 import re
@@ -18,6 +19,8 @@ import time
 from datetime import datetime, timedelta
 
 from userspace.boardctl.plugin import Plugin
+
+log = logging.getLogger("boardctl.powerwatch")
 
 LOG_DIR = "var/log/ultra-power"
 PATTERN = "power-*.csv"
@@ -31,7 +34,8 @@ TIME_FMT = "%H:%M:%S"
 def _num(text):
     try:
         value = float(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("value is not a number error=%s", type(err).__name__)
         return None
     if not math.isfinite(value):  # nan and inf are not JSON; the status must stay strict-JSON serializable
         return None
@@ -71,6 +75,7 @@ def _file_start(path):
     try:
         return datetime.strptime(match.group(1) + (match.group(2) or "0000"), "%Y%m%d%H%M")
     except ValueError:
+        log.debug("log file name holds no date")
         return None
 
 
@@ -90,7 +95,8 @@ def _epoch(start, columns, fields, written):
             return {dt.replace(fold=0).timestamp(), dt.replace(fold=1).timestamp()}
         candidates = [ts for ts in instants(0) if ts >= begun] or list(instants(1))
         return min(candidates, key=lambda ts: abs(written - ts))
-    except (ValueError, OverflowError, OSError):
+    except (ValueError, OverflowError, OSError) as err:
+        log.debug("row time not parsed error=%s", type(err).__name__)
         return None
 
 
@@ -110,7 +116,8 @@ class PowerwatchPlugin(Plugin):
             written = os.stat(path).st_mtime
             head = _first_line(path)
             last = _last_line(path)
-        except OSError:
+        except OSError as err:
+            log.debug("power log not read error=%s", type(err).__name__)
             return {}
         if head is None or last is None or last == head:
             return {}

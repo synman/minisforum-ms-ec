@@ -11,9 +11,12 @@ A write tool called without confirmed true sends nothing and returns the request
 """
 import argparse
 import json
+import logging
 import math
 import socket
 import sys
+
+log = logging.getLogger("boardctl.mcp")
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 5.0
@@ -51,6 +54,7 @@ def _line(reply):
     try:
         return json.dumps(reply, allow_nan=False) + "\n"
     except ValueError:
+        log.debug("reply is not strict JSON")
         return json.dumps(_internal_error(None), allow_nan=False) + "\n"
 
 TOOLS = {
@@ -96,6 +100,7 @@ def daemon_call(path, req):
     """One request, one reply, over the daemon socket. Derived from policy.py Client.call, 5 s timeout; see the module header for its differences."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            log.debug("daemon call op=%s", req.get("op"))
             sock.settimeout(TIMEOUT_S)
             sock.connect(path)
             sock.sendall((json.dumps(req) + "\n").encode())
@@ -247,7 +252,8 @@ def parse_error():
 def handle_line(line, socket_path):
     try:
         message = _loads(line)
-    except (ValueError, RecursionError):  # deeply nested JSON exhausts the parser's recursion limit
+    except (ValueError, RecursionError) as err:  # deeply nested JSON exhausts the parser's recursion limit
+        log.debug("request is not JSON error=%s", type(err).__name__)
         return parse_error()
     return handle(message, socket_path)
 
@@ -256,7 +262,8 @@ def _fault_id(raw):
     """The id a faulted line is answered with: its scalar id or null, or NO_REPLY when it has no id."""
     try:
         message = _loads(raw.decode("utf-8"))
-    except Exception:  # the line is unreadable here; the id is then null
+    except Exception as err:  # the line is unreadable here; the id is then null
+        log.debug("request id not read error=%s", type(err).__name__)
         return None
     if not isinstance(message, dict):
         return None
@@ -271,8 +278,10 @@ def serve_line(raw, socket_path):
         reply = handle_line(raw.decode("utf-8"), socket_path)  # a line that is not UTF-8 is a parse error
         return None if reply is None else _line(reply)
     except UnicodeDecodeError:
+        log.debug("request is not UTF-8")
         return _line(parse_error())
     except Exception as exc:  # any other fault in handling: answer it, keep serving; the text is never shown
+        log.debug("request handling failed error=%s", type(exc).__name__)
         sys.stderr.write(f"boardctl-mcp: internal error: {type(exc).__name__}\n")
         req_id = _fault_id(raw)
         if req_id is NO_REPLY:  # an id-less message is a notification: no reply, not even a fault
@@ -296,4 +305,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    from userspace.boardctl import logs
+    logs.start("mcp")
     sys.exit(main())

@@ -15,6 +15,7 @@ writes nothing. Off by default.
 import datetime
 import glob
 import json
+import logging
 import os
 import re
 import shutil
@@ -22,6 +23,8 @@ import subprocess
 import tempfile
 
 from userspace.boardctl.plugin import Actuator, Plugin, Refused
+
+log = logging.getLogger("boardctl.nvbios")
 
 LIB_DIR = "/usr/lib/firmware/nvidia/615.71.10/vbios-override/"
 OVERRIDE = "/etc/modprobe.d/nvidia-vbios-override.conf"
@@ -131,6 +134,7 @@ def _with_card(text, addr, name, size):
 
 
 def _smi(args):
+    log.debug("nvidia-smi call")
     return subprocess.run(["nvidia-smi", *args], capture_output=True, text=True, check=True,
                           timeout=SMI_TIMEOUT_S).stdout
 
@@ -157,6 +161,7 @@ class _NvidiaSmi:
 
 
 def _run(argv):
+    log.info("command run program=%s", os.path.basename(argv[0]))
     subprocess.run(argv, check=True, capture_output=True, text=True)
 
 
@@ -166,7 +171,8 @@ def _ms_ec_cpu_c(root="/sys/class/hwmon"):
         try:
             if _read(os.path.join(dev, "name")).strip() == "ms_ec":
                 return int(_read(os.path.join(dev, "temp1_input")).strip()) / 1000.0
-        except OSError:
+        except OSError as err:
+            log.debug("hwmon name not read error=%s", type(err).__name__)
             continue
     raise RuntimeError(f"no ms_ec hwmon device with temp1_input under {root}")
 
@@ -215,6 +221,7 @@ class NvbiosPlugin(Plugin):
             with open(self.state_path) as f:
                 return json.load(f)
         except FileNotFoundError:
+            log.debug("no saved state yet")
             return {"loaded": {}, "swap": None, "faulted": {}}
 
     def _save(self, state):
@@ -277,6 +284,7 @@ class NvbiosPlugin(Plugin):
             with open(self.log_path) as f:
                 lines = f.read().splitlines()
         except FileNotFoundError:
+            log.debug("no swap log yet")
             return None
         start = datetime.datetime.fromisoformat(started)
         found = None

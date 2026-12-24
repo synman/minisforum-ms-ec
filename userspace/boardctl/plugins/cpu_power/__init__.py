@@ -11,11 +11,14 @@ when the file is absent or reads 0). powercap.rst: "constraint_X_max_power_uw(ro
 The max bound is UNBOUNDED_W, and max_power_range_uw does not bound a write (it ranges the zone's power reading).
 """
 import json
+import logging
 import os
 import subprocess
 
 from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, near, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
+
+log = logging.getLogger("boardctl.cpu_power")
 
 RAPL = "sys/class/powercap/intel-rapl:0"
 OWNER = "ultra-powerguard.service"
@@ -40,9 +43,11 @@ SERVICE_TIMEOUT_S = 5  # a hung systemctl must not hold the daemon tick
 
 
 def _service_active(unit):
+    log.debug("systemctl is-active unit=%s", unit)
     try:
         return subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=SERVICE_TIMEOUT_S).returncode == 0
     except subprocess.TimeoutExpired:
+        log.debug("systemctl timed out, the owner counts as active unit=%s", unit)
         return True  # fail closed: an owner that cannot be ruled out counts as active
 
 
@@ -50,7 +55,8 @@ def _num(path):
     try:
         with open(path) as f:
             return int(f.read().strip())
-    except (OSError, ValueError):
+    except (OSError, ValueError) as err:
+        log.debug("file holds no number path=%s error=%s", path, type(err).__name__)
         return None
 
 
@@ -112,6 +118,7 @@ class CpuPowerPlugin(Plugin):
             with open(self._path(SAVED)) as f:
                 doc = json.load(f)
         except FileNotFoundError:
+            log.debug("no saved priors")
             return {}
         saved, stale = _checked(self.root, doc)
         if stale:
@@ -158,6 +165,7 @@ class CpuPowerPlugin(Plugin):
                 try:
                     _put(self._limit_path(aid), str(prior * 1_000_000))
                 except OSError as exc:
+                    log.debug("putting the prior back failed actuator=%s error=%s", aid, type(exc).__name__)
                     note = f"; putting {prior} W back failed: {exc}"
             raise Refused(f"{aid} reads back {back} W after writing {value} W{note}")
 

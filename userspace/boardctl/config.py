@@ -6,6 +6,7 @@ import copy
 import glob
 import hashlib
 import json
+import logging
 import os
 import re
 import subprocess
@@ -14,6 +15,8 @@ import threading
 
 from . import budget as budget_mod
 from . import schema
+
+log = logging.getLogger("boardctl.config")
 
 DEFAULT_PATH = "/etc/boardctl/config.json"
 TICK_CAP_S = 5.0  # the default tick_cap_s: a budget key is put back within one tick, so the tick is capped
@@ -260,9 +263,11 @@ def sections(plugins_dir, core_dir=None):
             with open(path, encoding="utf-8") as handle:
                 data = json.load(handle)
         except OSError as exc:
+            log.debug("schema file not read section=%s error=%s", name, type(exc).__name__)
             skipped[name] = f"unreadable: {exc.strerror}"
             continue
         except ValueError:
+            log.debug("schema file is not JSON section=%s", name)
             skipped[name] = "not JSON"
             continue
         missing = [field for field in SECTION_FIELDS if not isinstance(data, dict) or field not in data]
@@ -360,6 +365,7 @@ class VaultStore:
                 from vault_secrets.core import get_secret_value
                 result["text"] = get_secret_value(VAULT_ENTRY)
             except BaseException as exc:  # a library hard stop is SystemExit: it must not end the daemon
+                log.debug("vault read failed error=%s", type(exc).__name__)
                 result["error"] = exc
 
         self._reader = threading.Thread(target=read, daemon=True)
@@ -378,7 +384,8 @@ class VaultStore:
         try:
             with open(self.vault_config, encoding="utf-8") as handle:
                 data = json.load(handle)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as err:
+            log.debug("vault config not read error=%s", type(err).__name__)
             return None
         path = data.get("vault_path") if isinstance(data, dict) else None
         return os.path.expanduser(path) if isinstance(path, str) and path else None

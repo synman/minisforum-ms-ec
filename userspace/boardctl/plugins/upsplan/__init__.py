@@ -36,6 +36,7 @@ calibrate_every_days 0 reads calibrating 0 and starts nothing. A window always e
 the battery reads, so the reading can never stick at 1.
 """
 import json
+import logging
 import math
 import os
 import re
@@ -44,6 +45,8 @@ import time
 import urllib.request
 
 from userspace.boardctl.plugin import Plugin
+
+log = logging.getLogger("boardctl.upsplan")
 
 SAVED = os.path.join("var", "lib", "boardctl", "upsplan.json")  # StateDirectory: a restart keeps both clocks
 URL = "https://api.weather.gov/alerts/active?point={point}"
@@ -74,6 +77,7 @@ def http_get(url):
     """GET url with the NWS headers; no redirect and no proxy from the environment; the body is capped."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/geo+json"})
+    log.debug("weather call")  # the url holds the location, so it is never logged
     with opener.open(req, timeout=TIMEOUT_S) as resp:
         return resp.read(MAX_BODY + 1)[:MAX_BODY].decode("utf-8")
 
@@ -178,8 +182,9 @@ class UpsPlanPlugin(Plugin):
                 value = data.get(key) if isinstance(data, dict) else None
                 if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
                     state[key] = float(value)
-        except (OSError, ValueError):
-            pass  # no file or a bad one: both clocks start unknown, which never starts a charge
+        except (OSError, ValueError) as err:
+            # no file or a bad one: both clocks start unknown, which never starts a charge
+            log.debug("no saved clocks, both start unknown error=%s", type(err).__name__)
         self._state = state
         return state
 
@@ -230,7 +235,8 @@ class UpsPlanPlugin(Plugin):
             return
         try:
             hit = matches(self._getter(URL.format(point=settings["point"])), settings["events"])
-        except Exception:
+        except Exception as err:
+            log.debug("weather poll failed error=%s", type(err).__name__)
             return  # a failed poll never moves a clock; feed_age_s shows it
         with self._lock:
             self._polled = self.clock()

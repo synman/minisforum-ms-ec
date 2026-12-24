@@ -129,7 +129,7 @@ class SchemaTests(unittest.TestCase):
         path = os.path.join(os.path.dirname(os.path.abspath(schema.__file__)), "schema.py")
         with open(path, encoding="utf-8") as handle:
             tree = ast.parse(handle.read())
-        allowed = {"re", "json", "math", "os", "os.path", "ipaddress"}
+        allowed = {"re", "json", "logging", "math", "os", "os.path", "ipaddress"}
         for stmt in tree.body:
             if isinstance(stmt, ast.Import):
                 self.assertTrue({alias.name for alias in stmt.names} <= allowed)

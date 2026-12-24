@@ -6,10 +6,13 @@ the timeleft file does not exist. Keys that are None by design: none on a normal
 file gives None. Keys are named from the identity file and fall back to the directory name.
 Such keys must never be used as a trips or inputs key.
 """
+import logging
 import os
 import re
 
 from userspace.boardctl.plugin import Plugin
+
+log = logging.getLogger("boardctl.watchdog")
 
 WATCHDOG = "sys/class/watchdog"
 NAME = re.compile(r"^watchdog\d+$")
@@ -20,14 +23,16 @@ def _text(path):
     try:
         with open(path) as f:
             return f.read().strip()
-    except (OSError, ValueError):
+    except (OSError, ValueError) as err:
+        log.debug("file not read path=%s error=%s", path, type(err).__name__)
         return None
 
 
 def _int(path):
     try:
         return int(_text(path))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("file holds no number path=%s error=%s", path, type(err).__name__)
         return None
 
 
@@ -43,7 +48,8 @@ class WatchdogPlugin(Plugin):
         base = os.path.join(self.root, WATCHDOG)
         try:
             devices = sorted(os.listdir(base))
-        except OSError:
+        except OSError as err:
+            log.debug("no watchdog folder error=%s", type(err).__name__)
             return out
         for dev in devices:
             if not NAME.match(dev):

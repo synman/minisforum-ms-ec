@@ -25,12 +25,15 @@ Missing or malformed config: nothing is done that loop, and each distinct proble
 """
 import argparse
 import json
+import logging
 import os
 import re
 import signal
 import socket
 import sys
 import threading
+
+log = logging.getLogger("boardctl.drift")
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 5.0
@@ -65,6 +68,7 @@ class Client:
         """Raises Refused on ok false, and ClientError on a socket failure or a malformed reply."""
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                log.debug("daemon call op=%s", req.get("op"))
                 sock.settimeout(TIMEOUT_S)
                 sock.connect(self.path)
                 sock.sendall((json.dumps(req) + "\n").encode())
@@ -124,11 +128,13 @@ def read_value(check):
     """The regex's first group in the first 64 KiB of the file, stripped. None when unreadable."""
     try:  # a non-blocking open, so a FIFO at the path can never hold the loop
         fd = os.open(check["path"], os.O_RDONLY | os.O_NONBLOCK)
-    except OSError:
+    except OSError as err:
+        log.debug("checked file not opened error=%s", type(err).__name__)
         return None
     try:
         text = os.read(fd, READ_CAP).decode("utf-8", "replace")
-    except OSError:
+    except OSError as err:
+        log.debug("checked file not read error=%s", type(err).__name__)
         return None
     finally:
         os.close(fd)
@@ -160,12 +166,14 @@ class Feature:
         try:
             status = self.client.call({"op": "status"})
         except ClientError as exc:  # D4
+            log.debug("status read failed")
             self.log(f"drift: daemon: {exc}")
             return DEFAULT_PERIOD_S
         clients = status.get("clients")
         try:
             period, checks = parse_config(clients.get("drift") if isinstance(clients, dict) else None)
         except ConfigError as exc:
+            log.debug("drift config is invalid")
             self.log_once(f"config: {exc}", f"drift: config: {exc}")
             self.last = {}  # a loop with no valid config forgets every result
             return DEFAULT_PERIOD_S
@@ -207,8 +215,10 @@ class Feature:
                 self.client.call({"op": "plugin", "name": name, "enabled": False, "persist": False, "reason": reason})  # D1: memory only, a trip never rewrites the config
                 self.logged.pop(("refused", name), None)  # D4: a success re-arms this plugin's refusal log
             except Refused as exc:  # D4: this one op; the other plugins and checks still run, logged once per refusal
+                log.debug("plugin off refused plugin=%s", name)
                 self.log_once(("refused", name), f"drift: plugin {name} off refused: {exc}")
             except ClientError as exc:  # D4: a socket failure ends the loop
+                log.debug("plugin off failed plugin=%s", name)
                 self.log(f"drift: plugin {name} off failed: {exc}")
                 return False
         return True
@@ -232,4 +242,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    from userspace.boardctl import logs
+    logs.start("drift", daemon=True)
     sys.exit(main())

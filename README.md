@@ -116,7 +116,7 @@ echo 180 | sudo tee pwm2
 echo 2 | sudo tee pwm2_enable
 ```
 
-### `userspace/ms_ec_ctl.py` (stdlib only, importable and a CLI)
+### `userspace/ms_ec_ctl.py` (stdlib only, importable and a CLI; as a CLI it needs `boardctl/` beside it for its logs)
 
 - `get [--json]`: per channel (`cpu`, `sys1`, `sys2`, `pcie`) enable, pwm, rpm; temps; the three parameters. Never writes.
 - `set CH VALUE`: CH is 1-4 or a name, VALUE 0-255. Refuses only if `allow_write` is 0. A VALUE under the stock floor is written as asked; the result shows the floor as `stock`.
@@ -530,7 +530,20 @@ A profile whose points sit below the firmware's Auto table makes the fan quieter
 
 To switch profile at runtime: `boardctl config set clients.policy.profile '"max"'`, or `boardctl config edit`. A hand `boardctl set` on a fan wins until `boardctl clear`: its request kind is `override`, which the program never drives, so it leaves that key alone (C4).
 
-**Journal** (`journal.jsonl`, append-only JSON lines): `ts`, `event`, `key` or `name`, `old`, `new`, `reason`, `source`. Events: `write`, `release`, `claim`, `refused`, `config`, `plugin`, `trip`, plus `set` and `clear` for accepted override changes. Every release and every failed write is journaled. A landed write is journaled when it changes the value boardctl last wrote, or when it puts back a budget key whose reading drifted more than 1 W off that value. A landed re-assert of an unchanged value is not journaled; `quiet_writes` in the core counts it. A transient `set` that repeats the transient value already in force is not journaled either. A journal write failure never interrupts a write, release or shutdown: it is printed to stderr and shown as `journal_error` in `status`. At `journal_max_bytes` (default 10 MiB) the journal is renamed `journal.jsonl.1`, replacing an older one, so at most two files exist; a failed rotation is shown as `journal_error`. The read op `{"op":"journal","n":<1..500, default 100>}` returns the newest entries, oldest first, falling back to `journal.jsonl.1` when the current file holds fewer than `n` good entries, and it counts each line that is not a JSON object in `skipped` rather than returning it.
+**Journal** (`journal.jsonl`, append-only JSON lines): `ts`, `event`, `key` or `name`, `old`, `new`, `reason`, `source`. Events: `write`, `release`, `claim`, `refused`, `config`, `plugin`, `trip`, plus `set` and `clear` for accepted override changes. Every release and every failed write is journaled. A landed write is journaled when it changes the value boardctl last wrote, or when it puts back a budget key whose reading drifted more than 1 W off that value. A landed re-assert of an unchanged value is not journaled; `quiet_writes` in the core counts it. A transient `set` that repeats the transient value already in force is not journaled either. A journal write failure never interrupts a write, release or shutdown: it is printed to stderr and shown as `journal_error` in `status`. At `journal_max_bytes` (default 10 MiB) the journal is renamed `journal.jsonl.1`, replacing an older one, so at most two files exist; a failed rotation is shown as `journal_error`. `journal.jsonl.1` is deleted once its last line is 90 days old (`JOURNAL_KEEP_S`), looked at once an hour. The read op `{"op":"journal","n":<1..500, default 100>}` returns the newest entries, oldest first, falling back to `journal.jsonl.1` when the current file holds fewer than `n` good entries, and it counts each line that is not a JSON object in `skipped` rather than returning it.
+
+**Logs** (`logs.py`, `log_switch.py`). Every boardctl program logs to stderr, one line each with time, level, logger and pid; under a unit that is the systemd journal. Loggers sit under `boardctl`, such as `boardctl.core` or `boardctl.amt`. The level is INFO unless `BOARDCTL_LOG_LEVEL` says DEBUG or WARNING at start. To change it with no restart, write the switch file, which each daemon looks at every 2 s:
+
+```
+echo DEBUG | sudo tee /etc/boardctl/log-switch                  # every unit, for 60 minutes
+echo 'DEBUG boardctl.policy' | sudo tee /etc/boardctl/log-switch   # one logger
+echo 'DEBUG until=2027-01-05T18:00' | sudo tee /etc/boardctl/log-switch   # until a time, UTC
+sudo rm /etc/boardctl/log-switch                                # back to the start level
+```
+
+`BOARDCTL_LOG_SWITCH` names that file and every unit sets it; without it a program uses `~/.config/log-switch/boardctl`. A raised level always ends, and no switch can hide a WARNING. The command line, the MCP server, the terminal dashboard and `ms_ec_ctl.py` say nothing at INFO, and read the file once, at start. The dashboard logs only when its stderr is sent to a file, such as `2>tui.log`, since a line would spoil the screen. At INFO a tick that changes nothing writes no line, and the `write`, `set` and `clear` events of a temperature curve are DEBUG. A caught error logs its type, never its text, and no line holds a token, a credential, an account, a location or a request body. `log_switch.py` is the shared testing kit's file, copied byte for byte: change it there.
+
+What bounds each log: the daemon's journal is at most two files of `journal_max_bytes`, the older kept 90 days; the history ring is capped by `--cap-mb`; the systemd journal is capped for the whole host by `packaging/journald-boardctl.conf` at 1 GiB and 90 days, once it is installed as `/etc/systemd/journald.conf.d/boardctl.conf`.
 
 **Fault retry.** A plugin faulted by an exception in `read`, `floor`, `write`, `release` or `claim` is no longer dead until a config edit: it is set back to `running` once its backoff has passed, with its actuator table re-read. The backoff is 5 s after the first fault in a row, doubled after each further fault, capped at 300 s; a tick with no fault from that plugin resets it. The fault, each retry and each change are journaled once, and `status` shows a faulted plugin's `retry_in_s`. A plugin switched off by config or by `plugin` is never retried. A budget group whose plugin heals is claimed again through the normal claim gate.
 

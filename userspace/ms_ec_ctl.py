@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
-"""ms_ec_ctl: a safe getter/setter for the four ms_ec fan channels (MS-02 Ultra); stdlib only.
+"""ms_ec_ctl: a safe getter/setter for the four ms_ec fan channels (MS-02 Ultra); stdlib only, and the log setup in boardctl/.
 Commands: get [--json] | set CH VALUE | auto CH|all | param NAME VALUE.  CH is 1-4 or cpu, sys1, sys2, pcie.
 The stock value comes from /etc/ms-ec/fanctl.json, else from the stock pwm reading saved at takeover (README).
 It is shown as "stock" in a set's result, never enforced: a set below it is written as asked."""
 import argparse
 import errno
 import json
+import logging
 import os
 import re
 import sys
 import time
+
+log = logging.getLogger("boardctl.ms_ec_ctl")
 
 NAMES = ("cpu", "sys1", "sys2", "pcie")
 FAN_INPUT = {"cpu": 1, "sys1": 2, "sys2": 3}  # pcie has no tach
@@ -52,14 +55,16 @@ class Ctl:
     def hwmon(self):
         try:
             names = sorted(os.listdir(self.hwmon_root))
-        except OSError:
+        except OSError as e:
+            log.debug("hwmon folder not listed error=%s", type(e).__name__)
             names = []
         for d in names:
             try:
                 with open(os.path.join(self.hwmon_root, d, "name")) as f:
                     if f.read().strip() == "ms_ec":
                         return os.path.join(self.hwmon_root, d)
-            except OSError:
+            except OSError as e:
+                log.debug("hwmon name not read error=%s", type(e).__name__)
                 continue
         raise CtlError("no ms_ec hwmon device found; is the module loaded?")
 
@@ -67,7 +72,8 @@ class Ctl:
         try:
             with open(path) as f:
                 return int(f.read().strip())
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            log.debug("file holds no number path=%s error=%s", path, type(e).__name__)
             return None
 
     def _put_raw(self, path, text):
@@ -92,7 +98,8 @@ class Ctl:
         try:
             with open(os.path.join(self.params, name)) as f:
                 raw = f.read().strip()
-        except OSError:
+        except OSError as e:
+            log.debug("module parameter not read name=%s error=%s", name, type(e).__name__)
             return None
         if name == "allow_write":  # a kernel bool reads back as Y or N
             return {"Y": 1, "N": 0, "1": 1, "0": 0}.get(raw)
@@ -114,6 +121,7 @@ class Ctl:
             with open(self.conf) as f:
                 data = json.load(f)
         except FileNotFoundError:
+            log.debug("no stock conf path=%s", self.conf)
             return None
         except (OSError, ValueError) as e:
             raise CtlError(f"cannot read {self.conf}: {e}")
@@ -133,8 +141,10 @@ class Ctl:
             with open(self.live_path) as f:
                 d = json.load(f)
         except FileNotFoundError:
+            log.debug("no live floor path=%s", self.live_path)
             return None
         except (OSError, ValueError) as e:
+            log.debug("live floor not read error=%s", type(e).__name__)
             print(f"ms_ec_ctl: ignoring unreadable {self.live_path}: {e}", file=sys.stderr)
             return None
         ts = d.get("ts") if isinstance(d, dict) else None
@@ -155,7 +165,8 @@ class Ctl:
         try:
             with open(self.takeover) as f:
                 d = json.load(f)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
+            log.debug("no saved stock error=%s", type(e).__name__)
             return {}
         return {k: v for k, v in d.items() if k in NAMES and isinstance(v, int)} if isinstance(d, dict) else {}
 
@@ -213,6 +224,7 @@ class Ctl:
                 try:
                     self._put(f"{d}/pwm{i}_enable", "2")
                 except CtlError as e:
+                    log.debug("fan not handed back channel=%s", NAMES[i - 1])
                     errs.append(f"{NAMES[i - 1]}: {e}")
                     continue
             done.append(NAMES[i - 1])
@@ -266,10 +278,13 @@ def main(argv=None, ctl=None):
         else:
             print(f"{a.name} = {ctl.set_param(a.name, a.value)}")
     except CtlError as e:
+        log.debug("command failed cmd=%s", a.cmd)
         print(f"ms_ec_ctl: {e}", file=sys.stderr)
         return 1
     return 0
 
 
 if __name__ == "__main__":
+    from boardctl import logs  # the shared log setup, in the folder beside this file
+    logs.start("ms_ec_ctl")
     sys.exit(main())

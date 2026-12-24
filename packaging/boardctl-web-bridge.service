@@ -9,6 +9,8 @@ After=boardctl.service
 # The daemon's SO_PEERCRED check is the socket boundary; the bearer is the HTTP boundary.
 Type=simple
 WorkingDirectory=/opt/boardctl
+# One file moves the log level of every boardctl unit with no restart (README, Logs).
+Environment=BOARDCTL_LOG_SWITCH=/etc/boardctl/log-switch
 RuntimeDirectory=boardctl-web
 # Kept across stops: the web container bind-mounts this directory, and a removed one leaves its mount dead.
 RuntimeDirectoryPreserve=yes

@@ -18,6 +18,7 @@ path named in the plugin brief does not exist in ecoflow-mcp: its reads are late
 import base64
 import itertools
 import json
+import logging
 import math
 import os
 import re
@@ -31,6 +32,8 @@ import urllib.request
 
 from userspace.boardctl.plugin import OwnerActive
 from userspace.boardctl.plugins.ecoflow import mqtt
+
+log = logging.getLogger("boardctl.ecoflow.appapi")
 
 APP_BASE = "https://api.ecoflow.com"  # main.go:42 defaultAPIBase (ECOFLOW_API_BASE overrides it in ecoflow-mcp)
 APP_TIMEOUT_S = 10                    # every HTTPS request
@@ -87,7 +90,8 @@ def _read_vault_raw():
         email, password = doc.get("email"), doc.get("password")
         if isinstance(email, str) and isinstance(password, str) and email and password:
             return {"email": email, "password": password}
-    except (Exception, SystemExit):  # no vault, no entry, a vault CLI exit or bad JSON: refused by name, nothing logged
+    except (Exception, SystemExit) as err:  # no vault, no entry, a vault CLI exit or bad JSON: refused by name, nothing logged
+        log.debug("vault read failed error=%s", type(err).__name__)
         return None
     return None
 
@@ -109,6 +113,7 @@ class BoundedCall:
             try:
                 box["value"] = self.fn()
             except BaseException as exc:  # carried back to the caller and re-raised there
+                log.debug("bounded call failed error=%s", type(exc).__name__)
                 box["error"] = exc
 
         self._thread = threading.Thread(target=run, name="ecoflow-vault-read", daemon=True)
@@ -143,9 +148,11 @@ def _http(method, url, headers, body, timeout):
     opener = urllib.request.build_opener(_NoRedirect)
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
+        log.debug("server call bytes=%s", len(body or b""))
         with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read(1 << 20).decode("utf-8", "replace"), resp.headers.get("Retry-After")
     except urllib.error.HTTPError as exc:
+        log.debug("server answered an HTTP error status=%s", exc.code)
         return exc.code, exc.read(1 << 20).decode("utf-8", "replace"), exc.headers.get("Retry-After")
 
 
@@ -153,7 +160,8 @@ def _retry_wait(value):
     """api.go:298-309: the Retry-After seconds (a positive integer) capped at RETRY_CAP_S, else RETRY_DEFAULT_S."""
     try:
         seconds = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("Retry-After is not a number error=%s", type(err).__name__)
         seconds = 0
     return min(seconds, RETRY_CAP_S) if seconds > 0 else RETRY_DEFAULT_S
 
@@ -173,7 +181,8 @@ def _truthy(value):
 def _port(value):
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("broker port is not a number error=%s", type(err).__name__)
         return None
 
 
@@ -416,6 +425,7 @@ class AppApi:
         try:
             envelope = json.loads(text)
         except ValueError:
+            log.debug("reply is not JSON")
             envelope = None
         if not isinstance(envelope, dict):
             raise AppApiError(f"EcoFlow {step}: unparseable response")
@@ -461,6 +471,7 @@ class AppApi:
         try:
             return self._request(step, method, path, query, body, self._token)
         except AppApiError as exc:
+            log.debug("request failed auth=%s", exc.auth)
             if not exc.auth:
                 raise
         self._token = None
@@ -563,6 +574,7 @@ class AppApi:
                     ack = data.get("ack")
                     acknowledged = ack is not None and str(ack) == "0"  # commands.go:626: ack 0 is success
                 except mqtt.MqttTimeout:
+                    log.debug("no set_reply before the timeout")
                     note = "command sent but no set_reply within the timeout"
                 confirmed, observed = False, None
                 for attempt in range(self.readback_tries):

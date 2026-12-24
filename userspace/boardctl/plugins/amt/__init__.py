@@ -99,7 +99,8 @@ def _tool_doc(result):
         return None
     try:
         doc = json.loads(content[0].get("text") or "")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("tool reply is not JSON error=%s", type(err).__name__)
         return None
     return doc if isinstance(doc, dict) else None
 
@@ -115,9 +116,11 @@ def _post(url, headers, body, timeout):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
+        log.debug("server call bytes=%s", len(body or b""))
         with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read(BODY_MAX).decode("utf-8", "replace"), resp.headers.get("Mcp-Session-Id")
     except urllib.error.HTTPError as exc:
+        log.debug("server answered an HTTP error status=%s", exc.code)
         return exc.code, exc.read(BODY_MAX).decode("utf-8", "replace"), exc.headers.get("Mcp-Session-Id")
 
 
@@ -177,7 +180,8 @@ def _read_vault_raw():
             sys.path.append(VAULT_PATH)
         from vault_secrets.core import get_secret_value
         token = get_secret_value(VAULT_ENTRY)
-    except (Exception, SystemExit):  # no vault, no entry, a vault CLI exit: refused by name, nothing logged
+    except (Exception, SystemExit) as err:  # no vault, no entry, a vault CLI exit: refused by name, nothing logged
+        log.debug("vault read failed error=%s", type(err).__name__)
         return None
     return token if isinstance(token, str) and token else None
 
@@ -198,6 +202,7 @@ class BoundedCall:
             try:
                 box["value"] = self.fn()
             except BaseException as exc:  # carried back to the caller and re-raised there
+                log.debug("bounded call failed error=%s", type(exc).__name__)
                 box["error"] = exc
 
         with self._lock:
@@ -288,6 +293,7 @@ class AmtPlugin(Plugin):
         try:
             fired = self._fired_now()
         except Refused:
+            log.debug("fired record not read")
             fired = {}  # an unreadable record reads as no value, and every write is refused
         with self._lock:
             ok = dict(self._ok)
@@ -329,7 +335,8 @@ class AmtPlugin(Plugin):
             raise Refused(f"amt {actuator_id} {value}: sequence {used // 100} already used")
         try:
             bearer = self.vault()
-        except Exception:  # OwnerActive or any vault failure: no bearer, so nothing is recorded or queued
+        except Exception as err:  # OwnerActive or any vault failure: no bearer, so nothing is recorded or queued
+            log.debug("no bearer, nothing is sent error=%s", type(err).__name__)
             bearer = None
         if bearer is None:
             raise Refused("no amt bearer")
@@ -409,7 +416,7 @@ class AmtPlugin(Plugin):
             try:
                 command = self._outbox.get(timeout=SEND_POLL_S)
             except queue.Empty:
-                continue
+                continue  # five looks a second: a line for each would bury the rest
             if self._stop.is_set():
                 self._drop(command, "plugin stopped")
                 return
@@ -426,6 +433,7 @@ class AmtPlugin(Plugin):
             try:
                 command = self._outbox.get_nowait()
             except queue.Empty:
+                log.debug("send queue is drained")
                 return
             self._drop(command, "plugin stopped")
 
@@ -444,6 +452,7 @@ class AmtPlugin(Plugin):
             try:
                 command = self._outbox.get_nowait()
             except queue.Empty:
+                log.debug("send queue is drained at a release")
                 break
             if command["aid"] == actuator_id:
                 self._drop(command, "released")
@@ -512,7 +521,8 @@ class AmtPlugin(Plugin):
     def _bearer(self):
         try:
             return self.vault()
-        except Exception:  # OwnerActive or any vault failure: no bearer this tick, nothing logged
+        except Exception as err:  # OwnerActive or any vault failure: no bearer this tick
+            log.debug("no bearer this tick error=%s", type(err).__name__)
             return None
 
     def _log_once(self, key, message):
@@ -602,6 +612,7 @@ class AmtPlugin(Plugin):
             with open(self._fired_path()) as f:
                 doc = json.load(f)
         except FileNotFoundError:
+            log.debug("no fired record yet")
             return {}
         except Exception as exc:  # the type name only: nothing from the file is put in the message
             raise Refused(f"amt fired-record unreadable: {type(exc).__name__}") from None

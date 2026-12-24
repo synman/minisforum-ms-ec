@@ -6,11 +6,14 @@ while its rtx-fan-curve or ada-fan-curve service is inactive, so there is one wr
 Readings: blackwell_fan_rpm and ada_fan_rpm are the measured fan speeds in rpm (nvmlDeviceGetFanSpeedRPM), read only.
 """
 import ctypes
+import logging
 import math
 import subprocess
 from fractions import Fraction
 
 from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
+
+log = logging.getLogger("boardctl.nvml_fan")
 
 # One row per actuator. The curve is the one the card's service runs today: the interim floor
 # (End State). It is replaced by the driver/VBIOS auto curve once the NVIDIA auto-curve capture
@@ -46,7 +49,8 @@ def _try(fn):
     """An NVML error or a missing library reads as None for that key; read never raises."""
     try:
         return fn()
-    except Exception:
+    except Exception as err:
+        log.debug("NVML call failed error=%s", type(err).__name__)
         return None
 
 
@@ -117,9 +121,11 @@ SERVICE_TIMEOUT_S = 5  # a hung systemctl must not hold the daemon tick
 
 
 def _service_active(unit):
+    log.debug("systemctl is-active unit=%s", unit)
     try:
         return subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=SERVICE_TIMEOUT_S).returncode == 0
     except subprocess.TimeoutExpired:
+        log.debug("systemctl timed out, the owner counts as active unit=%s", unit)
         return True  # fail closed: an owner that cannot be ruled out counts as active
 
 

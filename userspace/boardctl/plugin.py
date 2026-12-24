@@ -4,8 +4,11 @@ A plugin is a directory <plugins_dir>/<name>/ whose __init__.py defines a
 module-level object PLUGIN. The core never names a plugin.
 """
 import importlib.util
+import logging
 import os
 from dataclasses import dataclass
+
+log = logging.getLogger("boardctl.plugin")
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,7 @@ def rolled_back(write, undo, unmoved):
                 else:
                     exc.add_note("the partner push stays: the key no longer reads its prior")
             except Exception as back:
+                log.debug("partner push not undone error=%s", type(back).__name__)
                 exc.add_note(f"the partner push could not be undone: {back}")
         raise
 
@@ -149,5 +153,6 @@ def discover(plugins_dir):
                 raise ValueError(f"duplicate plugin name {plugin.name}")
             found[plugin.name] = plugin
         except Exception as exc:  # a broken plugin is skipped, never fatal
+            log.debug("plugin skipped at load name=%s error=%s", entry, type(exc).__name__)
             skipped[entry] = f"{type(exc).__name__}: {exc}"
     return found, skipped

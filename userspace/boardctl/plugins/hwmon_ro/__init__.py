@@ -4,10 +4,13 @@ No actuators and no writes. Only hwmon attributes matching INPUT are read, plus 
 device's `name` file, each thermal zone's `type` and `temp` files, and the `device` link
 (which is resolved with stat and realpath, never opened).
 """
+import logging
 import os
 import re
 
 from userspace.boardctl.plugin import Plugin
+
+log = logging.getLogger("boardctl.hwmon_ro")
 
 HWMON = "sys/class/hwmon"
 THERMAL = "sys/class/thermal"
@@ -20,21 +23,24 @@ def _text(path):
     try:
         with open(path) as f:
             return f.read().strip()
-    except OSError:
+    except OSError as err:
+        log.debug("file not read path=%s error=%s", path, type(err).__name__)
         return None
 
 
 def _num(path):
     try:
         return int(_text(path))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("file holds no number path=%s error=%s", path, type(err).__name__)
         return None
 
 
 def _entries(path):
     try:
         return sorted(os.listdir(path))
-    except OSError:
+    except OSError as err:
+        log.debug("folder not listed path=%s error=%s", path, type(err).__name__)
         return []
 
 

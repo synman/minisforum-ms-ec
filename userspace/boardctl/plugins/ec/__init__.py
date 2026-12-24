@@ -8,6 +8,7 @@ The EC 0.19 factory tables and floor math are ported from scratchpad/power/fanho
 not imported.
 """
 import json
+import logging
 import math
 import os
 import re
@@ -15,6 +16,8 @@ import threading
 import time
 
 from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
+
+log = logging.getLogger("boardctl.ec")
 
 HWMON = "sys/class/hwmon"
 PARAMS = "sys/module/ms_ec/parameters"
@@ -80,7 +83,8 @@ class EcPlugin(Plugin):
         try:
             with open(path) as f:
                 return int(f.read().strip())
-        except (OSError, ValueError):
+        except (OSError, ValueError) as err:
+            log.debug("file holds no number path=%s error=%s", path, type(err).__name__)
             return None
 
     def _h(self, hwmon, rel):
@@ -90,14 +94,16 @@ class EcPlugin(Plugin):
         base = self._p(HWMON)
         try:
             names = sorted(os.listdir(base))
-        except OSError:
+        except OSError as err:
+            log.debug("no hwmon folder error=%s", type(err).__name__)
             return None
         for d in names:
             try:
                 with open(os.path.join(base, d, "name")) as f:
                     if f.read().strip() == "ms_ec":
                         return os.path.join(base, d)
-            except OSError:
+            except OSError as err:
+                log.debug("hwmon name not read error=%s", type(err).__name__)
                 continue
         return None
 
@@ -125,7 +131,8 @@ class EcPlugin(Plugin):
             self._tables_at = now
             try:
                 self._tables = self._xram_rows(TABLE_WINDOWS)
-            except OSError:
+            except OSError as err:
+                log.debug("EC table not read error=%s", type(err).__name__)
                 self._tables = {}
         return self._tables
 
@@ -134,7 +141,8 @@ class EcPlugin(Plugin):
             with _XRAM_LOCK:
                 rows = self._xram_rows(INPUT_WINDOWS)
                 rows = {**self._table_rows(), **rows}
-        except OSError:
+        except OSError as err:
+            log.debug("EC values not read error=%s", type(err).__name__)
             rows = {}
         out = {}
         for a, name in zip(EC_ADDRS, EC_NAMES):
@@ -160,7 +168,8 @@ class EcPlugin(Plugin):
         try:
             with open(self._p(DMI_EC)) as f:
                 return f.read().strip() == "0.19"
-        except OSError:
+        except OSError as err:
+            log.debug("EC firmware name not read error=%s", type(err).__name__)
             return False
 
     def _floors(self, readings):

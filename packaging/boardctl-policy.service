@@ -12,6 +12,8 @@ Requires=boardctl.service
 Type=notify
 WatchdogSec=30
 WorkingDirectory=/opt/boardctl
+# One file moves the log level of every boardctl unit with no restart (README, Logs).
+Environment=BOARDCTL_LOG_SWITCH=/etc/boardctl/log-switch
 ExecStart=/usr/bin/python3 -m userspace.boardctl.policy
 ExecStopPost=/usr/bin/python3 -m userspace.boardctl.policy --clear
 Restart=on-failure

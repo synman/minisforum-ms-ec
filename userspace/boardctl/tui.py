@@ -56,14 +56,18 @@ import copy
 import curses
 import fnmatch
 import json
+import logging
 import math
 import os
 import re
 import socket
+import sys
 import time
 import unicodedata
 
 from userspace.boardctl import config, procs, tui_kit
+
+log = logging.getLogger("boardctl.tui")
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S = 10.0
@@ -198,6 +202,7 @@ class Client:
     def call(self, req):
         """Raises ClientError on a socket failure, a malformed reply, or ok false."""
         deadline = time.monotonic() + TIMEOUT_S
+        log.debug("daemon call op=%s", req.get("op"))
         while True:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
@@ -205,6 +210,7 @@ class Client:
                 sock.connect(self.path)
                 break
             except BlockingIOError as exc:
+                log.debug("daemon socket is busy, tried again")
                 sock.close()
                 left = deadline - time.monotonic()
                 if left <= 0:
@@ -250,6 +256,7 @@ def _num(value):
     try:
         number = float(value)
     except OverflowError:
+        log.debug("number is too large")
         return None
     return number if math.isfinite(number) else None
 
@@ -272,6 +279,7 @@ def parse_int(text):
     try:
         return int(text)
     except ValueError:
+        log.debug("value is not an integer")
         return None
 
 
@@ -367,6 +375,7 @@ def poll(client, model, now, wall):
         try:
             reply = client.call({"op": op})
         except ClientError as exc:
+            log.debug("poll failed op=%s", op)
             errors.append(f"{op}: {exc}")
             continue
         model[op] = reply
@@ -375,6 +384,7 @@ def poll(client, model, now, wall):
     try:
         reply = client.call({"op": "journal", "n": JOURNAL_POLL})
     except ClientError as exc:
+        log.debug("journal poll failed")
         model["journal_error"] = str(exc)  # never an error or stale mark: the last good entries stay
     else:
         entries = reply.get("entries")
@@ -486,7 +496,8 @@ def _store_doc(store):
     try:
         sig = store.signature()
         doc = store.read()
-    except (config.ConfigError, OSError):
+    except (config.ConfigError, OSError) as err:
+        log.debug("config store not read error=%s", type(err).__name__)
         return None
     return sig, doc
 
@@ -521,6 +532,7 @@ def _finite_number(text):
     try:
         number = float(text)
     except ValueError:
+        log.debug("value is not a number")
         return None
     if not math.isfinite(number):
         return None
@@ -820,6 +832,7 @@ def _take_control(client, request, state, clock, store, what):
     try:
         client.call({"op": "config_put", "doc": new, "expect": loaded[0]})
     except ClientError as exc:
+        log.debug("take control refused")
         if STALE_CONFIG in str(exc):
             text = "the config changed since it was read; nothing was sent; it will be read again at the next Set"
         else:
@@ -842,6 +855,7 @@ def send(client, request, state, clock, store):
     try:
         reply = client.call(request)
     except ClientError as exc:
+        log.debug("request refused op=%s", request.get("op"))
         text = str(exc)
         if request.get("op") == "config_put" and STALE_CONFIG in text:
             text = STALE_CURVE
@@ -1095,7 +1109,8 @@ def _clock(ts):
         return "--:--:--"
     try:
         return time.strftime("%H:%M:%S", time.localtime(number))
-    except (OverflowError, OSError, ValueError):
+    except (OverflowError, OSError, ValueError) as err:
+        log.debug("time not shown error=%s", type(err).__name__)
         return "--:--:--"
 
 
@@ -2129,7 +2144,7 @@ def _draw(stdscr, model, state, attrs=None):
                 if start < end and role in attrs:
                     stdscr.chgat(row, start, end - start, attrs[role])
         except curses.error:
-            pass
+            log.debug("row not drawn")
     stdscr.refresh()
 
 
@@ -2137,7 +2152,7 @@ def _run(stdscr, client, store, host, period, want_color=False):
     try:
         curses.curs_set(0)
     except curses.error:
-        pass
+        log.debug("cursor not hidden")
     if hasattr(curses, "set_escdelay"):
         curses.set_escdelay(25)
     attrs = None
@@ -2146,7 +2161,7 @@ def _run(stdscr, client, store, host, period, want_color=False):
         try:
             curses.use_default_colors()
         except curses.error:
-            pass
+            log.debug("terminal has no default colors")
         attrs = {}
         colors = (("frame", curses.COLOR_CYAN), ("ok", curses.COLOR_GREEN), ("warn", curses.COLOR_YELLOW),
                   ("bad", curses.COLOR_RED), ("dim", curses.COLOR_WHITE), ("sel", curses.COLOR_YELLOW))
@@ -2205,4 +2220,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    from userspace.boardctl import logs
+    # A line on the terminal would spoil the screen, so lines go to stderr only when it is sent elsewhere (2>file).
+    logs.start("tui", stream=open(os.devnull, "w") if sys.stderr.isatty() else None)
     raise SystemExit(main())

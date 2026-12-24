@@ -8,10 +8,13 @@ A pair partner is moved only when it is claimed; an unclaimed partner is never m
 """
 import glob
 import json
+import logging
 import os
 
 from userspace.boardctl.plugin import Actuator, Plugin, Refused, near, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
+
+log = logging.getLogger("boardctl.igpu")
 
 B70_PCI = "0000:89:00.0"
 FILES = {"rps_min_mhz": "rps_min_freq_mhz", "rps_max_mhz": "rps_max_freq_mhz", "rps_boost_mhz": "rps_boost_freq_mhz"}
@@ -24,7 +27,8 @@ def _num(path):
     try:
         with open(path) as f:
             return int(f.read().strip())
-    except (OSError, ValueError):
+    except (OSError, ValueError) as err:
+        log.debug("file holds no number path=%s error=%s", path, type(err).__name__)
         return None
 
 
@@ -131,6 +135,7 @@ class IgpuPlugin(Plugin):
                 try:
                     _write_file(path, prior)
                 except OSError as exc:
+                    log.debug("putting the prior back failed path=%s error=%s", path, type(exc).__name__)
                     note = f"; putting {prior} back failed: {exc}"
             raise Refused(f"{aid} read back {got} after writing {value}{note}")
 
@@ -150,6 +155,7 @@ class IgpuPlugin(Plugin):
             with open(self._path()) as f:
                 doc = json.load(f)
         except FileNotFoundError:
+            log.debug("no saved priors")
             return {}
         saved, stale = _checked(self.root, doc)
         if stale:

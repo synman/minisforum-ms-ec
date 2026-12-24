@@ -33,12 +33,15 @@ Ownership: none. b70-preferred.service is a boot oneshot and does not block a cl
 """
 import glob
 import json
+import logging
 import os
 import re
 import time
 
 from userspace.boardctl.plugin import Actuator, Plugin, Refused
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
+
+log = logging.getLogger("boardctl.xe_b70_oc")
 
 PCI_NAME = "0000:89:00.0"
 CURVE_TTL_S = 1.0
@@ -59,14 +62,16 @@ def _read(path):
     try:
         with open(path) as f:
             return f.read().strip()
-    except OSError:
+    except OSError as err:
+        log.debug("file not read path=%s error=%s", path, type(err).__name__)
         return None
 
 
 def _num(path):
     try:
         return int(_read(path))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("file holds no number path=%s error=%s", path, type(err).__name__)
         return None
 
 
@@ -229,6 +234,7 @@ class XeB70OcPlugin(Plugin):
             with open(self._path()) as f:
                 doc = json.load(f)
         except FileNotFoundError:
+            log.debug("no saved priors")
             return {}
         saved, stale = _checked(self.root, doc)
         if stale:

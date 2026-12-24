@@ -9,12 +9,15 @@ can change at runtime: a bound device raises OwnerActive and nothing is written.
 device changed raises Refused. hwmon_ro stays read-only.
 """
 import json
+import logging
 import os
 import re
 import stat
 
 from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, prior_goes_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
+
+log = logging.getLogger("boardctl.thermal")
 
 THERMAL = "sys/class/thermal"
 SAVED = "var/lib/boardctl/thermal-saved.json"  # StateDirectory: a restart keeps the first prior
@@ -37,14 +40,16 @@ def _text(path):
     try:
         with open(path) as f:
             return f.read().strip()
-    except OSError:
+    except OSError as err:
+        log.debug("file not read path=%s error=%s", path, type(err).__name__)
         return None
 
 
 def _num(path):
     try:
         return int(_text(path))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("file holds no number path=%s error=%s", path, type(err).__name__)
         return None
 
 
@@ -73,7 +78,8 @@ class ThermalPlugin(Plugin):
         """Directory names matching pattern, by kernel number. A listing failure is [] unless strict, which raises."""
         try:
             names = os.listdir(self._p())
-        except OSError:
+        except OSError as err:
+            log.debug("thermal folder not listed error=%s", type(err).__name__)
             if strict:
                 raise
             return []
@@ -116,12 +122,14 @@ class ThermalPlugin(Plugin):
         for d, _, slug in zones:
             try:
                 names = os.listdir(self._p(d))
-            except OSError:
+            except OSError as err:
+                log.debug("cooling device not listed error=%s", type(err).__name__)
                 continue
             for k, name in sorted((int(m.group(1)), n) for n, m in ((n, TRIP_FILE.match(n)) for n in names) if m):
                 try:
                     writable = os.stat(self._p(d, name)).st_mode & stat.S_IWUSR
-                except OSError:
+                except OSError as err:
+                    log.debug("trip file has no stat error=%s", type(err).__name__)
                     continue
                 if writable:
                     table[f"{slug}_trip{k}_mc"] = (self._p(d, name), TRIP_MIN, TRIP_MAX, None)
@@ -172,6 +180,7 @@ class ThermalPlugin(Plugin):
             with open(os.path.join(self.root, SAVED)) as f:
                 doc = json.load(f)
         except FileNotFoundError:
+            log.debug("no saved priors")
             return {}
         saved, stale = _checked(self.root, doc)
         if stale:
@@ -220,6 +229,7 @@ class ThermalPlugin(Plugin):
                 try:
                     _put(path, str(prior))
                 except OSError as exc:
+                    log.debug("putting the prior back failed path=%s error=%s", path, type(exc).__name__)
                     note = f"; putting {prior} back failed: {exc}"
             raise Refused(f"{aid} reads back {back} after writing {value}{note}")
 

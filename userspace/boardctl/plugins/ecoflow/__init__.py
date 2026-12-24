@@ -67,6 +67,7 @@ Saved priors persist across boots, unlike the other plugins: the DELTA 3 keeps i
 entry is never dropped on a boot.
 """
 import json
+import logging
 import os
 import queue
 import threading
@@ -75,6 +76,8 @@ import time
 from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused
 
 from userspace.boardctl.plugins.ecoflow.appapi import AppApi, AppApiError, device_readings, vault_credentials
+
+log = logging.getLogger("boardctl.ecoflow")
 
 SN = "D361ZAH59GCE1104"
 READ_TIMEOUT_S = 10   # the refresh thread: one latestQuotas reply wait per refresh
@@ -295,8 +298,8 @@ class EcoFlowPlugin(Plugin):
         while True:
             try:
                 self.refresh()
-            except Exception:  # a refresh that raises keeps the thread: the next poll reads again
-                pass
+            except Exception as err:  # a refresh that raises keeps the thread: the next poll reads again
+                log.debug("refresh failed, tried again at the next poll error=%s", type(err).__name__)
             if self._stop.wait(POLL_S):
                 return
 
@@ -305,8 +308,9 @@ class EcoFlowPlugin(Plugin):
         while not self._stop.wait(delay):
             try:
                 self.retry_releases()
-            except Exception:
-                pass  # the aid stays DUE and the next pass plans it again
+            except Exception as err:
+                # the aid stays DUE and the next pass plans it again
+                log.debug("release retry failed, tried again at the next pass error=%s", type(err).__name__)
             with self._lock:
                 if not self._due:
                     self._retry = None  # cleared under the lock, so a release that follows restarts the thread
@@ -342,7 +346,8 @@ class EcoFlowPlugin(Plugin):
         """One latestQuotas read over MQTT. A failure keeps the last good result, which goes stale."""
         try:
             online, quotas = self.cloud.read_quotas(SN, READ_TIMEOUT_S)
-        except (AppApiError, OwnerActive):  # OwnerActive: the vault store is not ours to change (vault_credentials)
+        except (AppApiError, OwnerActive) as err:  # OwnerActive: the vault store is not ours to change (vault_credentials)
+            log.debug("readings not refreshed error=%s", type(err).__name__)
             return False
         dev = device_readings(online, quotas)
         with self._lock:
@@ -490,6 +495,7 @@ class EcoFlowPlugin(Plugin):
             try:
                 dev = self._fresh_cache()
             except OwnerActive:
+                log.debug("no current view, restores wait")
                 return planned  # no current view: the DUE aids wait for the next pass
             with self._lock:
                 before = set(self._due)
@@ -500,7 +506,8 @@ class EcoFlowPlugin(Plugin):
                         continue
                     try:
                         plan = self._plan(aid, _coerce(aid, saved[aid]), self._due, True, dev)
-                    except (RuntimeError, OwnerActive):
+                    except (RuntimeError, OwnerActive) as err:
+                        log.debug("no restore plan yet actuator=%s error=%s", aid, type(err).__name__)
                         continue  # no reading to plan from yet: the next pass plans it
                     cut = self._replaced(dev, plan)
                     if cut is not None:
@@ -588,11 +595,13 @@ class EcoFlowPlugin(Plugin):
         try:
             item = self._sends.get_nowait()
         except queue.Empty:
+            log.debug("send queue is empty")
             return False
         try:
             self._run(item)
-        except Exception:
-            pass  # the aid stays DUE; the next pass plans it again
+        except Exception as err:
+            # the aid stays DUE; the next pass plans it again
+            log.debug("send failed, planned again at the next pass error=%s", type(err).__name__)
         finally:
             with self._lock:
                 self._pending -= 1
@@ -619,6 +628,7 @@ class EcoFlowPlugin(Plugin):
             if result.get("confirmed") is not True:
                 raise AppApiError("the device did not confirm the value")
         except Exception as exc:
+            log.debug("setting not sent or not confirmed error=%s", type(exc).__name__)
             with self._lock:
                 self._inflight = None
                 self._cut_from(token.seq + 1)  # a failed send voids every send planned on top of it
@@ -689,6 +699,7 @@ class EcoFlowPlugin(Plugin):
             with open(self._path()) as f:
                 return json.load(f)
         except FileNotFoundError:
+            log.debug("no saved priors")
             return {}
 
     def _store(self, saved):

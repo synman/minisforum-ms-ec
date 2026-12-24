@@ -194,7 +194,7 @@ class PacingTests(unittest.TestCase):
     def test_401_stops_polling_until_restart_and_logs_once(self):
         fake, clk = FakeAmt(status=401), Clock()
         p = make(fake, clk)
-        with self.assertLogs("boardctl.amt", level="DEBUG") as cm:
+        with self.assertLogs("boardctl.amt", level="WARNING") as cm:
             p.poll_once(clk())
             self.assertEqual(p.read()["amt.reachable"], 0)
             clk.now += 10000

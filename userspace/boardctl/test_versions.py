@@ -210,10 +210,10 @@ class VersionTests(unittest.TestCase):
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 self.assertEqual(node.level, 0)
-                self.assertIn(node.module, {"json", "os", "re"})
+                self.assertIn(node.module, {"json", "logging", "os", "re"})
             elif isinstance(node, ast.Import):
                 for alias in node.names:
-                    self.assertIn(alias.name, {"json", "os", "re"})
+                    self.assertIn(alias.name, {"json", "logging", "os", "re"})
 
     def test_ops_answer_without_write_permission(self):
         store = HexStore()

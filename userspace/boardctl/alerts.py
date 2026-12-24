@@ -29,6 +29,7 @@ A malformed or missing config sends nothing, but edges are still queued.
 """
 import argparse
 import json
+import logging
 import math
 import os
 import re
@@ -39,6 +40,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+log = logging.getLogger("boardctl.alerts")
 
 DEFAULT_SOCKET = "/run/boardctl/boardctl.sock"
 TIMEOUT_S, REPLY_CAP = 5.0, 1 << 20
@@ -84,6 +87,7 @@ class Client:
         """Raises ClientError on a socket failure, a malformed or oversize reply, or ok false."""
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                log.debug("daemon call op=%s", req.get("op"))
                 sock.settimeout(TIMEOUT_S)
                 sock.connect(self.path)
                 sock.sendall((json.dumps(req) + "\n").encode())
@@ -154,9 +158,11 @@ def post_mcp(payload, headers):
     """One POST to the Signal MCP endpoint, TLS verified: (status, Mcp-Session-Id, body read to 1 MiB)."""
     req = urllib.request.Request(SIGNAL_URL, json.dumps(payload).encode(), headers, method="POST")
     try:
+        log.debug("signal call method=%s", payload.get("method"))
         with _OPENER.open(req, timeout=TIMEOUT_S) as resp:
             return resp.status, resp.headers.get("Mcp-Session-Id"), resp.read(REPLY_CAP).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
+        log.debug("signal answered an HTTP error status=%s", exc.code)
         return exc.code, None, ""
 
 
@@ -165,7 +171,8 @@ def _json_reply(text):
     data = next((line[5:].strip() for line in text.splitlines() if line.startswith("data:")), text)
     try:
         doc = json.loads(data)
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError) as err:
+        log.debug("signal reply is not JSON error=%s", type(err).__name__)
         doc = None
     if not isinstance(doc, dict):
         raise SendError("malformed signal reply")
@@ -198,6 +205,7 @@ class BoundedCall:
             try:
                 box["value"] = self.fn()
             except Exception as exc:
+                log.debug("bounded call failed error=%s", type(exc).__name__)
                 box["error"] = exc
 
         self.thread = threading.Thread(target=run, daemon=True)
@@ -219,7 +227,8 @@ def _read_vault_raw():
             sys.path.append(VAULT_PATH)
         from vault_secrets.core import get_secret_value
         return (get_secret_value(BEARER_ENTRY) or "").strip() or None
-    except (Exception, SystemExit):
+    except (Exception, SystemExit) as err:
+        log.debug("vault read failed error=%s", type(err).__name__)
         return None
 
 
@@ -230,7 +239,8 @@ def read_bearer():
     """The bearer under a 0.5 s bound; None on any failure. The value is never logged."""
     try:
         return _VAULT_READ(VAULT_READ_BOUND_S)
-    except Exception:
+    except Exception as err:
+        log.debug("bearer read failed error=%s", type(err).__name__)
         return None
 
 
@@ -301,6 +311,7 @@ class Alerts:
         try:
             self._deliver(token, cfg, body)
         except SendError as exc:
+            log.debug("send failed, events kept")
             with self._lock:
                 self.queue, self.dropped = batch + self.queue, self.dropped + lost  # R4: keep the events and the count
                 self._trim()
@@ -313,6 +324,7 @@ class Alerts:
             return "failed"
         with self._lock:
             self.fails, self.backoff_until = 0, 0.0
+        log.info("alerts sent events=%s dropped=%s", len(batch), lost)
         return "sent"
 
     def _post(self, payload, headers):
@@ -352,8 +364,10 @@ def serve(alerts, stop):
         try:
             alerts.step(alerts.client.call({"op": "status"}))
         except ClientError as exc:
+            log.debug("status read failed")
             alerts.log_once(f"daemon: {exc}")
         except Exception as exc:
+            log.debug("status reply is malformed error=%s", type(exc).__name__)
             alerts.log_once(f"bad reply: {type(exc).__name__}: {exc}")
         stop.wait(alerts.period())
 
@@ -364,6 +378,7 @@ def send_loop(alerts, stop):
         try:
             alerts.pump()
         except Exception as exc:
+            log.debug("send loop fault error=%s", type(exc).__name__)
             alerts.log_once(f"send loop: {type(exc).__name__}: {exc}")
         stop.wait(1)
 
@@ -387,6 +402,7 @@ def main(argv=None):
                 print("alerts: no alerts config; nothing is sent", file=sys.stderr)
                 return 1
         except ClientError as exc:
+            log.debug("status read failed")
             print(f"alerts: {exc}", file=sys.stderr)
             return 1
         outcome = alerts.pump()
@@ -406,4 +422,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    from userspace.boardctl import logs
+    logs.start("alerts", daemon=True)
     sys.exit(main())

@@ -1,7 +1,7 @@
 """boardctl web bridge: a loopback HTTP API over the daemon socket and the board-center passkey store.
 
 Class Feature. Its switch is its own unit, packaging/boardctl-web-bridge.service, installed DISABLED; removable alone.
-The module imports nothing from boardctl. It speaks the daemon's newline-delimited JSON socket protocol itself (client
+The module imports nothing from boardctl; run as a program it takes the shared log setup. It speaks the daemon's newline-delimited JSON socket protocol itself (client
 pattern from mcp/server.py) and reads and writes the vault the way config.py VaultStore and alerts.py do.
 
 Run: python3 -m userspace.boardctl.web.bridge [serve] [--socket P] [--token-file P] [--port 8791] [--history-dir P]
@@ -50,6 +50,7 @@ import importlib.machinery
 import importlib.util
 import http.server
 import json
+import logging
 import math
 import os
 import re
@@ -59,6 +60,8 @@ import subprocess
 import sys
 import threading
 import time
+
+log = logging.getLogger("boardctl.web.bridge")
 
 HOST = "127.0.0.1"
 PORT = 8791
@@ -120,7 +123,8 @@ def _loads(text):
     .doc holds the whole text, and a raise inside an except block would chain it into __context__ (B5)."""
     try:
         return json.loads(text, parse_constant=_reject_constant)
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError) as err:
+        log.debug("text is not JSON error=%s", type(err).__name__)
         return _UNPARSED
 
 
@@ -199,6 +203,7 @@ class VaultStore:
                 from vault_secrets import core
                 box["text"] = core.get_secret_value(entry)
             except BaseException as exc:  # a library hard stop is SystemExit: it must not end the server
+                log.debug("vault read failed error=%s", type(exc).__name__)
                 box["error"] = type(exc).__name__
 
         self._reader = threading.Thread(target=read, daemon=True)
@@ -267,6 +272,7 @@ class Bridge:
         """Derived from mcp/server.py daemon_call: one line out, one line back, 5 s timeout, reply capped."""
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                log.debug("daemon call bytes=%s", len(line))
                 sock.settimeout(self.socket_timeout)
                 sock.connect(self.socket_path)
                 sock.sendall(line)
@@ -381,7 +387,8 @@ def _history_segments(directory):
     """Sorted (number, path) pairs of the segment files; empty when the directory is absent or unreadable."""
     try:
         names = os.listdir(directory)
-    except OSError:
+    except OSError as err:
+        log.debug("no history folder error=%s", type(err).__name__)
         return []
     found = []
     for name in names:
@@ -395,7 +402,8 @@ def _history_row(raw, since, keys):
     """One ring line as {"t", "r"} with r filtered to keys, or None for a torn or out-of-range line (H3)."""
     try:
         row = json.loads(raw, parse_constant=_reject_constant)
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError) as err:
+        log.debug("torn history row skipped error=%s", type(err).__name__)
         return None
     if not isinstance(row, dict):
         return None
@@ -417,6 +425,7 @@ def _prefix_t(raw):
     try:
         t = float(match.group(1))
     except ValueError:
+        log.debug("history row holds no time")
         return None
     return t if math.isfinite(t) else None
 
@@ -446,7 +455,8 @@ def _history_rows(directory, since, keys):
                     continue
                 handle.seek(0)
                 lines = handle.readlines()
-        except OSError:
+        except OSError as err:
+            log.debug("history file not read error=%s", type(err).__name__)
             continue
         for raw in lines:
             t = _prefix_t(raw)
@@ -467,6 +477,14 @@ def _thin(rows, limit):
     return rows[::-1][::step][::-1]
 
 
+PATHS = ("/api", "/config", "/history", "/auth/credentials", "/auth/enroll-check", "/auth/counter")
+
+
+def _known(path):
+    """The path when it is one the bridge serves, else "other": a caller's own text never reaches a log line."""
+    return path if path in PATHS else "other"
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     timeout = CLIENT_TIMEOUT_S
 
@@ -477,24 +495,31 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        log.debug("GET request path=%s", _known(self.path))
         self._route("GET")
 
     def do_POST(self):
+        log.debug("POST request path=%s", _known(self.path))
         self._route("POST")
 
     def _route(self, method):
         bridge = self.server.bridge
         if not bridge.bearer_ok(self.headers.get("Authorization")):
+            log.info("request refused status=401 path=%s", _known(self.path))
             return self._send(401, {"ok": False, "error": "unauthorized"})
         try:
             status, obj = self._dispatch(bridge, method, self.path)
         except _Reject as exc:
+            log.debug("request refused status=%s", exc.status)
             status, obj = exc.status, {"ok": False, "error": exc.error}
         except StoreError as exc:
+            log.debug("vault entry not usable")
             status, obj = 503, {"ok": False, "error": str(exc)}
         except Exception as exc:  # a bug answers 500 and the server keeps serving
+            log.debug("request failed error=%s", type(exc).__name__)
             status, obj = 500, {"ok": False, "error": "internal error"}
             print(f"bridge: request failed with {type(exc).__name__}", file=sys.stderr)
+        log.log(logging.DEBUG if status < 400 else logging.INFO, "answered status=%s path=%s", status, _known(self.path))
         self._send(status, obj)
 
     def _dispatch(self, bridge, method, path):
@@ -551,7 +576,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        except OSError:  # the client hung up before the answer; the server keeps serving
+        except OSError as err:  # the client hung up before the answer; the server keeps serving
+            log.debug("client hung up before the answer error=%s", type(err).__name__)
             self.close_connection = True
 
 
@@ -577,6 +603,7 @@ def write_token_file(path, bearer):
     try:
         gid = grp.getgrnam(TOKEN_GROUP).gr_gid
     except KeyError:
+        log.debug("token group is unknown, token file keeps its group")
         return
     os.chown(path, -1, gid)
 
@@ -587,6 +614,7 @@ def run_serve(socket_path, token_file, port, store, clock=time.time, history_dir
         store.load(PASSKEY_ENTRY)
         store.load(ENROLL_ENTRY)
     except StoreError as exc:
+        log.debug("vault not readable, not serving")
         print(f"bridge: {exc}; not serving", file=sys.stderr)
         return 2
     bearer = secrets.token_hex(32)
@@ -609,6 +637,7 @@ def mint_link(store, base, clock=time.time, out=None):
         store.save(ENROLL_ENTRY, {"sha256": hashlib.sha256(token.encode()).hexdigest(),
                                   "expires": int(clock()) + ENROLL_TTL_S})
     except StoreError as exc:
+        log.debug("no enroll link was stored")
         print(f"bridge: {exc}; no link was made", file=sys.stderr)
         return 1
     print(f"{base.rstrip('/')}/enroll?t={token}", file=out)
@@ -634,4 +663,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    from userspace.boardctl import logs
+    logs.start("web-bridge", daemon=True)
     sys.exit(main())

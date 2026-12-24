@@ -25,12 +25,15 @@ Ownership: none. b70-preferred.service is a boot oneshot and does not block a cl
 """
 import glob
 import json
+import logging
 import os
 import re
 import time
 
 from userspace.boardctl.plugin import Actuator, Plugin, near, Refused, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
+
+log = logging.getLogger("boardctl.xe_b70_power")
 
 PCI_NAME = "0000:89:00.0"
 MAX_DRAW_W = 1000  # above this, a delta is a bad sample, not a draw
@@ -48,14 +51,16 @@ def _read(path):
     try:
         with open(path) as f:
             return f.read().strip()
-    except OSError:
+    except OSError as err:
+        log.debug("file not read path=%s error=%s", path, type(err).__name__)
         return None
 
 
 def _num(path):
     try:
         return int(_read(path))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("file holds no number path=%s error=%s", path, type(err).__name__)
         return None
 
 
@@ -76,7 +81,8 @@ def _device(root):
 def _int(text):
     try:
         return int(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as err:
+        log.debug("value is not a number error=%s", type(err).__name__)
         return None
 
 
@@ -117,7 +123,8 @@ def _scan_clients(root):
     proc = os.path.join(root, "proc")
     try:
         pids = os.listdir(proc)
-    except OSError:
+    except OSError as err:
+        log.debug("process folder not listed error=%s", type(err).__name__)
         return scan
     for pid in pids:
         if not re.fullmatch(r"[0-9]+", pid):
@@ -125,13 +132,15 @@ def _scan_clients(root):
         fdinfo_dir = os.path.join(proc, pid, "fdinfo")
         try:
             fds = os.listdir(fdinfo_dir)
-        except OSError:
+        except OSError as err:
+            log.debug("process ended before its files were listed error=%s", type(err).__name__)
             continue
         for fd in fds:
             try:
                 with open(os.path.join(fdinfo_dir, fd)) as f:
                     lines = f.read().splitlines()
-            except OSError:
+            except OSError as err:
+                log.debug("process file ended before it was read error=%s", type(err).__name__)
                 continue
             found = _b70_client(lines, PCI_NAME)
             if found is not None:
@@ -388,6 +397,7 @@ class XeB70PowerPlugin(Plugin):
                 try:
                     _write_file(self._profile_path(aid), parsed[1])
                 except OSError as exc:
+                    log.debug("putting the profile back failed actuator=%s error=%s", aid, type(exc).__name__)
                     note = f"; putting {parsed[1]!r} back failed: {exc}"
             raise Refused(f"{aid} read back {None if after is None else after[1]} after writing {name}{note}")
 
@@ -422,6 +432,7 @@ class XeB70PowerPlugin(Plugin):
                 try:
                     _write_file(path, prior * unit)
                 except OSError as exc:
+                    log.debug("putting the prior back failed path=%s error=%s", path, type(exc).__name__)
                     note = f"; putting {prior} back failed: {exc}"
             raise Refused(f"{aid} read back {got} after writing {value}{note}")
 
@@ -444,6 +455,7 @@ class XeB70PowerPlugin(Plugin):
             with open(self._path()) as f:
                 doc = json.load(f)
         except FileNotFoundError:
+            log.debug("no saved priors")
             return {}
         saved, stale = _checked(self.root, doc)
         if stale:

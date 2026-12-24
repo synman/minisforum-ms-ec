@@ -72,7 +72,8 @@ def _read(path):
 def _try(fn, *args):
     try:
         return fn(*args)
-    except Exception:
+    except Exception as err:
+        log.debug("NVML call failed error=%s", type(err).__name__)
         return None
 
 
@@ -80,9 +81,11 @@ SERVICE_TIMEOUT_S = 5  # a hung systemctl must not hold the daemon tick
 
 
 def _service_active(unit):
+    log.debug("systemctl is-active unit=%s", unit)
     try:
         return subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=SERVICE_TIMEOUT_S).returncode == 0
     except subprocess.TimeoutExpired:
+        log.debug("systemctl timed out, the owner counts as active unit=%s", unit)
         return True  # fail closed: an owner that cannot be ruled out counts as active
 
 
@@ -259,6 +262,7 @@ class _CtypesNvml:
             getattr(lib, "nvmlDeviceGetClockOffsets")
             getattr(lib, "nvmlDeviceSetClockOffsets")
         except AttributeError:
+            log.debug("no versioned clock offset API")
             return False
         return True
 
@@ -337,7 +341,7 @@ class NvmlGpuPlugin(Plugin):
         name = next(card for card, card_uuid in CARDS.items() if card_uuid == uuid)[:-1]
         if name not in _SINGLE_STATE_LOGGED:
             _SINGLE_STATE_LOGGED.add(name)
-            log.warning(f"nvml-gpu: {name} has no versioned clock offset API; using the single-state VfOffset pair")
+            log.warning("nvml-gpu: %s has no versioned clock offset API; using the single-state VfOffset pair", name)
         return ["vf"] if _answers("vf", lambda: api.vf_offset(uuid, TYPE_DOMAIN[type_])) else []
 
     def _offset_states(self, aid, uuid, type_):
@@ -361,7 +365,7 @@ class NvmlGpuPlugin(Plugin):
         if lo > hi:
             if aid not in _NO_OVERLAP_LOGGED:
                 _NO_OVERLAP_LOGGED.add(aid)
-                log.warning(f"nvml-gpu: {aid} offset bounds of its P-states do not overlap; not listed")
+                log.warning("nvml-gpu: %s offset bounds of its P-states do not overlap; not listed", aid)
             return None
         return lo, hi
 
@@ -408,7 +412,7 @@ class NvmlGpuPlugin(Plugin):
                 return
         if aid not in _NO_STATE_LOGGED:
             _NO_STATE_LOGGED.add(aid)
-            log.warning(f"nvml-gpu: {aid} has no supported state; claim priors dropped")
+            log.warning("nvml-gpu: %s has no supported state; claim priors dropped", aid)
 
     def _send_states(self, aid, uuid, type_, targets):
         """Item 2 (a) to (c): each state in turn reads its pre-write value, sends its target and reads it back. On a failure,
@@ -419,6 +423,7 @@ class NvmlGpuPlugin(Plugin):
             try:
                 pre = self._read_state(uuid, type_, state)
             except Exception as exc:
+                log.debug("P-state not read before the write state=%s error=%s", state, type(exc).__name__)
                 if _unsupported(exc):
                     continue
                 failure = (state, type(exc).__name__)
@@ -428,11 +433,13 @@ class NvmlGpuPlugin(Plugin):
             try:
                 self._put_state(uuid, type_, state, target)
             except Exception as exc:
+                log.debug("P-state offset not sent state=%s error=%s", state, type(exc).__name__)
                 failure = (state, type(exc).__name__)
                 break
             try:
                 got = self._read_state(uuid, type_, state)
             except Exception as exc:
+                log.debug("P-state not read back state=%s error=%s", state, type(exc).__name__)
                 failure = (state, type(exc).__name__)
                 break
             if abs(got - target) > OFFSET_STEP_MHZ:
@@ -444,13 +451,15 @@ class NvmlGpuPlugin(Plugin):
         for state, pre, target in reversed(sent):
             try:
                 got = self._read_state(uuid, type_, state)
-            except Exception:
+            except Exception as err:
+                log.debug("P-state not read again state=%s error=%s", state, type(err).__name__)
                 notes += f"; state {state} re-read failed"
                 got = target
             if prior_goes_back(pre, target, got, clamps=False):
                 try:
                     self._put_state(uuid, type_, state, pre)
                 except Exception as exc:
+                    log.debug("P-state offset not put back state=%s error=%s", state, type(exc).__name__)
                     notes += f"; state {state} putting {pre} back failed: {type(exc).__name__}"
         raise Refused(f"{aid} state {failure[0]} {failure[1]}{notes}")
 
@@ -467,7 +476,8 @@ class NvmlGpuPlugin(Plugin):
         try:
             with open(self._bus_ids_path()) as f:
                 doc = json.load(f)
-        except (OSError, ValueError):
+        except (OSError, ValueError) as err:
+            log.debug("bus id file not read error=%s", type(err).__name__)
             return {}
         return doc if isinstance(doc, dict) else {}
 
@@ -491,7 +501,8 @@ class NvmlGpuPlugin(Plugin):
                 continue
             try:
                 address = sysfs_address(bus_id)
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError) as err:
+                log.debug("bus id not parsed error=%s", type(err).__name__)
                 continue
             if _ADDRESS.match(address) and self._bus_ids.get(uuid) != address:
                 for other in [u for u, a in self._bus_ids.items() if a == address and u != uuid]:  # S1: one holder per address
@@ -508,8 +519,9 @@ class NvmlGpuPlugin(Plugin):
                 with open(tmp, "w") as f:
                     json.dump(self._file_doc(), f, sort_keys=True)
                 os.replace(tmp, path)
-            except OSError:
-                pass  # the addresses stay known in memory; the next new address tries the file again
+            except OSError as err:
+                # the addresses stay known in memory; the next new address tries the file again
+                log.debug("bus id file not saved error=%s", type(err).__name__)
 
     def actuators(self):
         self._learn_bus_ids(CARDS.values())
@@ -528,14 +540,16 @@ class NvmlGpuPlugin(Plugin):
         base = os.path.join(self._root, SYS_DEVICES)
         try:
             names = os.listdir(base)
-        except OSError:
+        except OSError as err:
+            log.debug("PCI folder not listed, a display counts as present error=%s", type(err).__name__)
             return True
         saved = set(self._bus_ids.values())
         for name in names:
             try:
                 vendor = _read(os.path.join(base, name, "vendor"))
                 cls = _read(os.path.join(base, name, "class"))
-            except OSError:
+            except OSError as err:
+                log.debug("PCI device not read, a display counts as present error=%s", type(err).__name__)
                 return True
             if vendor == NVIDIA_VENDOR and cls.startswith("0x03") and name not in saved:
                 return True
@@ -550,7 +564,8 @@ class NvmlGpuPlugin(Plugin):
         try:
             vendor = _read(os.path.join(path, "vendor"))
             cls = _read(os.path.join(path, "class"))
-        except OSError:
+        except OSError as err:
+            log.debug("PCI device not read, it counts as a card error=%s", type(err).__name__)
             return True
         return vendor == NVIDIA_VENDOR and cls.startswith("0x03")
 
@@ -646,6 +661,7 @@ class NvmlGpuPlugin(Plugin):
                 try:
                     send(prior)
                 except Exception as exc:
+                    log.debug("putting the prior back failed actuator=%s error=%s", aid, type(exc).__name__)
                     note = f"; putting {prior} back failed: {exc}"
             raise Refused(f"{aid} read back {got} after writing {value}{note}")
 
@@ -671,6 +687,7 @@ class NvmlGpuPlugin(Plugin):
             with open(self._path()) as f:
                 doc = json.load(f)
         except FileNotFoundError:
+            log.debug("no saved priors")
             return {}
         saved, stale = _checked(self._root, doc)
         if stale:

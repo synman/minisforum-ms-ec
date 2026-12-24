@@ -9,12 +9,15 @@ service owns these, so no claim is refused. A device refusal or a value the devi
 journals it once and retries, and it is no fault. All hand back to firmware on fallback.
 """
 import json
+import logging
 import os
 import re
 import time
 
 from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin, Refused, near, prior_goes_back, rolled_back
 from userspace.boardctl.bootid import checked as _checked, stamped as _stamped
+
+log = logging.getLogger("boardctl.cpu_freq")
 
 PSTATE = "sys/devices/system/cpu/intel_pstate"
 POLICIES = "sys/devices/system/cpu/cpufreq"
@@ -40,7 +43,8 @@ def _num(path):
     try:
         with open(path) as f:
             return int(f.read().strip())
-    except (OSError, ValueError):
+    except (OSError, ValueError) as err:
+        log.debug("file holds no number path=%s error=%s", path, type(err).__name__)
         return None
 
 
@@ -48,7 +52,8 @@ def _text(path):
     try:
         with open(path) as f:
             return f.read().strip() or None
-    except OSError:
+    except OSError as err:
+        log.debug("file not read path=%s error=%s", path, type(err).__name__)
         return None
 
 
@@ -84,7 +89,8 @@ class CpuFreqPlugin(Plugin):
     def _policies(self):
         try:
             names = os.listdir(self._path(POLICIES))
-        except OSError:
+        except OSError as err:
+            log.debug("no cpufreq policy folder error=%s", type(err).__name__)
             return []
         return sorted(int(m.group(1)) for m in map(POLICY_DIR.match, names) if m)
 
@@ -234,6 +240,7 @@ class CpuFreqPlugin(Plugin):
             with open(self._path(SAVED)) as f:
                 doc = json.load(f)
         except FileNotFoundError:
+            log.debug("no saved priors")
             return {}
         saved, stale = _checked(self.root, doc)
         if stale:

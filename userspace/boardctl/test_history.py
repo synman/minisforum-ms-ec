@@ -160,7 +160,7 @@ class HistoryTests(unittest.TestCase):
         client = FakeClient()
         client.fail = "socket down"
         feature = self.feature(client=client)
-        with self.assertLogs("history", "WARNING") as logs:
+        with self.assertLogs("boardctl.history", "WARNING") as logs:
             self.assertFalse(feature.poll_once())
         self.assertIn("list skipped", logs.output[0])
         self.assertEqual(segments(self.dir), [])
@@ -188,7 +188,7 @@ class HistoryTests(unittest.TestCase):
         thread, _ = serve_once(deep, b"[" * 200000 + b"]" * 200000 + b"\n")
         thread2, _ = serve_once(good, b'{"ok": true, "readings": {"ec/temp_cpu": 64}}\n')
         feature = self.feature(client=Client(deep))
-        with self.assertLogs("history", "WARNING") as logs:
+        with self.assertLogs("boardctl.history", "WARNING") as logs:
             self.assertFalse(feature.poll_once())
         thread.join(5)
         self.assertIn("malformed reply", logs.output[0])
@@ -223,12 +223,12 @@ class HistoryTests(unittest.TestCase):
     def test_rule4_write_error_logs_once_and_keeps_looping(self):
         feature = self.feature()
         with mock.patch("builtins.open", side_effect=OSError(28, "No space left on device")):
-            with self.assertLogs("history", "ERROR") as logs:
+            with self.assertLogs("boardctl.history", "ERROR") as logs:
                 self.assertFalse(feature.poll_once())
                 self.assertFalse(feature.poll_once())
                 self.assertFalse(feature.poll_once())
         self.assertEqual(len(logs.records), 1)
-        with self.assertLogs("history", "INFO") as recovered:
+        with self.assertLogs("boardctl.history", "INFO") as recovered:
             self.assertTrue(feature.poll_once())
         self.assertIn("recovered", recovered.output[0])
         self.assertFalse(feature.write_failed)
@@ -355,13 +355,6 @@ class HistoryTests(unittest.TestCase):
                 hist.main(["--period", "2.5"])
         sleep.assert_called_once_with(2.5)
 
-    def test_main_configures_info_logging_with_its_format(self):
-        with mock.patch.object(hist.logging, "basicConfig") as config, mock.patch.object(hist, "Feature"), \
-                mock.patch.object(hist.time, "sleep", side_effect=Stop):
-            with self.assertRaises(Stop):
-                hist.main(["--period", "0"])
-        config.assert_called_once_with(level=hist.logging.INFO, format="history: %(levelname)s %(message)s")
-
     def test_default_clock_is_wall_time(self):
         self.assertIs(Feature(FakeClient(), self.dir, 1).clock, hist.time.time)
 
@@ -444,7 +437,7 @@ class HistoryTests(unittest.TestCase):
         for i, token in enumerate([b"NaN", b"Infinity", b"-Infinity", b"1e999"]):
             sock_path = os.path.join(self.tmp, f"ns{i}.sock")
             thread, _ = serve_once(sock_path, b'{"ok": true, "readings": {"ec/temp_cpu": %s}}\n' % token)
-            with self.assertLogs("history", "WARNING") as logs:
+            with self.assertLogs("boardctl.history", "WARNING") as logs:
                 self.assertFalse(self.feature(client=Client(sock_path)).poll_once())
             thread.join(5)
             self.assertIn("malformed reply", logs.output[0])
@@ -453,7 +446,7 @@ class HistoryTests(unittest.TestCase):
     def test_unserializable_reading_skips_the_loop_and_writes_nothing(self):
         for value in [float("nan"), float("inf")]:
             feature = self.feature(client=FakeClient({"ec/temp_cpu": value}))
-            with self.assertLogs("history", "WARNING") as logs:
+            with self.assertLogs("boardctl.history", "WARNING") as logs:
                 self.assertFalse(feature.poll_once())
             self.assertIn("not strict JSON", logs.output[0])
         self.assertEqual(segments(self.dir), [])
@@ -465,7 +458,7 @@ class HistoryTests(unittest.TestCase):
         thread, _ = serve_once(deep, long_line)
         thread2, _ = serve_once(good, b'{"ok": true, "readings": {"ec/temp_cpu": 66}}\n')
         feature = self.feature(client=Client(deep))
-        with self.assertLogs("history", "WARNING") as logs:
+        with self.assertLogs("boardctl.history", "WARNING") as logs:
             self.assertFalse(feature.poll_once())
         thread.join(5)
         self.assertIn("reply too long", logs.output[0])
@@ -522,6 +515,8 @@ class HistoryTests(unittest.TestCase):
         with open(hist.__file__) as handle:
             tree = ast.parse(handle.read())
         names = set()
+        guard = tree.body.pop()  # only the __main__ guard may take the shared log setup
+        self.assertIn("logs.start", ast.unparse(guard))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names.update(alias.name.split(".")[0] for alias in node.names)
