@@ -510,12 +510,16 @@ def test_the_history_ring_stays_bounded(tmp_path):
 
 
 # Every program writes stderr, and under its unit that is the systemd journal.
-UNIT_FILE = "packaging/journald-boardctl.conf"  # its path from the root
-UNIT_KIND = "journald"  # "compose" or "journald"
+# The web server writes stderr too, and there the container's log driver holds it.
+UNITS = {
+    "packaging/journald-boardctl.conf": "journald",
+    "userspace/boardctl/web/app/compose.yaml": "compose",
+}  # each path from the root
 
 
-def test_the_supervisor_bounds_the_log():
-    found = log_bounds.config_bounds((ROOT / UNIT_FILE).read_text(encoding="utf-8"), UNIT_KIND)
+@pytest.mark.parametrize("unit", UNITS)
+def test_the_supervisor_bounds_the_log(unit):
+    found = log_bounds.config_bounds((ROOT / unit).read_text(encoding="utf-8"), UNITS[unit])
     assert [(one.paths, one.missing) for one in found if one.missing] == []
 
 
