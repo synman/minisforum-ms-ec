@@ -1,8 +1,10 @@
 """No test may touch the live board. The product's defaults are live: root "/", the daemon's socket and the web bridge's
 port. A fixture that drops its temp root or socket would reach them on the board's own host, so any such touch fails the
-test that made it. The guard sees this process only, not a daemon a test starts as a child."""
+test that made it. The guard sees this process only, not a daemon a test starts as a child. A test that leaves NVAULT_CONFIG
+changed fails too: the product binds it once a process, so the next test in that worker would be refused its own vault."""
 import os
 import sys
+from unittest import mock
 
 import pytest
 
@@ -53,5 +55,9 @@ sys.addaudithook(_hook)
 @pytest.fixture(autouse=True)
 def no_live_board():
     del _touched[:]
-    yield
+    vault = os.environ.get("NVAULT_CONFIG")
+    with mock.patch.dict(os.environ):  # put back in any case, so only the test that left it fails
+        yield
+        left = os.environ.get("NVAULT_CONFIG")
+    assert left == vault, f"this test left NVAULT_CONFIG as {left}"
     assert not _touched, f"this test reached the live board: {_touched[:3]}"  # also when the product swallowed the error

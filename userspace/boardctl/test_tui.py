@@ -1229,7 +1229,7 @@ class ColorSpanTests(unittest.TestCase):
         self.assertEqual(bad, [])
 
     def test_no_color_flag_turns_color_off(self):
-        with mock.patch.object(tui.curses, "wrapper") as wrapper:
+        with mock.patch.dict(os.environ), mock.patch.object(tui.curses, "wrapper") as wrapper:  # main binds NVAULT_CONFIG
             tui.main(["--no-color"])
         self.assertIs(wrapper.call_args[0][5], False)
 
@@ -2650,7 +2650,8 @@ class DisplayConfigTests(unittest.TestCase):
             tui._run(screen, FakeClient(status=good["status"], listing=good["list"]), FakeStore({"manage": []}),
                      "ms02", 60.0)
         self.assertEqual(screen.timeouts, [60000])  # an explicit --period is not capped at the longest step
-        with mock.patch.object(tui.curses, "wrapper") as wrapper, contextlib.redirect_stderr(io.StringIO()):
+        with mock.patch.dict(os.environ), mock.patch.object(tui.curses, "wrapper") as wrapper, \
+                contextlib.redirect_stderr(io.StringIO()):  # main binds NVAULT_CONFIG
             tui.main(["--period", str(tui.PERIOD_MAX_S)])
             self.assertEqual(wrapper.call_args[0][4], float(tui.PERIOD_MAX_S))
             wrapper.reset_mock()
@@ -2670,7 +2671,7 @@ class DisplayConfigTests(unittest.TestCase):
         self.assertIn((row, start), [(call[0], call[1]) for call in screen.chgat_calls if call[3] == attrs["bad"]])
 
     def test_main_period_defaults_to_none_and_takes_the_flag(self):
-        with mock.patch.object(tui.curses, "wrapper") as wrapper:
+        with mock.patch.dict(os.environ), mock.patch.object(tui.curses, "wrapper") as wrapper:  # main binds NVAULT_CONFIG
             tui.main([])
             self.assertIsNone(wrapper.call_args[0][4])
             tui.main(["--period", "2"])
