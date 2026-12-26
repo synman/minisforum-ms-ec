@@ -17,6 +17,8 @@ import unittest
 import urllib.error
 from unittest import mock
 
+from userspace.tests.log_checks import Env
+
 from . import alerts as al
 
 BEARER = "tok-SECRET-123"
@@ -805,7 +807,7 @@ class SurvivorTests(unittest.TestCase):
         code = ("import urllib.request as r, userspace.boardctl.alerts as m; print(sorted(set().union("
                 "*(h.proxies for h in m._OPENER.handlers if isinstance(h, r.ProxyHandler)))))")
         proxy = {"http_proxy": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9", "all_proxy": "http://127.0.0.1:9"}
-        out = subprocess.run([sys.executable, "-c", code], cwd=root, env=dict(os.environ, **proxy),
+        out = subprocess.run([sys.executable, "-c", code], cwd=root, env=Env(os.environ, **proxy),
                              capture_output=True, text=True, check=True).stdout
         self.assertEqual(out.strip(), "[]")
 

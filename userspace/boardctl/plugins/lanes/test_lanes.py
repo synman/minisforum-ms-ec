@@ -20,6 +20,7 @@ from unittest import mock
 from userspace.boardctl.plugin import Plugin
 from userspace.boardctl.plugins.lanes import (DOWN, MAX_BODY, MAX_KEY, PERIOD, PLUGIN, STALE, TIMEOUT, LanesPlugin,
                                               _lanes_from, http_get)
+from userspace.tests.log_checks import Env
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_SRC = os.path.join(HERE, "__init__.py")
@@ -700,7 +701,7 @@ class LanesTests(unittest.TestCase):
 
     def test_opener_ignores_proxy_environment(self):
         proxy = "http://127.0.0.1:9"
-        env = dict(os.environ, http_proxy=proxy, https_proxy=proxy, all_proxy=proxy)
+        env = Env(os.environ, http_proxy=proxy, https_proxy=proxy, all_proxy=proxy)
         code = ("import urllib.request\n"
                 "import userspace.boardctl.plugins.lanes as m\n"
                 "print(sorted(set().union(*(h.proxies for h in m._OPENER.handlers "

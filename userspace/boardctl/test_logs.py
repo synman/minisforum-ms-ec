@@ -9,6 +9,8 @@ import tempfile
 import time
 import unittest
 
+from userspace.tests.log_checks import Env
+
 from . import core as core_mod
 from .test_core import Rig, put
 from .web import bridge
@@ -33,7 +35,7 @@ class LiveSwitchTests(unittest.TestCase):
     def test_one_file_moves_a_running_daemon_and_removing_it_moves_it_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             switch, out = os.path.join(tmp, "switch"), os.path.join(tmp, "out")
-            env = dict(os.environ, BOARDCTL_LOG_SWITCH=switch)
+            env = Env(os.environ, BOARDCTL_LOG_SWITCH=switch)
             env.pop("BOARDCTL_LOG_LEVEL", None)
             with open(out, "w") as sink:
                 proc = subprocess.Popen([sys.executable, "-c", RUNNING], cwd=REPO, env=env, stderr=sink, stdout=sink)

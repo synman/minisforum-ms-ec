@@ -18,6 +18,8 @@ import types
 import unittest
 from unittest import mock
 
+from userspace.tests.log_checks import Env
+
 from . import api as api_mod
 from . import cli as cli_mod
 from . import config as config_mod
@@ -846,7 +848,7 @@ class VaultIntegrationTests(unittest.TestCase):
                        "master_key_file": os.path.join(self.tmp, "master.key")}, handle)
         os.environ["NVAULT_CONFIG"] = self.cfg
         init = subprocess.run([sys.executable, os.path.join(VAULT_LIB, "secrets.py"), "init"],
-                              env=dict(os.environ), capture_output=True, text=True)
+                              env=Env(os.environ), capture_output=True, text=True)
         self.assertEqual(init.returncode, 0, init.stderr)  # writes the key file and an empty vault at the temp paths
         if VAULT_LIB not in sys.path:
             sys.path.insert(0, VAULT_LIB)
