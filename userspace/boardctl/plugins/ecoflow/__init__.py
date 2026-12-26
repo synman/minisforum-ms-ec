@@ -1,4 +1,6 @@
-"""boardctl ecoflow plugin: the DELTA 3 1500 power station's charge, discharge and output settings, over EcoFlow's app route.
+"""boardctl ecoflow plugin: one EcoFlow power station's charge, discharge and output settings, over EcoFlow's app route.
+The station is the one whose serial the config names in plugins.ecoflow.serial: a DELTA 3 1500, or a DELTA 3 Classic,
+which has no car_input_current_ma and no solar_charge_priority. With no serial the plugin reads and claims nothing.
 
 The plugin speaks EcoFlow's app API itself, the route the EcoFlow app and ecoflow-mcp use, so it no longer hops through
 the NAS: appapi.py signs in with the app account (the board-center vault entry "ecoflow-app", read in-process), reads
@@ -63,13 +65,14 @@ State discipline: every read-modify-write of the saved file, the claims, the DUE
 plugin's one lock. The send loop and the retry loop survive any exception: catch, keep the aid DUE, and continue. A loop
 thread found dead is restarted by the next call.
 
-Saved priors persist across boots, unlike the other plugins: the DELTA 3 keeps its settings through a reboot, so an
-entry is never dropped on a boot.
+Saved priors persist across boots, unlike the other plugins: a DELTA 3 keeps its settings through a reboot, so an entry
+is never dropped on a boot. The file is named by the serial: one station's priors are never restored onto another.
 """
 import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 
@@ -79,14 +82,15 @@ from userspace.boardctl.plugins.ecoflow.appapi import AppApi, AppApiError, devic
 
 log = logging.getLogger("boardctl.ecoflow")
 
-SN = "D361ZAH59GCE1104"
+SERIAL = re.compile(r"[A-Z0-9]{8,32}")  # config.schema.json holds the same pattern
 READ_TIMEOUT_S = 10   # the refresh thread: one latestQuotas reply wait per refresh
 WRITE_TIMEOUT_S = 15  # a live release measured 4.6 s; a timeout is retried as OwnerActive
 POLL_S = 15           # the cloud is slow and rate-limited: one refresh at most this often
 STALE_S = 120         # a last good result older than this reads None
 RELEASE_RETRY_START_S = 5   # a restore pass runs 5 s after a release, doubling while an aid stays DUE...
 RELEASE_RETRY_MAX_S = 300   # ...to at most 300 s, and its entry stays saved until every send lands
-SAVED = os.path.join("var", "lib", "boardctl", "ecoflow-saved.json")  # StateDirectory: a restart keeps the first prior
+SAVED = os.path.join("var", "lib", "boardctl", "ecoflow-saved-{serial}.json")  # StateDirectory: a restart keeps the
+# first prior. One file per station, so another station is never given this one's values.
 SPEC = {  # setting: (min, max, unit). Ranges checked against ecoflow-mcp's DELTA 3 table (delta3settings.go); each
     # row inherits its Lo/Hi from the RIVER 2 row it copies (riversettings.go) and the numbers here match both.
     "max_charge_soc": (50, 100, "%"),            # riversettings.go:82 (Lo 50, Hi 100), via delta3settings.go:74 upsConfig
@@ -232,8 +236,10 @@ class EcoFlowPlugin(Plugin):
     name = "ecoflow"
     default_enabled = False
 
-    def __init__(self, root="/", credentials=vault_credentials, cloud=None, clock=time.monotonic, threaded=True):
+    def __init__(self, root="/", credentials=vault_credentials, cloud=None, clock=time.monotonic, threaded=True,
+                 serial=None):
         self.root = root
+        self._serial = serial  # the station, taken once from the config (enabled)
         self.clock = clock
         self.cloud = cloud if cloud is not None else AppApi(credentials)  # one login: reads and sets share its token
         self._threaded = threaded
@@ -264,6 +270,15 @@ class EcoFlowPlugin(Plugin):
         return [Actuator(aid, unit, lo, hi, "handback", untargeted="hold", below=BELOW.get(aid, ""))
                 for aid, (lo, hi, unit) in SPEC.items()]
 
+    def enabled(self, config):
+        """The core asks this first, with the config: the station's serial is taken here, once. A change of it takes
+        effect at the next start of boardctl, so a running claim never moves to another station."""
+        entry = config.get("plugins", {}).get(self.name)
+        serial = entry.get("serial") if isinstance(entry, dict) else None
+        if self._serial is None and isinstance(serial, str) and SERIAL.fullmatch(serial):
+            self._serial = serial
+        return super().enabled(config)
+
     def _ensure_threads(self):
         self._boot()
         with self._lock:
@@ -288,7 +303,7 @@ class EcoFlowPlugin(Plugin):
     def _boot(self):
         """Once per plugin: an entry in the saved file that no claim holds is DUE, so a restart restores it."""
         with self._lock:
-            if not self._booted:
+            if not self._booted and self._serial is not None:
                 self._booted = True
                 restart = set(self._load()) - self._claimed
                 self._due |= restart
@@ -343,9 +358,12 @@ class EcoFlowPlugin(Plugin):
             return sorted(self._due)
 
     def refresh(self):
-        """One latestQuotas read over MQTT. A failure keeps the last good result, which goes stale."""
+        """One status read over MQTT. A failure keeps the last good result, which goes stale."""
+        if self._serial is None:
+            log.debug("no station serial in the config, nothing to read")
+            return False
         try:
-            online, quotas = self.cloud.read_quotas(SN, READ_TIMEOUT_S)
+            online, quotas = self.cloud.read_quotas(self._serial, READ_TIMEOUT_S)
         except (AppApiError, OwnerActive) as err:  # OwnerActive: the vault store is not ours to change (vault_credentials)
             log.debug("readings not refreshed error=%s", type(err).__name__)
             return False
@@ -365,9 +383,11 @@ class EcoFlowPlugin(Plugin):
         return (dev, age) if age <= STALE_S else (None, age)
 
     def _fresh_cache(self):
+        if self._serial is None:
+            raise OwnerActive("no EcoFlow station serial in plugins.ecoflow.serial")
         dev, _ = self._cached()
         if dev is None or not _fresh(dev):
-            raise OwnerActive(f"ecoflow device {SN} is offline or its data is stale")
+            raise OwnerActive(f"ecoflow device {self._serial} is offline or its data is stale")
         return dev
 
     def read(self):
@@ -624,7 +644,7 @@ class EcoFlowPlugin(Plugin):
                 return
         self._inflight = token
         try:
-            result = self.cloud.set_setting(SN, token.key, token.target, WRITE_TIMEOUT_S)
+            result = self.cloud.set_setting(self._serial, token.key, token.target, WRITE_TIMEOUT_S)
             if result.get("confirmed") is not True:
                 raise AppApiError("the device did not confirm the value")
         except Exception as exc:
@@ -692,7 +712,7 @@ class EcoFlowPlugin(Plugin):
         return [(k, new[k]) for k in downs + ups]
 
     def _path(self):
-        return os.path.join(self.root, SAVED)
+        return os.path.join(self.root, SAVED.format(serial=self._serial))
 
     def _load(self):
         try:

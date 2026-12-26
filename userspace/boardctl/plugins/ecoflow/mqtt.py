@@ -101,6 +101,14 @@ def publish_fields(first, body):
     return topic, body[pos:], pid
 
 
+def json_object(payload):
+    """The JSON object in a message body; anything else is a ValueError."""
+    doc = json.loads(payload.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("not a JSON object")
+    return doc
+
+
 def open_tls(host, port, timeout):
     """TCP, then TLS with certificate and host name verified, TLS 1.2 minimum (mqtt.go:33)."""
     ctx = ssl.create_default_context()
@@ -188,21 +196,28 @@ class Session:
         self._send(publish_packet(pid, topic, payload))
         self._await(lambda first, body: first >> 4 == PUBACK and body[:2] == struct.pack(">H", pid), PUBACK_WAIT_S)
 
-    def wait_for(self, topic, predicate, timeout):
-        """The decoded JSON of the first PUBLISH on topic that predicate accepts. Raises MqttTimeout."""
+    def wait_for(self, topic, predicate, timeout, decode=json_object):
+        """The first PUBLISH on topic whose decoded body predicate accepts. decode raises ValueError for a body that is
+        not its kind, which is passed over. Raises MqttTimeout."""
+        found = []
+
         def match(first, body):
             if first >> 4 != PUBLISH:
                 return False
             try:
                 got, payload, _ = publish_fields(first, body)
-                doc = json.loads(payload.decode("utf-8"))
+                if got != topic:
+                    return False
+                doc = decode(payload)
             except (struct.error, ValueError) as err:
                 log.debug("message is not the awaited reply error=%s", type(err).__name__)
                 return False
-            return got == topic and isinstance(doc, dict) and predicate(doc)
+            if predicate(doc):
+                found.append(doc)
+            return bool(found)
 
-        first, body = self._await(match, timeout)
-        return json.loads(publish_fields(first, body)[1].decode("utf-8"))
+        self._await(match, timeout)
+        return found[0]
 
     def close(self):
         try:

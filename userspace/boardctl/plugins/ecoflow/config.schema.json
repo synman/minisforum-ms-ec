@@ -1,0 +1,28 @@
+{
+  "section": ["plugins", "ecoflow"],
+  "title": "EcoFlow power station",
+  "owner": "plugins/ecoflow",
+  "default": null,
+  "schema": {
+    "type": "object",
+    "extra": "keep",
+    "fields": {
+      "serial": {
+        "type": "string",
+        "null_ok": true,
+        "pattern": "[A-Z0-9]{8,32}",
+        "kind": "daemon",
+        "label": "Station serial number",
+        "help": "The power station that feeds this machine, by its serial number: a DELTA 3 1500 or a DELTA 3 Classic. A change takes effect at the next start of boardctl. Not set: no station is read or changed."
+      }
+    }
+  },
+  "cases": [
+    {"name": "no serial", "ok": true, "value": {"enabled": true}},
+    {"name": "a serial", "ok": true, "value": {"serial": "P321TEST00000001"}},
+    {"name": "serial cleared", "ok": true, "value": {"serial": null}},
+    {"name": "serial too short", "ok": false, "value": {"serial": "P321"}},
+    {"name": "serial with a path", "ok": false, "value": {"serial": "P321TEST/../00001"}},
+    {"name": "serial a number", "ok": false, "value": {"serial": 321}}
+  ]
+}

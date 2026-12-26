@@ -19,12 +19,13 @@ from userspace.boardctl.core import Core
 from userspace.boardctl.plugin import Actuator, OwnerActive, Plugin
 from userspace.boardctl.plugins import ecoflow as eco
 from userspace.boardctl.plugins.ecoflow import appapi
-from userspace.boardctl.plugins.ecoflow import SN, EcoFlowPlugin, mqtt
+from userspace.boardctl.plugins.ecoflow import EcoFlowPlugin, mqtt
 from userspace.boardctl.plugins.ecoflow.appapi import (VAULT_CONFIG, AppApi, AppApiError, setting_command,
                                                        vault_credentials)
 
 PLUGINS_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PREFIX = "ecoflow/"
+SN = "D361TEST00000001"  # a made-up DELTA 3 1500
 EMAIL = "owner@example.invalid"
 PASSWORD = "app-pw-" + uuid.uuid4().hex  # a fake made per run: never a real login, and unique for the leak checks
 TOKEN = "TOKEN-DO-NOT-LEAK-7731"
@@ -373,7 +374,7 @@ class EcoFlowTests(unittest.TestCase):
                       readback_poll=readback_poll, clock=self.clock, sleep=self.sleep)
 
     def make(self, root, login=True, cloud=None, threaded=False):
-        return EcoFlowPlugin(root=root, cloud=cloud or self.cloud(login), clock=self.clock, threaded=threaded)
+        return EcoFlowPlugin(root=root, cloud=cloud or self.cloud(login), clock=self.clock, threaded=threaded, serial=SN)
 
     def refresh_read(self):
         self.plugin.refresh()
@@ -395,7 +396,7 @@ class EcoFlowTests(unittest.TestCase):
         return [(c["setting"], c["value"]) for c in self.fake.set_calls]
 
     def load_saved(self):
-        path = os.path.join(self.root, eco.SAVED)
+        path = os.path.join(self.root, eco.SAVED.format(serial=SN))
         if not os.path.exists(path):
             return {}
         with open(path) as f:
@@ -780,7 +781,7 @@ class EcoFlowTests(unittest.TestCase):
         self.refresh_read()
         self.plugin.claim(MAX)
         self.assertEqual(self.load_saved(), {MAX: 100})
-        self.assertTrue(os.path.exists(os.path.join(self.root, "var", "lib", "boardctl", "ecoflow-saved.json")))
+        self.assertTrue(os.path.exists(os.path.join(self.root, "var", "lib", "boardctl", f"ecoflow-saved-{SN}.json")))
         self.plugin.write(MAX, 90)
         self.plugin.release(MAX)
         self.assertEqual(self.fake.value(MAX), 100)
@@ -836,7 +837,7 @@ class EcoFlowTests(unittest.TestCase):
     def test_read_returns_at_once_while_the_refresh_thread_is_blocked(self):
         gate = threading.Event()
         self.fake.gate_reads = gate
-        plugin = EcoFlowPlugin(root=self.root, cloud=self.cloud(), clock=self.clock)
+        plugin = EcoFlowPlugin(root=self.root, cloud=self.cloud(), clock=self.clock, serial=SN)
         self.addCleanup(self.stop_threads, plugin)
         self.addCleanup(gate.set)
         self.assertIsNone(plugin.read()[MAX])  # starts the refresh thread, whose read is held at the gate
@@ -848,9 +849,9 @@ class EcoFlowTests(unittest.TestCase):
         seen = []
         real = mqtt.Session.wait_for
 
-        def spy(session, wait_topic, predicate, timeout):
+        def spy(session, wait_topic, predicate, timeout, *decode):
             seen.append((wait_topic.rsplit("/", 1)[-1], timeout))
-            return real(session, wait_topic, predicate, timeout)
+            return real(session, wait_topic, predicate, timeout, *decode)
 
         with mock.patch.object(mqtt.Session, "wait_for", spy):
             self.refresh_read()
@@ -872,7 +873,7 @@ class EcoFlowTests(unittest.TestCase):
         """A plugin whose set calls block on a gate: the first set holds the send thread until the gate opens."""
         gate = threading.Event()
         self.fake.gate_sets = gate
-        plugin = EcoFlowPlugin(root=self.root, cloud=self.cloud(), clock=self.clock)
+        plugin = EcoFlowPlugin(root=self.root, cloud=self.cloud(), clock=self.clock, serial=SN)
         self.addCleanup(self.stop_threads, plugin)
         self.addCleanup(gate.set)
         plugin.read()  # starts the threads
@@ -1437,7 +1438,7 @@ class EcoFlowTests(unittest.TestCase):
 
         with mock.patch.object(appapi, "_read_vault_raw", blocked_read), \
                 mock.patch.object(appapi, "VAULT_READ_BOUND_S", 0.05):
-            plugin = EcoFlowPlugin(root=self.root, threaded=False, clock=self.clock, cloud=AppApi(
+            plugin = EcoFlowPlugin(root=self.root, threaded=False, clock=self.clock, serial=SN, cloud=AppApi(
                 credentials=appapi.vault_credentials, http=self.fake.http, opener=self.fake.open,
                 clock=self.clock, sleep=self.sleep))
             with self.assertRaises(OwnerActive) as refused:

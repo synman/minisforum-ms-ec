@@ -14,6 +14,9 @@ Check functions) and the server's MQTT publish limiter (hub.go:152, 2 a second);
 invariant before it sends, and the plugin publishes at most three MQTT messages per poll. The "/app/device/property/<sn>"
 path named in the plugin brief does not exist in ecoflow-mcp: its reads are latestQuotas requests over MQTT
 (hub.go:623-625), so this module reads that way.
+
+Two stations are served, told apart by the serial: a DELTA 3 1500, in the JSON messages built here, and a DELTA 3 Classic,
+in the protobuf messages of classic.py. The login, the session, the topics and the readback are the same for both.
 """
 import base64
 import itertools
@@ -31,7 +34,7 @@ import urllib.parse
 import urllib.request
 
 from userspace.boardctl.plugin import OwnerActive
-from userspace.boardctl.plugins.ecoflow import mqtt
+from userspace.boardctl.plugins.ecoflow import classic, mqtt
 
 log = logging.getLogger("boardctl.ecoflow.appapi")
 
@@ -531,7 +534,11 @@ class AppApi:
         return session
 
     def _latest(self, session, sn, timeout):
-        """One latestQuotas request and its get_reply: (online, quotas). hub.go:552-566 and hub.go:623-625."""
+        """One status request and its get_reply: (online, quotas). hub.go:552-566 and hub.go:623-625. A DELTA 3 Classic
+        that is offline sends no reply, so its read times out."""
+        if classic.serves(sn):
+            session.publish(_topic(self._uid, sn, "get"), classic.status_request())
+            return True, session.wait_for(_topic(self._uid, sn, "get_reply"), bool, timeout, classic.status)
         mid = str(next(_IDS))
         session.publish(_topic(self._uid, sn, "get"), _envelope("1.1", 0, "latestQuotas", {}, mid))
         reply = session.wait_for(_topic(self._uid, sn, "get_reply"),
@@ -552,6 +559,39 @@ class AppApi:
                 self._fail()
                 raise AppApiError(f"EcoFlow MQTT read failed: {exc}") from None
 
+    def _publish_set(self, session, sn, setting, value, quotas, timeout):
+        """Publish one set and wait for its set_reply: (acknowledged, note, readback key, the values that must stay)."""
+        if classic.serves(sn):
+            try:
+                message, seq, readback = classic.set_request(sn, setting, value, quotas)
+            except KeyError:
+                raise AppApiError(f"no EcoFlow command for {setting} on this station") from None
+            decode, unchanged = classic.set_reply, {}
+
+            def mine(doc):
+                return seq in doc
+
+            def accepted(doc):
+                return doc[seq]
+        else:
+            cmd, mid = setting_command(setting, value, quotas), str(next(_IDS))
+            message = _envelope("1.0", cmd["moduleType"], cmd["operateType"], cmd["params"], mid)
+            decode, readback, unchanged = mqtt.json_object, cmd["readback"], cmd["unchanged"]
+
+            def mine(doc):
+                return str(doc.get("id")) == mid
+
+            def accepted(doc):
+                data = doc.get("data") if isinstance(doc.get("data"), dict) else {}
+                return data.get("ack") is not None and str(data["ack"]) == "0"  # commands.go:626: ack 0 is success
+        session.publish(_topic(self._uid, sn, "set"), message)
+        try:
+            reply = session.wait_for(_topic(self._uid, sn, "set_reply"), mine, timeout, decode)
+        except mqtt.MqttTimeout:
+            log.debug("no set_reply before the timeout")
+            return False, "command sent but no set_reply within the timeout", readback, unchanged
+        return accepted(reply), "", readback, unchanged
+
     def set_setting(self, sn, setting, value, timeout=WRITE_TIMEOUT_S):
         """Send one setting in ecoflow-mcp's format, wait for its set_reply, then read it back (commands.go:593-626
         sendJSON and readBack). Returns {"acknowledged", "confirmed", "observed", "note"}. Raises AppApiError when the
@@ -562,29 +602,16 @@ class AppApi:
                 online, quotas = self._latest(session, sn, READ_TIMEOUT_S)
                 if not online:
                     raise AppApiError(f"EcoFlow device {sn} is offline")
-                cmd = setting_command(setting, value, quotas)
-                mid = str(next(_IDS))
-                session.publish(_topic(self._uid, sn, "set"),
-                                _envelope("1.0", cmd["moduleType"], cmd["operateType"], cmd["params"], mid))
-                acknowledged, note = False, ""
-                try:
-                    reply = session.wait_for(_topic(self._uid, sn, "set_reply"),
-                                             lambda doc: str(doc.get("id")) == mid, timeout)
-                    data = reply.get("data") if isinstance(reply.get("data"), dict) else {}
-                    ack = data.get("ack")
-                    acknowledged = ack is not None and str(ack) == "0"  # commands.go:626: ack 0 is success
-                except mqtt.MqttTimeout:
-                    log.debug("no set_reply before the timeout")
-                    note = "command sent but no set_reply within the timeout"
+                acknowledged, note, readback, unchanged = self._publish_set(session, sn, setting, value, quotas, timeout)
                 confirmed, observed = False, None
                 for attempt in range(self.readback_tries):
                     online, fresh = self._latest(session, sn, READ_TIMEOUT_S)
                     if not online:
                         note = "read-back got no online report"
                         break
-                    observed = fresh.get(cmd["readback"])
+                    observed = fresh.get(readback)
                     confirmed = observed == value and all(
-                        fresh.get(key) == pre for key, pre in cmd["unchanged"].items())
+                        fresh.get(key) == pre for key, pre in unchanged.items())
                     if confirmed or attempt + 1 == self.readback_tries:
                         break
                     time.sleep(self.readback_poll)

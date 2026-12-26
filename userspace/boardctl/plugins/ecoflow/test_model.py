@@ -99,7 +99,8 @@ def run_seed(seed):
         now = [0.0]
 
         def new_plugin():
-            fresh = EcoFlowPlugin(root=root, cloud=cloud, clock=lambda: now[0], threaded=False)
+            fresh = EcoFlowPlugin(root=root, cloud=cloud, clock=lambda: now[0], threaded=False,
+                                  serial="D361TEST00000001")
             fresh._kick = lambda: None  # the fuzz drives the send loop and the pass by hand
             run = fresh._run
 
