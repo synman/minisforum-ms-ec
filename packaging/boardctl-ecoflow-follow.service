@@ -1,0 +1,19 @@
+[Unit]
+Description=boardctl storm rule for a second EcoFlow station
+After=boardctl.service network-online.target
+Wants=boardctl.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/boardctl
+Environment=BOARDCTL_LOG_SWITCH=/etc/boardctl/log-switch
+Environment=NVAULT_CONFIG=/etc/boardctl/vault/config.json
+# Set ECOFLOW_FOLLOW_SERIAL in /etc/boardctl/ecoflow-follow.env
+EnvironmentFile=/etc/boardctl/ecoflow-follow.env
+ExecStart=/usr/bin/python3 -m userspace.boardctl.ecoflow_follow ${ECOFLOW_FOLLOW_SERIAL}
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target
