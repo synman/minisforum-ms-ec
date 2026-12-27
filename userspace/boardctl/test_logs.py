@@ -17,7 +17,7 @@ from .web import bridge
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
-PROGRAMS = ("alerts.py", "cli.py", "core.py", "drift.py", "ecoflow_follow.py", "history.py", "policy.py", "tui.py", "mcp/server.py",
+PROGRAMS = ("alerts.py", "cli.py", "core.py", "drift.py", "history.py", "policy.py", "tui.py", "mcp/server.py",
             "web/bridge.py", "../ms_ec_ctl.py")
 RUNNING = """
 import logging, sys, time
@@ -74,7 +74,7 @@ class LiveSwitchTests(unittest.TestCase):
     def test_every_unit_names_the_same_switch_file(self):
         folder = os.path.join(REPO, "packaging")
         units = sorted(n for n in os.listdir(folder) if n.endswith(".service"))
-        self.assertEqual(len(units), 5)
+        self.assertEqual(len(units), 4)
         for name in units:
             with self.subTest(unit=name), open(os.path.join(folder, name), encoding="utf-8") as handle:
                 self.assertIn("\nEnvironment=BOARDCTL_LOG_SWITCH=/etc/boardctl/log-switch\n", handle.read())
