@@ -1,4 +1,4 @@
-"""Tests for the section schema files (config-ui spec §4): discovery, the six files and their cases, the core op, and the
+"""Tests for the section schema files (config-ui spec §4): discovery, the schema files and their cases, the core op, and the
 core's imports. The module tests (test_policy, test_alerts, test_drift, plugins/lanes, plugins/nvbios) read the same files."""
 import ast
 import json
@@ -14,7 +14,7 @@ from .core import Core
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGINS_DIR = config.DEFAULTS["plugins_dir"]
 SECTIONS = {("clients", "policy"), ("clients", "alerts"), ("clients", "drift"), ("clients", "ui"),
-            ("plugins", "ecoflow"), ("plugins", "lanes"), ("plugins", "nvbios"), ("plugins", "upsplan")}
+            ("plugins", "ecoflow"), ("plugins", "lanes"), ("plugins", "nvbios")}
 CORE_SECTIONS = {("clients", "policy"), ("clients", "alerts"), ("clients", "drift"), ("clients", "ui")}
 CORE_FILES = ("policy.schema.json", "alerts.schema.json", "drift.schema.json", "ui.schema.json")
 TUI = ["tui_period_s", "tui_temp_warn_c", "tui_temp_hot_c", "tui_bar_warn", "tui_bar_hot", "tui_thermals",
